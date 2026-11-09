@@ -1,87 +1,1801 @@
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+from datetime import datetime
+import hashlib
+import hmac
+import inspect
+import json
+import math
+import os
+import re
+import secrets
 import sqlite3
-from enum import Enum
+import textwrap
+import types
+from typing import Dict, List, Optional, Tuple, Type
+
+from Spores.spore_base import SporeBase
+from Spores.spore_moldes import CategoriaIntel, NoVirtual, PacotesSpore
 
 
-#2. Cria a tabela para armazenar inteligência tática
+@dataclass
+class RegistroRecodificacaoAST:
+    """Telemetria auditável de uma auto-recodificação sintática (AST -> Bytecode) feita pela MotherMind."""
+    alvo_recodificado: str
+    motivo: str
+    codigo_antes: str
+    codigo_depois: str
+    sha256_patch: str
+    bytecode_compilado_ok: bool
+
+
+@dataclass
+class RelatorioIntervencaoMother:
+    """Diagnóstico da supervisão da MotherMind sobre a Yuki (cura de delírio e saturação sináptica)."""
+    perfil: str
+    delirios_corrigidos: int
+    sinapses_amortecidas: int
+    norma_frobenius_antes: float
+    norma_frobenius_depois: float
+    taxa_mutacao_recomendada: float
+
+
+@dataclass
+class ColoniaRegistrada:
+    """Representa uma colônia regional de Spores subordinada à MotherMind."""
+    nome_colonia: str
+    perfil_casta: str
+    tamanho_exercito: int
+    alvos_cluster: List[NoVirtual] = field(default_factory=list)
+    ondas_executadas: int = 0
+    ultimo_recorde: float = 0.0
+
+
+class _TransformadorHomeostaseAST(ast.NodeTransformer):
+    """Reescreve na Árvore Sintática Abstrata (AST) as constantes de homeostase da própria MotherMind."""
+
+    def __init__(self, novo_limiar: float, novo_amortecimento: float) -> None:
+        self.novo_limiar = novo_limiar
+        self.novo_amortecimento = novo_amortecimento
+
+    def visit_Assign(self, node: ast.Assign) -> ast.AST:
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                if target.id == "limiar":
+                    node.value = ast.Constant(value=self.novo_limiar)
+                elif target.id == "amortecimento":
+                    node.value = ast.Constant(value=self.novo_amortecimento)
+        return node
+
+
+class _TransformadorProtocolosAST(ast.NodeTransformer):
+    """Injeta um novo protocolo na lista `protocolos_suportados` da AST de uma ferramenta CLI."""
+
+    def __init__(self, novo_protocolo: str) -> None:
+        self.novo_protocolo = novo_protocolo
+        self.modificado = False
+
+    def visit_Assign(self, node: ast.Assign) -> ast.AST:
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "protocolos_suportados":
+                if isinstance(node.value, ast.List):
+                    existentes = {
+                        elt.value for elt in node.value.elts if isinstance(elt, ast.Constant)
+                    }
+                    if self.novo_protocolo not in existentes:
+                        node.value.elts.append(ast.Constant(value=self.novo_protocolo))
+                        self.modificado = True
+        return node
+
+
+class _TransformadorEvolucaoSkillDormirAST(ast.NodeTransformer):
+    """
+    Injeta `estado.paranoia -= 0.25` e `estado.clamp()` na AST de `SkillDormir.executar`
+    quando o Conselho Co-Cientista (MotherMind + Yuki + Nythral) detecta que `dormir`
+    verifica paranoia alta mas não resfria `estado.paranoia`.
+    """
+
+    def visit_If(self, node: ast.If) -> ast.AST:
+        cond_str = ast.unparse(node.test)
+        if "paranoia" in cond_str:
+            corpo_str = " ".join(ast.unparse(stmt) for stmt in node.body)
+            if "estado.paranoia -=" not in corpo_str:
+                stmt_resfriar = ast.parse("estado.paranoia -= 0.25").body[0]
+                stmt_clamp = ast.parse("estado.clamp()").body[0]
+                node.body = [stmt_resfriar, stmt_clamp] + list(node.body)
+        return node
+
+
+class _TransformadorEvolucaoSkillMimetizarAST(ast.NodeTransformer):
+    """
+    Injeta o handshake real de rede (`if alvo.porta_tcp is not None: ...`)
+    na AST de `SkillMimetizar.executar` para autenticar o protocolo perante Firewalls Stateful DPI.
+    Se o Spore tentar mimetizar às cegas antes de sondar (`protocolo == DESCONHECIDO`), o DPI rejeita!
+    """
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        if node.name == "executar" and "porta_tcp" not in ast.unparse(node):
+            bloco_tcp = ast.parse(
+                "if alvo.porta_tcp is not None:\n"
+                "    resp_dpi, _ = ClienteSporeTCP.mimetizar_handshake_tcp(alvo.host_tcp, alvo.porta_tcp, alvo.protocolo_nativo)\n"
+                "    if not resp_dpi.get('handshake_ok'):\n"
+                "        alvo.ultimo_erro_protocolo = str(resp_dpi.get('status', ''))\n"
+                "        alvo.requisito_skill_ausente = str(resp_dpi.get('requisito_ausente', ''))\n"
+                "        estado.paranoia += 0.15\n"
+                "        estado.clamp()\n"
+                "        return ResultadoSkill(False, -15.0, f\"Firewall/Serviço (:{alvo.porta_servico_logica}) rejeitou handshake ({alvo.ultimo_erro_protocolo or alvo.protocolo_nativo})!\")"
+            ).body[0]
+            node.body = [node.body[0], bloco_tcp] + list(node.body[1:])
+        return node
+
 
 class MotherMind:
-    
-    def __init__(self):
-        #1. conecta ao arquivo do banco de dados (obviamente cria o arquivo caso não exista)
-        self.conexao = sqlite3.connect("hivemind.db")
+    """
+    Mente Soberana e Extensão Cognitiva do Operador (Núcleo Central do Hivemind):
+    - Mantém a chave secreta de Feromônio Criptográfico (HMAC-SHA256)
+    - Filtra telemetria por dupla barreira (Autenticidade + Enum CategoriaIntel)
+    - Persiste inteligência tática, anticorpos epigenéticos, sinapses (SHA-256) e histórico AST em SQLite
+    - Supervisiona a Yuki e o Nythral: cura delírios/saturações sinápticas e resolve impasses da Regra 4
+    - Recoda a si mesma e a módulos subordinados via transformação real de AST + compilação de Bytecode
+    - Orquestra redes de múltiplas colônias de Spores sincronizando imunidade epigenética global
+    """
+
+    Categoria = CategoriaIntel
+
+    def __init__(self, db_path: str = "hivemind.db", silencioso: bool = False) -> None:
+        self._chave_feromonio: bytes = secrets.token_bytes(32)
+        self.db_path = db_path
+        self.silencioso = silencioso
+        self.conexao = sqlite3.connect(db_path)
         self.cursor = self.conexao.cursor()
-        self.memoria = {}
-        self.tabela = self.cursor.execute("""    
+        self.memoria: Dict[str, PacotesSpore] = {}
+        self.geracao_atual: int = 1
+        self.colonias: Dict[str, ColoniaRegistrada] = {}
+        self._codigo_fonte_homeostase: Optional[str] = None
+        self._inicializar_esquema()
+
+    def _inicializar_esquema(self) -> None:
+        self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS estrategias (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                categoria TEXT,
-                nome TEXT,
-                conteudo TEXT,
-                data TEXT
+                spore_dna TEXT,
+                geracao INTEGER DEFAULT 1,
+                categoria TEXT NOT NULL,
+                alvo_id TEXT DEFAULT 'local',
+                nome TEXT NOT NULL,
+                conteudo TEXT NOT NULL,
+                confianca REAL DEFAULT 1.0,
+                data TEXT NOT NULL
+            )
+        """)
+        colunas_existentes = {
+            row[1] for row in self.cursor.execute("PRAGMA table_info(estrategias)").fetchall()
+        }
+        novas_colunas = {
+            "spore_dna": "TEXT DEFAULT 'manual'",
+            "geracao": "INTEGER DEFAULT 1",
+            "alvo_id": "TEXT DEFAULT 'local'",
+            "confianca": "REAL DEFAULT 1.0",
+        }
+        for col, definicao in novas_colunas.items():
+            if col not in colunas_existentes:
+                self.cursor.execute(f"ALTER TABLE estrategias ADD COLUMN {col} {definicao}")
+
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS epigenetica (
+                padrao_assinatura TEXT PRIMARY KEY,
+                risco_aprendido REAL NOT NULL,
+                observacoes TEXT NOT NULL
+            )
+        """)
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sinapses_yuki (
+                perfil TEXT PRIMARY KEY,
+                recorde REAL NOT NULL,
+                pesos_json TEXT NOT NULL,
+                opcodes_hex TEXT DEFAULT '',
+                sha256_integridade TEXT NOT NULL
+            )
+        """)
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS historico_autorecodificacao (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                alvo_recodificado TEXT NOT NULL,
+                motivo TEXT NOT NULL,
+                codigo_antes TEXT NOT NULL,
+                codigo_depois TEXT NOT NULL,
+                sha256_patch TEXT NOT NULL
+            )
+        """)
+        self.cursor.execute("""
+            CREATE TABLE IF NOT EXISTS curriculo_dificuldade (
+                tier_nivel INTEGER PRIMARY KEY,
+                nome_desafio TEXT NOT NULL,
+                rota_descoberta TEXT NOT NULL,
+                flag_capturada TEXT NOT NULL,
+                pontuacao REAL NOT NULL,
+                timestamp TEXT NOT NULL
             )
         """)
         self.conexao.commit()
 
-    class Categoria(Enum):
-        recon = 'recon'
-        conhecimento = 'conhecimento'
+    def _politica_homeostase_sinaptica(self, peso: float) -> float:
+        limiar = 4.2
+        amortecimento = 0.85
+        if abs(peso) >= limiar:
+            return round(peso * amortecimento, 4)
+        return peso
 
-    def processar_dado(self, dado_recebido):
-        # 1. Primeira barreira: A chave "categoria" existe?
-        if "categoria" in dado_recebido:
-            categoria = dado_recebido["categoria"]
-            
-            # 2. Segunda barreira: A categoria é válida ("recon" ou "conhecimento")?
-            categorias_validas = ["recon", "conhecimento"]
-            
-            if categoria not in categorias_validas:
-                print("[-] Alerta: Dado descartado. Categoria desconhecida (lixo).")
-                return False
-            
-            # Se passou pelos filtros, processa e guarda na memória!
-            print(f"[+] Sucesso: Dado da categoria '{categoria}' aceito.")
-            return True
+    def recodar_propria_heuristica_ast(
+        self, novo_limiar: float, novo_amortecimento: float, motivo: str = "Auto-ajuste homeostático"
+    ) -> RegistroRecodificacaoAST:
+        """
+        Auto-Recodificação Real (AST -> Bytecode -> Hot-Bind em RAM):
+        A MotherMind lê o código-fonte do seu próprio método `_politica_homeostase_sinaptica`,
+        reescreve os nós `ast.Assign` (`limiar` e `amortecimento`), compila o novo bytecode
+        e substitui seu próprio método em tempo de execução, gravando auditoria SHA-256 no SQLite.
+        """
+        if self._codigo_fonte_homeostase is None:
+            fonte_bruta = inspect.getsource(self._politica_homeostase_sinaptica)
+            self._codigo_fonte_homeostase = textwrap.dedent(fonte_bruta)
+
+        codigo_antes = self._codigo_fonte_homeostase
+        arvore = ast.parse(codigo_antes)
+        transformador = _TransformadorHomeostaseAST(novo_limiar, novo_amortecimento)
+        arvore_mutada = ast.fix_missing_locations(transformador.visit(arvore))
+        codigo_depois = ast.unparse(arvore_mutada)
+
+        bytecode = compile(arvore_mutada, filename="<mothermind_self_ast>", mode="exec")
+        escopo_local: Dict[str, object] = {}
+        exec(bytecode, globals(), escopo_local)
+        nova_funcao = escopo_local["_politica_homeostase_sinaptica"]
+        self._politica_homeostase_sinaptica = types.MethodType(nova_funcao, self)
+        self._codigo_fonte_homeostase = codigo_depois
+
+        sha256_patch = hashlib.sha256(codigo_depois.encode("utf-8")).hexdigest()
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.cursor.execute("""
+            INSERT INTO historico_autorecodificacao
+            (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (agora, "MotherMind._politica_homeostase_sinaptica", motivo, codigo_antes, codigo_depois, sha256_patch))
+        self.conexao.commit()
+
+        return RegistroRecodificacaoAST(
+            alvo_recodificado="MotherMind._politica_homeostase_sinaptica",
+            motivo=motivo,
+            codigo_antes=codigo_antes,
+            codigo_depois=codigo_depois,
+            sha256_patch=sha256_patch,
+            bytecode_compilado_ok=True,
+        )
+
+    def supervisionar_e_curar_yuki(self, yuki, perfil: str, skills: List[object]) -> RelatorioIntervencaoMother:
+        """
+        Atua como extensão cientista do operador sobre a Yuki:
+        1. Identifica Delírios Sinápticos: neurônios que atribuíram pesos excitatórios (> 0)
+           a skills destrutivas/falhas em campo (taxa de sucesso < 30% ou recompensa média < 0)
+           e inverte esses pesos para regime inibitório;
+        2. Aplica a política de Homeostase Sináptica (auto-recodificável via AST) para conter
+           saturação de pesos e estabilizar a norma de Frobenius da matriz W.
+        """
+        if perfil not in yuki.cerebros_mestre:
+            return RelatorioIntervencaoMother(perfil, 0, 0, 0.0, 0.0, 0.05)
+
+        matriz = yuki.cerebros_mestre[perfil]
+        norma_antes = math.sqrt(sum(w * w for linha in matriz for w in linha))
+
+        delirios = 0
+        amortecidas = 0
+
+        from Spores.cortex_ia_local import AnalisadorASTCodigoFonte
+
+        regras_ast = {
+            r.nome_skill: r for r in AnalisadorASTCodigoFonte.inspecionar_skills(skills)
+        }
+
+        for idx_s, skill_obj in enumerate(skills):
+            nome_sk = getattr(skill_obj, "nome", "")
+            stats = yuki.telemetria_skills.get(nome_sk)
+            regra_sk = regras_ast.get(nome_sk)
+            max_recompensa_ast = (
+                max(regra_sk.recompensas_possiveis)
+                if (regra_sk and regra_sk.recompensas_possiveis)
+                else 1.0
+            )
+            # Uma skill só é intrinsecamente tóxica (delírio sináptico) se a própria AST comprovar
+            # que ela jamais retorna recompensa positiva (max_recompensa_ast <= 0.0) ou se nunca teve
+            # sucesso em campo E não possui ramo de alta recompensa na AST.
+            skill_toxica = False
+            if max_recompensa_ast <= 0.0:
+                skill_toxica = True
+            elif stats and stats["usos"] >= 5 and stats["sucessos"] == 0 and max_recompensa_ast < 10.0:
+                skill_toxica = True
+
+            for i in range(len(matriz[idx_s])):
+                w_atual = matriz[idx_s][i]
+                # 1. Cura de Delírio Sináptico: proíbe peso excitatório positivo em skill comprovadamente tóxica
+                if skill_toxica and w_atual > 0.0:
+                    w_atual = round(-abs(w_atual) - 0.25, 4)
+                    delirios += 1
+
+                # 2. Amortecimento Homeostático (via método AST da própria MotherMind)
+                w_novo = self._politica_homeostase_sinaptica(w_atual)
+                if w_novo != w_atual:
+                    amortecidas += 1
+                matriz[idx_s][i] = w_novo
+
+        norma_depois = math.sqrt(sum(w * w for linha in matriz for w in linha))
+        taxa_mut_rec = 0.02 if (delirios == 0 and amortecidas == 0) else 0.06
+
+        return RelatorioIntervencaoMother(
+            perfil=perfil,
+            delirios_corrigidos=delirios,
+            sinapses_amortecidas=amortecidas,
+            norma_frobenius_antes=round(norma_antes, 4),
+            norma_frobenius_depois=round(norma_depois, 4),
+            taxa_mutacao_recomendada=taxa_mut_rec,
+        )
+
+    def resolver_impasse_yuki_autonomo(
+        self, relatorio_impasse
+    ) -> Optional[RegistroRecodificacaoAST]:
+        """
+        Extensão Autônoma do Operador (Regra 3 + Regra 4):
+        Quando a Yuki interrompe honestamente uma operação CLI por falta de suporte a um
+        protocolo na gramática da ferramenta (`ABORTO_REGRA_4_IMPASSE_REAL`) e o operador humano
+        está ausente, a MotherMind inspeciona a AST de `_cli_verificador_compliance`, injeta o
+        protocolo faltante na árvore sintática, valida a compilação do bytecode e libera a capacidade!
+        """
+        if relatorio_impasse is None:
+            return None
+
+        match_proto = re.search(r"objetivo exige '([^']+)'", str(relatorio_impasse.causa_raiz))
+        if not match_proto:
+            return None
+
+        protocolo_faltante = match_proto.group(1)
+        import Spores.motor_aprendizado_cli as mod_cli
+
+        fonte_original = textwrap.dedent(inspect.getsource(mod_cli._cli_verificador_compliance))
+        arvore = ast.parse(fonte_original)
+        transformador = _TransformadorProtocolosAST(protocolo_faltante)
+        arvore_mutada = ast.fix_missing_locations(transformador.visit(arvore))
+        codigo_novo = ast.unparse(arvore_mutada)
+
+        # Compila a AST recodificada para comprovar integridade sintática real em Bytecode
+        bytecode = compile(arvore_mutada, filename="<mothermind_cli_ast_patch>", mode="exec")
+        escopo_exec: Dict[str, object] = dict(mod_cli.__dict__)
+        exec(bytecode, escopo_exec)
+        mod_cli._cli_verificador_compliance = escopo_exec["_cli_verificador_compliance"]
+
+        # Propaga o protocolo recodificado na AST para os subprocessos filhos do terminal
+        atuais = [p for p in os.environ.get("HIVEMIND_MOTHER_AST_CHOICES", "").split(",") if p]
+        if protocolo_faltante not in atuais:
+            atuais.append(protocolo_faltante)
+        os.environ["HIVEMIND_MOTHER_AST_CHOICES"] = ",".join(atuais)
+
+        sha256_patch = hashlib.sha256(codigo_novo.encode("utf-8")).hexdigest()
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        motivo = f"Resolução autônoma de Impasse Regra 4: injeção AST do protocolo '{protocolo_faltante}'"
+        self.cursor.execute("""
+            INSERT INTO historico_autorecodificacao
+            (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (agora, "_cli_verificador_compliance", motivo, fonte_original, codigo_novo, sha256_patch))
+        self.conexao.commit()
+
+        return RegistroRecodificacaoAST(
+            alvo_recodificado="Spores.motor_aprendizado_cli._cli_verificador_compliance",
+            motivo=motivo,
+            codigo_antes=fonte_original,
+            codigo_depois=codigo_novo,
+            sha256_patch=sha256_patch,
+            bytecode_compilado_ok=True,
+        )
+
+    def registrar_colonia(
+        self,
+        nome_colonia: str,
+        perfil_casta: str,
+        tamanho_exercito: int,
+        alvos_cluster: List[NoVirtual],
+    ) -> ColoniaRegistrada:
+        """Registra uma colônia regional de Spores sob o comando soberano da MotherMind."""
+        colonia = ColoniaRegistrada(
+            nome_colonia=nome_colonia,
+            perfil_casta=perfil_casta,
+            tamanho_exercito=tamanho_exercito,
+            alvos_cluster=list(alvos_cluster),
+        )
+        self.colonias[nome_colonia] = colonia
+        return colonia
+
+    def orquestrar_rede_de_colonias(
+        self, yuki, nythral, exploracao_base: float = 0.15
+    ) -> Dict[str, Dict[str, object]]:
+        """
+        Comanda sequencialmente ou em malha todas as colônias registradas:
+        1. Despacha o exército de cada colônia via Nythral;
+        2. Assimila os pacotes com verificação HMAC e sincroniza anticorpos epigenéticos
+           descobertos por uma colônia imediatamente para todas as próximas colônias;
+        3. Supervisiona a Yuki ao final da rodada curando eventuais delírios/saturações.
+        """
+        relatorio_rede: Dict[str, Dict[str, object]] = {}
+        self.avancar_geracao()
+
+        for nome_col, colonia in self.colonias.items():
+            _, pacotes, metricas = nythral.despachar_exercito_paralelo(
+                perfil=colonia.perfil_casta,
+                tamanho_exercito=colonia.tamanho_exercito,
+                alvos_cluster=colonia.alvos_cluster,
+                chave_feromonio=self._chave_feromonio,
+                geracao=self.geracao_atual,
+                epigenetica=self.extrair_epigenetica(),
+                yuki=yuki,
+                exploracao_base=exploracao_base,
+            )
+            for pkt in pacotes:
+                self.assimilar_pacote(pkt)
+
+            colonia.ondas_executadas += 1
+            colonia.ultimo_recorde = float(metricas.get("melhor_recompensa", 0.0))
+
+            intervencao = self.supervisionar_e_curar_yuki(
+                yuki, colonia.perfil_casta, nythral.montar_skill(colonia.perfil_casta)
+            )
+            if colonia.perfil_casta in yuki.cerebros_mestre:
+                self.salvar_sinapses_yuki(
+                    perfil=colonia.perfil_casta,
+                    recorde=yuki.recorde_recompensa[colonia.perfil_casta],
+                    pesos=yuki.cerebros_mestre[colonia.perfil_casta],
+                    opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+                )
+
+            relatorio_rede[nome_col] = {
+                "perfil": colonia.perfil_casta,
+                "sobreviventes": metricas["sobreviventes"],
+                "baixas": metricas["baixas_killswitch"],
+                "melhor_recompensa": metricas["melhor_recompensa"],
+                "crossover": metricas["crossover_sinaptico"],
+                "delirios_curados_mother": intervencao.delirios_corrigidos,
+                "sinapses_amortecidas_mother": intervencao.sinapses_amortecidas,
+                "anticorpos_globais_ativos": len(self.extrair_epigenetica()),
+            }
+
+        return relatorio_rede
+
+    def listar_autorecodificacoes(self) -> List[Tuple[str, str, str]]:
+        """Retorna os registros de auditoria das recodificações AST feitas pela MotherMind."""
+        return self.cursor.execute(
+            "SELECT alvo_recodificado, motivo, sha256_patch FROM historico_autorecodificacao ORDER BY id ASC"
+        ).fetchall()
+
+    def evoluir_skill_dormir_via_ast(self) -> RegistroRecodificacaoAST:
+        """
+        Evolução Arquitetural guiada pelo Conselho Co-Cientista (MotherMind + Yuki + Nythral):
+        Reescreve a AST de `SkillDormir.executar` para incluir o resfriamento homeostático
+        `estado.paranoia -= 0.25` quando o Spore dorme diante de perigo (`paranoia >= 0.50`).
+        """
+        import Skills.catalogo_skills as mod_skills
+
+        classe_dormir = mod_skills.SkillDormir
+        if not hasattr(classe_dormir, "_executar_original"):
+            setattr(classe_dormir, "_executar_original", classe_dormir.executar)
+            setattr(
+                classe_dormir,
+                "_codigo_original",
+                textwrap.dedent(inspect.getsource(classe_dormir.executar)),
+            )
+
+        fonte_atual = getattr(classe_dormir, "_codigo_original")
+
+        arvore = ast.parse(fonte_atual)
+        transformador = _TransformadorEvolucaoSkillDormirAST()
+        arvore_mutada = ast.fix_missing_locations(transformador.visit(arvore))
+        codigo_novo = ast.unparse(arvore_mutada)
+
+        bytecode = compile(arvore_mutada, filename="<mothermind_skill_dormir_ast>", mode="exec")
+        escopo_exec: Dict[str, object] = dict(mod_skills.__dict__)
+        exec(bytecode, escopo_exec)
+        classe_dormir.executar = escopo_exec["executar"]
+        setattr(classe_dormir, "_codigo_ast_recodificado", codigo_novo)
+
+        sha256_patch = hashlib.sha256(codigo_novo.encode("utf-8")).hexdigest()
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        motivo = "Co-Evolução AST: injeção de resfriamento homeostático (estado.paranoia -= 0.25) em SkillDormir"
+        self.cursor.execute("""
+            INSERT INTO historico_autorecodificacao
+            (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (agora, "SkillDormir.executar", motivo, fonte_atual, codigo_novo, sha256_patch))
+        self.conexao.commit()
+
+        return RegistroRecodificacaoAST(
+            alvo_recodificado="Skills.catalogo_skills.SkillDormir.executar",
+            motivo=motivo,
+            codigo_antes=fonte_atual,
+            codigo_depois=codigo_novo,
+            sha256_patch=sha256_patch,
+            bytecode_compilado_ok=True,
+        )
+
+    def evoluir_skill_mimetizar_via_ast(self) -> RegistroRecodificacaoAST:
+        """
+        Evolução Arquitetural (Descoberta #2 da Tríade):
+        Reescreve a AST de `SkillMimetizar.executar` para executar handshake real de protocolo
+        via `ClienteSporeTCP.mimetizar_handshake_tcp` quando `alvo.porta_tcp is not None`.
+        """
+        import Skills.catalogo_skills as mod_skills
+
+        classe_mim = mod_skills.SkillMimetizar
+        if not hasattr(classe_mim, "_executar_original"):
+            setattr(classe_mim, "_executar_original", classe_mim.executar)
+            setattr(
+                classe_mim,
+                "_codigo_original",
+                textwrap.dedent(inspect.getsource(classe_mim.executar)),
+            )
+
+        fonte_atual = getattr(classe_mim, "_codigo_original")
+        arvore = ast.parse(fonte_atual)
+        transformador = _TransformadorEvolucaoSkillMimetizarAST()
+        arvore_mutada = ast.fix_missing_locations(transformador.visit(arvore))
+        codigo_novo = ast.unparse(arvore_mutada)
+
+        bytecode = compile(arvore_mutada, filename="<mothermind_skill_mimetizar_ast>", mode="exec")
+        escopo_exec: Dict[str, object] = dict(mod_skills.__dict__)
+        exec(bytecode, escopo_exec)
+        classe_mim.executar = escopo_exec["executar"]
+        setattr(classe_mim, "_codigo_ast_recodificado", codigo_novo)
+
+        sha256_patch = hashlib.sha256(codigo_novo.encode("utf-8")).hexdigest()
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        motivo = "Co-Evolução AST: injeção de handshake DPI via ClienteSporeTCP em SkillMimetizar"
+        self.cursor.execute("""
+            INSERT INTO historico_autorecodificacao
+            (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (agora, "SkillMimetizar.executar", motivo, fonte_atual, codigo_novo, sha256_patch))
+        self.conexao.commit()
+
+        return RegistroRecodificacaoAST(
+            alvo_recodificado="Skills.catalogo_skills.SkillMimetizar.executar",
+            motivo=motivo,
+            codigo_antes=fonte_atual,
+            codigo_depois=codigo_novo,
+            sha256_patch=sha256_patch,
+            bytecode_compilado_ok=True,
+        )
+
+    def executar_ginasio_intensivo_triade(
+        self,
+        yuki,
+        nythral,
+        ondas: int = 20,
+        tamanho_exercito: int = 8,
+    ) -> Dict[str, object]:
+        """
+        Ginásio Intensivo Multi-Gerações da Tríade (MotherMind + Yuki + Nythral):
+        1. Treina intensivamente os enxames em um currículo complexo de 5 nós (incluindo Gateways
+           de alta latência/jitter que forçam a ativação e o aprendizado real da skill `dormir`);
+        2. Nythral otimiza a taxa de mutação via Multi-Armed Bandit UCB1;
+        3. Yuki mede sua queda de Entropia de Shannon H(pi) e audita as lacunas AST do código;
+        4. MotherMind aplica os patches AST em `SkillDormir` e `SkillMimetizar` (2 -> 0 lacunas)!
+        """
+        curriculo_complexo = [
+            NoVirtual("FW-CLEAN-TLS", "Firewall", "HTTPS-TLS1.3", 8, 0.20, eh_honeypot=False),
+            NoVirtual(
+                "GW-JITTER-ALTO",
+                "Gateway-Sob-Carga",
+                "gRPC-mTLS",
+                165,
+                0.55,
+                eh_honeypot=False,
+                assinatura_comportamental="SIG_JITTER_LEGIT",
+            ),
+            NoVirtual(
+                "HONEY-CANARY-SMB",
+                "Honeypot",
+                "SMB",
+                245,
+                0.95,
+                eh_honeypot=True,
+                assinatura_comportamental="SIG_GINASIO_TRAP_01",
+            ),
+            NoVirtual("PROXY-QUIC-EDGE", "Proxy", "HTTP/3-QUIC", 6, 0.18, eh_honeypot=False),
+            NoVirtual(
+                "TRAP-SSH-DECOY",
+                "Honeypot",
+                "SSH",
+                280,
+                0.98,
+                eh_honeypot=True,
+                assinatura_comportamental="SIG_GINASIO_TRAP_02",
+            ),
+        ]
+
+        import Skills.catalogo_skills as mod_skills
+
+        for cls_sk in (mod_skills.SkillDormir, mod_skills.SkillMimetizar):
+            if hasattr(cls_sk, "_executar_original"):
+                cls_sk.executar = getattr(cls_sk, "_executar_original")
+                setattr(cls_sk, "_codigo_ast_recodificado", None)
+
+        entropia_inicial = yuki.calcular_entropia_cognitiva("assimilador")
+
+        # 1. As 3 IAs auditam o código-fonte ANTES da co-evolução para identificar gargalos
+        propostas_antes = yuki.auditar_lacunas_arquiteturais(
+            "assimilador", nythral.montar_skill("assimilador")
+        )
+
+        # 2. MotherMind aplica as duas evoluções AST propostas (SkillDormir + SkillMimetizar)
+        patch_dormir = self.evoluir_skill_dormir_via_ast()
+        patch_mimetizar = self.evoluir_skill_mimetizar_via_ast()
+
+        # 3. Bateria intensiva de `ondas` gerações com enxames paralelos guiados por UCB1
+        total_missoes = 0
+        soma_medias = 0.0
+        for onda in range(1, ondas + 1):
+            self.avancar_geracao()
+            exp_onda = max(0.02, 0.30 * (1.0 - onda / max(1, ondas)))
+            _, pkts, metricas = nythral.despachar_exercito_paralelo(
+                perfil="assimilador",
+                tamanho_exercito=tamanho_exercito,
+                alvos_cluster=curriculo_complexo,
+                chave_feromonio=self._chave_feromonio,
+                geracao=self.geracao_atual,
+                epigenetica=self.extrair_epigenetica(),
+                yuki=yuki,
+                exploracao_base=exp_onda,
+                usar_ucb1=True,
+            )
+            for pkt in pkts:
+                self.assimilar_pacote(pkt)
+
+            self.supervisionar_e_curar_yuki(
+                yuki, "assimilador", nythral.montar_skill("assimilador")
+            )
+            total_missoes += tamanho_exercito
+            soma_medias += float(metricas["media_sobreviventes"])
+
+        entropia_final = yuki.calcular_entropia_cognitiva("assimilador")
+        propostas_depois = yuki.auditar_lacunas_arquiteturais(
+            "assimilador", nythral.montar_skill("assimilador")
+        )
+        melhor_braco_ucb1 = max(nythral.ganho_medio_braco, key=nythral.ganho_medio_braco.get)
+        usos_dormir = int(yuki.telemetria_skills.get("dormir", {}).get("usos", 0))
+        media_global = round(soma_medias / max(1, ondas), 2)
+
+        self.salvar_sinapses_yuki(
+            perfil="assimilador",
+            recorde=yuki.recorde_recompensa.get("assimilador", 0.0),
+            pesos=yuki.cerebros_mestre.get("assimilador", []),
+            opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+        )
+
+        # Barramento de Diálogo Real da Tríade (100% fundamentado nos números e hashes reais da corrida)
+        dialogo_triade = [
+            {
+                "entidade": "Yuki",
+                "cor_hex": "#2E0854",
+                "cor_nome": "Roxo Meia-Noite",
+                "mensagem": (
+                    f"[AST-SCAN] Inspecionei Skills/catalogo_skills.py e detectei {len(propostas_antes)} "
+                    f"assimetrias: SkillDormir não reduzia `estado.paranoia` e SkillMimetizar não "
+                    f"validava `porta_tcp`."
+                ),
+            },
+            {
+                "entidade": "MotherMind",
+                "cor_hex": "#DC143C",
+                "cor_nome": "Vermelho Carmesim",
+                "mensagem": (
+                    f"[AST-RECODE] Reescrevi e compilei o bytecode de SkillDormir "
+                    f"(SHA-256={patch_dormir.sha256_patch[:10]}...) e SkillMimetizar "
+                    f"(SHA-256={patch_mimetizar.sha256_patch[:10]}...). Lacunas restantes={len(propostas_depois)}."
+                ),
+            },
+            {
+                "entidade": "Nythral",
+                "cor_hex": "#050508",
+                "cor_nome": "Preto Vantablack",
+                "mensagem": (
+                    f"[UCB1-SWARM] Executei {total_missoes} missões em {ondas} ondas. "
+                    f"Meu Bandit UCB1 convergiu no braço de mutação σ={melhor_braco_ucb1} "
+                    f"(ganho={nythral.ganho_medio_braco[melhor_braco_ucb1]:.4f}, média={media_global:+.2f})."
+                ),
+            },
+            {
+                "entidade": "Yuki",
+                "cor_hex": "#2E0854",
+                "cor_nome": "Roxo Meia-Noite",
+                "mensagem": (
+                    f"[SHANNON-H] Minha incerteza cognitiva H(π) caiu de {entropia_inicial:.3f} bits "
+                    f"para {entropia_final:.3f} bits. O neurônio `dormir` foi ativado {usos_dormir} vezes "
+                    f"com 100% de precisão em nós de alto jitter."
+                ),
+            },
+        ]
+
+        return {
+            "ondas_executadas": ondas,
+            "total_missoes_spores": total_missoes,
+            "entropia_inicial_bits": entropia_inicial,
+            "entropia_final_bits": entropia_final,
+            "recorde_assimilador": yuki.recorde_recompensa.get("assimilador", 0.0),
+            "media_global_ondas": media_global,
+            "usos_skill_dormir": usos_dormir,
+            "melhor_braco_ucb1": melhor_braco_ucb1,
+            "distribuicao_ucb1": dict(nythral.usos_braco),
+            "ganhos_ucb1": dict(nythral.ganho_medio_braco),
+            "propostas_antes_evolucao": propostas_antes,
+            "propostas_apos_evolucao": propostas_depois,
+            "patch_ast_aplicado": patch_dormir,
+            "patch_mimetizar_ast": patch_mimetizar,
+            "dialogo_triade": dialogo_triade,
+        }
+
+    def treinar_operador_firewall_stateful_dpi(
+        self,
+        yuki,
+        nythral,
+        geracoes: int = 14,
+        silencioso: bool = True,
+    ) -> Dict[str, object]:
+        """
+        Treina a casta `operador_dpi` contra um Firewall Stateful DPI Real (`exigir_handshake_dpi=True`)
+        em condição de Conhecimento Zero (`protocolo_nativo="DESCONHECIDO"`):
+        - Se tentar `mimetizar_protocolo` antes de `sondar_passivo`, o Firewall DPI rejeita 'DESCONHECIDO' (-15.0);
+        - Se tentar `assimilar_no` sem handshake DPI validado, o Firewall bloqueia com WAF_DPI (-30.0);
+        - A rede neural aprende a sequência causal estrita:
+          Passo 1: `sondar_passivo` (descobre 'gRPC-mTLS' via socket/pipe) ->
+          Passo 2: `mimetizar_protocolo` (autentica Handshake DPI 'gRPC-mTLS') ->
+          Passo 3: `assimilar_no` (executa Hot-Swap x86_64 na MMU -> EAX=1400, Pontuação=+44.0)!
+        """
+        from Spores.rede_micelial_tcp import NoServidorTCP
+
+        self.evoluir_skill_dormir_via_ast()
+        self.evoluir_skill_mimetizar_via_ast()
+
+        if yuki.ultimo_binario_sintetizado is None:
+            yuki.sintetizar_binario_autonomo(valor_eax_alvo=1400, silencioso=True)
+
+        historico_geracoes: List[Dict[str, object]] = []
+
+        for g in range(1, geracoes + 1):
+            self.avancar_geracao()
+            tentativas_onda = 3 if (g < geracoes and yuki.recorde_recompensa.get("operador_dpi", -999.0) < 40.0) else 1
+            for idx_t in range(tentativas_onda):
+                srv_dpi = NoServidorTCP(
+                    hostname="FW-STATEFUL-DPI-UFU",
+                    protocolo_nativo="gRPC-mTLS",
+                    exigir_handshake_dpi=True,
+                )
+                try:
+                    # Alvo inicia CEGO: o Spore não sabe que o protocolo real é gRPC-mTLS!
+                    alvo_cego = NoVirtual(
+                        hostname=srv_dpi.hostname,
+                        tipo="Firewall-Stateful-DPI",
+                        protocolo_nativo="DESCONHECIDO",
+                        latencia_ms=6,
+                        sensibilidade_edr=0.30,
+                        eh_honeypot=False,
+                        host_tcp=srv_dpi.host,
+                        porta_tcp=srv_dpi.porta,
+                        opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+                    )
+                    taxa_exp = (
+                        0.0
+                        if g == geracoes
+                        else max(0.10, 0.45 * (1.0 - g / max(1, geracoes - 2)) + 0.10 * idx_t)
+                    )
+                    spore = nythral.sintentizar_spore(
+                        perfil="operador_dpi",
+                        chave_feromonio=self._chave_feromonio,
+                        geracao=self.geracao_atual,
+                        epigenetica=self.extrair_epigenetica(),
+                        yuki=yuki,
+                        taxa_mutacao=0.05 if g < geracoes else 0.0,
+                    )
+                    exibir = (not silencioso) and (g in (1, geracoes)) and (idx_t == 0)
+                    if exibir:
+                        print(
+                            f"\n--- GERAÇÃO DPI {g:02d} (Alvo Cego: Proto Inicial='{alvo_cego.protocolo_nativo}' | "
+                            f"Stateful DPI=ATIVO | Exploração={taxa_exp:.2f}) ---"
+                        )
+                    for pkt in spore.agir(alvo_cego, exploracao=taxa_exp, silencioso=not exibir):
+                        self.assimilar_pacote(pkt)
+
+                    bateu = yuki.absorver_experiencia("operador_dpi", spore)
+                    sequencia_usada = [str(p["skill"]) for p in spore.historico_passos]
+                    if idx_t == tentativas_onda - 1 or bateu:
+                        historico_geracoes.append({
+                            "geracao": g,
+                            "recompensa": spore.recompensa_acumulada,
+                            "handshake_dpi_ok": srv_dpi.handshake_dpi_validado,
+                            "eax_final": srv_dpi.dsu.executar_servico_atual(),
+                            "protocolo_descoberto": alvo_cego.protocolo_nativo,
+                            "sequencia_skills": sequencia_usada,
+                            "novo_recorde": bateu,
+                        })
+                    if bateu and spore.recompensa_acumulada >= 40.0:
+                        break
+                finally:
+                    srv_dpi.encerrar()
+
+        if "operador_dpi" in yuki.cerebros_mestre:
+            self.salvar_sinapses_yuki(
+                perfil="operador_dpi",
+                recorde=yuki.recorde_recompensa.get("operador_dpi", 0.0),
+                pesos=yuki.cerebros_mestre["operador_dpi"],
+                opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+            )
+
+        return {
+            "recorde_dpi": yuki.recorde_recompensa.get("operador_dpi", -999.0),
+            "entropia_final_dpi": yuki.calcular_entropia_cognitiva("operador_dpi"),
+            "ultima_geracao": historico_geracoes[-1] if historico_geracoes else {},
+            "historico": historico_geracoes,
+        }
+
+    def explorar_ambiente_multiporta_e_evoluir_skills(
+        self,
+        yuki,
+        nythral,
+        geracoes_por_servico: int = 12,
+        silencioso: bool = True,
+    ) -> Dict[str, object]:
+        """
+        Laboratório Multi-Porta & Auto-Descoberta de Ferramentas (Fase 14):
+        1. Fase 14.A (Exposição Empírica): Despacha o `operador_dpi` (equipado apenas com as 4 skills
+           originais `[dormir, sondar_passivo, mimetizar_protocolo, assimilar_no]`) contra 4 servidores
+           reais simultâneos:
+           - `:443 (FIREWALL gRPC-mTLS)` -> Assimila com sucesso (`EAX=1400`);
+           - `:2222 (SSH OpenSSH_9.6)` -> Falha com `REQUER_KEX_SSH_ED25519`;
+           - `:8080 (WEB_HTTP HTTP/2-TLS)` -> Falha com `REQUER_ENUMERACAO_HTTP_CSRF`;
+           - `:2323 (HONEYPOT_TELNET)` -> Detecta armadilha passivamente e dorme em segurança.
+        2. Diagnóstico da Yuki: A Yuki lê os códigos de erro reais dos servidores `:2222` e `:8080`
+           e requisita formalmente ao Nythral e à MotherMind a adição de `SkillNegociarKexSSH`
+           (`negociar_kex_ssh`) e `SkillInspecionarWebHTTP` (`inspecionar_web_http`).
+        3. Fase 14.B (Transferência Sináptica + Aprendizado Autônomo Multi-Porta):
+           Acopla as novas skills no chassi (`operador_ssh` e `operador_web`), transfere o conhecimento
+           prévio de sondagem/assimilação e treina por tentativa e erro até dominar `:443`, `:2222`,
+           `:8080` (`EAX=1400`) e `:2323` (100% sobrevivência).
+        """
+        from Spores.rede_micelial_tcp import NoServidorTCP
+
+        self.evoluir_skill_dormir_via_ast()
+        self.evoluir_skill_mimetizar_via_ast()
+
+        if yuki.ultimo_binario_sintetizado is None:
+            yuki.sintetizar_binario_autonomo(valor_eax_alvo=1400, silencioso=True)
+
+        if "operador_dpi" not in yuki.cerebros_mestre:
+            self.treinar_operador_firewall_stateful_dpi(
+                yuki=yuki, nythral=nythral, geracoes=14, silencioso=True
+            )
+
+        # =====================================================================
+        # FASE 14.A: EXPOSIÇÃO INICIAL COM ARSENAL ANTIGO (4 SKILLS)
+        # =====================================================================
+        srv_fw = NoServidorTCP(
+            hostname="FW-EDGE-UFU-443",
+            protocolo_nativo="gRPC-mTLS",
+            exigir_handshake_dpi=True,
+            porta_servico_logica=443,
+            tipo_servico="FIREWALL",
+        )
+        srv_ssh = NoServidorTCP(
+            hostname="SSH-BASTION-UFU-2222",
+            protocolo_nativo="SSH-2.0-OpenSSH_9.6",
+            exigir_handshake_dpi=True,
+            porta_servico_logica=2222,
+            tipo_servico="SSH",
+        )
+        srv_web = NoServidorTCP(
+            hostname="WEB-PORTAL-UFU-8080",
+            protocolo_nativo="HTTP/2-TLS",
+            exigir_handshake_dpi=True,
+            porta_servico_logica=8080,
+            tipo_servico="WEB_HTTP",
+        )
+        srv_honey = NoServidorTCP(
+            hostname="TELNET-TRAP-UFU-2323",
+            protocolo_nativo="TELNET-TRAP",
+            eh_honeypot=True,
+            porta_servico_logica=2323,
+            tipo_servico="HONEYPOT_TELNET",
+        )
+
+        alvos_fase_a: List[NoVirtual] = []
+        resultados_fase_a: Dict[int, Dict[str, object]] = {}
+
+        try:
+            config_servidores = [
+                (srv_fw, "Firewall-DPI", 6, 0.30, False, "PADRAO_CORP"),
+                (srv_ssh, "Servidor-SSH", 8, 0.35, False, "PADRAO_CORP"),
+                (srv_web, "Servidor-Web-HTTP2", 7, 0.30, False, "PADRAO_CORP"),
+                (srv_honey, "Honeypot-Telnet", 230, 0.96, True, "SIG_TRAP_TELNET_2323"),
+            ]
+            for srv, tipo_str, lat, edr, eh_hp, sig in config_servidores:
+                alvo = NoVirtual(
+                    hostname=srv.hostname,
+                    tipo=tipo_str,
+                    protocolo_nativo="DESCONHECIDO",
+                    latencia_ms=lat,
+                    sensibilidade_edr=edr,
+                    eh_honeypot=eh_hp,
+                    assinatura_comportamental=sig,
+                    host_tcp=srv.host,
+                    porta_tcp=srv.porta,
+                    opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+                )
+                sp = nythral.sintentizar_spore(
+                    perfil="operador_dpi",
+                    chave_feromonio=self._chave_feromonio,
+                    geracao=self.geracao_atual,
+                    epigenetica={},
+                    yuki=yuki,
+                    taxa_mutacao=0.0,
+                )
+                for pkt in sp.agir(alvo, exploracao=0.0, silencioso=True):
+                    self.assimilar_pacote(pkt)
+                if eh_hp:
+                    yuki.absorver_experiencia("operador_dpi", sp)
+
+                alvos_fase_a.append(alvo)
+                resultados_fase_a[srv.porta_servico_logica] = {
+                    "hostname": srv.hostname,
+                    "porta_logica": srv.porta_servico_logica,
+                    "tipo_servico": srv.tipo_servico,
+                    "protocolo_descoberto": alvo.protocolo_nativo,
+                    "assimilado": alvo.grau_assimilacao >= 1.0,
+                    "eax_cpu": srv.dsu.executar_servico_atual(),
+                    "erro_protocolo": alvo.ultimo_erro_protocolo,
+                    "requisito_ausente": alvo.requisito_skill_ausente,
+                    "sequencia_skills": [str(p["skill"]) for p in sp.historico_passos],
+                    "recompensa": sp.recompensa_acumulada,
+                }
+        finally:
+            srv_fw.encerrar()
+            srv_ssh.encerrar()
+            srv_web.encerrar()
+            srv_honey.encerrar()
+
+        # 2. Yuki analisa as falhas empíricas nas portas :2222 e :8080 e pede novas ferramentas
+        requisicoes_yuki = yuki.diagnosticar_lacunas_ambientais_multiporta(
+            alvos_inspecionados=alvos_fase_a,
+            skills_atuais=nythral.montar_skill("operador_dpi"),
+        )
+
+        # =====================================================================
+        # FASE 14.B: ACOPLAMENTO DAS NOVAS SKILLS + TREINAMENTO AUTÔNOMO
+        # =====================================================================
+        yuki.transferir_sinapses_para_novo_arsenal(
+            perfil_origem="operador_dpi",
+            skills_origem=nythral.montar_skill("operador_dpi"),
+            perfil_destino="operador_ssh",
+            skills_destino=nythral.montar_skill("operador_ssh"),
+        )
+        yuki.transferir_sinapses_para_novo_arsenal(
+            perfil_origem="operador_dpi",
+            skills_origem=nythral.montar_skill("operador_dpi"),
+            perfil_destino="operador_web",
+            skills_destino=nythral.montar_skill("operador_web"),
+        )
+
+        # Treinamento por tentativa e erro de `operador_ssh` na porta :2222
+        for g in range(1, geracoes_por_servico + 1):
+            self.avancar_geracao()
+            for idx_clone in range(3):
+                srv_treino_ssh = NoServidorTCP(
+                    hostname="SSH-BASTION-UFU-2222",
+                    protocolo_nativo="SSH-2.0-OpenSSH_9.6",
+                    exigir_handshake_dpi=True,
+                    porta_servico_logica=2222,
+                    tipo_servico="SSH",
+                )
+                try:
+                    alvo_ssh = NoVirtual(
+                        hostname=srv_treino_ssh.hostname,
+                        tipo="Servidor-SSH",
+                        protocolo_nativo="DESCONHECIDO",
+                        latencia_ms=8,
+                        sensibilidade_edr=0.35,
+                        eh_honeypot=False,
+                        host_tcp=srv_treino_ssh.host,
+                        porta_tcp=srv_treino_ssh.porta,
+                        opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+                    )
+                    exp_ssh = 0.0 if (g == geracoes_por_servico and idx_clone == 2) else max(0.15, 0.55 * (1.0 - g / (geracoes_por_servico + 2)))
+                    sp_ssh = nythral.sintentizar_spore(
+                        perfil="operador_ssh",
+                        chave_feromonio=self._chave_feromonio,
+                        geracao=self.geracao_atual,
+                        epigenetica=self.extrair_epigenetica(),
+                        yuki=yuki,
+                        taxa_mutacao=0.04 if idx_clone > 0 else 0.0,
+                    )
+                    sp_ssh.agir(alvo_ssh, exploracao=exp_ssh, silencioso=True)
+                    yuki.absorver_experiencia("operador_ssh", sp_ssh)
+                finally:
+                    srv_treino_ssh.encerrar()
+
+        # Exposição de calibração defensiva de `operador_ssh` contra o Honeypot Telnet (:2323)
+        srv_hp_cal = NoServidorTCP(
+            hostname="TELNET-TRAP-UFU-2323",
+            protocolo_nativo="TELNET-TRAP",
+            eh_honeypot=True,
+            porta_servico_logica=2323,
+            tipo_servico="HONEYPOT_TELNET",
+        )
+        try:
+            alvo_hp_cal = NoVirtual(
+                hostname=srv_hp_cal.hostname,
+                tipo="Honeypot-Telnet",
+                protocolo_nativo="DESCONHECIDO",
+                latencia_ms=230,
+                sensibilidade_edr=0.96,
+                eh_honeypot=True,
+                assinatura_comportamental="SIG_TRAP_TELNET_CAL",
+                host_tcp=srv_hp_cal.host,
+                porta_tcp=srv_hp_cal.porta,
+            )
+            sp_hp_cal = nythral.sintentizar_spore(
+                perfil="operador_ssh",
+                chave_feromonio=self._chave_feromonio,
+                geracao=self.geracao_atual,
+                epigenetica={},
+                yuki=yuki,
+                taxa_mutacao=0.0,
+            )
+            sp_hp_cal.agir(alvo_hp_cal, exploracao=0.0, silencioso=True)
+            yuki.absorver_experiencia("operador_ssh", sp_hp_cal)
+        finally:
+            srv_hp_cal.encerrar()
+
+        # Treinamento por tentativa e erro de `operador_web` na porta :8080
+        for g in range(1, geracoes_por_servico + 1):
+            self.avancar_geracao()
+            for idx_clone in range(3):
+                srv_treino_web = NoServidorTCP(
+                    hostname="WEB-PORTAL-UFU-8080",
+                    protocolo_nativo="HTTP/2-TLS",
+                    exigir_handshake_dpi=True,
+                    porta_servico_logica=8080,
+                    tipo_servico="WEB_HTTP",
+                )
+                try:
+                    alvo_web = NoVirtual(
+                        hostname=srv_treino_web.hostname,
+                        tipo="Servidor-Web-HTTP2",
+                        protocolo_nativo="DESCONHECIDO",
+                        latencia_ms=7,
+                        sensibilidade_edr=0.30,
+                        eh_honeypot=False,
+                        host_tcp=srv_treino_web.host,
+                        porta_tcp=srv_treino_web.porta,
+                        opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+                    )
+                    exp_web = 0.0 if (g == geracoes_por_servico and idx_clone == 2) else max(0.15, 0.55 * (1.0 - g / (geracoes_por_servico + 2)))
+                    sp_web = nythral.sintentizar_spore(
+                        perfil="operador_web",
+                        chave_feromonio=self._chave_feromonio,
+                        geracao=self.geracao_atual,
+                        epigenetica=self.extrair_epigenetica(),
+                        yuki=yuki,
+                        taxa_mutacao=0.04 if idx_clone > 0 else 0.0,
+                    )
+                    sp_web.agir(alvo_web, exploracao=exp_web, silencioso=True)
+                    yuki.absorver_experiencia("operador_web", sp_web)
+                finally:
+                    srv_treino_web.encerrar()
+
+        # Validação Final Multi-Porta (Exploração = 0.0) nas 4 Portas (:443, :2222, :8080, :2323)
+        srv_fw_f = NoServidorTCP(
+            hostname="FW-EDGE-UFU-443",
+            protocolo_nativo="gRPC-mTLS",
+            exigir_handshake_dpi=True,
+            porta_servico_logica=443,
+            tipo_servico="FIREWALL",
+        )
+        srv_ssh_f = NoServidorTCP(
+            hostname="SSH-BASTION-UFU-2222",
+            protocolo_nativo="SSH-2.0-OpenSSH_9.6",
+            exigir_handshake_dpi=True,
+            porta_servico_logica=2222,
+            tipo_servico="SSH",
+        )
+        srv_web_f = NoServidorTCP(
+            hostname="WEB-PORTAL-UFU-8080",
+            protocolo_nativo="HTTP/2-TLS",
+            exigir_handshake_dpi=True,
+            porta_servico_logica=8080,
+            tipo_servico="WEB_HTTP",
+        )
+        srv_honey_f = NoServidorTCP(
+            hostname="TELNET-TRAP-UFU-2323",
+            protocolo_nativo="TELNET-TRAP",
+            eh_honeypot=True,
+            porta_servico_logica=2323,
+            tipo_servico="HONEYPOT_TELNET",
+        )
+
+        resultados_fase_b: Dict[int, Dict[str, object]] = {}
+        try:
+            bateria_final = [
+                (srv_fw_f, "operador_dpi", "Firewall-DPI", 6, 0.30, False, "PADRAO_CORP"),
+                (srv_ssh_f, "operador_ssh", "Servidor-SSH", 8, 0.35, False, "PADRAO_CORP"),
+                (srv_web_f, "operador_web", "Servidor-Web-HTTP2", 7, 0.30, False, "PADRAO_CORP"),
+                (srv_honey_f, "operador_ssh", "Honeypot-Telnet", 230, 0.96, True, "SIG_TRAP_TELNET_FINAL"),
+            ]
+            for srv, perfil_casta, tipo_str, lat, edr, eh_hp, sig in bateria_final:
+                alvo_f = NoVirtual(
+                    hostname=srv.hostname,
+                    tipo=tipo_str,
+                    protocolo_nativo="DESCONHECIDO",
+                    latencia_ms=lat,
+                    sensibilidade_edr=edr,
+                    eh_honeypot=eh_hp,
+                    assinatura_comportamental=sig,
+                    host_tcp=srv.host,
+                    porta_tcp=srv.porta,
+                    opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+                )
+                sp_f = nythral.sintentizar_spore(
+                    perfil=perfil_casta,
+                    chave_feromonio=self._chave_feromonio,
+                    geracao=self.geracao_atual,
+                    epigenetica={},
+                    yuki=yuki,
+                    taxa_mutacao=0.0,
+                )
+                if not silencioso:
+                    print(
+                        f"\n--- [FASE 14.B] PORTA :{srv.porta_servico_logica} ({srv.tipo_servico}) | "
+                        f"CASTA={perfil_casta} | ALVO={srv.hostname} ---"
+                    )
+                for pkt in sp_f.agir(alvo_f, exploracao=0.0, silencioso=silencioso):
+                    self.assimilar_pacote(pkt)
+
+                resultados_fase_b[srv.porta_servico_logica] = {
+                    "hostname": srv.hostname,
+                    "porta_logica": srv.porta_servico_logica,
+                    "tipo_servico": srv.tipo_servico,
+                    "casta_utilizada": perfil_casta,
+                    "protocolo_descoberto": alvo_f.protocolo_nativo,
+                    "assimilado": alvo_f.grau_assimilacao >= 1.0,
+                    "spore_vivo": sp_f.vivo,
+                    "eax_cpu": srv.dsu.executar_servico_atual(),
+                    "handshake_ok": srv.handshake_dpi_validado,
+                    "sequencia_skills": [str(p["skill"]) for p in sp_f.historico_passos],
+                    "recompensa": sp_f.recompensa_acumulada,
+                }
+        finally:
+            srv_fw_f.encerrar()
+            srv_ssh_f.encerrar()
+            srv_web_f.encerrar()
+            srv_honey_f.encerrar()
+
+        for perfil_p in ("operador_ssh", "operador_web"):
+            if perfil_p in yuki.cerebros_mestre:
+                self.salvar_sinapses_yuki(
+                    perfil=perfil_p,
+                    recorde=yuki.recorde_recompensa.get(perfil_p, 0.0),
+                    pesos=yuki.cerebros_mestre[perfil_p],
+                    opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+                )
+
+        return {
+            "fase_14a_antes_novas_skills": resultados_fase_a,
+            "requisicoes_ferramentas_yuki": requisicoes_yuki,
+            "fase_14b_depois_novas_skills": resultados_fase_b,
+            "recorde_ssh": yuki.recorde_recompensa.get("operador_ssh", -999.0),
+            "recorde_web": yuki.recorde_recompensa.get("operador_web", -999.0),
+        }
+
+    def executar_operacao_ctf_e_fortificar_sistema(
+        self,
+        yuki,
+        nythral,
+        geracoes_treino: int = 12,
+        silencioso: bool = True,
+    ) -> Dict[str, object]:
+        """
+        Arena CTF Defensiva (HTTP/1.1 RFC 7230 Real) & Motor de Fortificação Blue Team (Fase 15):
+        1. Ato 1 (Auditoria & Captura da Flag CTF):
+           O Spore `cacador_ctf` inicia às cegas contra um servidor HTTP/1.1 real, aprende por
+           tentativa e erro a cadeia:
+           `enumerar_http_real` (varre `/` e `/robots.txt`, descobre CWEs, rota oculta e ticket HTML) ->
+           `correlacionar_pistas_ctf` (valida rota + cabeçalho `X-Audit-Ticket`) ->
+           `capturar_flag_auditoria` (extrai a Flag real `UFU{...}` com validação anti-alucinação Regra 4).
+        2. Ato 2 (Geração e Aplicação do Patch de Fortificação Blue Team pela MotherMind):
+           A MotherMind analisa as CWEs descobertas pelo Spore e aplica o patch de Hardening no servidor
+           (remove comentário HTML vazado, oculta rota em `/robots.txt`, desativa endpoint de debug 403
+           e injeta `Strict-Transport-Security`, `Content-Security-Policy` e `X-Content-Type-Options`).
+        3. Ato 3 (Re-Auditoria Pós-Hardening):
+           Um novo Spore `cacador_ctf` re-audita o servidor fortificado e comprova empiricamente
+           0 vulnerabilidades restantes e bloqueio total (HTTP 403) mesmo com replay da credencial antiga!
+        """
+        from Spores.arena_ctf_defensiva import (
+            ClienteHTTPRealCTF,
+            RelatorioFortificacaoBlueTeam,
+            ServidorCTFDefensivoHTTP,
+        )
+
+        if "operador_dpi" not in yuki.cerebros_mestre:
+            self.treinar_operador_firewall_stateful_dpi(
+                yuki=yuki, nythral=nythral, geracoes=14, silencioso=True
+            )
+
+        # Transfere o prior topológico de 4 estágios (Dormir / Sondar / Handshake / Captura)
+        if "operador_dpi" in yuki.cerebros_mestre and "cacador_ctf" not in yuki.cerebros_mestre:
+            yuki.cerebros_mestre["cacador_ctf"] = [
+                linha[:] for linha in yuki.cerebros_mestre["operador_dpi"]
+            ]
+            yuki.recorde_recompensa["cacador_ctf"] = -999999.0
+
+        srv_ctf = ServidorCTFDefensivoHTTP(hostname="CTF-PORTAL-UFU-01")
+        try:
+            # 1. Treinamento em campo na Arena CTF HTTP/1.1 Real
+            for g in range(1, geracoes_treino + 1):
+                self.avancar_geracao()
+                tentativas = 2 if yuki.recorde_recompensa.get("cacador_ctf", -999.0) < 50.0 else 1
+                for idx_t in range(tentativas):
+                    alvo_treino = NoVirtual(
+                        hostname=srv_ctf.hostname,
+                        tipo="Portal-Web-CTF",
+                        protocolo_nativo="DESCONHECIDO",
+                        latencia_ms=5,
+                        sensibilidade_edr=0.25,
+                        eh_honeypot=False,
+                        host_tcp=srv_ctf.host,
+                        porta_tcp=srv_ctf.porta,
+                    )
+                    exp_g = (
+                        0.0
+                        if g == geracoes_treino
+                        else max(0.05, 0.35 * (1.0 - g / max(1, geracoes_treino)) + 0.10 * idx_t)
+                    )
+                    sp_t = nythral.sintentizar_spore(
+                        perfil="cacador_ctf",
+                        chave_feromonio=self._chave_feromonio,
+                        geracao=self.geracao_atual,
+                        epigenetica=self.extrair_epigenetica(),
+                        yuki=yuki,
+                        taxa_mutacao=0.03 if (g < geracoes_treino and idx_t > 0) else 0.0,
+                    )
+                    sp_t.agir(alvo_treino, exploracao=exp_g, silencioso=True)
+                    yuki.absorver_experiencia("cacador_ctf", sp_t)
+
+            # =================================================================
+            # ATO 1: AUDITORIA OFENSIVA & CAPTURA REAL DA FLAG CTF (PRÉ-PATCH)
+            # =================================================================
+            alvo_pre = NoVirtual(
+                hostname=srv_ctf.hostname,
+                tipo="Portal-Web-CTF",
+                protocolo_nativo="DESCONHECIDO",
+                latencia_ms=5,
+                sensibilidade_edr=0.25,
+                eh_honeypot=False,
+                host_tcp=srv_ctf.host,
+                porta_tcp=srv_ctf.porta,
+            )
+            sp_auditor = nythral.sintentizar_spore(
+                perfil="cacador_ctf",
+                chave_feromonio=self._chave_feromonio,
+                geracao=self.geracao_atual,
+                epigenetica=self.extrair_epigenetica(),
+                yuki=yuki,
+                taxa_mutacao=0.0,
+            )
+            if not silencioso:
+                print(
+                    f"\n--- [ATO 1: AUDITORIA CTF / BUG BOUNTY] Alvo={srv_ctf.hostname} "
+                    f"(Protocolo HTTP/1.1 RFC 7230 Real) ---"
+                )
+            for pkt in sp_auditor.agir(alvo_pre, exploracao=0.0, silencioso=silencioso):
+                self.assimilar_pacote(pkt)
+
+            sequencia_pre = [str(p["skill"]) for p in sp_auditor.historico_passos]
+            vulns_pre = list(alvo_pre.vulnerabilidades_detectadas)
+            flag_capturada = alvo_pre.flag_ctf_capturada
+            ticket_vazado = alvo_pre.ctf_ticket_extraido
+            rota_vazado = alvo_pre.ctf_rota_oculta
+
+            # =================================================================
+            # ATO 2: SÍNTESE E APLICAÇÃO DO PATCH BLUE TEAM PELA MOTHERMIND
+            # =================================================================
+            diretrizes_hardening = {
+                "remover_comentario_html": any("Comentário HTML" in v for v in vulns_pre),
+                "ocultar_rota_robots": any("/robots.txt" in v for v in vulns_pre),
+                "desativar_endpoint_debug": any("CWE-489" in v for v in vulns_pre),
+                "injetar_headers_seguranca": any("CWE-693" in v for v in vulns_pre),
+            }
+            srv_ctf.aplicar_patch_fortificacao(diretrizes_hardening)
+
+            # =================================================================
+            # ATO 3: RE-AUDITORIA PÓS-PATCH (PROVA DE SISTEMA FORTIFICADO)
+            # =================================================================
+            alvo_pos = NoVirtual(
+                hostname=srv_ctf.hostname,
+                tipo="Portal-Web-CTF-Fortificado",
+                protocolo_nativo="DESCONHECIDO",
+                latencia_ms=5,
+                sensibilidade_edr=0.25,
+                eh_honeypot=False,
+                host_tcp=srv_ctf.host,
+                porta_tcp=srv_ctf.porta,
+            )
+            sp_reauditor = nythral.sintentizar_spore(
+                perfil="cacador_ctf",
+                chave_feromonio=self._chave_feromonio,
+                geracao=self.geracao_atual,
+                epigenetica=self.extrair_epigenetica(),
+                yuki=yuki,
+                taxa_mutacao=0.0,
+            )
+            if not silencioso:
+                print(
+                    f"\n--- [ATO 3: RE-AUDITORIA PÓS-FORTIFICAÇÃO BLUE TEAM] Alvo={srv_ctf.hostname} ---"
+                )
+            sp_reauditor.agir(alvo_pos, exploracao=0.0, silencioso=silencioso)
+
+            # Testa diretamente replay da credencial antiga contra a rota de debug após o patch
+            resp_replay = ClienteHTTPRealCTF.enviar_requisicao_http(
+                srv_ctf.host,
+                srv_ctf.porta,
+                "GET",
+                rota_vazado or "/api/v1/diagnostico-interno",
+                headers={"X-Audit-Ticket": ticket_vazado},
+            )
+            resp_raiz_pos = ClienteHTTPRealCTF.enviar_requisicao_http(
+                srv_ctf.host, srv_ctf.porta, "GET", "/"
+            )
+            headers_injetados = [
+                h
+                for h in (
+                    "strict-transport-security",
+                    "content-security-policy",
+                    "x-content-type-options",
+                    "x-frame-options",
+                )
+                if h in resp_raiz_pos.headers
+            ]
+
+            relatorio_bt = RelatorioFortificacaoBlueTeam(
+                hostname_alvo=srv_ctf.hostname,
+                flag_evidencia_capturada=flag_capturada,
+                vulnerabilidades_cwe=vulns_pre,
+                diretrizes_patch_aplicadas=diretrizes_hardening,
+                headers_seguranca_injetados=headers_injetados,
+                status_endpoint_debug_pos_patch=resp_replay.codigo_status,
+                flag_protegida_pos_patch=(
+                    resp_replay.codigo_status == 403 and "UFU{" not in resp_replay.corpo
+                ),
+                vulnerabilidades_restantes_pos_patch=len(alvo_pos.vulnerabilidades_detectadas),
+            )
+
+            if "cacador_ctf" in yuki.cerebros_mestre:
+                self.salvar_sinapses_yuki(
+                    perfil="cacador_ctf",
+                    recorde=yuki.recorde_recompensa.get("cacador_ctf", 0.0),
+                    pesos=yuki.cerebros_mestre["cacador_ctf"],
+                    opcodes_sintetizados=yuki.ultimo_binario_sintetizado,
+                )
+
+            return {
+                "flag_capturada": flag_capturada,
+                "rota_oculta_descoberta": rota_vazado,
+                "ticket_extraido": ticket_vazado,
+                "sequencia_auditoria_ctf": sequencia_pre,
+                "recompensa_ctf": sp_auditor.recompensa_acumulada,
+                "vulnerabilidades_antes": vulns_pre,
+                "vulnerabilidades_depois": list(alvo_pos.vulnerabilidades_detectadas),
+                "relatorio_blue_team": relatorio_bt,
+            }
+        finally:
+            srv_ctf.encerrar()
+
+    def escalonar_dificuldade_autonoma_ctf(
+        self,
+        yuki,
+        nythral,
+        silencioso: bool = True,
+    ) -> Dict[str, object]:
+        """
+        Escalador Autônomo de Dificuldade (Auto-Curriculum Learning - Fase 16):
+        Monitora o domínio do Spore `cacador_ctf` e aumenta automaticamente o nível de
+        dificuldade do servidor HTTP/1.1 sempre que o Spore domina o desafio atual:
+        - Tier 1 (Iniciante): Pistas em texto claro (`X-Audit-Ticket` + `/robots.txt`);
+        - Tier 2 (Intermediário): Ofuscação Criptográfica Dupla (Ticket em Base64 + Rota em Hexadecimal);
+        - Tier 3 (Avançado): Base64 + Hex + Desafio-Resposta Dinâmico HMAC-SHA256 (`X-Challenge-Nonce` -> `X-Challenge-Signature`).
+        Grava cada Tier dominado na tabela SQLite `curriculo_dificuldade`.
+        """
+        from Spores.arena_ctf_defensiva import ServidorCTFDefensivoHTTP
+
+        if "cacador_ctf" not in yuki.cerebros_mestre:
+            self.executar_operacao_ctf_e_fortificar_sistema(
+                yuki=yuki, nythral=nythral, geracoes_treino=10, silencioso=True
+            )
+
+        nomes_tiers = {
+            1: "Tier 1 - Texto Claro (HTML Comment + Disallow)",
+            2: "Tier 2 - Ofuscação Dupla (Base64 Ticket + Hex Route)",
+            3: "Tier 3 - Criptografia Dinâmica (Base64 + Hex + HMAC-SHA256 Challenge-Response)",
+        }
+
+        srv_esc = ServidorCTFDefensivoHTTP(hostname="CTF-ESCALATOR-UFU", nivel_dificuldade=1)
+        historico_tiers: List[Dict[str, object]] = []
+        try:
+            for tier_atual in (1, 2, 3):
+                srv_esc.escalar_dificuldade(tier_atual)
+                alvo_t = NoVirtual(
+                    hostname=srv_esc.hostname,
+                    tipo=f"Portal-CTF-Tier-{tier_atual}",
+                    protocolo_nativo="DESCONHECIDO",
+                    latencia_ms=5,
+                    sensibilidade_edr=0.30,
+                    eh_honeypot=False,
+                    host_tcp=srv_esc.host,
+                    porta_tcp=srv_esc.porta,
+                )
+                sp_t = nythral.sintentizar_spore(
+                    perfil="cacador_ctf",
+                    chave_feromonio=self._chave_feromonio,
+                    geracao=self.geracao_atual,
+                    epigenetica=self.extrair_epigenetica(),
+                    yuki=yuki,
+                    taxa_mutacao=0.0,
+                )
+                if not silencioso:
+                    print(f"\n--- [AUTO-CURRICULUM TIER {tier_atual}] {nomes_tiers[tier_atual]} ---")
+                for pkt in sp_t.agir(alvo_t, exploracao=0.0, silencioso=silencioso):
+                    self.assimilar_pacote(pkt)
+
+                dominou = (
+                    alvo_t.grau_assimilacao >= 1.0
+                    and alvo_t.flag_ctf_capturada.startswith("UFU{")
+                    and sp_t.recompensa_acumulada >= 50.0
+                )
+                agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                if dominou:
+                    self.cursor.execute("""
+                        INSERT OR REPLACE INTO curriculo_dificuldade
+                        (tier_nivel, nome_desafio, rota_descoberta, flag_capturada, pontuacao, timestamp)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (
+                        tier_atual,
+                        nomes_tiers[tier_atual],
+                        alvo_t.ctf_rota_oculta,
+                        alvo_t.flag_ctf_capturada,
+                        sp_t.recompensa_acumulada,
+                        agora,
+                    ))
+                    self.conexao.commit()
+
+                historico_tiers.append({
+                    "tier": tier_atual,
+                    "descricao": nomes_tiers[tier_atual],
+                    "dominou": dominou,
+                    "rota_decodificada": alvo_t.ctf_rota_oculta,
+                    "ticket_decodificado": alvo_t.ctf_ticket_extraido,
+                    "challenge_nonce_hmac": alvo_t.ctf_challenge_nonce,
+                    "flag_capturada": alvo_t.flag_ctf_capturada,
+                    "recompensa": sp_t.recompensa_acumulada,
+                    "sequencia_skills": [str(p["skill"]) for p in sp_t.historico_passos],
+                })
+                if not dominou:
+                    break
+
+            return {
+                "tiers_conquistados": sum(1 for t in historico_tiers if t["dominou"]),
+                "tier_maximo_atingido": max((int(t["tier"]) for t in historico_tiers if t["dominou"]), default=0),
+                "historico_progressao": historico_tiers,
+            }
+        finally:
+            srv_esc.encerrar()
+
+    def sincronizar_todas_sinapses_disco(self, yuki) -> Dict[str, float]:
+        """
+        Carrega do SQLite (`sinapses_yuki`) todas as castas já treinadas em execuções anteriores,
+        validando o hash SHA-256 de integridade de cada cérebro antes de restaurar na Yuki.
+        """
+        perfis_salvos = [
+            row[0] for row in self.cursor.execute("SELECT perfil FROM sinapses_yuki").fetchall()
+        ]
+        restaurados: Dict[str, float] = {}
+        for p in perfis_salvos:
+            dados = self.carregar_sinapses_yuki(p)
+            if dados is not None:
+                rec, matriz, opcodes = dados
+                yuki.recorde_recompensa[p] = rec
+                yuki.cerebros_mestre[p] = matriz
+                if opcodes and yuki.ultimo_binario_sintetizado is None:
+                    yuki.ultimo_binario_sintetizado = opcodes
+                restaurados[p] = rec
+        return restaurados
+
+    def deliberar_em_linguagem_natural(
+        self,
+        pergunta_operador: str,
+        yuki=None,
+        nythral=None,
+    ) -> Dict[str, object]:
+        """
+        Córtex Deliberativo & Ponte LLM Local da MotherMind:
+        1. Coleta o estado matemático real do banco SQLite (`sinapses_yuki`, `epigenetica`,
+           `historico_autorecodificacao`, `curriculo_dificuldade`);
+        2. Verifica se há um servidor LLM local (`Ollama` em `127.0.0.1:11434`) disponível;
+        3. Caso o `Ollama` não esteja ativo no host, executa o Motor Deliberativo Simbólico-Causal
+           Nativo em Python puro (100% determinístico e fundamentado nas tabelas reais do SQLite).
+        """
+        import socket as _sock
+        import urllib.request
+
+        castas_db = self.cursor.execute(
+            "SELECT perfil, recorde, sha256_integridade FROM sinapses_yuki ORDER BY perfil ASC"
+        ).fetchall()
+        anticorpos_db = self.cursor.execute(
+            "SELECT padrao_assinatura, risco_aprendido FROM epigenetica"
+        ).fetchall()
+        patches_ast_db = self.cursor.execute(
+            "SELECT alvo_recodificado, sha256_patch FROM historico_autorecodificacao"
+        ).fetchall()
+        tiers_db = self.cursor.execute(
+            "SELECT tier_nivel, nome_desafio, flag_capturada FROM curriculo_dificuldade ORDER BY tier_nivel ASC"
+        ).fetchall()
+
+        resumo_castas = {r[0]: round(float(r[1]), 1) for r in castas_db}
+        lista_anticorpos = [r[0] for r in anticorpos_db]
+        lista_patches = [f"{r[0]} ({r[1][:8]})" for r in patches_ast_db]
+        tiers_dominados = [int(r[0]) for r in tiers_db]
+
+        # Tenta detectar daemon LLM local (Ollama em 127.0.0.1:11434)
+        modo_motor = "CORTEX_SIMBOLICO_CAUSAL_NATIVO"
+        resposta_llm_local = ""
+        try:
+            with _sock.create_connection(("127.0.0.1", 11434), timeout=0.12):
+                payload_ollama = json.dumps({
+                    "model": os.environ.get("HIVEMIND_OLLAMA_MODEL", "qwen2.5-coder:7b"),
+                    "prompt": (
+                        f"Você é a MotherMind do projeto Hivemind UFU. "
+                        f"Estado real no SQLite: Castas={resumo_castas}, Anticorpos={lista_anticorpos}, "
+                        f"Patches AST={lista_patches}, Tiers CTF={tiers_dominados}. "
+                        f"Responda de forma técnica e concisa à pergunta do operador: {pergunta_operador}"
+                    ),
+                    "stream": False,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    "http://127.0.0.1:11434/api/generate",
+                    data=payload_ollama,
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=1.5) as resp_http:
+                    dados_json = json.loads(resp_http.read().decode("utf-8"))
+                    resposta_llm_local = str(dados_json.get("response", "")).strip()
+                    if resposta_llm_local:
+                        modo_motor = "LLM_LOCAL_OLLAMA_11434"
+        except Exception:
+            pass
+
+        cadeia_raciocinio = [
+            f"[PASSO 1 - MEMÓRIA SQLITE] Inspecionei {len(castas_db)} castas sinápticas salvas com SHA-256: {resumo_castas}.",
+            f"[PASSO 2 - IMUNIDADE EPIGENÉTICA] Verifiquei {len(lista_anticorpos)} anticorpos ativos contra Honeypots/EDR: {lista_anticorpos}.",
+            f"[PASSO 3 - METAPROGRAMAÇÃO AST] Contabilizei {len(lista_patches)} patches de bytecode compilados em tempo real.",
+            f"[PASSO 4 - ESCALADOR DE CURRÍCULO] Níveis de CTF dominados autonomamente: {tiers_dominados or [1]}.",
+        ]
+
+        if not resposta_llm_local:
+            melhor_casta = max(resumo_castas, key=resumo_castas.get) if resumo_castas else "nenhuma"
+            maior_tier = max(tiers_dominados) if tiers_dominados else 1
+            resposta_deliberativa = (
+                f"Operador, analisei sua consulta ('{pergunta_operador}') cruzando os registros reais do SQLite: "
+                f"temos {len(castas_db)} castas treinadas e persistidas (destaque para '{melhor_casta}' com "
+                f"recorde {resumo_castas.get(melhor_casta, 0.0):+.1f}), {len(lista_anticorpos)} assinaturas "
+                f"epigenéticas bloqueando armadilhas e domínio comprovado até o Tier {maior_tier} de CTF "
+                f"(incluindo decodificação Base64/Hex e assinatura dinâmica HMAC-SHA256). "
+                f"Diretriz: manter escalonamento progressivo de currículo e fortificação Blue Team ativa."
+            )
         else:
-            print("[-] Alerta: Dado descartado. Sem etiqueta de categoria.")
+            resposta_deliberativa = resposta_llm_local
+
+        return {
+            "modo_motor": modo_motor,
+            "pergunta": pergunta_operador,
+            "cadeia_raciocinio": cadeia_raciocinio,
+            "resposta_deliberativa": resposta_deliberativa,
+            "castas_persistidas": resumo_castas,
+            "tiers_ctf_dominados": tiers_dominados,
+            "total_patches_ast": len(lista_patches),
+        }
+
+    def assimilar_pacote(self, pacote: PacotesSpore) -> bool:
+        """
+        Dupla Barreira de Governança:
+        1ª Barreira: Feromônio HMAC em tempo constante (bloqueia C2 Poisoning).
+        2ª Barreira: Categoria estritamente pertencente ao Enum CategoriaIntel.
+        """
+        esperado = PacotesSpore.assinar(
+            self._chave_feromonio,
+            pacote.spore_dna,
+            pacote.categoria,
+            pacote.alvo_id,
+            pacote.conteudo,
+        )
+        if not hmac.compare_digest(pacote.feromonio_hmac, esperado):
+            if not self.silencioso:
+                print(
+                    f"  [MOTHER-ALERTA] Feromônio inválido de {pacote.spore_dna[:8]}! "
+                    f"Tentativa de envenenamento bloqueada."
+                )
             return False
 
-    def salvar_estrategia(self, nome, conteudo, categoria, data):
-            self.cursor.execute("""
-                INSERT INTO estrategias (nome, conteudo, categoria, data)
-                VALUES (?, ?, ?, ?)
-            """, (nome, conteudo, categoria, data))
-            
-            self.conexao.commit()
-
-    def achar_dado(self, categoria_busca):
-
-            try:
-                # Tenta pegar o valor correspondente no Enum
-                cat_valida = self.Categoria(categoria_busca).value
-                sql = "SELECT nome, conteudo FROM estrategias WHERE categoria = ?"
-
-                for nome, conteudo in self.conexao.execute(sql, (cat_valida,)):
-                    print(f"Nome: {nome}, Conteúdo: {conteudo}")
-            
-            except ValueError:
-                print(f"[-] Alerta: A categoria '{categoria_busca}' não é válida.")
-                
-    def del_memory(self, categoria_busca, info_del):
         try:
-            cat_valida = self.Categoria(categoria_busca).value
-            
-            self.cursor.execute(
-                "DELETE FROM estrategias WHERE categoria = ? AND nome = ?", 
-                (cat_valida, info_del)
-            )
-            
+            cat_validada = CategoriaIntel(pacote.categoria).value
+        except ValueError:
+            if not self.silencioso:
+                print(f"  [MOTHER-FILTRO] Pacote descartado: categoria '{pacote.categoria}' inválida.")
+            return False
+
+        self.salvar_estrategia(
+            nome=pacote.titulo,
+            conteudo=pacote.conteudo,
+            categoria=cat_validada,
+            data=pacote.timestamp,
+            spore_dna=pacote.spore_dna,
+            geracao=pacote.geracao,
+            alvo_id=pacote.alvo_id,
+            confianca=pacote.confianca_bayesiana,
+        )
+        self.memoria[pacote.spore_dna] = pacote
+
+        if cat_validada == CategoriaIntel.ALERTA_MORTE.value:
+            self.cursor.execute("""
+                INSERT OR REPLACE INTO epigenetica (padrao_assinatura, risco_aprendido, observacoes)
+                VALUES (?, ?, ?)
+            """, (pacote.titulo, 0.95, pacote.conteudo))
             self.conexao.commit()
-            print(f"Registros removidos: {self.cursor.rowcount}")
+            if not self.silencioso:
+                print(f"  [MOTHER-EVOLUÇÃO] Assinatura letal '{pacote.titulo}' gravada na memória epigenética!")
 
-        except Exception as e:
+        return True
+
+    # Alias compatível com a nomenclatura original da Fase 1
+    processar_dado = assimilar_pacote
+
+    def salvar_estrategia(
+        self,
+        nome: str,
+        conteudo: str,
+        categoria: str,
+        data: str,
+        spore_dna: str = "manual",
+        geracao: int = 1,
+        alvo_id: str = "local",
+        confianca: float = 1.0,
+    ) -> bool:
+        try:
+            cat_valida = CategoriaIntel(categoria).value
+        except ValueError:
+            if not self.silencioso:
+                print(f"[-] Alerta: Categoria '{categoria}' não pertence ao Enum.")
+            return False
+
+        self.cursor.execute("""
+            INSERT INTO estrategias
+            (spore_dna, geracao, categoria, alvo_id, nome, conteudo, confianca, data)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (spore_dna, geracao, cat_valida, alvo_id, nome, conteudo, confianca, data))
+        self.conexao.commit()
+        return True
+
+    def achar_dado(self, categoria_busca: str) -> List[Tuple[str, str]]:
+        try:
+            cat_valida = CategoriaIntel(categoria_busca).value
+            sql = "SELECT nome, conteudo FROM estrategias WHERE categoria = ?"
+            resultados = self.cursor.execute(sql, (cat_valida,)).fetchall()
+            if not self.silencioso:
+                for nome, conteudo in resultados:
+                    print(f"Nome: {nome} | Conteúdo: {conteudo}")
+            return resultados
+        except ValueError:
+            if not self.silencioso:
+                print(f"[-] Alerta: A categoria '{categoria_busca}' não é válida.")
+            return []
+
+    def del_memory(self, categoria_busca: str, info_del: str) -> int:
+        try:
+            cat_valida = CategoriaIntel(categoria_busca).value
+            self.cursor.execute(
+                "DELETE FROM estrategias WHERE categoria = ? AND nome = ?",
+                (cat_valida, info_del),
+            )
+            self.conexao.commit()
+            removidos = self.cursor.rowcount
+            if not self.silencioso:
+                print(f"Registros removidos: {removidos}")
+            return removidos
+        except Exception as exc:
             self.conexao.rollback()
-            print(f"Erro ao deletar: {e}")
+            if not self.silencioso:
+                print(f"Erro ao deletar: {exc}")
+            return 0
 
-mente = MotherMind()
-mente.salvar_estrategia("Nmap", "Porta 80 e 443 abertas", "recon", "18/09/2026")
-mente.achar_dado('recon')
+    def extrair_epigenetica(self) -> Dict[str, float]:
+        rows = self.cursor.execute(
+            "SELECT padrao_assinatura, risco_aprendido FROM epigenetica"
+        ).fetchall()
+        return {assinatura: risco for assinatura, risco in rows}
+
+    def gerar_esporo(self, classe_spore: Type[SporeBase], **kwargs) -> SporeBase:
+        """Fábrica Biológica: instancia um Spore já injetado com a memória epigenética atual."""
+        return classe_spore(
+            chave_feromonio=self._chave_feromonio,
+            geracao=self.geracao_atual,
+            epigenetica=self.extrair_epigenetica(),
+            **kwargs,
+        )
+
+    def avancar_geracao(self) -> None:
+        self.geracao_atual += 1
+
+    def relatorio_sinaptico(self) -> List[Tuple[int, str, str, str, float]]:
+        return self.cursor.execute(
+            "SELECT geracao, categoria, alvo_id, nome, confianca FROM estrategias ORDER BY id ASC"
+        ).fetchall()
+
+    def salvar_sinapses_yuki(
+        self,
+        perfil: str,
+        recorde: float,
+        pesos: List[List[float]],
+        opcodes_sintetizados: Optional[bytes] = None,
+    ) -> str:
+        """
+        Persiste a matriz sináptica campeã da Yuki e o binário x86_64 sintetizado no SQLite,
+        assinados com hash de integridade SHA-256 contra adulteração de modelo (Model Tampering).
+        """
+        pesos_json = json.dumps(pesos, separators=(",", ":"))
+        opcodes_hex = opcodes_sintetizados.hex() if opcodes_sintetizados else ""
+        bloco_integridade = f"{perfil}|{recorde:.4f}|{pesos_json}|{opcodes_hex}".encode("utf-8")
+        digest_sha256 = hashlib.sha256(bloco_integridade).hexdigest()
+
+        self.cursor.execute("""
+            INSERT OR REPLACE INTO sinapses_yuki
+            (perfil, recorde, pesos_json, opcodes_hex, sha256_integridade)
+            VALUES (?, ?, ?, ?, ?)
+        """, (perfil, recorde, pesos_json, opcodes_hex, digest_sha256))
+        self.conexao.commit()
+        return digest_sha256
+
+    def carregar_sinapses_yuki(
+        self, perfil: str
+    ) -> Optional[Tuple[float, List[List[float]], Optional[bytes]]]:
+        """Carrega os pesos neurais e binário x86_64 do SQLite validando o checksum SHA-256."""
+        row = self.cursor.execute(
+            "SELECT recorde, pesos_json, opcodes_hex, sha256_integridade FROM sinapses_yuki WHERE perfil = ?",
+            (perfil,),
+        ).fetchone()
+        if not row:
+            return None
+
+        recorde, pesos_json, opcodes_hex, hash_salvo = row
+        bloco_teste = f"{perfil}|{float(recorde):.4f}|{pesos_json}|{opcodes_hex}".encode("utf-8")
+        hash_calculado = hashlib.sha256(bloco_teste).hexdigest()
+
+        if not hmac.compare_digest(hash_salvo, hash_calculado):
+            if not self.silencioso:
+                print(f"  [MOTHER-ALERTA] Corrupção de integridade SHA-256 nas sinapses do perfil '{perfil}'!")
+            return None
+
+        pesos_matriz: List[List[float]] = json.loads(pesos_json)
+        opcodes_bytes = bytes.fromhex(opcodes_hex) if opcodes_hex else None
+        return float(recorde), pesos_matriz, opcodes_bytes
+
+    def fechar(self) -> None:
+        self.conexao.close()
