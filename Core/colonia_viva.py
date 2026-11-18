@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 try:
     from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
     from Core.escudo_simplex import DominioOperacional
+    from Core.telemetria_stream import NivelTelemetria, TelemetriaStream
     from Core.terminal_harness import (
         CausaErroTerminal,
         ResultadoExecucaoTerminal,
@@ -29,6 +30,7 @@ try:
 except ImportError:
     from epigenetica_updater import ClassificacaoCausaEpigenetica  # type: ignore
     from escudo_simplex import DominioOperacional  # type: ignore
+    from telemetria_stream import NivelTelemetria, TelemetriaStream  # type: ignore
     from terminal_harness import (  # type: ignore
         CausaErroTerminal,
         ResultadoExecucaoTerminal,
@@ -73,6 +75,24 @@ class TarefaColonia:
 
 
 @dataclass(frozen=True)
+class SlotSporeEstado:
+    """Instantâneo imutável do ciclo de vida de um slot individual da Colônia Viva."""
+
+    slot_id: int
+    estado: str  # "DORMINDO" | "EXECUTANDO" | "PAUSADO" | "BLOQUEADO_POLICY" | "ERRO" | "ENCERRADO"
+    tarefa_id: str = ""
+    ferramenta: str = ""
+    alvo_recurso: str = ""
+    inicio_monotonic_ns: int = 0
+    ultima_latencia_ms: float = 0.0
+    confianca_sprt: float = 0.0
+    paranoia: float = 0.0
+    estado_hac: str = "NORMAL"
+    ultimo_codigo_saida: Optional[int] = None
+    ultimo_resumo: str = ""
+
+
+@dataclass(frozen=True)
 class TelemetriaColonia:
     """Instantâneo observável do estado operacional da Colônia Viva."""
 
@@ -86,6 +106,13 @@ class TelemetriaColonia:
     falhas: int
     circuit_breakers_abertos: Tuple[str, ...]
     latencia_media_ms: float
+    slots_spores: Tuple[SlotSporeEstado, ...] = ()
+    spores_executando: int = 0
+    spores_dormindo: int = 0
+    spores_pausados: int = 0
+    paranoia_colonia: float = 0.0
+    confianca_media_sprt: float = 0.0
+    modo_contingencia_hac: bool = False
 
 
 @dataclass
@@ -116,8 +143,12 @@ class OrquestradorColoniaViva:
         self,
         mother: Any,
         harness: Optional[TerminalToolHarness] = None,
+        telemetria: Optional[TelemetriaStream] = None,
     ) -> None:
         self._mother = mother
+        self._telemetria: Optional[TelemetriaStream] = telemetria or getattr(
+            mother, "telemetria_stream", None
+        )
         self._harness: Optional[TerminalToolHarness] = harness or getattr(
             mother, "terminal_harness", None
         )
@@ -156,12 +187,29 @@ class OrquestradorColoniaViva:
         self._next_worker_slot: int = 0
         self._workers_ocupados: int = 0
         self._actor_thread: Optional[threading.Thread] = None
+        self._slots_estado: Dict[int, SlotSporeEstado] = {}
 
         self._concluidas: int = 0
         self._falhas: int = 0
         self._soma_latencia_ms: float = 0.0
         self._envelopes_em_curso: Dict[str, _EnvelopeTarefa] = {}
         self._circuit_breakers: Dict[str, _EstadoCircuitBreaker] = {}
+
+    def _emitir_telemetria(
+        self,
+        nivel: NivelTelemetria,
+        mensagem: str,
+        dados: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        stream = self._telemetria or getattr(self._mother, "telemetria_stream", None)
+        if stream is not None:
+            stream.emitir(nivel, mensagem, dados or {})
+
+    def _podar_slots_mortos_locked(self) -> None:
+        vivos_slots = {slot for slot, t in self._workers if t.is_alive()}
+        for slot_id in list(self._slots_estado.keys()):
+            if slot_id >= self._max_spores and slot_id not in vivos_slots:
+                self._slots_estado.pop(slot_id, None)
 
     @staticmethod
     def _chave_cb(tarefa: TarefaColonia) -> str:
@@ -209,8 +257,11 @@ class OrquestradorColoniaViva:
         vivos = [(slot, t) for slot, t in self._workers if t.is_alive()]
         self._workers = vivos
         ativos_slots = {slot for slot, _ in vivos}
+        self._podar_slots_mortos_locked()
+        estado_inicial_slot = "PAUSADO" if self._estado == EstadoColonia.PAUSADA else "DORMINDO"
         for slot in range(self._max_spores):
             if slot not in ativos_slots:
+                self._slots_estado[slot] = SlotSporeEstado(slot_id=slot, estado=estado_inicial_slot)
                 t = threading.Thread(
                     target=self._worker_loop,
                     args=(slot,),
@@ -251,6 +302,23 @@ class OrquestradorColoniaViva:
             if self._estado == EstadoColonia.EXECUTANDO:
                 self._estado = EstadoColonia.PAUSADA
                 self._resume_event.clear()
+                for sid, st in list(self._slots_estado.items()):
+                    if st.estado == "DORMINDO":
+                        self._slots_estado[sid] = SlotSporeEstado(
+                            slot_id=st.slot_id,
+                            estado="PAUSADO",
+                            tarefa_id=st.tarefa_id,
+                            ferramenta=st.ferramenta,
+                            alvo_recurso=st.alvo_recurso,
+                            inicio_monotonic_ns=st.inicio_monotonic_ns,
+                            ultima_latencia_ms=st.ultima_latencia_ms,
+                            confianca_sprt=st.confianca_sprt,
+                            paranoia=st.paranoia,
+                            estado_hac=st.estado_hac,
+                            ultimo_codigo_saida=st.ultimo_codigo_saida,
+                            ultimo_resumo=st.ultimo_resumo,
+                        )
+        self._emitir_telemetria(NivelTelemetria.AVISO, "[COLONIA] Pool pausado pelo operador.")
 
     def retomar(self) -> None:
         """Retoma a execução contínua da fila no pool após pausa."""
@@ -258,6 +326,23 @@ class OrquestradorColoniaViva:
             if self._estado == EstadoColonia.PAUSADA:
                 self._estado = EstadoColonia.EXECUTANDO
                 self._resume_event.set()
+                for sid, st in list(self._slots_estado.items()):
+                    if st.estado == "PAUSADO":
+                        self._slots_estado[sid] = SlotSporeEstado(
+                            slot_id=st.slot_id,
+                            estado="DORMINDO",
+                            tarefa_id=st.tarefa_id,
+                            ferramenta=st.ferramenta,
+                            alvo_recurso=st.alvo_recurso,
+                            inicio_monotonic_ns=st.inicio_monotonic_ns,
+                            ultima_latencia_ms=st.ultima_latencia_ms,
+                            confianca_sprt=st.confianca_sprt,
+                            paranoia=st.paranoia,
+                            estado_hac=st.estado_hac,
+                            ultimo_codigo_saida=st.ultimo_codigo_saida,
+                            ultimo_resumo=st.ultimo_resumo,
+                        )
+        self._emitir_telemetria(NivelTelemetria.INFO, "[COLONIA] Pool retomado.")
 
     def redimensionar_pool(self, novo_max_spores: int) -> int:
         """Altera dinamicamente `max_spores` em runtime e sincroniza no `PolicyEngine`."""
@@ -267,11 +352,24 @@ class OrquestradorColoniaViva:
         pe = getattr(self._mother, "policy_engine", None)
         if pe is not None:
             pe.atualizar_config_colonia(max_spores=novo)
+        excedentes: List[threading.Thread] = []
         with self._lock:
             self._max_spores = novo
             if self._estado in (EstadoColonia.EXECUTANDO, EstadoColonia.PAUSADA):
                 self._ajustar_workers_locked()
-            return self._max_spores
+                excedentes = [t for s, t in self._workers if s >= self._max_spores and t.is_alive()]
+        for t in excedentes:
+            t.join(timeout=0.30)
+        with self._lock:
+            self._workers = [(s, t) for s, t in self._workers if t.is_alive()]
+            self._podar_slots_mortos_locked()
+            atual_max = self._max_spores
+        self._emitir_telemetria(
+            NivelTelemetria.INFO,
+            f"[COLONIA] Pool redimensionado para max_spores={atual_max}.",
+            {"max_spores": atual_max},
+        )
+        return atual_max
 
     def _permitir_cb_e_reservar(
         self, tarefa: TarefaColonia, ja_reservado_half_open: bool = False
@@ -330,7 +428,7 @@ class OrquestradorColoniaViva:
             else:
                 cb.half_open_em_progresso = False
 
-    def _executar_envelope(self, env: _EnvelopeTarefa) -> None:
+    def _executar_envelope(self, env: _EnvelopeTarefa, slot: Optional[int] = None) -> None:
         tarefa = env.tarefa
         permitido_cb, motivo_cb, reservou_ho = self._permitir_cb_e_reservar(
             tarefa, ja_reservado_half_open=env.eh_sonda_half_open
@@ -345,6 +443,23 @@ class OrquestradorColoniaViva:
             with self._lock:
                 self._falhas += 1
                 self._envelopes_em_curso.pop(tarefa.tarefa_id, None)
+                if slot is not None:
+                    self._slots_estado[slot] = SlotSporeEstado(
+                        slot_id=slot,
+                        estado="PAUSADO" if self._estado == EstadoColonia.PAUSADA else "DORMINDO",
+                        tarefa_id=tarefa.tarefa_id,
+                        ferramenta=tarefa.ferramenta,
+                        alvo_recurso=tarefa.alvo_recurso,
+                        ultima_latencia_ms=0.0,
+                        paranoia=0.30,
+                        ultimo_codigo_saida=-1,
+                        ultimo_resumo=motivo_cb[:120],
+                    )
+            self._emitir_telemetria(
+                NivelTelemetria.AVISO,
+                f"[SPORE-{slot if slot is not None else '?'}] {motivo_cb}",
+                {"tarefa_id": tarefa.tarefa_id, "alvo": tarefa.alvo_recurso},
+            )
             env.resultado = res_cb
             env.evento_fim.set()
             return
@@ -360,9 +475,31 @@ class OrquestradorColoniaViva:
             pedir_sonda = (tarefa.alvo_recurso, int(tarefa.porta))
 
         timeout_eff = tarefa.timeout_s if (tarefa.timeout_s is not None and tarefa.timeout_s > 0.0) else self._default_timeout_s
+        inicio_ns = time.monotonic_ns()
 
         with self._lock:
             self._workers_ocupados += 1
+            if slot is not None:
+                prev_st = self._slots_estado.get(slot)
+                self._slots_estado[slot] = SlotSporeEstado(
+                    slot_id=slot,
+                    estado="EXECUTANDO",
+                    tarefa_id=tarefa.tarefa_id,
+                    ferramenta=tarefa.ferramenta,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    inicio_monotonic_ns=inicio_ns,
+                    ultima_latencia_ms=prev_st.ultima_latencia_ms if prev_st else 0.0,
+                    confianca_sprt=prev_st.confianca_sprt if prev_st else 0.0,
+                    paranoia=prev_st.paranoia if prev_st else 0.0,
+                    estado_hac=prev_st.estado_hac if prev_st else "NORMAL",
+                    ultimo_codigo_saida=prev_st.ultimo_codigo_saida if prev_st else None,
+                    ultimo_resumo=f"executando {tarefa.ferramenta} -> {tarefa.alvo_recurso}",
+                )
+        self._emitir_telemetria(
+            NivelTelemetria.EXEC,
+            f"[SPORE-{slot if slot is not None else '?'}] {tarefa.ferramenta} -> {tarefa.alvo_recurso}",
+            {"slot": slot, "tarefa_id": tarefa.tarefa_id, "ferramenta": tarefa.ferramenta},
+        )
         desfecho_registrado = False
         try:
             res = self._mother.orquestrar_missao_ferramenta(
@@ -379,11 +516,53 @@ class OrquestradorColoniaViva:
             )
             self._registrar_desfecho_cb(tarefa, res)
             desfecho_registrado = True
+
+            chave_epi = f"{tarefa.alvo_recurso}:{int(tarefa.porta)}" if tarefa.porta is not None else tarefa.alvo_recurso
+            dec_esc = (
+                self._mother.obter_telemetria_escudo(chave_epi)
+                if hasattr(self._mother, "obter_telemetria_escudo")
+                else None
+            )
+            conf_sprt = float(getattr(dec_esc, "probabilidade_posterior", 0.0)) if dec_esc is not None else 0.0
+            par_slot = float(getattr(dec_esc, "paranoia", 0.0)) if dec_esc is not None else 0.0
+            hac_str = "HAC" if (dec_esc is not None and bool(getattr(dec_esc, "modo_contingencia_hac", False))) else "NORMAL"
+            err_up = (res.stderr or "").upper()
+            if res.causa == CausaErroTerminal.SUCESSO:
+                resumo_txt = f"OK ({res.duracao_ms:.1f}ms)"
+                nivel_ev = NivelTelemetria.SUCESSO
+            elif "POLITICA_NEGADA" in err_up or "VETOED_FAIL_CLOSED" in err_up:
+                resumo_txt = f"BLOQUEADO_POLICY: {(res.stderr or '')[:90]}"
+                nivel_ev = NivelTelemetria.ABORT
+            else:
+                resumo_txt = f"{res.causa.value}: {(res.stderr or '')[:90]}"
+                nivel_ev = NivelTelemetria.FALHA
+
             with self._lock:
                 self._concluidas += 1
                 if res.causa != CausaErroTerminal.SUCESSO:
                     self._falhas += 1
                 self._soma_latencia_ms += float(res.duracao_ms)
+                if slot is not None:
+                    estado_pos = "PAUSADO" if self._estado == EstadoColonia.PAUSADA else "DORMINDO"
+                    self._slots_estado[slot] = SlotSporeEstado(
+                        slot_id=slot,
+                        estado=estado_pos,
+                        tarefa_id=tarefa.tarefa_id,
+                        ferramenta=tarefa.ferramenta,
+                        alvo_recurso=tarefa.alvo_recurso,
+                        inicio_monotonic_ns=inicio_ns,
+                        ultima_latencia_ms=round(float(res.duracao_ms), 2),
+                        confianca_sprt=round(conf_sprt, 4),
+                        paranoia=round(par_slot, 3),
+                        estado_hac=hac_str,
+                        ultimo_codigo_saida=res.returncode,
+                        ultimo_resumo=resumo_txt,
+                    )
+            self._emitir_telemetria(
+                nivel_ev,
+                f"[SPORE-{slot if slot is not None else '?'}] {tarefa.ferramenta} ({tarefa.alvo_recurso}) -> {resumo_txt}",
+                {"slot": slot, "causa": res.causa.value, "rc": res.returncode},
+            )
             env.resultado = res
         except Exception as exc:
             logger.error("[COLONIA] Falha inesperada na tarefa %s: %s", tarefa.tarefa_id, exc)
@@ -396,6 +575,22 @@ class OrquestradorColoniaViva:
             desfecho_registrado = True
             with self._lock:
                 self._falhas += 1
+                if slot is not None:
+                    self._slots_estado[slot] = SlotSporeEstado(
+                        slot_id=slot,
+                        estado="ERRO",
+                        tarefa_id=tarefa.tarefa_id,
+                        ferramenta=tarefa.ferramenta,
+                        alvo_recurso=tarefa.alvo_recurso,
+                        inicio_monotonic_ns=inicio_ns,
+                        ultimo_codigo_saida=-1,
+                        ultimo_resumo=f"{type(exc).__name__}: {exc}"[:120],
+                    )
+            self._emitir_telemetria(
+                NivelTelemetria.FALHA,
+                f"[SPORE-{slot if slot is not None else '?'}] ERRO: {type(exc).__name__}: {exc}",
+                {"slot": slot, "tarefa_id": tarefa.tarefa_id},
+            )
             env.erro = exc
             env.resultado = res_err
         finally:
@@ -407,36 +602,74 @@ class OrquestradorColoniaViva:
             env.evento_fim.set()
 
     def _worker_loop(self, slot: int) -> None:
-        while not self._stop_event.is_set():
-            with self._lock:
-                if slot >= self._max_spores or self._estado in (
-                    EstadoColonia.PARADA,
-                    EstadoColonia.ENCERRANDO,
-                ):
-                    break
-            if not self._resume_event.wait(timeout=0.05):
-                continue
-            if self._stop_event.is_set():
-                break
-            try:
-                env = self._task_queue.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            try:
-                if self._stop_event.is_set():
-                    self._liberar_reserva_cb(env)
-                    env.resultado = self._resultado_abortado(
-                        env.tarefa,
-                        "COLONIA_ENCERRANDO: tarefa cancelada antes da execução.",
-                        causa=CausaErroTerminal.TIMEOUT_OR_STALL,
-                    )
-                    env.evento_fim.set()
-                    with self._lock:
-                        self._envelopes_em_curso.pop(env.tarefa.tarefa_id, None)
+        try:
+            while not self._stop_event.is_set():
+                with self._lock:
+                    if slot >= self._max_spores or self._estado in (
+                        EstadoColonia.PARADA,
+                        EstadoColonia.ENCERRANDO,
+                    ):
+                        break
+                    cur_st = self._slots_estado.get(slot)
+                    if self._estado == EstadoColonia.PAUSADA:
+                        if cur_st is None or cur_st.estado != "PAUSADO":
+                            self._slots_estado[slot] = SlotSporeEstado(
+                                slot_id=slot,
+                                estado="PAUSADO",
+                                tarefa_id=cur_st.tarefa_id if cur_st else "",
+                                ferramenta=cur_st.ferramenta if cur_st else "",
+                                alvo_recurso=cur_st.alvo_recurso if cur_st else "",
+                                ultima_latencia_ms=cur_st.ultima_latencia_ms if cur_st else 0.0,
+                                confianca_sprt=cur_st.confianca_sprt if cur_st else 0.0,
+                                paranoia=cur_st.paranoia if cur_st else 0.0,
+                                estado_hac=cur_st.estado_hac if cur_st else "NORMAL",
+                                ultimo_codigo_saida=cur_st.ultimo_codigo_saida if cur_st else None,
+                                ultimo_resumo=cur_st.ultimo_resumo if cur_st else "",
+                            )
+                    elif cur_st is None:
+                        self._slots_estado[slot] = SlotSporeEstado(slot_id=slot, estado="DORMINDO")
+                if not self._resume_event.wait(timeout=0.05):
                     continue
-                self._executar_envelope(env)
-            finally:
-                self._task_queue.task_done()
+                if self._stop_event.is_set():
+                    break
+                try:
+                    env = self._task_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                try:
+                    if self._stop_event.is_set():
+                        self._liberar_reserva_cb(env)
+                        env.resultado = self._resultado_abortado(
+                            env.tarefa,
+                            "COLONIA_ENCERRANDO: tarefa cancelada antes da execução.",
+                            causa=CausaErroTerminal.TIMEOUT_OR_STALL,
+                        )
+                        env.evento_fim.set()
+                        with self._lock:
+                            self._envelopes_em_curso.pop(env.tarefa.tarefa_id, None)
+                        continue
+                    self._executar_envelope(env, slot=slot)
+                finally:
+                    self._task_queue.task_done()
+        finally:
+            with self._lock:
+                if slot >= self._max_spores:
+                    self._slots_estado.pop(slot, None)
+                else:
+                    prev_st = self._slots_estado.get(slot)
+                    self._slots_estado[slot] = SlotSporeEstado(
+                        slot_id=slot,
+                        estado="ENCERRADO",
+                        tarefa_id=prev_st.tarefa_id if prev_st else "",
+                        ferramenta=prev_st.ferramenta if prev_st else "",
+                        alvo_recurso=prev_st.alvo_recurso if prev_st else "",
+                        ultima_latencia_ms=prev_st.ultima_latencia_ms if prev_st else 0.0,
+                        confianca_sprt=prev_st.confianca_sprt if prev_st else 0.0,
+                        paranoia=prev_st.paranoia if prev_st else 0.0,
+                        estado_hac=prev_st.estado_hac if prev_st else "NORMAL",
+                        ultimo_codigo_saida=prev_st.ultimo_codigo_saida if prev_st else None,
+                        ultimo_resumo=prev_st.ultimo_resumo if prev_st else "",
+                    )
 
     def _processar_comando_controle(self, comando: str, params: Dict[str, Any]) -> Dict[str, Any]:
         cmd = comando.strip().lower()
@@ -695,9 +928,12 @@ class OrquestradorColoniaViva:
                     self._mother._colonia_viva = None
 
     def obter_telemetria(self) -> TelemetriaColonia:
-        """Retorna telemetria thread-safe do pool, fila, latência média e circuit breakers abertos."""
+        """Retorna telemetria thread-safe do pool, slots, fila, paranoia real e circuit breakers abertos."""
         agora = time.monotonic()
+        escudo = getattr(self._mother, "escudo_rta", None)
+        hac_ativo = bool(getattr(escudo, "modo_contingencia_hac", False)) if escudo is not None else False
         with self._lock:
+            self._podar_slots_mortos_locked()
             workers_vivos = sum(1 for _, t in self._workers if t.is_alive())
             abertos = tuple(
                 chave
@@ -709,6 +945,17 @@ class OrquestradorColoniaViva:
                 if self._concluidas > 0
                 else 0.0
             )
+            slots_ord = tuple(self._slots_estado[k] for k in sorted(self._slots_estado.keys()))
+            spores_exec = sum(1 for s in slots_ord if s.estado == "EXECUTANDO")
+            spores_dorm = sum(1 for s in slots_ord if s.estado == "DORMINDO")
+            spores_paus = sum(1 for s in slots_ord if s.estado == "PAUSADO")
+            paranoia_col = max((s.paranoia for s in slots_ord), default=0.0)
+            if abertos:
+                paranoia_col = max(paranoia_col, 0.30)
+            if hac_ativo:
+                paranoia_col = max(paranoia_col, 0.25)
+            confs = [s.confianca_sprt for s in slots_ord if s.confianca_sprt > 0.0]
+            conf_med = round(sum(confs) / float(len(confs)), 4) if confs else 0.0
             return TelemetriaColonia(
                 ativo=self._estado in (EstadoColonia.EXECUTANDO, EstadoColonia.PAUSADA),
                 pausado=(self._estado == EstadoColonia.PAUSADA),
@@ -720,4 +967,11 @@ class OrquestradorColoniaViva:
                 falhas=self._falhas,
                 circuit_breakers_abertos=abertos,
                 latencia_media_ms=lat_med,
+                slots_spores=slots_ord,
+                spores_executando=spores_exec,
+                spores_dormindo=spores_dorm,
+                spores_pausados=spores_paus,
+                paranoia_colonia=round(min(0.95, paranoia_col), 3),
+                confianca_media_sprt=conf_med,
+                modo_contingencia_hac=hac_ativo,
             )

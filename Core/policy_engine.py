@@ -210,6 +210,12 @@ class PolicyEngine:
             (agora, acao, json.dumps(detalhe, ensure_ascii=False, default=str)),
         )
 
+    def registrar_evento_auditoria(self, acao: str, detalhe: Dict[str, Any]) -> None:
+        """Persiste um evento de auditoria governança/deliberação em `policy_audit_log` via WAL."""
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.db_gateway.transacao_escrita() as conn:
+            self._auditar_conn(conn, agora, str(acao), dict(detalhe))
+
     @staticmethod
     def _normalizar_efeito(efeito: Union[str, EfeitoPolitica]) -> EfeitoPolitica:
         if isinstance(efeito, EfeitoPolitica):
@@ -715,7 +721,13 @@ class PolicyEngine:
         bruto = f"v={versao}|regra={regra_nome or 'NONE'}|efeito={efeito.value if efeito else 'NONE'}|perm={int(permitido)}|to={timeout_efetivo:.3f}"
         return hashlib.sha256(bruto.encode("utf-8")).hexdigest()[:32]
 
-    def _consumir_rate_limit(self, chave_janela: str, limite_por_min: int, agora: float) -> bool:
+    def _consumir_rate_limit(
+        self,
+        chave_janela: str,
+        limite_por_min: int,
+        agora: float,
+        consumir_cota: bool = True,
+    ) -> bool:
         if limite_por_min <= 0:
             return True
         with self._rate_lock:
@@ -725,7 +737,8 @@ class PolicyEngine:
                 fila.popleft()
             if len(fila) >= limite_por_min:
                 return False
-            fila.append(agora)
+            if consumir_cota:
+                fila.append(agora)
             return True
 
     def _verificar_rate_limit_global(
@@ -736,12 +749,13 @@ class PolicyEngine:
         efeito: Optional[EfeitoPolitica],
         timeout_efetivo: float,
         total_ativas: int,
+        consumir_cota: bool = True,
     ) -> Optional[DecisaoPolitica]:
         """Aplica `rate_limit_global_por_min` quando configurado (> 0), independente do estado das regras."""
         lim = int(cfg.rate_limit_global_por_min)
         if lim <= 0:
             return None
-        if self._consumir_rate_limit("global:colonia", lim, agora_ts):
+        if self._consumir_rate_limit("global:colonia", lim, agora_ts, consumir_cota=consumir_cota):
             return None
         p_hash = self._calcular_politica_hash(
             cfg.versao_politica, regra_nome, efeito, False, timeout_efetivo
@@ -764,12 +778,14 @@ class PolicyEngine:
         porta: Optional[int] = None,
         modo: str = "cli",
         agora_monotonic: Optional[float] = None,
+        consumir_cota: bool = True,
     ) -> DecisaoPolitica:
         """
         Avalia uma requisição operacional no PDP:
         - Sem regras ativas -> permite sem travas ocultas (`SEM_REGRAS_ATIVAS_MODO_ABERTO`);
         - Qualquer `DENY` casado -> nega com maior prioridade (`DENY > ALLOW`);
-        - Havendo `ALLOW` ativo sem match -> default-deny (`FORA_DO_ESCOPO_ALLOW_ATIVO`).
+        - Havendo `ALLOW` ativo sem match -> default-deny (`FORA_DO_ESCOPO_ALLOW_ATIVO`);
+        - Com `consumir_cota=False` executa dry-run sem debitar janelas de rate limit.
         """
         cfg, regras_ativas = self._carregar_estado_pdp()
         agora_ts = time.monotonic() if agora_monotonic is None else float(agora_monotonic)
@@ -777,7 +793,7 @@ class PolicyEngine:
 
         if total_ativas == 0:
             veto_global = self._verificar_rate_limit_global(
-                cfg, agora_ts, None, None, cfg.default_timeout_s, 0
+                cfg, agora_ts, None, None, cfg.default_timeout_s, 0, consumir_cota=consumir_cota
             )
             if veto_global is not None:
                 return veto_global
@@ -836,7 +852,10 @@ class PolicyEngine:
             rate_efetivo = min(rates) if rates else 0
 
             if vencedora.rate_limit_por_min > 0 and not self._consumir_rate_limit(
-                f"regra:{vencedora.nome}:{modo}", vencedora.rate_limit_por_min, agora_ts
+                f"regra:{vencedora.nome}:{modo}",
+                vencedora.rate_limit_por_min,
+                agora_ts,
+                consumir_cota=consumir_cota,
             ):
                 p_hash = self._calcular_politica_hash(
                     cfg.versao_politica, vencedora.nome, EfeitoPolitica.ALLOW, False, timeout_efetivo
@@ -853,7 +872,13 @@ class PolicyEngine:
                 )
 
             veto_global = self._verificar_rate_limit_global(
-                cfg, agora_ts, vencedora.nome, EfeitoPolitica.ALLOW, timeout_efetivo, total_ativas
+                cfg,
+                agora_ts,
+                vencedora.nome,
+                EfeitoPolitica.ALLOW,
+                timeout_efetivo,
+                total_ativas,
+                consumir_cota=consumir_cota,
             )
             if veto_global is not None:
                 return veto_global
@@ -888,7 +913,7 @@ class PolicyEngine:
             )
 
         veto_global = self._verificar_rate_limit_global(
-            cfg, agora_ts, None, None, cfg.default_timeout_s, total_ativas
+            cfg, agora_ts, None, None, cfg.default_timeout_s, total_ativas, consumir_cota=consumir_cota
         )
         if veto_global is not None:
             return veto_global

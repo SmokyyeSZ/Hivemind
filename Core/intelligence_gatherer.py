@@ -19,7 +19,15 @@ import re
 import shutil
 import socket
 import sys
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+try:
+    from Core.epigenetica_updater import anticorpo_casa_alvo
+except ImportError:
+    try:
+        from epigenetica_updater import anticorpo_casa_alvo  # type: ignore
+    except ImportError:
+        anticorpo_casa_alvo = None  # type: ignore
 
 logger = logging.getLogger("Hivemind.IntelligenceGatherer")
 
@@ -831,14 +839,19 @@ class IntelligenceGatherer:
         porta: Optional[int] = None,
         tipo_recurso: str = "rede",
         ferramenta: Optional[str] = None,
+        historico_epigenetico: Optional[Sequence[Dict[str, Any]]] = None,
+        circuit_breaker_aberto: bool = False,
+        modo_contingencia_hac: bool = False,
     ) -> IntelReport:
         """
         Reconhecimento passivo multiplataforma (Windows/Linux Hardened) para alvos CLI/Rede.
-        Resolve nomes exclusivamente via sistema (`socket.getaddrinfo AF_INET`, zero DNS cru 53/853)
-        e `shutil.which` para binários sem acionar ptrace nem modificar o alvo.
+        Resolve nomes exclusivamente via sistema (`socket.getaddrinfo AF_INET`, zero DNS cru 53/853),
+        valida binário via `shutil.which` e calcula `nivel_paranoia_inicial` real em [0.0, 0.95]
+        a partir de erro de resolução/binário, anticorpos hostis, Circuit Breaker e HAC.
         """
         timestamp = datetime.now().isoformat()
         recurso = str(alvo_recurso or "local").strip() or "local"
+        recurso_com_porta = f"{recurso}:{int(porta)}" if porta is not None else recurso
         erro_msg = ""
         tipo_det = tipo_recurso
 
@@ -859,6 +872,53 @@ class IntelligenceGatherer:
             except OSError as exc:
                 erro_msg = f"Resolução AF_INET indisponível para '{host_puro}': {exc}"
 
+        paranoia = 0.0
+        if erro_msg:
+            paranoia += 0.20
+
+        if historico_epigenetico:
+            max_risco = 0.0
+            tem_estrutural = False
+            alvo_low = recurso.lower()
+            alvo_porta_low = recurso_com_porta.lower()
+            ferr_low = str(ferramenta or "").strip().lower()
+            for anti in historico_epigenetico:
+                classe = str(anti.get("classe_causa", "AMBIENT_HOSTILE"))
+                eh_est = bool(anti.get("eh_estrutural", 0))
+                if classe == "TRANSIENT_LOCAL" and not eh_est:
+                    continue
+                risco_a = float(anti.get("risco_aprendido", anti.get("risco", 0.0)) or 0.0)
+                bate = False
+                if anticorpo_casa_alvo is not None:
+                    bate = bool(
+                        anticorpo_casa_alvo(anti, ferr_low or alvo_low, 0, alvo_recurso=recurso_com_porta)
+                        or anticorpo_casa_alvo(anti, ferr_low or alvo_low, 0, alvo_recurso=recurso)
+                    )
+                if not bate:
+                    ass_low = str(anti.get("padrao_assinatura", anti.get("assinatura", "")) or "").lower()
+                    rec_a = str(anti.get("alvo_recurso", "") or "").lower()
+                    bate = bool(
+                        (alvo_porta_low and (alvo_porta_low == rec_a or alvo_porta_low in ass_low))
+                        or (alvo_low and (alvo_low == rec_a or alvo_low in ass_low))
+                        or (ferr_low and ferr_low in ass_low)
+                    )
+                if bate:
+                    if risco_a > max_risco:
+                        max_risco = risco_a
+                    if eh_est:
+                        tem_estrutural = True
+            if max_risco > 0.0:
+                paranoia += 0.35 * min(1.0, max_risco)
+            if tem_estrutural:
+                paranoia += 0.25
+
+        if circuit_breaker_aberto:
+            paranoia += 0.30
+        if modo_contingencia_hac:
+            paranoia += 0.25
+
+        paranoia_final = max(0.0, min(0.95, round(paranoia, 3)))
+
         return IntelReport(
             pid=0,
             nome_processo=recurso,
@@ -869,7 +929,7 @@ class IntelligenceGatherer:
             cfg_ativo=False,
             acg_ativo=False,
             hooks_ntdll={},
-            nivel_paranoia_inicial=0.0,
+            nivel_paranoia_inicial=paranoia_final,
             timestamp=timestamp,
             erro_reconhecimento=erro_msg,
         )

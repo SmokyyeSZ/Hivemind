@@ -172,6 +172,22 @@ class _TransformadorEvolucaoSkillMimetizarAST(ast.NodeTransformer):
         return node
 
 
+@dataclass(frozen=True)
+class TelemetriaDecisaoEscudo:
+    """Snapshot imutável da última decisão do Escudo Simplex-RTA por recurso."""
+
+    chave_recurso: str
+    estado_rta: str
+    aprovado: bool
+    probabilidade_posterior: float
+    log_odds_sprt: float
+    divergencia_js: float
+    paranoia: float
+    modo_contingencia_hac: bool
+    motivos_veto: Tuple[str, ...]
+    atualizado_monotonic_ns: int
+
+
 class MotherMind:
     """
     Mente Soberana e Extensão Cognitiva do Operador (Núcleo Central do Hivemind):
@@ -223,6 +239,10 @@ class MotherMind:
         self.policy_engine: Optional[PolicyEngine] = None
         self.terminal_harness: Optional[TerminalToolHarness] = None
         self._colonia_viva: Optional[Any] = None
+        self.telemetria_stream: Optional[Any] = None
+        self._ultimas_decisoes_escudo: Dict[str, TelemetriaDecisaoEscudo] = {}
+        self._ultima_decisao_escudo_global: Optional[TelemetriaDecisaoEscudo] = None
+        self._processador_soberano: Optional[Any] = None
         self.memoria: Dict[str, PacotesSpore] = {}
         self.geracao_atual: int = 1
         self.colonias: Dict[str, ColoniaRegistrada] = {}
@@ -1815,13 +1835,26 @@ class MotherMind:
         lista_patches = [f"{r[0]} ({r[1][:8]})" for r in patches_ast_db]
         tiers_dominados = [int(r[0]) for r in tiers_db]
 
-        # Tenta detectar daemon LLM local (Ollama em 127.0.0.1:11434)
+        # Tenta detectar daemon LLM local (endpoint do adaptador ou 127.0.0.1:11434)
         modo_motor = "CORTEX_SIMBOLICO_CAUSAL_NATIVO"
         resposta_llm_local = ""
+        endpoint_base = "http://127.0.0.1:11434"
+        modelo_ollama = os.environ.get("HIVEMIND_OLLAMA_MODEL", "qwen2.5-coder:7b")
+        timeout_http = 1.5
+        if self.llm_adapter is not None and hasattr(self.llm_adapter, "endpoint_url"):
+            ep_cand = str(getattr(self.llm_adapter, "endpoint_url", "") or "").rstrip("/")
+            if ep_cand:
+                endpoint_base = ep_cand
+            modelo_ollama = str(getattr(self.llm_adapter, "modelo", modelo_ollama) or modelo_ollama)
+            timeout_http = max(0.3, min(5.0, float(getattr(self.llm_adapter, "timeout_segundos", 1.5))))
+        import urllib.parse as _uparse
+        parsed_ep = _uparse.urlparse(endpoint_base)
+        host_ep = (parsed_ep.hostname or "127.0.0.1").strip()
+        port_ep = int(parsed_ep.port or 11434)
         try:
-            with _sock.create_connection(("127.0.0.1", 11434), timeout=0.12):
+            with _sock.create_connection((host_ep, port_ep), timeout=0.12):
                 payload_ollama = json.dumps({
-                    "model": os.environ.get("HIVEMIND_OLLAMA_MODEL", "qwen2.5-coder:7b"),
+                    "model": modelo_ollama,
                     "prompt": (
                         f"Você é a MotherMind do projeto Hivemind UFU. "
                         f"Estado real no SQLite: Castas={resumo_castas}, Anticorpos={lista_anticorpos}, "
@@ -1831,15 +1864,16 @@ class MotherMind:
                     "stream": False,
                 }).encode("utf-8")
                 req = urllib.request.Request(
-                    "http://127.0.0.1:11434/api/generate",
+                    f"{endpoint_base}/api/generate",
                     data=payload_ollama,
                     headers={"Content-Type": "application/json"},
                 )
-                with urllib.request.urlopen(req, timeout=1.5) as resp_http:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=timeout_http) as resp_http:
                     dados_json = json.loads(resp_http.read().decode("utf-8"))
                     resposta_llm_local = str(dados_json.get("response", "")).strip()
                     if resposta_llm_local:
-                        modo_motor = "LLM_LOCAL_OLLAMA_11434"
+                        modo_motor = f"LLM_LOCAL_OLLAMA_{port_ep}"
         except Exception as exc:
             if hasattr(exc, "close"):
                 try:
@@ -2682,22 +2716,12 @@ class MotherMind:
         acao_dom = "REDE_SONDAR" if dominio == DominioOperacional.REDE_SONDA else "CLI_EXECUTAR"
         alvo_epi = f"{alvo_recurso}:{int(porta)}" if porta is not None else alvo_recurso
 
-        # 1. Plano Lento: Avaliação PDP + Reconhecimento Portátil + Leitura WAL Epigenética (?mode=ro)
+        # 1. Plano Lento: Avaliação PDP + Leitura WAL Epigenética (?mode=ro) + Reconhecimento Portátil
         dec_pol = self.policy_engine.avaliar(
             alvo_recurso=alvo_recurso,
             ferramenta=ferr_nome or "*",
             porta=porta,
             modo="rede" if dominio == DominioOperacional.REDE_SONDA else "cli",
-        )
-        intel = IntelligenceGatherer().analisar_recurso_portatil(
-            alvo_recurso=alvo_recurso,
-            porta=porta,
-            tipo_recurso="rede" if dominio == DominioOperacional.REDE_SONDA else "cli",
-            ferramenta=(
-                argv_tupla[0]
-                if (argv_tupla and dominio == DominioOperacional.CLI_TERMINAL)
-                else (ferr_nome or None)
-            ),
         )
 
         def _carregar_epi_ferramenta(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
@@ -2717,6 +2741,21 @@ class MotherMind:
             nythral_ativo = self.nythral
             geracao_snap = self.geracao_atual
             epigenetica_snap = self.extrair_epigenetica()
+            hac_snap = bool(self.escudo_rta.modo_contingencia_hac)
+
+        intel = IntelligenceGatherer().analisar_recurso_portatil(
+            alvo_recurso=alvo_recurso,
+            porta=porta,
+            tipo_recurso="rede" if dominio == DominioOperacional.REDE_SONDA else "cli",
+            ferramenta=(
+                argv_tupla[0]
+                if (argv_tupla and dominio == DominioOperacional.CLI_TERMINAL)
+                else (ferr_nome or None)
+            ),
+            historico_epigenetico=historico_anti,
+            circuit_breaker_aberto=circuit_breaker_aberto,
+            modo_contingencia_hac=hac_snap,
+        )
         if diag_boot is None:
             diag_boot = DiagnosticoBootCapacidades(
                 assimilador_nativo_ok=sys.platform == "win32",
@@ -2806,6 +2845,20 @@ class MotherMind:
                 decisao_politica=dec_pol,
                 circuit_breaker_aberto=circuit_breaker_aberto,
             )
+            tel_escudo = TelemetriaDecisaoEscudo(
+                chave_recurso=alvo_epi,
+                estado_rta=str(decisao.estado_rta),
+                aprovado=bool(decisao.aprovado),
+                probabilidade_posterior=float(decisao.probabilidade_posterior),
+                log_odds_sprt=float(decisao.log_odds_sprt),
+                divergencia_js=float(decisao.divergencia_js),
+                paranoia=float(getattr(intel, "nivel_paranoia_inicial", 0.0)),
+                modo_contingencia_hac=bool(self.escudo_rta.modo_contingencia_hac),
+                motivos_veto=tuple(str(m) for m in decisao.motivos_veto),
+                atualizado_monotonic_ns=time.monotonic_ns(),
+            )
+            self._ultimas_decisoes_escudo[alvo_epi] = tel_escudo
+            self._ultima_decisao_escudo_global = tel_escudo
             if prop_yuki.em_delirio:
                 self.supervisionar_e_curar_yuki(yuki_ativo, perfil, skills_chassi)
                 if perfil in getattr(yuki_ativo, "cerebros_mestre", {}):
@@ -2832,6 +2885,18 @@ class MotherMind:
 
         if not decisao.aprovado or decisao.token is None:
             motivo_txt = f"{decisao.estado_rta}: {', '.join(decisao.motivos_veto)}"
+            stream_veto = self.telemetria_stream
+            if stream_veto is not None:
+                from Core.telemetria_stream import NivelTelemetria
+                stream_veto.emitir(
+                    NivelTelemetria.ABORT,
+                    f"[ESCUDO-VETO] {ferr_nome or 'cli'} -> {alvo_epi}: {motivo_txt[:120]}",
+                    {
+                        "alvo": alvo_epi,
+                        "estado_rta": decisao.estado_rta,
+                        "probabilidade_posterior": decisao.probabilidade_posterior,
+                    },
+                )
             return ResultadoExecucaoTerminal(
                 comando=argv_tupla,
                 binario=ferr_nome,
@@ -2968,7 +3033,76 @@ class MotherMind:
                 sucesso=sucesso_exec,
                 delirio_detectado=False,
             )
+            hac_pos = bool(self.escudo_rta.modo_contingencia_hac)
+            if alvo_epi in self._ultimas_decisoes_escudo:
+                prev_esc = self._ultimas_decisoes_escudo[alvo_epi]
+                if prev_esc.modo_contingencia_hac != hac_pos:
+                    atual_esc = TelemetriaDecisaoEscudo(
+                        chave_recurso=prev_esc.chave_recurso,
+                        estado_rta=prev_esc.estado_rta,
+                        aprovado=prev_esc.aprovado,
+                        probabilidade_posterior=prev_esc.probabilidade_posterior,
+                        log_odds_sprt=prev_esc.log_odds_sprt,
+                        divergencia_js=prev_esc.divergencia_js,
+                        paranoia=prev_esc.paranoia,
+                        modo_contingencia_hac=hac_pos,
+                        motivos_veto=prev_esc.motivos_veto,
+                        atualizado_monotonic_ns=time.monotonic_ns(),
+                    )
+                    self._ultimas_decisoes_escudo[alvo_epi] = atual_esc
+                    self._ultima_decisao_escudo_global = atual_esc
+        stream_pos = self.telemetria_stream
+        if stream_pos is not None:
+            from Core.telemetria_stream import NivelTelemetria
+            stream_pos.emitir(
+                NivelTelemetria.SUCESSO if sucesso_exec else NivelTelemetria.FALHA,
+                f"[MOTHER-MISSAO] {ferr_nome or 'cli'} -> {alvo_epi}: {resultado.causa.value} ({resultado.duracao_ms:.1f}ms)",
+                {"alvo": alvo_epi, "causa": resultado.causa.value, "rc": resultado.returncode},
+            )
         return resultado
+
+    def vincular_telemetria_stream(self, stream: Optional[Any]) -> None:
+        """Vincula ou desvincula a `TelemetriaStream` silenciosa para consumo pela TUI."""
+        with self._state_lock:
+            self.telemetria_stream = stream
+
+    def obter_telemetria_escudo(
+        self, chave_recurso: Optional[str] = None
+    ) -> Optional[TelemetriaDecisaoEscudo]:
+        """Retorna o snapshot imutável da última decisão do Escudo Simplex-RTA."""
+        with self._state_lock:
+            if chave_recurso:
+                dec = self._ultimas_decisoes_escudo.get(str(chave_recurso))
+                if dec is not None:
+                    return dec
+            return self._ultima_decisao_escudo_global
+
+    def _obter_processador_soberano(self, colonia: Optional[Any] = None) -> Any:
+        from Core.console_soberano import ProcessadorSoberanoMotherMind
+
+        with self._state_lock:
+            col_ref = colonia if colonia is not None else self._colonia_viva
+            if self._processador_soberano is None:
+                self._processador_soberano = ProcessadorSoberanoMotherMind(
+                    mother=self, colonia=col_ref
+                )
+            elif col_ref is not None and self._processador_soberano.colonia is not col_ref:
+                self._processador_soberano.colonia = col_ref
+            return self._processador_soberano
+
+    def processar_interacao_soberana(
+        self, texto: str, colonia: Optional[Any] = None
+    ) -> Any:
+        """Fachada soberana para processamento de comandos e linguagem natural na MotherMind."""
+        proc = self._obter_processador_soberano(colonia=colonia)
+        return proc.processar_entrada(texto)
+
+    def resolver_deliberacao_pendente(
+        self, escolha: Union[int, str], colonia: Optional[Any] = None
+    ) -> Any:
+        """Fachada soberana para resolução da DeliberacaoPendente ativa."""
+        proc = self._obter_processador_soberano(colonia=colonia)
+        return proc.resolver_deliberacao(escolha)
 
     def fechar(self) -> None:
         """Encerra deterministicamente colônia ativa, subprocessos, LLM e SQLite WAL."""

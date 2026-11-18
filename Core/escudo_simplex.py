@@ -893,10 +893,13 @@ class EscudoSimplexRTA:
         historico_epigenetico: List[Dict[str, Any]],
         opiniao_fundida: OpiniaoSubjetiva,
         intel: Optional[Any] = None,
+        prontidao_ferramenta: Optional[bool] = None,
     ) -> float:
         """
         SPRT Log-Odds dedicado a execuções `CLI_TERMINAL` e `REDE_SONDA` sem depender
         de stubs Win32 (`ntdll`) nem de `GetProcessTimes`.
+        Quando `prontidao_ferramenta is False`, penaliza `-1.35` em `l_total` e suprime
+        bônus otimista de opinião em cold start para manter P(H|E) < 0.85.
         """
         l_total = 0.0
         # 1. Conformidade PDP (`PolicyEngine`): modo aberto 0-regras ou ALLOW explícito
@@ -908,6 +911,10 @@ class EscudoSimplexRTA:
         # 2. Alvo e ferramenta/porta explícitos no domínio
         if alvo_recurso.strip() or ferramenta_alvo.strip():
             l_total += 0.55
+
+        # 2b. Prontidão da ferramenta/binário (T2)
+        if prontidao_ferramenta is False:
+            l_total -= 1.35
 
         # 3. Paranoia / integridade da coleta portátil
         paranoia_val = float(getattr(intel, "nivel_paranoia_inicial", 0.0) or 0.0) if intel is not None else 0.0
@@ -950,6 +957,8 @@ class EscudoSimplexRTA:
         if abs(p_op - 0.5) > 1e-6:
             p_clamped = max(0.01, min(0.99, p_op))
             z_op = max(-2.5, min(1.2, math.log(p_clamped / (1.0 - p_clamped))))
+            if prontidao_ferramenta is False and z_op > 0.0:
+                z_op = 0.0
             l_total += z_op
 
         return round(l_total, 6)
@@ -976,6 +985,7 @@ class EscudoSimplexRTA:
         ferramenta_alvo: str = "",
         decisao_politica: Optional[Any] = None,
         circuit_breaker_aberto: bool = False,
+        prontidao_ferramenta: Optional[bool] = None,
     ) -> DecisaoEscudo:
         """Executa arbitragem bicameral multi-domínio e emite token HMAC se aprovado."""
         motivos_veto: List[str] = []
@@ -1179,6 +1189,7 @@ class EscudoSimplexRTA:
                     historico_epigenetico=historico_epigenetico,
                     opiniao_fundida=op_fundida,
                     intel=intel,
+                    prontidao_ferramenta=prontidao_ferramenta,
                 )
                 vetores_aut = (
                     ("CLI_EXECUTAR",)
