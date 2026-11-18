@@ -29,13 +29,24 @@ class ClassificacaoCausaEpigenetica(Enum):
     HARD_KERNEL_DEFENSE = "HARD_KERNEL_DEFENSE"
 
 
-def anticorpo_casa_alvo(anti: Dict[str, Any], nome_processo: str, pid: int) -> bool:
+def anticorpo_casa_alvo(
+    anti: Dict[str, Any],
+    nome_processo: str,
+    pid: int,
+    alvo_recurso: Optional[str] = None,
+) -> bool:
     """
     Verifica sem falso positivo por substring se um anticorpo epigenético pertence ao alvo:
+    - Casa por `alvo_recurso` isolado quando especificado (isolamento CLI/Rede por recurso/porta).
     - Casa pelo executável (`processo` no JSON ou token delimitado na assinatura).
     - Casa pelo PID com delimitadores estritos (`pid_alvo` ou token `pid_<n>`), impedindo
       que registros de `PID=1234` contaminem `PID=12`.
     """
+    alvo_low = str(alvo_recurso or "").lower().strip()
+    rec_meta = str(anti.get("alvo_recurso", "") or "").lower().strip()
+    if alvo_low and rec_meta:
+        return rec_meta == alvo_low
+
     assinatura = str(anti.get("padrao_assinatura", anti.get("assinatura", "")) or "")
     ass_low = assinatura.lower()
     proc_low = str(nome_processo or "").lower().strip()
@@ -440,22 +451,84 @@ class EpigeneticaUpdater:
         db_conn: sqlite3.Connection,
         limite: int = 15,
         db_lock: Optional[threading.RLock] = None,
+        alvo_recurso: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Recupera do histórico epigenético os anticorpos associados ao processo
-        (priorizando registros casados ao alvo antes de anticorpos genéricos de outros processos
-        para impedir starvation por LIMIT) e incluindo metadados Beta/CUSUM.
+        Recupera do histórico epigenético os anticorpos associados ao processo ou `alvo_recurso`,
+        respeitando conexões read-only (`?mode=ro` / `PRAGMA query_only=1`) sem disparar DDL.
         """
-        self.garantir_schema(db_conn, db_lock=db_lock)
-        proc_low = str(nome_processo or "").lower().strip()
+        alvo_efetivo = str(alvo_recurso or nome_processo or "").strip()
+
+        def _inspecionar_schema_ro(conn: sqlite3.Connection) -> Tuple[bool, set[str]]:
+            ro_row = conn.execute("PRAGMA query_only").fetchone()
+            eh_ro = bool(ro_row and int(ro_row[0]) != 0)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(epigenetica)").fetchall()}
+            return eh_ro, cols
+
+        try:
+            eh_query_only, cols_atuais = self._executar_com_lock_e_tx(
+                db_conn, db_lock, _inspecionar_schema_ro, apenas_leitura=True
+            )
+        except sqlite3.OperationalError:
+            return []
+
+        if not cols_atuais:
+            if eh_query_only:
+                return []
+            try:
+                self.garantir_schema(db_conn, db_lock=db_lock)
+                _, cols_atuais = self._executar_com_lock_e_tx(
+                    db_conn, db_lock, _inspecionar_schema_ro, apenas_leitura=True
+                )
+            except sqlite3.OperationalError as exc:
+                if "readonly" in str(exc).lower():
+                    return []
+                raise
+
+        if "padrao_assinatura" not in cols_atuais:
+            return []
+
+        nomes_estendidos = [c for c, _ in self.COLUNAS_ESTENDIDAS]
+        tem_estendido = all(c in cols_atuais for c in nomes_estendidos)
+        if not tem_estendido and not eh_query_only:
+            try:
+                self.garantir_schema(db_conn, db_lock=db_lock)
+                tem_estendido = True
+            except sqlite3.OperationalError as exc:
+                if "readonly" not in str(exc).lower():
+                    raise
+
+        proc_low = alvo_efetivo.lower()
         filtro_nome = f"%{proc_low}%"
         filtro_nome_san = f"%{proc_low.replace('.', '_')}%"
-        colunas_sql = """
-            SELECT padrao_assinatura, risco_aprendido, observacoes,
-                   s_hostil, f_seguro, cusum_acumulado, eh_estrutural,
-                   classe_causa, atualizado_ts
-            FROM epigenetica
-        """
+        col_risco = (
+            "risco_aprendido"
+            if "risco_aprendido" in cols_atuais
+            else ("peso_risco" if "peso_risco" in cols_atuais else "0.0")
+        )
+        col_obs = "observacoes" if "observacoes" in cols_atuais else "'{}'"
+        col_est = "eh_estrutural" if "eh_estrutural" in cols_atuais else "0"
+        if tem_estendido:
+            colunas_sql = """
+                SELECT padrao_assinatura, risco_aprendido, observacoes,
+                       s_hostil, f_seguro, cusum_acumulado, eh_estrutural,
+                       classe_causa, atualizado_ts
+                FROM epigenetica
+            """
+            ordem_sql = "ORDER BY eh_estrutural DESC, risco_aprendido DESC"
+            filtro_global_sql = "WHERE risco_aprendido >= 0.70 OR eh_estrutural = 1"
+        else:
+            colunas_sql = f"""
+                SELECT padrao_assinatura,
+                       {col_risco} AS risco_aprendido,
+                       {col_obs} AS observacoes,
+                       0.0 AS s_hostil, 0.0 AS f_seguro, 0.0 AS cusum_acumulado,
+                       {col_est} AS eh_estrutural,
+                       'AMBIENT_HOSTILE' AS classe_causa, '' AS atualizado_ts
+                FROM epigenetica
+            """
+            ordem_sql = f"ORDER BY {col_risco} DESC"
+            filtro_global_sql = f"WHERE {col_risco} >= 0.70"
 
         def _consultar(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
             cur = conn.cursor()
@@ -470,18 +543,18 @@ class EpigeneticaUpdater:
                     ass = detalhes["padrao_assinatura"]
                     if ass in vistos:
                         continue
-                    if anticorpo_casa_alvo(detalhes, nome_processo, pid):
+                    if anticorpo_casa_alvo(detalhes, alvo_efetivo, pid):
                         vistos.add(ass)
                         anticorpos.append(detalhes)
 
             if proc_low:
                 rows_nome = cur.execute(
                     colunas_sql
-                    + """
+                    + f"""
                     WHERE LOWER(padrao_assinatura) LIKE ?
                        OR LOWER(padrao_assinatura) LIKE ?
-                       OR LOWER(observacoes) LIKE ?
-                    ORDER BY eh_estrutural DESC, risco_aprendido DESC
+                       OR LOWER({col_obs}) LIKE ?
+                    {ordem_sql}
                     LIMIT ?
                     """,
                     (filtro_nome, filtro_nome_san, filtro_nome, max(limite * 4, 64)),
@@ -491,10 +564,10 @@ class EpigeneticaUpdater:
             if pid > 0 and len(anticorpos) < limite:
                 rows_pid = cur.execute(
                     colunas_sql
-                    + """
+                    + f"""
                     WHERE LOWER(padrao_assinatura) LIKE ?
-                       OR observacoes LIKE ?
-                    ORDER BY eh_estrutural DESC, risco_aprendido DESC
+                       OR {col_obs} LIKE ?
+                    {ordem_sql}
                     LIMIT ?
                     """,
                     (f"%pid%{pid}%", f"%pid_alvo%{pid}%", max(limite * 4, 64)),
@@ -504,9 +577,9 @@ class EpigeneticaUpdater:
             if len(anticorpos) < limite:
                 rows_globais = cur.execute(
                     colunas_sql
-                    + """
-                    WHERE risco_aprendido >= 0.70 OR eh_estrutural = 1
-                    ORDER BY eh_estrutural DESC, risco_aprendido DESC
+                    + f"""
+                    {filtro_global_sql}
+                    {ordem_sql}
                     LIMIT ?
                     """,
                     (limite * 2,),
@@ -524,5 +597,7 @@ class EpigeneticaUpdater:
 
         try:
             return self._executar_com_lock_e_tx(db_conn, db_lock, _consultar, apenas_leitura=True)
-        except sqlite3.OperationalError:
-            return []
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower() or "readonly" in str(exc).lower():
+                return []
+            raise

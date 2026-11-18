@@ -16,6 +16,8 @@ from datetime import datetime
 import logging
 import os
 import re
+import shutil
+import socket
 import sys
 from typing import Dict, Optional, Tuple
 
@@ -220,12 +222,40 @@ class IntelligenceGatherer:
         erro_recon = ""
 
         if sys.platform != "win32" or not self.k32:
-            # Emulação de fallback caso executado em ambiente não-Windows
+            # Introspecção POSIX/Linux passiva via /proc sem invocar ptrace (respeita yama.ptrace_scope=1)
+            tipo_posix = "desconhecido"
+            py_ver: Optional[str] = None
+            erro_posix = ""
+            if sys.platform.startswith("linux"):
+                proc_dir = f"/proc/{pid}"
+                try:
+                    with open(f"{proc_dir}/comm", "r", encoding="utf-8", errors="replace") as f_comm:
+                        nome_comm = f_comm.read().strip()
+                        if nome_comm:
+                            nome_proc = nome_comm
+                    with open(f"{proc_dir}/cmdline", "rb") as f_cmd:
+                        raw_cmd = f_cmd.read().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+                    if "python" in nome_proc.lower() or "python" in raw_cmd.lower():
+                        tipo_posix = "python"
+                        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}" if pid == os.getpid() else None
+                    else:
+                        tipo_posix = "nativo"
+                except FileNotFoundError:
+                    erro_posix = f"PID {pid} ausente em /proc (processo encerrado)."
+                except PermissionError as exc:
+                    erro_posix = f"Acesso restrito a /proc/{pid} (ptrace/permissão): {exc}"
+                except OSError as exc:
+                    erro_posix = f"Falha ao ler /proc/{pid}: {exc}"
+            else:
+                tipo_posix = "python" if pid == os.getpid() else "desconhecido"
+                py_ver = f"{sys.version_info.major}.{sys.version_info.minor}" if pid == os.getpid() else None
+                erro_posix = "Sistema não-Win32 sem /proc"
+
             return IntelReport(
                 pid=pid,
                 nome_processo=nome_proc,
-                tipo_processo="python" if pid == os.getpid() else "desconhecido",
-                versao_python=f"{sys.version_info.major}.{sys.version_info.minor}" if pid == os.getpid() else None,
+                tipo_processo=tipo_posix,
+                versao_python=py_ver,
                 tem_exports=False,
                 tem_pid_file=tem_pid,
                 cfg_ativo=False,
@@ -233,7 +263,7 @@ class IntelligenceGatherer:
                 hooks_ntdll=hooks,
                 nivel_paranoia_inicial=0.0,
                 timestamp=timestamp,
-                erro_reconhecimento="Sistema não-Win32 ou bibliotecas indisponíveis",
+                erro_reconhecimento=erro_posix,
                 caminho_pid_file=caminho_pid_encontrado,
             )
 
@@ -794,3 +824,52 @@ class IntelligenceGatherer:
             paranoia += 0.10
 
         return max(0.0, min(0.75, round(paranoia, 3)))
+
+    def analisar_recurso_portatil(
+        self,
+        alvo_recurso: str,
+        porta: Optional[int] = None,
+        tipo_recurso: str = "rede",
+        ferramenta: Optional[str] = None,
+    ) -> IntelReport:
+        """
+        Reconhecimento passivo multiplataforma (Windows/Linux Hardened) para alvos CLI/Rede.
+        Resolve nomes exclusivamente via sistema (`socket.getaddrinfo AF_INET`, zero DNS cru 53/853)
+        e `shutil.which` para binários sem acionar ptrace nem modificar o alvo.
+        """
+        timestamp = datetime.now().isoformat()
+        recurso = str(alvo_recurso or "local").strip() or "local"
+        erro_msg = ""
+        tipo_det = tipo_recurso
+
+        if ferramenta:
+            bin_res = shutil.which(ferramenta)
+            if bin_res is None and not os.path.isfile(ferramenta):
+                erro_msg = f"Binário '{ferramenta}' não localizado no PATH."
+            tipo_det = "cli"
+        elif tipo_recurso == "rede" and recurso not in ("local", "localhost"):
+            host_puro = recurso.split(":", 1)[0]
+            try:
+                socket.getaddrinfo(
+                    host_puro,
+                    porta or 80,
+                    family=socket.AF_INET,
+                    type=socket.SOCK_STREAM,
+                )
+            except OSError as exc:
+                erro_msg = f"Resolução AF_INET indisponível para '{host_puro}': {exc}"
+
+        return IntelReport(
+            pid=0,
+            nome_processo=recurso,
+            tipo_processo=tipo_det,
+            versao_python=None,
+            tem_exports=False,
+            tem_pid_file=False,
+            cfg_ativo=False,
+            acg_ativo=False,
+            hooks_ntdll={},
+            nivel_paranoia_inicial=0.0,
+            timestamp=timestamp,
+            erro_reconhecimento=erro_msg,
+        )

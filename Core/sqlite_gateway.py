@@ -18,6 +18,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import threading
 from typing import Callable, Iterator, Tuple, TypeVar
 
@@ -129,6 +130,74 @@ class GerenciadorSQLiteWAL:
             if not row:
                 return (0, 0, 0)
             return (int(row[0]), int(row[1]), int(row[2]))
+
+    def checkpoint_truncar(self, estrito: bool = True) -> Tuple[int, int, int]:
+        """
+        Executa `PRAGMA wal_checkpoint(TRUNCATE)` sob `self.lock` consolidando 100% do WAL
+        no arquivo `.db` único (portabilidade Windows <-> Linux).
+        Se `estrito=True` e houver leitor ativo impedindo truncamento completo, lança RuntimeError.
+        """
+        with self.lock:
+            if self.modo != ModoBancoSQLite.DISCO_WAL:
+                return (0, 0, 0)
+            row = self.conexao.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if not row:
+                return (0, 0, 0)
+            busy, log_frames, ckpt_frames = int(row[0]), int(row[1]), int(row[2])
+            if estrito and (busy != 0 or log_frames != ckpt_frames):
+                raise RuntimeError(
+                    f"Checkpoint WAL TRUNCATE bloqueado ou incompleto: "
+                    f"busy={busy}, log_frames={log_frames}, checkpointed={ckpt_frames}"
+                )
+            return (busy, log_frames, ckpt_frames)
+
+    def gerar_snapshot_portatil(self, caminho_destino: str) -> str:
+        """
+        Gera snapshot SQLite autocontido via `VACUUM INTO` (ou `backup` para `:memory:`),
+        verifica `PRAGMA integrity_check == 'ok'` e promove atomicamente com `os.replace`.
+        """
+        destino_limpo = str(caminho_destino or "").strip()
+        if not destino_limpo:
+            raise ValueError("caminho_destino não pode ser vazio em gerar_snapshot_portatil.")
+
+        abs_destino = os.path.abspath(destino_limpo)
+        dir_pai = os.path.dirname(abs_destino) or os.getcwd()
+        os.makedirs(dir_pai, exist_ok=True)
+
+        fd, tmp_path = tempfile.mkstemp(prefix=".hm_snap_", suffix=".db.tmp", dir=dir_pai)
+        os.close(fd)
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+        try:
+            with self.lock:
+                if self.modo == ModoBancoSQLite.MEMORIA:
+                    conn_dst = sqlite3.connect(tmp_path, timeout=self.timeout_s)
+                    try:
+                        self.conexao.backup(conn_dst)
+                    finally:
+                        conn_dst.close()
+                else:
+                    self.conexao.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+                    self.conexao.execute("VACUUM INTO ?", (tmp_path,)).fetchall()
+
+            conn_chk = sqlite3.connect(tmp_path, timeout=self.timeout_s)
+            try:
+                chk_row = conn_chk.execute("PRAGMA integrity_check").fetchone()
+                chk = str(chk_row[0]) if chk_row else ""
+                if chk != "ok":
+                    raise RuntimeError(f"Snapshot gerado falhou em PRAGMA integrity_check: {chk!r}")
+            finally:
+                conn_chk.close()
+
+            os.replace(tmp_path, abs_destino)
+            return abs_destino
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError as exc:
+                    logger.debug("Falha ao remover snapshot temporário '%s': %s", tmp_path, exc)
 
     def fechar(self) -> None:
         """Executa checkpoint final de truncamento quando em disco e fecha a conexão mestra."""

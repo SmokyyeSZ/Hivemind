@@ -1,5 +1,7 @@
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import json
 import sys
+import time
 
 from Skills.skill_base import SkillBase
 from .cerebro_neural import MicroCerebroSpore
@@ -229,6 +231,178 @@ class SporeChassis(SporeBase):
                     pacotes.append(alerta)
 
         return res_red, pacotes
+
+    def executar_missao_ferramenta(
+        self,
+        token: Any,
+        harness: Any,
+        argv: Sequence[str],
+        alvo_recurso: Optional[str] = None,
+        politica_hash_atual: Optional[str] = None,
+        timeout_s: Optional[float] = None,
+        pedir_sonda_rede: Optional[Tuple[str, int]] = None,
+    ) -> Tuple[Any, List[PacotesSpore]]:
+        """
+        Execução polimórfica multi-domínio (`CLI_TERMINAL` e `REDE_SONDA`) no Plano Rápido:
+        - Revalida HMAC-SHA256, domínio, modo, TTL, `alvo_recurso` e `politica_hash`.
+        - Nunca escreve diretamente no SQLite nem chama LLM no Plano Rápido.
+        - Retorna `(ResultadoExecucaoTerminal, pacotes_assinados)` para drenagem pela MotherMind.
+        """
+        from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
+        from Core.escudo_simplex import DominioOperacional
+        from Core.terminal_harness import CausaErroTerminal, ResultadoExecucaoTerminal
+
+        pacotes: List[PacotesSpore] = []
+        cmd_tupla = tuple(str(x) for x in argv)
+        bin_nome = cmd_tupla[0] if cmd_tupla else str(getattr(token, "ferramenta_alvo", "") or "")
+
+        def _veto_resultado(msg: str) -> ResultadoExecucaoTerminal:
+            return ResultadoExecucaoTerminal(
+                comando=cmd_tupla,
+                binario=bin_nome,
+                returncode=-1,
+                stdout="",
+                stderr=msg,
+                duracao_ms=0.0,
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+
+        if not self.vivo or self._chave_feromonio is None:
+            return _veto_resultado("VETOED_FAIL_CLOSED: Chassi inativo ou chave ausente."), pacotes
+
+        dom_token = getattr(token, "dominio", DominioOperacional.WIN32_DSU)
+        if dom_token not in (DominioOperacional.CLI_TERMINAL, DominioOperacional.REDE_SONDA):
+            return (
+                _veto_resultado(f"VETOED_FAIL_CLOSED: Domínio incompatível ({dom_token}) em missão ferramenta."),
+                pacotes,
+            )
+
+        erro_token = token.validar_execucao(
+            chave_colonia=self._chave_feromonio,
+            pid=int(getattr(token, "pid_alvo", 0)),
+            modo_esperado=getattr(token, "modo", None),
+            dominio_esperado=dom_token,
+            alvo_recurso_esperado=alvo_recurso,
+            politica_hash_atual=politica_hash_atual,
+        )
+        if erro_token:
+            return _veto_resultado(erro_token), pacotes
+
+        self.estado.confianca = 0.50
+        p_post = max(0.01, min(0.99, float(getattr(token, "probabilidade_posterior", 0.5))))
+        self.atualizar_crenca_bayesiana(
+            prob_evidencia_se_seguro=p_post,
+            prob_evidencia_se_armadilha=1.0 - p_post,
+        )
+        if self.estado.confianca < self.LIMIAR_BAYESIANO_ACAO:
+            return (
+                _veto_resultado(
+                    f"VETOED_FAIL_CLOSED: Crença Bayesiana insuficiente "
+                    f"({self.estado.confianca:.4f} < {self.LIMIAR_BAYESIANO_ACAO:.2f})."
+                ),
+                pacotes,
+            )
+
+        alvo_eff = (
+            alvo_recurso
+            if alvo_recurso is not None and alvo_recurso.strip()
+            else str(getattr(token, "alvo_recurso", "local") or "local")
+        )
+        t_token = float(getattr(token, "timeout_max_s", 30.0) or 30.0)
+        if t_token <= 0.0:
+            t_token = 30.0
+        timeout_eff = min(float(timeout_s), t_token) if (timeout_s is not None and timeout_s > 0.0) else t_token
+
+        if dom_token == DominioOperacional.REDE_SONDA and pedir_sonda_rede is not None:
+            from Spores.rede_micelial_tcp import ClienteSporeTCP
+
+            host_sonda, porta_sonda = pedir_sonda_rede
+            t_ini = time.perf_counter()
+            ok_sonda = False
+            resp_sonda: Dict[str, Any] = {}
+            erro_sonda = ""
+            timed_out_sonda = False
+            try:
+                resp_raw, rtt_ms = ClienteSporeTCP.enviar_comando(
+                    host=str(host_sonda),
+                    porta=int(porta_sonda),
+                    payload={"acao": "SONDAR"},
+                    timeout=timeout_eff,
+                )
+                resp_sonda = dict(resp_raw)
+                ok_sonda = str(resp_sonda.get("status", "")).upper() == "OK"
+                dur_ms = float(rtt_ms)
+            except TimeoutError as exc:
+                dur_ms = (time.perf_counter() - t_ini) * 1000.0
+                erro_sonda = f"{type(exc).__name__}: {exc}"
+                timed_out_sonda = True
+            except (OSError, ValueError, RuntimeError) as exc:
+                dur_ms = (time.perf_counter() - t_ini) * 1000.0
+                erro_sonda = f"{type(exc).__name__}: {exc}"
+
+            stdout_txt = json.dumps(resp_sonda, ensure_ascii=False) if ok_sonda else ""
+            stderr_txt = "" if ok_sonda else (erro_sonda or json.dumps(resp_sonda, ensure_ascii=False))
+            causa = (
+                CausaErroTerminal.SUCESSO
+                if ok_sonda
+                else (
+                    CausaErroTerminal.TIMEOUT_OR_STALL
+                    if timed_out_sonda
+                    else CausaErroTerminal.NET_REFUSED_OR_DROP
+                )
+            )
+            classe = (
+                ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL
+                if ok_sonda
+                else ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE
+            )
+            res = ResultadoExecucaoTerminal(
+                comando=("tcp_sonda", str(host_sonda), str(int(porta_sonda))),
+                binario="tcp_sonda",
+                returncode=0 if ok_sonda else 1,
+                stdout=stdout_txt,
+                stderr=stderr_txt,
+                duracao_ms=dur_ms,
+                timed_out=timed_out_sonda,
+                causa=causa,
+                classe_epigenetica=classe,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+        else:
+            res = harness.executar_comando(
+                argv=cmd_tupla,
+                timeout_s=timeout_eff,
+                alvo_recurso=alvo_eff,
+                verificar_politica=False,
+            )
+
+        resumo_payload = json.dumps(
+            {
+                "dominio": dom_token.value,
+                "alvo_recurso": alvo_eff,
+                "ferramenta": bin_nome,
+                "causa": res.causa.value,
+                "classe_causa": res.classe_epigenetica.value,
+                "returncode": res.returncode,
+                "duracao_ms": round(res.duracao_ms, 2),
+                "timed_out": res.timed_out,
+            },
+            ensure_ascii=False,
+        )
+        pkt = self.emitir_pacote(
+            CategoriaIntel.CONHECIMENTO,
+            alvo_eff,
+            f"SporeChassis_{dom_token.value}_{res.causa.value}",
+            resumo_payload,
+        )
+        if pkt:
+            pacotes.append(pkt)
+        return res, pacotes
 
     def agir(self, alvo: NoVirtual, exploracao: float = 0.15, silencioso: bool = False) -> List[PacotesSpore]:
         pacotes: List[PacotesSpore] = []

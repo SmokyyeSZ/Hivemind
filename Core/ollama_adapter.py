@@ -5,7 +5,7 @@ Arquivo: Core/ollama_adapter.py
 Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
 
 CONTRATOS E INVARIANTES:
-1. REST Local Loopback: Conecta-se a http://localhost:11434 sem violar o air-gap.
+1. REST Local Loopback: Conecta-se a http://127.0.0.1:11434 (IPv4 explícito) sem violar o air-gap.
 2. Não Bloqueante: Chamadas HTTP são despachadas em threading.Thread com retorno via queue.Queue.
 3. Tratamento Resiliente: Timeout (default 60s) ou recusa de conexão ativam fallback determinístico
    com confianca = -1.0, auditando em historico_llm_inferencia quando db_path estiver configurado.
@@ -109,7 +109,7 @@ def _encerrar_gateway_finalizer(gw: Any) -> None:
 
 class OllamaAdapter(BaseLLMAdapter):
     """
-    Adaptador de inferência REST local para o daemon Ollama (http://localhost:11434).
+    Adaptador de inferência REST local para o daemon Ollama (http://127.0.0.1:11434).
     Implementa a interface BaseLLMAdapter com Circuit Breaker determinístico,
     política HTTP anti-retry 4xx, zero vazamento de descritores/sockets e suporte WAL.
     """
@@ -123,7 +123,7 @@ class OllamaAdapter(BaseLLMAdapter):
 
     def __init__(
         self,
-        endpoint_url: str = "http://localhost:11434",
+        endpoint_url: str = "http://127.0.0.1:11434",
         modelo: str = "mothermind",  # HIVEMIND-MOTHER-PATCH-v1: Modelo soberano padrão mothermind
         timeout_segundos: float = 15.0,
         db_path: Optional[str] = None,

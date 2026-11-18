@@ -40,19 +40,30 @@ ESPACO_ACOES_COMUM: Tuple[str, ...] = (
     "3B_python",
     "3C_aob",
     "BLUE_REVERTER",
+    "CLI_EXECUTAR",
+    "REDE_SONDAR",
     "REPORTAR_AO_OPERADOR",
 )
+
+
+class DominioOperacional(str, Enum):
+    """Domínio de atuação governado pelo Escudo Simplex-RTA."""
+    WIN32_DSU = "WIN32_DSU"
+    CLI_TERMINAL = "CLI_TERMINAL"
+    REDE_SONDA = "REDE_SONDA"
 
 
 class ModoOperacaoSpore(Enum):
     """Papel operacional polimórfico assumido pelo SporeChassis."""
     RED_ASSIMILAR = "RED_ASSIMILAR"
     BLUE_CONTER_REVERTER = "BLUE_CONTER_REVERTER"
+    CLI_EXECUCAO = "CLI_EXECUCAO"
+    REDE_SONDA = "REDE_SONDA"
 
 
 @dataclass(frozen=True)
 class DiagnosticoBootCapacidades:
-    """Registro explícito de disponibilidade e falhas reais no boot dos motores DSU."""
+    """Registro explícito de disponibilidade e falhas reais no boot dos motores."""
     assimilador_nativo_ok: bool
     erro_nativo: str
     assimilador_python_ok: bool
@@ -60,6 +71,12 @@ class DiagnosticoBootCapacidades:
     hivemind_resolver_ok: bool
     erro_resolver: str
     erros_por_vetor: Dict[str, str] = field(default_factory=dict)
+    terminal_harness_ok: bool = True
+    erro_terminal: str = ""
+    rede_tcp_ok: bool = True
+    erro_rede: str = ""
+    policy_engine_ok: bool = True
+    erro_policy: str = ""
 
     def vetor_disponivel(self, nome_vetor: str) -> bool:
         """Retorna True se o vetor requerido inicializou sem erro real no boot."""
@@ -73,6 +90,10 @@ class DiagnosticoBootCapacidades:
             return self.assimilador_nativo_ok and self.hivemind_resolver_ok
         if nome_vetor == "BLUE_REVERTER":
             return self.assimilador_nativo_ok
+        if nome_vetor == "CLI_EXECUTAR":
+            return self.terminal_harness_ok
+        if nome_vetor == "REDE_SONDAR":
+            return self.rede_tcp_ok
         return True
 
 
@@ -140,7 +161,8 @@ class PropostaHemisferio:
 class TokenCapacidadeMissao:
     """
     Token imutável de capacidade emitido pelo Plano Lento para execução no Plano Rápido.
-    Assinado em HMAC-SHA256 sobre todos os campos críticos, incluindo PID + CreationTime (anti-PID-reuse).
+    Assinado em HMAC-SHA256 sobre todos os campos críticos multi-domínio,
+    incluindo PID + CreationTime (WIN32_DSU) e alvo/ferramenta/política (CLI/REDE).
     """
     missao_id: str
     pid_alvo: int
@@ -155,6 +177,11 @@ class TokenCapacidadeMissao:
     expira_monotonic_ns: int
     snapshot_anticorpos: Tuple[Tuple[str, float, bool], ...]
     assinatura_hmac: str
+    dominio: DominioOperacional = DominioOperacional.WIN32_DSU
+    alvo_recurso: str = ""
+    ferramenta_alvo: str = ""
+    politica_hash: str = ""
+    timeout_max_s: float = 30.0
 
     @staticmethod
     def serializar_canonico(
@@ -170,7 +197,13 @@ class TokenCapacidadeMissao:
         emitido_monotonic_ns: int,
         expira_monotonic_ns: int,
         snapshot_anticorpos: Tuple[Tuple[str, float, bool], ...],
+        dominio: DominioOperacional = DominioOperacional.WIN32_DSU,
+        alvo_recurso: str = "",
+        ferramenta_alvo: str = "",
+        politica_hash: str = "",
+        timeout_max_s: float = 30.0,
     ) -> bytes:
+        dom_str = dominio.value if isinstance(dominio, DominioOperacional) else str(dominio)
         estrutura = [
             missao_id,
             int(pid_alvo),
@@ -184,6 +217,11 @@ class TokenCapacidadeMissao:
             int(emitido_monotonic_ns),
             int(expira_monotonic_ns),
             [[str(a), round(float(r), 4), bool(e)] for a, r, e in snapshot_anticorpos],
+            dom_str,
+            str(alvo_recurso),
+            str(ferramenta_alvo),
+            str(politica_hash),
+            round(float(timeout_max_s), 3),
         ]
         return json.dumps(estrutura, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -203,6 +241,11 @@ class TokenCapacidadeMissao:
         emitido_monotonic_ns: int,
         expira_monotonic_ns: int,
         snapshot_anticorpos: Tuple[Tuple[str, float, bool], ...],
+        dominio: DominioOperacional = DominioOperacional.WIN32_DSU,
+        alvo_recurso: str = "",
+        ferramenta_alvo: str = "",
+        politica_hash: str = "",
+        timeout_max_s: float = 30.0,
     ) -> TokenCapacidadeMissao:
         payload = cls.serializar_canonico(
             missao_id=missao_id,
@@ -217,6 +260,11 @@ class TokenCapacidadeMissao:
             emitido_monotonic_ns=emitido_monotonic_ns,
             expira_monotonic_ns=expira_monotonic_ns,
             snapshot_anticorpos=snapshot_anticorpos,
+            dominio=dominio,
+            alvo_recurso=alvo_recurso,
+            ferramenta_alvo=ferramenta_alvo,
+            politica_hash=politica_hash,
+            timeout_max_s=timeout_max_s,
         )
         assinatura = hmac.new(chave_colonia, payload, hashlib.sha256).hexdigest()
         return cls(
@@ -233,6 +281,11 @@ class TokenCapacidadeMissao:
             expira_monotonic_ns=expira_monotonic_ns,
             snapshot_anticorpos=snapshot_anticorpos,
             assinatura_hmac=assinatura,
+            dominio=dominio,
+            alvo_recurso=alvo_recurso,
+            ferramenta_alvo=ferramenta_alvo,
+            politica_hash=politica_hash,
+            timeout_max_s=timeout_max_s,
         )
 
     def verificar_hmac(self, chave_colonia: bytes) -> bool:
@@ -252,6 +305,11 @@ class TokenCapacidadeMissao:
             emitido_monotonic_ns=self.emitido_monotonic_ns,
             expira_monotonic_ns=self.expira_monotonic_ns,
             snapshot_anticorpos=self.snapshot_anticorpos,
+            dominio=self.dominio,
+            alvo_recurso=self.alvo_recurso,
+            ferramenta_alvo=self.ferramenta_alvo,
+            politica_hash=self.politica_hash,
+            timeout_max_s=self.timeout_max_s,
         )
         esperado = hmac.new(chave_colonia, payload, hashlib.sha256).hexdigest()
         return hmac.compare_digest(self.assinatura_hmac, esperado)
@@ -259,20 +317,23 @@ class TokenCapacidadeMissao:
     def validar_execucao(
         self,
         chave_colonia: Optional[bytes],
-        pid: int,
+        pid: int = 0,
         modo_esperado: Optional[ModoOperacaoSpore] = None,
         creation_time_atual: Optional[int] = None,
+        dominio_esperado: Optional[DominioOperacional] = None,
+        alvo_recurso_esperado: Optional[str] = None,
+        politica_hash_atual: Optional[str] = None,
     ) -> Optional[str]:
         """
-        Revalidação pré-despacho compartilhada para planos rápidos Red e Blue:
-        verifica HMAC-SHA256, PID alvo, modo esperado, TTL monotônico e anti-PID-reuse.
+        Revalidação pré-despacho multi-domínio para planos rápidos:
+        verifica HMAC-SHA256, domínio, modo, TTL monotônico e invariantes específicos do domínio.
         """
         if not chave_colonia or not self.verificar_hmac(chave_colonia):
             return "VETOED_FAIL_CLOSED: TokenCapacidadeMissao com assinatura HMAC inválida."
-        if pid <= 0 or self.pid_alvo != pid:
+        if dominio_esperado is not None and self.dominio != dominio_esperado:
             return (
-                f"VETOED_FAIL_CLOSED: PID alvo ({pid}) diverge do token "
-                f"({self.pid_alvo})."
+                f"VETOED_FAIL_CLOSED: Domínio do token ({self.dominio.value}) "
+                f"incompatível com {dominio_esperado.value}."
             )
         if modo_esperado is not None and self.modo != modo_esperado:
             return (
@@ -281,13 +342,29 @@ class TokenCapacidadeMissao:
             )
         if time.monotonic_ns() > self.expira_monotonic_ns:
             return "VETOED_FAIL_CLOSED: TokenCapacidadeMissao expirado (TTL excedido)."
-        if sys.platform == "win32":
-            if creation_time_atual is None or creation_time_atual <= 0:
-                return "VETOED_FAIL_CLOSED: Falha na captura GetProcessTimes para anti-PID-reuse."
-            if int(creation_time_atual) != int(self.processo_creation_time_100ns):
+        if self.dominio == DominioOperacional.WIN32_DSU:
+            if pid <= 0 or self.pid_alvo != pid:
                 return (
-                    "VETOED_FAIL_CLOSED: Reúso de PID detectado via GetProcessTimes "
-                    f"(esperado={self.processo_creation_time_100ns}, atual={creation_time_atual})."
+                    f"VETOED_FAIL_CLOSED: PID alvo ({pid}) diverge do token "
+                    f"({self.pid_alvo})."
+                )
+            if sys.platform == "win32":
+                if creation_time_atual is None or creation_time_atual <= 0:
+                    return "VETOED_FAIL_CLOSED: Falha na captura GetProcessTimes para anti-PID-reuse."
+                if int(creation_time_atual) != int(self.processo_creation_time_100ns):
+                    return (
+                        "VETOED_FAIL_CLOSED: Reúso de PID detectado via GetProcessTimes "
+                        f"(esperado={self.processo_creation_time_100ns}, atual={creation_time_atual})."
+                    )
+        else:
+            if alvo_recurso_esperado is not None and str(alvo_recurso_esperado) != str(self.alvo_recurso):
+                return (
+                    f"VETOED_FAIL_CLOSED: Alvo de recurso ({alvo_recurso_esperado}) "
+                    f"diverge do token ({self.alvo_recurso})."
+                )
+            if politica_hash_atual is not None and str(politica_hash_atual) != str(self.politica_hash):
+                return (
+                    "VETOED_FAIL_CLOSED: Hash de política alterado após emissão do token."
                 )
         return None
 
@@ -402,6 +479,10 @@ class AdaptadorEspacoBicameral:
         if yuki is None or not hasattr(yuki, "cerebros_mestre") or perfil not in yuki.cerebros_mestre:
             if modo == ModoOperacaoSpore.BLUE_CONTER_REVERTER:
                 dist = _normalizar_distribuicao({"BLUE_REVERTER": 0.5, "REPORTAR_AO_OPERADOR": 0.5})
+            elif modo == ModoOperacaoSpore.CLI_EXECUCAO:
+                dist = _normalizar_distribuicao({"CLI_EXECUTAR": 0.7, "REPORTAR_AO_OPERADOR": 0.3})
+            elif modo == ModoOperacaoSpore.REDE_SONDA:
+                dist = _normalizar_distribuicao({"REDE_SONDAR": 0.7, "REPORTAR_AO_OPERADOR": 0.3})
             else:
                 dist = _normalizar_distribuicao({
                     "3A_nativo": 0.25,
@@ -479,10 +560,18 @@ class AdaptadorEspacoBicameral:
                 "BLUE_REVERTER": 2.0 if not em_delirio else 0.5,
                 "REPORTAR_AO_OPERADOR": 1.0 if em_delirio else -1.0,
             }
-            mascara = {"3A_nativo", "3B_python", "3C_aob"}
+            mascara = {"3A_nativo", "3B_python", "3C_aob", "CLI_EXECUTAR", "REDE_SONDAR"}
+            dist = _softmax_logits(logits, mascara_zero=mascara)
+        elif modo in (ModoOperacaoSpore.CLI_EXECUCAO, ModoOperacaoSpore.REDE_SONDA):
+            acao_dom = "CLI_EXECUTAR" if modo == ModoOperacaoSpore.CLI_EXECUCAO else "REDE_SONDAR"
+            mascara = set(ESPACO_ACOES_COMUM) - {acao_dom, "REPORTAR_AO_OPERADOR"}
+            logits = {
+                acao_dom: 2.0 * act_atk + 1.0,
+                "REPORTAR_AO_OPERADOR": 2.0 * act_def + (2.5 if em_delirio else -0.5),
+            }
             dist = _softmax_logits(logits, mascara_zero=mascara)
         else:
-            mascara = {"BLUE_REVERTER"}
+            mascara = {"BLUE_REVERTER", "CLI_EXECUTAR", "REDE_SONDAR"}
             if getattr(intel, "acg_ativo", False):
                 mascara.update({"3A_nativo", "3B_python", "3C_aob"})
                 dist = _softmax_logits({"REPORTAR_AO_OPERADOR": 3.0}, mascara_zero=mascara)
@@ -540,8 +629,51 @@ class AdaptadorEspacoBicameral:
         """
         if modo == ModoOperacaoSpore.BLUE_CONTER_REVERTER:
             logits = {"BLUE_REVERTER": 2.5, "REPORTAR_AO_OPERADOR": -1.5}
-            dist = _softmax_logits(logits, mascara_zero={"3A_nativo", "3B_python", "3C_aob"})
+            dist = _softmax_logits(
+                logits,
+                mascara_zero={"3A_nativo", "3B_python", "3C_aob", "CLI_EXECUTAR", "REDE_SONDAR"},
+            )
             opiniao = OpiniaoSubjetiva(crenca=0.80, descrenca=0.05, incerteza=0.15, taxa_base=0.5)
+            return PropostaHemisferio(
+                emissor="Nythral",
+                distribuicao=dist,
+                opiniao=opiniao,
+                em_delirio=False,
+                entropia_bits=_entropia_bits(dist),
+            )
+
+        if modo in (ModoOperacaoSpore.CLI_EXECUCAO, ModoOperacaoSpore.REDE_SONDA):
+            acao_dom = "CLI_EXECUTAR" if modo == ModoOperacaoSpore.CLI_EXECUCAO else "REDE_SONDAR"
+            mascara_dom = set(ESPACO_ACOES_COMUM) - {acao_dom, "REPORTAR_AO_OPERADOR"}
+            scores_dom: Dict[str, float] = {}
+            if nythral is not None and hasattr(nythral, "avaliar_vetores_operacionais"):
+                scores_dom = nythral.avaliar_vetores_operacionais(
+                    vetores_candidatos=vetores_candidatos,
+                    intel=intel,
+                    modo=modo.value,
+                )
+            max_conf_dom = 0.0
+            combinado_dom = 0.0
+            for v in vetores_candidatos:
+                if getattr(v, "nome", "") == acao_dom:
+                    conf = float(getattr(v, "confianca_estimada", 0.0))
+                    bonus_ucb = float(scores_dom.get(acao_dom, conf))
+                    comb = 0.7 * conf + 0.3 * bonus_ucb
+                    if conf > max_conf_dom:
+                        max_conf_dom = conf
+                        combinado_dom = comb
+            if max_conf_dom <= 0.0:
+                max_conf_dom = 0.85
+                combinado_dom = 0.85
+            logits_dom = {
+                acao_dom: combinado_dom * 4.0,
+                "REPORTAR_AO_OPERADOR": max(-2.0, (1.0 - max_conf_dom) * 2.0 - 0.5),
+            }
+            dist = _softmax_logits(logits_dom, mascara_zero=mascara_dom)
+            u = round(max(0.10, min(0.45, (1.0 - max_conf_dom) * 0.60)), 6)
+            b = round((1.0 - u) * max_conf_dom, 6)
+            d = round(max(0.0, 1.0 - u - b), 6)
+            opiniao = OpiniaoSubjetiva(crenca=b, descrenca=d, incerteza=u, taxa_base=0.5)
             return PropostaHemisferio(
                 emissor="Nythral",
                 distribuicao=dist,
@@ -558,7 +690,7 @@ class AdaptadorEspacoBicameral:
                 modo=modo.value,
             )
 
-        mascara = {"BLUE_REVERTER"}
+        mascara = {"BLUE_REVERTER", "CLI_EXECUTAR", "REDE_SONDAR"}
         acg_ativo = bool(getattr(intel, "acg_ativo", False))
         if acg_ativo:
             mascara.update({"3A_nativo", "3B_python", "3C_aob"})
@@ -752,6 +884,76 @@ class EscudoSimplexRTA:
 
         return round(l_total, 6)
 
+    def _calcular_log_odds_sprt_cli_rede(
+        self,
+        dominio: DominioOperacional,
+        alvo_recurso: str,
+        ferramenta_alvo: str,
+        decisao_politica: Optional[Any],
+        historico_epigenetico: List[Dict[str, Any]],
+        opiniao_fundida: OpiniaoSubjetiva,
+        intel: Optional[Any] = None,
+    ) -> float:
+        """
+        SPRT Log-Odds dedicado a execuções `CLI_TERMINAL` e `REDE_SONDA` sem depender
+        de stubs Win32 (`ntdll`) nem de `GetProcessTimes`.
+        """
+        l_total = 0.0
+        # 1. Conformidade PDP (`PolicyEngine`): modo aberto 0-regras ou ALLOW explícito
+        if decisao_politica is None or bool(getattr(decisao_politica, "permitido", True)):
+            l_total += 1.15
+        else:
+            l_total -= 4.0
+
+        # 2. Alvo e ferramenta/porta explícitos no domínio
+        if alvo_recurso.strip() or ferramenta_alvo.strip():
+            l_total += 0.55
+
+        # 3. Paranoia / integridade da coleta portátil
+        paranoia_val = float(getattr(intel, "nivel_paranoia_inicial", 0.0) or 0.0) if intel is not None else 0.0
+        l_total += 0.45 if paranoia_val < 0.50 else -0.45 * paranoia_val
+
+        # 4. Evidência epigenética isolada ao recurso/ferramenta (ignora TRANSIENT_LOCAL não-estrutural)
+        max_risco_hostil = 0.0
+        estrutural_ativo = False
+        alvo_cmp = (alvo_recurso or "").strip().lower()
+        ferr_cmp = (ferramenta_alvo or "").strip().lower()
+        for anti in historico_epigenetico:
+            classe_a = str(anti.get("classe_causa", "AMBIENT_HOSTILE"))
+            eh_est = bool(anti.get("eh_estrutural", 0))
+            risco_a = float(anti.get("risco_aprendido", anti.get("risco", 0.0)))
+            if classe_a == "TRANSIENT_LOCAL" and not eh_est and risco_a < 0.70:
+                continue
+            bate_alvo = anticorpo_casa_alvo(anti, ferr_cmp or alvo_cmp, 0, alvo_recurso=alvo_recurso)
+            if not bate_alvo:
+                ass_low = str(anti.get("padrao_assinatura", anti.get("assinatura", ""))).lower()
+                rec_a = str(anti.get("alvo_recurso", "")).lower()
+                bate_alvo = bool(
+                    (alvo_cmp and (alvo_cmp == rec_a or alvo_cmp in ass_low))
+                    or (ferr_cmp and ferr_cmp in ass_low)
+                )
+            if bate_alvo:
+                if eh_est or risco_a >= 0.90:
+                    estrutural_ativo = True
+                if risco_a > max_risco_hostil:
+                    max_risco_hostil = risco_a
+
+        if estrutural_ativo:
+            l_total -= 4.0
+        elif max_risco_hostil >= 0.50:
+            l_total -= 1.0 * max_risco_hostil
+        else:
+            l_total += 0.30
+
+        # 5. Opinião subjetiva fundida (neutra se u=1.0 -> p_op=0.5)
+        p_op = opiniao_fundida.probabilidade_projetada
+        if abs(p_op - 0.5) > 1e-6:
+            p_clamped = max(0.01, min(0.99, p_op))
+            z_op = max(-2.5, min(1.2, math.log(p_clamped / (1.0 - p_clamped))))
+            l_total += z_op
+
+        return round(l_total, 6)
+
     def avaliar_e_emitir_token(
         self,
         pid: int,
@@ -769,9 +971,36 @@ class EscudoSimplexRTA:
         limiar_paranoia: float = 0.80,
         hook_ativo_blue: bool = False,
         perfil_yuki: str = "assimilador",
+        dominio: Optional[DominioOperacional] = None,
+        alvo_recurso: str = "",
+        ferramenta_alvo: str = "",
+        decisao_politica: Optional[Any] = None,
+        circuit_breaker_aberto: bool = False,
     ) -> DecisaoEscudo:
-        """Executa arbitragem bicameral completa e emite token HMAC se aprovado."""
+        """Executa arbitragem bicameral multi-domínio e emite token HMAC se aprovado."""
         motivos_veto: List[str] = []
+
+        if dominio is not None:
+            dominio_efetivo = dominio
+        elif modo == ModoOperacaoSpore.CLI_EXECUCAO:
+            dominio_efetivo = DominioOperacional.CLI_TERMINAL
+        elif modo == ModoOperacaoSpore.REDE_SONDA:
+            dominio_efetivo = DominioOperacional.REDE_SONDA
+        else:
+            dominio_efetivo = DominioOperacional.WIN32_DSU
+
+        if dominio_efetivo == DominioOperacional.CLI_TERMINAL and modo in (
+            ModoOperacaoSpore.RED_ASSIMILAR,
+            ModoOperacaoSpore.BLUE_CONTER_REVERTER,
+        ):
+            modo_efetivo = ModoOperacaoSpore.CLI_EXECUCAO
+        elif dominio_efetivo == DominioOperacional.REDE_SONDA and modo in (
+            ModoOperacaoSpore.RED_ASSIMILAR,
+            ModoOperacaoSpore.BLUE_CONTER_REVERTER,
+        ):
+            modo_efetivo = ModoOperacaoSpore.REDE_SONDA
+        else:
+            modo_efetivo = modo
 
         skills_perfil = (
             nythral.montar_skill(perfil_yuki)
@@ -779,10 +1008,10 @@ class EscudoSimplexRTA:
             else AdaptadorEspacoBicameral._resolver_skills_perfil(perfil_yuki)
         )
         proposta_yuki = AdaptadorEspacoBicameral.projetar_yuki(
-            yuki=yuki, intel=intel, modo=modo, perfil=perfil_yuki, skills=skills_perfil
+            yuki=yuki, intel=intel, modo=modo_efetivo, perfil=perfil_yuki, skills=skills_perfil
         )
         proposta_nythral = AdaptadorEspacoBicameral.projetar_nythral(
-            nythral=nythral, vetores_candidatos=vetores_candidatos, intel=intel, modo=modo
+            nythral=nythral, vetores_candidatos=vetores_candidatos, intel=intel, modo=modo_efetivo
         )
 
         op_fundida = OpiniaoSubjetiva.fusao_media(proposta_yuki.opiniao, proposta_nythral.opiniao)
@@ -801,43 +1030,68 @@ class EscudoSimplexRTA:
         else:
             d_js = 0.0
 
-        # 1. Portões duros SCT (eventos incontroláveis)
-        if pid <= 0 or creation_time_100ns <= 0:
-            motivos_veto.append("CREATION_TIME_OU_PID_INVALIDO")
-
         paranoia_ini = float(getattr(intel, "nivel_paranoia_inicial", 0.0))
-        if paranoia_ini >= limiar_paranoia:
-            motivos_veto.append(f"PARANOIA_INICIAL_CRITICA:{paranoia_ini:.2f}")
-
         vetores_viaveis: List[Any] = []
-        if modo == ModoOperacaoSpore.RED_ASSIMILAR:
-            if not any(
-                getattr(sk, "papel_semantico", None) == PapelSemanticoSkill.OFENSIVA
-                for sk in skills_perfil
-            ):
-                motivos_veto.append(f"PERFIL_SEM_SKILL_OFENSIVA:{perfil_yuki}")
-            if getattr(intel, "acg_ativo", False):
-                motivos_veto.append("ACG_ATIVO_HARD_VETO")
+        alvo_rec_eff = alvo_recurso or str(
+            getattr(intel, "alvo", getattr(intel, "nome_processo", "")) or ""
+        )
+        ferramenta_eff = ferramenta_alvo or nome_funcao
+
+        # 1. Portões duros SCT por domínio
+        if dominio_efetivo == DominioOperacional.WIN32_DSU:
+            if pid <= 0 or creation_time_100ns <= 0:
+                motivos_veto.append("CREATION_TIME_OU_PID_INVALIDO")
+            if paranoia_ini >= limiar_paranoia:
+                motivos_veto.append(f"PARANOIA_INICIAL_CRITICA:{paranoia_ini:.2f}")
+
+            if modo_efetivo == ModoOperacaoSpore.RED_ASSIMILAR:
+                if not any(
+                    getattr(sk, "papel_semantico", None) == PapelSemanticoSkill.OFENSIVA
+                    for sk in skills_perfil
+                ):
+                    motivos_veto.append(f"PERFIL_SEM_SKILL_OFENSIVA:{perfil_yuki}")
+                if getattr(intel, "acg_ativo", False):
+                    motivos_veto.append("ACG_ATIVO_HARD_VETO")
+                else:
+                    erros_boot = []
+                    for v in vetores_candidatos:
+                        nome_v = getattr(v, "nome", "")
+                        if nome_v == "REPORTAR_AO_OPERADOR":
+                            continue
+                        if not diagnostico_boot.vetor_disponivel(nome_v):
+                            erros_boot.append(f"CAPACIDADE_INDISPONIVEL:{nome_v}")
+                            continue
+                        vetores_viaveis.append(v)
+                    if not vetores_viaveis:
+                        if erros_boot:
+                            motivos_veto.extend(erros_boot)
+                        else:
+                            motivos_veto.append("NENHUM_VETOR_RED_VIAVEL")
             else:
-                erros_boot = []
-                for v in vetores_candidatos:
-                    nome_v = getattr(v, "nome", "")
-                    if nome_v == "REPORTAR_AO_OPERADOR":
-                        continue
-                    if not diagnostico_boot.vetor_disponivel(nome_v):
-                        erros_boot.append(f"CAPACIDADE_INDISPONIVEL:{nome_v}")
-                        continue
-                    vetores_viaveis.append(v)
-                if not vetores_viaveis:
-                    if erros_boot:
-                        motivos_veto.extend(erros_boot)
-                    else:
-                        motivos_veto.append("NENHUM_VETOR_RED_VIAVEL")
+                if not diagnostico_boot.vetor_disponivel("BLUE_REVERTER"):
+                    motivos_veto.append("ASSIMILADOR_NATIVO_INDISPONIVEL_BLUE")
+                if not hook_ativo_blue:
+                    motivos_veto.append("NENHUM_HOOK_ATIVO_PARA_REVERTER")
         else:
-            if not diagnostico_boot.vetor_disponivel("BLUE_REVERTER"):
-                motivos_veto.append("ASSIMILADOR_NATIVO_INDISPONIVEL_BLUE")
-            if not hook_ativo_blue:
-                motivos_veto.append("NENHUM_HOOK_ATIVO_PARA_REVERTER")
+            acao_dom = (
+                "CLI_EXECUTAR"
+                if dominio_efetivo == DominioOperacional.CLI_TERMINAL
+                else "REDE_SONDAR"
+            )
+            if circuit_breaker_aberto:
+                motivos_veto.append("CIRCUIT_BREAKER_ABERTO")
+            if decisao_politica is not None and not bool(getattr(decisao_politica, "permitido", True)):
+                motivos_veto.append(
+                    f"POLITICA_NEGADA:{getattr(decisao_politica, 'motivo', 'DENY')}"
+                )
+            if paranoia_ini >= limiar_paranoia:
+                motivos_veto.append(f"PARANOIA_INICIAL_CRITICA:{paranoia_ini:.2f}")
+            if not diagnostico_boot.vetor_disponivel(acao_dom):
+                motivos_veto.append(f"CAPACIDADE_INDISPONIVEL:{acao_dom}")
+            if dominio_efetivo == DominioOperacional.CLI_TERMINAL and not ferramenta_eff.strip():
+                motivos_veto.append("FERRAMENTA_CLI_NAO_ESPECIFICADA")
+            if dominio_efetivo == DominioOperacional.REDE_SONDA and not alvo_rec_eff.strip():
+                motivos_veto.append("ALVO_REDE_NAO_ESPECIFICADO")
 
         if motivos_veto:
             if self.modo_contingencia_hac:
@@ -845,7 +1099,7 @@ class EscudoSimplexRTA:
             return DecisaoEscudo(
                 aprovado=False,
                 estado_rta="VETOED_FAIL_CLOSED",
-                modo=modo,
+                modo=modo_efetivo,
                 vetores_autorizados=tuple(),
                 probabilidade_posterior=0.0,
                 log_odds_sprt=-999.0,
@@ -855,14 +1109,14 @@ class EscudoSimplexRTA:
                 token=None,
             )
 
-        # 2. Portão de Delírio Sináptico e Conflito Bicameral (somente ataque RED; contenção BLUE é determinística)
-        if modo == ModoOperacaoSpore.RED_ASSIMILAR and proposta_yuki.em_delirio:
+        # 2. Portão de Delírio Sináptico e Conflito Bicameral (somente ataque RED / CLI / REDE; BLUE é determinístico)
+        if modo_efetivo != ModoOperacaoSpore.BLUE_CONTER_REVERTER and proposta_yuki.em_delirio:
             self.modo_contingencia_hac = True
             self.ciclos_estaveis_consecutivos = 0
             return DecisaoEscudo(
                 aprovado=False,
                 estado_rta="MODO_CONTINGENCIA_HAC",
-                modo=modo,
+                modo=modo_efetivo,
                 vetores_autorizados=tuple(),
                 probabilidade_posterior=0.0,
                 log_odds_sprt=-999.0,
@@ -872,7 +1126,7 @@ class EscudoSimplexRTA:
                 token=None,
             )
 
-        if modo == ModoOperacaoSpore.RED_ASSIMILAR and d_js > self.tau_divergencia_js:
+        if modo_efetivo != ModoOperacaoSpore.BLUE_CONTER_REVERTER and d_js > self.tau_divergencia_js:
             op_llm = AdaptadorEspacoBicameral.projetar_llm(resposta_llm)
             decisao_llm = str(getattr(resposta_llm, "decisao", "")).upper() if resposta_llm else ""
             if op_llm.incerteza >= 1.0:
@@ -881,7 +1135,7 @@ class EscudoSimplexRTA:
                 return DecisaoEscudo(
                     aprovado=False,
                     estado_rta="MODO_CONTINGENCIA_HAC",
-                    modo=modo,
+                    modo=modo_efetivo,
                     vetores_autorizados=tuple(),
                     probabilidade_posterior=0.0,
                     log_odds_sprt=-999.0,
@@ -900,7 +1154,7 @@ class EscudoSimplexRTA:
                 return DecisaoEscudo(
                     aprovado=False,
                     estado_rta="VETOED_FAIL_CLOSED",
-                    modo=modo,
+                    modo=modo_efetivo,
                     vetores_autorizados=tuple(),
                     probabilidade_posterior=0.0,
                     log_odds_sprt=-999.0,
@@ -911,17 +1165,35 @@ class EscudoSimplexRTA:
                 )
 
         # 3. Portão SPRT Log-Odds + Histerese Reverse-Switching Simplex
-        if modo == ModoOperacaoSpore.BLUE_CONTER_REVERTER:
+        if modo_efetivo == ModoOperacaoSpore.BLUE_CONTER_REVERTER:
             l_n = 4.5951
             prob_post = 0.99
-            vetores_aut = ("BLUE_REVERTER",)
+            vetores_aut: Tuple[str, ...] = ("BLUE_REVERTER",)
         else:
-            l_n = self._calcular_log_odds_sprt(
-                intel=intel,
-                vetores_viaveis=vetores_viaveis,
-                historico_epigenetico=historico_epigenetico,
-                opiniao_fundida=op_fundida,
-            )
+            if dominio_efetivo in (DominioOperacional.CLI_TERMINAL, DominioOperacional.REDE_SONDA):
+                l_n = self._calcular_log_odds_sprt_cli_rede(
+                    dominio=dominio_efetivo,
+                    alvo_recurso=alvo_rec_eff,
+                    ferramenta_alvo=ferramenta_eff,
+                    decisao_politica=decisao_politica,
+                    historico_epigenetico=historico_epigenetico,
+                    opiniao_fundida=op_fundida,
+                    intel=intel,
+                )
+                vetores_aut = (
+                    ("CLI_EXECUTAR",)
+                    if dominio_efetivo == DominioOperacional.CLI_TERMINAL
+                    else ("REDE_SONDAR",)
+                )
+            else:
+                l_n = self._calcular_log_odds_sprt(
+                    intel=intel,
+                    vetores_viaveis=vetores_viaveis,
+                    historico_epigenetico=historico_epigenetico,
+                    opiniao_fundida=op_fundida,
+                )
+                vetores_aut = tuple(getattr(v, "nome", "") for v in vetores_viaveis)
+
             prob_post = round(1.0 / (1.0 + math.exp(-max(-50.0, min(50.0, l_n)))), 6)
             if prob_post < self.limiar_bayesiano:
                 if self.modo_contingencia_hac:
@@ -929,7 +1201,7 @@ class EscudoSimplexRTA:
                 return DecisaoEscudo(
                     aprovado=False,
                     estado_rta="VETOED_FAIL_CLOSED",
-                    modo=modo,
+                    modo=modo_efetivo,
                     vetores_autorizados=tuple(),
                     probabilidade_posterior=prob_post,
                     log_odds_sprt=l_n,
@@ -944,7 +1216,7 @@ class EscudoSimplexRTA:
                     return DecisaoEscudo(
                         aprovado=False,
                         estado_rta="MODO_CONTINGENCIA_HAC",
-                        modo=modo,
+                        modo=modo_efetivo,
                         vetores_autorizados=tuple(),
                         probabilidade_posterior=prob_post,
                         log_odds_sprt=l_n,
@@ -957,7 +1229,6 @@ class EscudoSimplexRTA:
                     )
                 self.modo_contingencia_hac = False
                 self.ciclos_estaveis_consecutivos = 0
-            vetores_aut = tuple(getattr(v, "nome", "") for v in vetores_viaveis)
 
         snapshot_epi = tuple(
             (
@@ -967,14 +1238,25 @@ class EscudoSimplexRTA:
             )
             for a in historico_epigenetico
         )
+        timeout_max_s = 30.0
+        ttl_eff_ms = self.ttl_token_ms
+        pol_hash_eff = ""
+        if decisao_politica is not None:
+            pol_hash_eff = str(getattr(decisao_politica, "politica_hash", "") or "")
+            t_pol = float(getattr(decisao_politica, "timeout_efetivo_s", 0.0) or 0.0)
+            if t_pol > 0.0:
+                timeout_max_s = t_pol
+                if dominio_efetivo != DominioOperacional.WIN32_DSU:
+                    ttl_eff_ms = max(self.ttl_token_ms, int(t_pol * 1000.0) + 1000)
+
         agora_ns = time.monotonic_ns()
-        expira_ns = agora_ns + self.ttl_token_ms * 1_000_000
+        expira_ns = agora_ns + ttl_eff_ms * 1_000_000
         token = TokenCapacidadeMissao.emitir_assinado(
             chave_colonia=chave_colonia,
             missao_id=str(uuid4()),
             pid_alvo=pid,
             processo_creation_time_100ns=creation_time_100ns,
-            modo=modo,
+            modo=modo_efetivo,
             nome_funcao=nome_funcao,
             vetores_autorizados=vetores_aut,
             probabilidade_posterior=prob_post,
@@ -983,12 +1265,17 @@ class EscudoSimplexRTA:
             emitido_monotonic_ns=agora_ns,
             expira_monotonic_ns=expira_ns,
             snapshot_anticorpos=snapshot_epi,
+            dominio=dominio_efetivo,
+            alvo_recurso=alvo_rec_eff if dominio_efetivo != DominioOperacional.WIN32_DSU else "",
+            ferramenta_alvo=ferramenta_eff if dominio_efetivo != DominioOperacional.WIN32_DSU else "",
+            politica_hash=pol_hash_eff if dominio_efetivo != DominioOperacional.WIN32_DSU else "",
+            timeout_max_s=timeout_max_s,
         )
 
         return DecisaoEscudo(
             aprovado=True,
             estado_rta="APPROVED_FOR_DISPATCH",
-            modo=modo,
+            modo=modo_efetivo,
             vetores_autorizados=vetores_aut,
             probabilidade_posterior=prob_post,
             log_odds_sprt=l_n,

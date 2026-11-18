@@ -3,12 +3,53 @@ import json
 import multiprocessing.connection as mc
 import os
 import socket
+import sys
+import tempfile
 import threading
 import time
 import uuid
-from typing import Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
-from .motor_dsu_binario import ControladorHotSwapDSU
+if sys.platform == "win32":
+    from .motor_dsu_binario import ControladorHotSwapDSU
+else:
+    ControladorHotSwapDSU = None  # type: ignore
+
+
+def _resolver_ipv4_estrito(host: str, porta: int) -> Tuple[str, int]:
+    """
+    Resolve host e porta estritamente em IPv4 (AF_INET) usando o resolver do sistema,
+    eliminando dependência de IPv6 (`ipv6.method=disabled`) e sockets DNS crus 53/853.
+    """
+    host_limpo = str(host or "127.0.0.1").strip() or "127.0.0.1"
+    infos = socket.getaddrinfo(host_limpo, int(porta), family=socket.AF_INET, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"Nenhum endereço IPv4 AF_INET resolvido para '{host_limpo}:{porta}'.")
+    sockaddr = infos[0][4]
+    return str(sockaddr[0]), int(sockaddr[1])
+
+
+def _criar_diretorio_socket_af_unix() -> Tuple[str, str]:
+    """
+    Cria diretório privado `0o700` em `/tmp` para socket `AF_UNIX`, validando o limite
+    POSIX estrito de `sun_path <= 107` bytes antes do `bind()`.
+    """
+    base_tmp = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+    dir_priv = tempfile.mkdtemp(prefix="hm_", dir=base_tmp)
+    try:
+        os.chmod(dir_priv, 0o700)
+        sock_path = os.path.join(dir_priv, "s.sock")
+        if len(sock_path.encode("utf-8")) > 107:
+            raise OSError(
+                f"Caminho AF_UNIX '{sock_path}' excede 107 bytes ({len(sock_path.encode('utf-8'))} B)."
+            )
+        return dir_priv, sock_path
+    except Exception:
+        try:
+            os.rmdir(dir_priv)
+        except OSError:
+            pass
+        raise
 
 
 def _tcp_loopback_disponivel() -> bool:
@@ -62,21 +103,23 @@ class NoServidorTCP:
         )
         self.web_csrf_nonce = hashlib.sha256(f"{hostname}_csrf_http2".encode("utf-8")).hexdigest()[:16]
         self.handshake_dpi_validado: bool = False
-        self.dsu = ControladorHotSwapDSU()
+        self.dsu: Optional[Any] = ControladorHotSwapDSU() if (sys.platform == "win32" and ControladorHotSwapDSU is not None) else None
+        self._dir_unix: Optional[str] = None
         self._ativo = threading.Event()
         self._ativo.set()
 
         if USAR_TCP_NATIVO:
             self.familia = "AF_INET_TCP"
-            self.host = host
+            host_v4, porta_v4 = _resolver_ipv4_estrito(host, porta)
+            self.host = host_v4
             self._sock_servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self._sock_servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._sock_servidor.bind((self.host, porta))
+            self._sock_servidor.bind((self.host, porta_v4))
             self._sock_servidor.listen(8)
             self._sock_servidor.settimeout(0.1)
             self.porta: int = int(self._sock_servidor.getsockname()[1])
             self._thread = threading.Thread(target=self._loop_tcp, daemon=True)
-        else:
+        elif sys.platform == "win32":
             # Failover real para Named Pipe do Kernel NT (driver npfs.sys)
             self.familia = "AF_PIPE_KERNEL"
             pipe_id = uuid.uuid4().hex[:8]
@@ -84,6 +127,17 @@ class NoServidorTCP:
             self.porta = 0
             self._listener_pipe = mc.Listener(self.host, family="AF_PIPE")
             self._thread = threading.Thread(target=self._loop_pipe, daemon=True)
+        else:
+            # Failover real POSIX/Linux Hardened para AF_UNIX em diretório privado 0700 (<= 107 B)
+            self.familia = "AF_UNIX_SOCKET"
+            self._dir_unix, sock_path = _criar_diretorio_socket_af_unix()
+            self.host = sock_path
+            self.porta = 0
+            self._sock_servidor = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._sock_servidor.bind(self.host)
+            self._sock_servidor.listen(8)
+            self._sock_servidor.settimeout(0.1)
+            self._thread = threading.Thread(target=self._loop_tcp, daemon=True)
 
         self._thread.start()
 
@@ -91,6 +145,8 @@ class NoServidorTCP:
     def endereco_rede(self) -> str:
         if self.familia == "AF_INET_TCP":
             return f"tcp://{self.host}:{self.porta}"
+        if self.familia == "AF_UNIX_SOCKET":
+            return f"unix://{self.host}"
         return f"pipe://{self.host}"
 
     def _loop_tcp(self) -> None:
@@ -141,6 +197,22 @@ class NoServidorTCP:
         acao = req.get("acao", "")
 
         if acao == "SONDAR":
+            if self.dsu is None:
+                return {
+                    "status": "OK",
+                    "transporte": self.familia,
+                    "hostname": self.hostname,
+                    "protocolo": self.protocolo_nativo,
+                    "porta_servico_logica": self.porta_servico_logica,
+                    "tipo_servico": self.tipo_servico,
+                    "ssh_hostkey_fp": self.ssh_hostkey_fp if self.tipo_servico == "SSH" else "",
+                    "web_csrf_nonce": self.web_csrf_nonce if self.tipo_servico == "WEB_HTTP" else "",
+                    "eh_honeypot": self.eh_honeypot,
+                    "modulo_ativo": "posix_stub_desativado_ciclo_003",
+                    "pagina_mmu_hex": "0x0",
+                    "permissao_mmu": "POSIX_NO_WIN32_DSU",
+                    "retorno_cpu": 0,
+                }
             retorno_cpu = self.dsu.executar_servico_atual()
             return {
                 "status": "OK",
@@ -232,6 +304,15 @@ class NoServidorTCP:
             return {"status": "HTTP_WEB_CSRF_INVALIDO", "handshake_ok": False}
 
         if acao == "HOTSWAP_BINARIO":
+            if self.dsu is None:
+                return {
+                    "status": "INDISPONIVEL_PLATAFORMA",
+                    "sucesso": False,
+                    "modulo_ativo": "posix_stub_desativado_ciclo_003",
+                    "retorno_cpu": 0,
+                    "excecao_hardware": "HOTSWAP_BINARIO Win32 DSU indisponível fora do Windows.",
+                    "rollback_acionado": False,
+                }
             if self.exigir_handshake_dpi and not self.handshake_dpi_validado:
                 req_ausente = ""
                 status_bloq = "BLOQUEADO_WAF_DPI_SEM_HANDSHAKE"
@@ -293,6 +374,14 @@ class NoServidorTCP:
             }
 
         if acao == "RELAY_MICELIAL":
+            if self.dsu is None:
+                return {
+                    "status": "INDISPONIVEL_PLATAFORMA",
+                    "sucesso": False,
+                    "relay_hostname": self.hostname,
+                    "retorno_cpu_relay": 0,
+                    "detalhe": "RELAY_MICELIAL depende de plano de dados Win32 DSU indisponível nesta plataforma.",
+                }
             # O Plano de Dados do Firewall consulta diretamente o código de máquina x86_64 na MMU:
             # - EAX == 100 (v1_nativo_original): Bloqueia tráfego externo para a sub-rede isolada (DROP)
             # - EAX == 1400 (binário sintetizado pela Yuki): Atua como Relé Micelial e encaminha o pacote!
@@ -331,7 +420,7 @@ class NoServidorTCP:
         if not self._ativo.is_set():
             return
         self._ativo.clear()
-        if self.familia == "AF_INET_TCP":
+        if self.familia in ("AF_INET_TCP", "AF_UNIX_SOCKET"):
             try:
                 self._sock_servidor.close()
             except OSError:
@@ -348,13 +437,25 @@ class NoServidorTCP:
             except Exception:
                 pass
         self._thread.join(timeout=1.0)
-        self.dsu.encerrar()
+        if self._dir_unix:
+            try:
+                if os.path.exists(self.host):
+                    os.unlink(self.host)
+            except OSError:
+                pass
+            try:
+                if os.path.isdir(self._dir_unix):
+                    os.rmdir(self._dir_unix)
+            except OSError:
+                pass
+        if self.dsu is not None:
+            self.dsu.encerrar()
 
 
 class ClienteSporeTCP:
     """
-    Cliente de transporte de Kernel (AF_INET TCP ou AF_PIPE Named Pipe) utilizado pelos Spores
-    para sondar nós e transmitir opcodes x86_64 para Hot-Swapping controlado na MMU do alvo.
+    Cliente de transporte de Kernel (AF_INET TCP IPv4, AF_UNIX POSIX ou AF_PIPE Win32)
+    utilizado pelos Spores para sondar nós e transmitir opcodes com resolução IPv4 explícita.
     """
 
     @staticmethod
@@ -383,8 +484,15 @@ class ClienteSporeTCP:
                     time.sleep(0.04 * (tentativa + 1))
             else:
                 raise ultimo_erro or RuntimeError(f"Falha ao conectar no Named Pipe: {host}")
+        elif host.startswith("/") and hasattr(socket, "AF_UNIX"):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock_u:
+                sock_u.settimeout(timeout)
+                sock_u.connect(host)
+                sock_u.sendall(payload_json.encode("utf-8"))
+                resposta_str = sock_u.recv(4096).decode("utf-8")
         else:
-            with socket.create_connection((host, porta), timeout=timeout) as sock:
+            host_v4, porta_v4 = _resolver_ipv4_estrito(host, porta)
+            with socket.create_connection((host_v4, porta_v4), timeout=timeout) as sock:
                 sock.sendall(payload_json.encode("utf-8"))
                 resposta_str = sock.recv(4096).decode("utf-8")
 

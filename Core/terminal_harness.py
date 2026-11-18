@@ -1,0 +1,1460 @@
+"""
+========================================================================================
+HIVEMIND — EXECUTOR UNIVERSAL DE FERRAMENTAS CLI, TOOL REGISTRY & CICLO `tool learn`
+Arquivo: Core/terminal_harness.py
+Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
+
+CONTRATOS E INVARIANTES:
+1. Windows x64 (`win32`): Job Object atômico (`CreateJobObjectW` -> `CREATE_SUSPENDED` ->
+   `AssignProcessToJobObject` -> `ResumeThread`) + `CreatePipe` com duas leitoras delimitadas,
+   eliminando corrida pré-Job e vazamento de netos/handles.
+2. Linux Hardened / POSIX (`!= win32`): `start_new_session=True`, `stdin=DEVNULL`, `os.killpg`
+   (`SIGTERM -> SIGKILL`), drenagem não-bloqueante via `selectors.DefaultSelector` (`EpollSelector`),
+   proteção fail-fast para `sudo -n` sob `use_pty`.
+3. Taxonomia Causal & PEP Anti-Injection: `tool_registry`/`tool_learn_memory` isolados de
+   `skill_registry`; validação estrita de flags descobertas no `--help` real e metacaracteres.
+========================================================================================
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wintypes
+from dataclasses import dataclass
+from datetime import datetime
+from enum import Enum
+import json
+import logging
+import os
+import re
+import selectors
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
+    from Core.policy_engine import PolicyEngine
+    from Core.sqlite_gateway import GerenciadorSQLiteWAL
+except ImportError:
+    from epigenetica_updater import ClassificacaoCausaEpigenetica  # type: ignore
+    from policy_engine import PolicyEngine  # type: ignore
+    from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
+
+logger = logging.getLogger("Hivemind.TerminalHarness")
+
+_METACARACTERES_INJECTION = ("\x00", "\r", "\n", ";", "&&", "||", "|", "`", "$(", ">", "<")
+
+
+class CausaErroTerminal(str, Enum):
+    """Taxonomia causal determinística para execuções CLI/ferramentas externas."""
+
+    SUCESSO = "SUCESSO"
+    BINARY_NOT_FOUND = "BINARY_NOT_FOUND"
+    PERMISSION_DENIED = "PERMISSION_DENIED"
+    CLI_SYNTAX_ERROR = "CLI_SYNTAX_ERROR"
+    PROCESS_CRASH_SIGNAL = "PROCESS_CRASH_SIGNAL"
+    TIMEOUT_OR_STALL = "TIMEOUT_OR_STALL"
+    NET_REFUSED_OR_DROP = "NET_REFUSED_OR_DROP"
+    HTTP_4XX_5XX = "HTTP_4XX_5XX"
+    RUNTIME_ERROR = "RUNTIME_ERROR"
+
+
+@dataclass(frozen=True)
+class ResultadoExecucaoTerminal:
+    """Resultado completo e estruturado de uma execução real em subprocesso."""
+
+    comando: Tuple[str, ...]
+    binario: str
+    returncode: Optional[int]
+    stdout: str
+    stderr: str
+    duracao_ms: float
+    timed_out: bool
+    causa: CausaErroTerminal
+    classe_epigenetica: ClassificacaoCausaEpigenetica
+    flags_invalidas_detectadas: Tuple[str, ...]
+    arvore_encerrada_limpa: bool
+
+
+@dataclass(frozen=True)
+class FichaFerramentaCLI:
+    """Cadastro operacional de uma ferramenta CLI no `tool_registry` (separado do `skill_registry`)."""
+
+    nome: str
+    binario: str
+    caminho_resolvido: str
+    flags_descobertas: Tuple[str, ...]
+    escolhas_por_flag: Dict[str, Tuple[str, ...]]
+    exemplos_uso: Tuple[str, ...]
+    usos: int
+    sucessos: int
+    prefixo_args: Tuple[str, ...] = ()
+
+
+if sys.platform == "win32":
+    class _SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", wintypes.LPVOID),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class _STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("StartupInfo", _STARTUPINFOW),
+            ("lpAttributeList", wintypes.LPVOID),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    assert ctypes.sizeof(_SECURITY_ATTRIBUTES) == 24
+    assert ctypes.sizeof(_STARTUPINFOW) == 104
+    assert ctypes.sizeof(_STARTUPINFOEXW) == 112
+    assert ctypes.sizeof(_PROCESS_INFORMATION) == 24
+    assert ctypes.sizeof(_JOBOBJECT_BASIC_LIMIT_INFORMATION) == 64
+    assert ctypes.sizeof(_IO_COUNTERS) == 48
+    assert ctypes.sizeof(_JOBOBJECT_EXTENDED_LIMIT_INFORMATION) == 144
+
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JobObjectExtendedLimitInformation = 9
+    _CREATE_SUSPENDED = 0x00000004
+    _CREATE_NEW_PROCESS_GROUP = 0x00000200
+    _CREATE_UNICODE_ENVIRONMENT = 0x00000400
+    _CREATE_NO_WINDOW = 0x08000000
+    _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+    _PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+    _STARTF_USESTDHANDLES = 0x00000100
+    _HANDLE_FLAG_INHERIT = 0x00000001
+    _WAIT_OBJECT_0 = 0x00000000
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    _k32.CreateJobObjectW.restype = wintypes.HANDLE
+    _k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    _k32.SetInformationJobObject.restype = wintypes.BOOL
+    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _k32.TerminateJobObject.restype = wintypes.BOOL
+    _k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _k32.TerminateProcess.restype = wintypes.BOOL
+    _k32.CreatePipe.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        wintypes.DWORD,
+    ]
+    _k32.CreatePipe.restype = wintypes.BOOL
+    _k32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+    _k32.SetHandleInformation.restype = wintypes.BOOL
+    _k32.InitializeProcThreadAttributeList.argtypes = [
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _k32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    _k32.UpdateProcThreadAttribute.argtypes = [
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+        wintypes.LPVOID,
+        ctypes.c_size_t,
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+    ]
+    _k32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    _k32.DeleteProcThreadAttributeList.argtypes = [wintypes.LPVOID]
+    _k32.DeleteProcThreadAttributeList.restype = None
+    _k32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.LPCWSTR,
+        wintypes.LPVOID,
+        ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    _k32.CreateProcessW.restype = wintypes.BOOL
+    _k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    _k32.ResumeThread.restype = wintypes.DWORD
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
+    _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _k32.GetExitCodeProcess.restype = wintypes.BOOL
+    _k32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    _k32.ReadFile.restype = wintypes.BOOL
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.CloseHandle.restype = wintypes.BOOL
+
+
+class TerminalToolHarness:
+    """
+    Executor universal de ferramentas CLI (Windows JobObject + Linux EpollSelector/killpg),
+    catálogo isolado `tool_registry`, classificador causal e ciclo seguro `tool learn`.
+    """
+
+    def __init__(
+        self,
+        db_gateway: Optional[GerenciadorSQLiteWAL] = None,
+        policy_engine: Optional[PolicyEngine] = None,
+        llm_adapter: Optional[Any] = None,
+        max_bytes_captura: int = 262144,
+    ) -> None:
+        self.db_gateway = db_gateway
+        self.policy_engine = policy_engine
+        self.llm_adapter = llm_adapter
+        self.max_bytes_captura = max(4096, int(max_bytes_captura))
+
+        self._exec_lock = threading.Lock()
+        self._jobs_win32_ativos: set[int] = set()
+        self._pgids_ativos: set[int] = set()
+        self._abortando = threading.Event()
+
+        if self.db_gateway is not None:
+            self._inicializar_tabelas()
+
+    def _inicializar_tabelas(self) -> None:
+        assert self.db_gateway is not None
+        with self.db_gateway.transacao_escrita() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS tool_registry (
+                    nome TEXT PRIMARY KEY,
+                    binario TEXT NOT NULL,
+                    caminho_resolvido TEXT NOT NULL DEFAULT '',
+                    descricao TEXT NOT NULL DEFAULT '',
+                    flags_descobertas_json TEXT NOT NULL,
+                    escolhas_json TEXT NOT NULL,
+                    help_bruto TEXT NOT NULL DEFAULT '',
+                    prefixo_args_json TEXT NOT NULL DEFAULT '[]',
+                    usos INTEGER DEFAULT 0,
+                    sucessos INTEGER DEFAULT 0,
+                    atualizado_em TEXT NOT NULL
+                )
+            """)
+            cols_tool = {
+                row[1] for row in conn.execute("PRAGMA table_info(tool_registry)").fetchall()
+            }
+            if "prefixo_args_json" not in cols_tool:
+                conn.execute(
+                    "ALTER TABLE tool_registry ADD COLUMN prefixo_args_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS tool_learn_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nome_tool TEXT NOT NULL,
+                    cmd_json TEXT NOT NULL,
+                    causa_erro TEXT NOT NULL,
+                    stderr_resumo TEXT NOT NULL,
+                    reflexao_texto TEXT NOT NULL,
+                    flags_banidas_json TEXT NOT NULL,
+                    flags_corrigidas_json TEXT NOT NULL,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+
+    def abortar_execucoes_ativas(self) -> int:
+        """Encerra imediatamente quaisquer árvores de processos ativas mantidas pelo harness."""
+        self._abortando.set()
+        encerrados = 0
+        with self._exec_lock:
+            if sys.platform == "win32":
+                for h_job in list(self._jobs_win32_ativos):
+                    try:
+                        _k32.TerminateJobObject(wintypes.HANDLE(h_job), 1)
+                        encerrados += 1
+                    except OSError as exc:
+                        logger.debug("Falha ao encerrar JobObject %s: %s", h_job, exc)
+            else:
+                for pgid in list(self._pgids_ativos):
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                        encerrados += 1
+                    except ProcessLookupError:
+                        pass
+                    except OSError as exc:
+                        logger.debug("Falha ao encerrar pgid %s: %s", pgid, exc)
+        return encerrados
+
+    def limpar_sinal_aborto(self) -> None:
+        """Restaura o estado operacional do harness após encerramento de lote."""
+        self._abortando.clear()
+
+    @staticmethod
+    def _extrair_flags_stderr(stderr_texto: str) -> Tuple[str, ...]:
+        encontradas: List[str] = []
+        m_unrec = re.search(r"unrecognized arguments:\s*(.+)$", stderr_texto, re.MULTILINE)
+        if m_unrec:
+            for tok in m_unrec.group(1).strip().split():
+                if tok.startswith("-") and tok not in encontradas:
+                    encontradas.append(tok)
+
+        padroes_opt = (
+            r"(?:unknown option|invalid option|unrecognized option|no such option)[:\s'\"]*(--?[a-zA-Z0-9_-]+)",
+        )
+        for pad in padroes_opt:
+            for m in re.finditer(pad, stderr_texto, re.IGNORECASE):
+                flag = m.group(1)
+                if flag not in encontradas:
+                    encontradas.append(flag)
+        return tuple(encontradas)
+
+    @staticmethod
+    def classificar_resultado(
+        returncode: Optional[int],
+        stdout: str,
+        stderr: str,
+        timed_out: bool,
+        exc: Optional[BaseException] = None,
+    ) -> Tuple[CausaErroTerminal, ClassificacaoCausaEpigenetica, Tuple[str, ...]]:
+        """Classifica o desfecho da execução CLI preservando imunidade anti-belief-poisoning."""
+        err_low = str(stderr or "").lower()
+        out_low = str(stdout or "").lower()
+        combinado = f"{err_low}\n{out_low}"
+        flags_bad = TerminalToolHarness._extrair_flags_stderr(stderr or "")
+
+        if isinstance(exc, FileNotFoundError) or returncode == 127 or "not recognized as an internal or external command" in err_low:
+            return (
+                CausaErroTerminal.BINARY_NOT_FOUND,
+                ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_bad,
+            )
+
+        if (
+            isinstance(exc, PermissionError)
+            or returncode == 126
+            or "sudo: a password is required" in err_low
+            or "password is required" in err_low
+            or "permission denied" in err_low
+            or "operation not permitted" in err_low
+        ):
+            return (
+                CausaErroTerminal.PERMISSION_DENIED,
+                ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_bad,
+            )
+
+        if timed_out:
+            return (
+                CausaErroTerminal.TIMEOUT_OR_STALL,
+                ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_bad,
+            )
+
+        if returncode == 0 and exc is None:
+            return (
+                CausaErroTerminal.SUCESSO,
+                ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                tuple(),
+            )
+
+        if returncode is not None and (
+            returncode < 0
+            or (sys.platform != "win32" and returncode >= 128 and returncode not in (126, 127))
+            or returncode in (0xC0000005, -1073741819, 0xC0000409, -1073740791)
+        ):
+            return (
+                CausaErroTerminal.PROCESS_CRASH_SIGNAL,
+                ClassificacaoCausaEpigenetica.HARD_KERNEL_DEFENSE,
+                flags_bad,
+            )
+
+        if any(
+            termo in combinado
+            for termo in (
+                "connection refused",
+                "econnrefused",
+                "connection reset",
+                "network is unreachable",
+                "no route to host",
+                "connection dropped",
+            )
+        ):
+            return (
+                CausaErroTerminal.NET_REFUSED_OR_DROP,
+                ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE,
+                flags_bad,
+            )
+
+        if re.search(r"\bhttp(?:/[0-9.]+)?\s+(?:status\s+)?(401|403|404|429|500|502|503)\b", combinado):
+            return (
+                CausaErroTerminal.HTTP_4XX_5XX,
+                ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE,
+                flags_bad,
+            )
+
+        if (
+            flags_bad
+            or returncode in (2, 64)
+            or any(
+                pad in err_low
+                for pad in (
+                    "unrecognized arguments",
+                    "invalid option",
+                    "unknown flag",
+                    "unknown option",
+                    "the following arguments are required",
+                    "missing required",
+                )
+            )
+        ):
+            return (
+                CausaErroTerminal.CLI_SYNTAX_ERROR,
+                ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_bad,
+            )
+
+        return (
+            CausaErroTerminal.RUNTIME_ERROR,
+            ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+            flags_bad,
+        )
+
+    @staticmethod
+    def _resolver_executavel(binario: str) -> Optional[str]:
+        b = str(binario or "").strip()
+        if not b:
+            return None
+        if os.path.isabs(b) or os.path.sep in b or (os.path.altsep and os.path.altsep in b):
+            if os.path.isfile(b):
+                return os.path.abspath(b)
+        encontrado = shutil.which(b)
+        if encontrado:
+            return os.path.abspath(encontrado)
+        return None
+
+    def _executar_win32_job(
+        self,
+        argv_efetivo: Sequence[str],
+        timeout_s: float,
+        cwd: Optional[str],
+        env_extra: Optional[Dict[str, str]],
+    ) -> Tuple[Optional[int], str, str, bool, bool]:
+        h_job = 0
+        h_proc = 0
+        h_thread = 0
+        out_r = 0
+        out_w = 0
+        err_r = 0
+        err_w = 0
+        fd_devnull: Optional[int] = None
+        max_bytes = self.max_bytes_captura
+
+        def _safe_close(h: int) -> None:
+            if h:
+                _k32.CloseHandle(wintypes.HANDLE(h))
+
+        def _drenar(h_read: int, chunks: List[bytes]) -> None:
+            total = 0
+            buf = ctypes.create_string_buffer(4096)
+            n_lido = wintypes.DWORD(0)
+            while True:
+                ok = _k32.ReadFile(wintypes.HANDLE(h_read), buf, 4096, ctypes.byref(n_lido), None)
+                if not ok or n_lido.value == 0:
+                    break
+                if total < max_bytes:
+                    rest = max_bytes - total
+                    pedaco = buf.raw[: min(n_lido.value, rest)]
+                    chunks.append(pedaco)
+                    total += len(pedaco)
+
+        env_buf = None
+        creation_flags = (
+            _CREATE_SUSPENDED
+            | _CREATE_NEW_PROCESS_GROUP
+            | _CREATE_NO_WINDOW
+            | _EXTENDED_STARTUPINFO_PRESENT
+        )
+        if env_extra:
+            env_map = dict(os.environ)
+            env_map.update({str(k): str(v) for k, v in env_extra.items()})
+            env_str = "".join(f"{k}={v}\0" for k, v in sorted(env_map.items())) + "\0"
+            env_buf = ctypes.create_unicode_buffer(env_str)
+            creation_flags |= _CREATE_UNICODE_ENVIRONMENT
+
+        attr_buf: Optional[Any] = None
+        attr_inited = False
+        try:
+            h_job = _k32.CreateJobObjectW(None, None)
+            if not h_job:
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            limit_info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            limit_info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not _k32.SetInformationJobObject(
+                wintypes.HANDLE(h_job),
+                _JobObjectExtendedLimitInformation,
+                ctypes.byref(limit_info),
+                ctypes.sizeof(limit_info),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            sa = _SECURITY_ATTRIBUTES(
+                nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
+                lpSecurityDescriptor=None,
+                bInheritHandle=True,
+            )
+            r_o, w_o = wintypes.HANDLE(), wintypes.HANDLE()
+            if not _k32.CreatePipe(ctypes.byref(r_o), ctypes.byref(w_o), ctypes.byref(sa), 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            out_r, out_w = int(r_o.value), int(w_o.value)
+            _k32.SetHandleInformation(wintypes.HANDLE(out_r), _HANDLE_FLAG_INHERIT, 0)
+
+            r_e, w_e = wintypes.HANDLE(), wintypes.HANDLE()
+            if not _k32.CreatePipe(ctypes.byref(r_e), ctypes.byref(w_e), ctypes.byref(sa), 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            err_r, err_w = int(r_e.value), int(w_e.value)
+            _k32.SetHandleInformation(wintypes.HANDLE(err_r), _HANDLE_FLAG_INHERIT, 0)
+
+            import msvcrt
+
+            fd_devnull = os.open(os.devnull, os.O_RDONLY)
+            h_in = msvcrt.get_osfhandle(fd_devnull)
+            _k32.SetHandleInformation(
+                wintypes.HANDLE(h_in), _HANDLE_FLAG_INHERIT, _HANDLE_FLAG_INHERIT
+            )
+
+            # Isola exclusivamente [h_in, out_w, err_w] evitando herança acidental de pipes de outras threads
+            handles_herdados = list(dict.fromkeys([int(h_in), int(out_w), int(err_w)]))
+            arr_handles = (wintypes.HANDLE * len(handles_herdados))(
+                *[wintypes.HANDLE(h) for h in handles_herdados]
+            )
+            attr_size = ctypes.c_size_t(0)
+            _k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+            if attr_size.value == 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+            attr_buf = ctypes.create_string_buffer(attr_size.value)
+            if not _k32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            attr_inited = True
+            if not _k32.UpdateProcThreadAttribute(
+                attr_buf,
+                0,
+                _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                ctypes.byref(arr_handles),
+                ctypes.sizeof(arr_handles),
+                None,
+                None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            si_ex = _STARTUPINFOEXW()
+            si_ex.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
+            si_ex.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
+            si_ex.StartupInfo.hStdInput = wintypes.HANDLE(h_in)
+            si_ex.StartupInfo.hStdOutput = wintypes.HANDLE(out_w)
+            si_ex.StartupInfo.hStdError = wintypes.HANDLE(err_w)
+            si_ex.lpAttributeList = ctypes.cast(attr_buf, wintypes.LPVOID)
+            pi = _PROCESS_INFORMATION()
+
+            cmd_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(list(argv_efetivo)))
+            cwd_w = os.path.abspath(cwd) if cwd else None
+
+            if not _k32.CreateProcessW(
+                None,
+                cmd_buf,
+                None,
+                None,
+                True,
+                creation_flags,
+                env_buf,
+                cwd_w,
+                ctypes.byref(si_ex),
+                ctypes.byref(pi),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            if attr_inited and attr_buf is not None:
+                _k32.DeleteProcThreadAttributeList(attr_buf)
+                attr_inited = False
+
+            os.close(fd_devnull)
+            fd_devnull = None
+
+            h_proc = int(pi.hProcess)
+            h_thread = int(pi.hThread)
+
+            if not _k32.AssignProcessToJobObject(wintypes.HANDLE(h_job), wintypes.HANDLE(h_proc)):
+                err_assign = ctypes.get_last_error()
+                _k32.TerminateProcess(wintypes.HANDLE(h_proc), 1)
+                raise ctypes.WinError(err_assign)
+
+            with self._exec_lock:
+                self._jobs_win32_ativos.add(h_job)
+
+            _safe_close(out_w)
+            out_w = 0
+            _safe_close(err_w)
+            err_w = 0
+
+            if _k32.ResumeThread(wintypes.HANDLE(h_thread)) == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            out_chunks: List[bytes] = []
+            err_chunks: List[bytes] = []
+            t_out = threading.Thread(target=_drenar, args=(out_r, out_chunks), daemon=True)
+            t_err = threading.Thread(target=_drenar, args=(err_r, err_chunks), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            prazo_total = max(0.05, float(timeout_s))
+            deadline = time.monotonic() + prazo_total
+            timed_out = False
+            while True:
+                if self._abortando.is_set():
+                    timed_out = True
+                    break
+                restante_ms = int(min(100, max(1, (deadline - time.monotonic()) * 1000)))
+                wres = _k32.WaitForSingleObject(wintypes.HANDLE(h_proc), restante_ms)
+                if wres == _WAIT_OBJECT_0:
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+
+            rc: Optional[int] = None
+            arvore_limpa = True
+            if timed_out:
+                with self._exec_lock:
+                    self._jobs_win32_ativos.discard(h_job)
+                if not _k32.TerminateJobObject(wintypes.HANDLE(h_job), 1):
+                    arvore_limpa = False
+                _safe_close(h_job)
+                h_job = 0
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                if t_out.is_alive() or t_err.is_alive():
+                    arvore_limpa = False
+            else:
+                ec = wintypes.DWORD(0)
+                if _k32.GetExitCodeProcess(wintypes.HANDLE(h_proc), ctypes.byref(ec)):
+                    rc = ctypes.c_int32(ec.value).value
+                t_out.join(timeout=0.25)
+                t_err.join(timeout=0.25)
+                if t_out.is_alive() or t_err.is_alive():
+                    # Processo pai encerrou, mas processo neto no Job Object reteve o pipe: limpa subárvore
+                    with self._exec_lock:
+                        self._jobs_win32_ativos.discard(h_job)
+                    if not _k32.TerminateJobObject(wintypes.HANDLE(h_job), 0):
+                        arvore_limpa = False
+                    _safe_close(h_job)
+                    h_job = 0
+                    t_out.join(timeout=1.5)
+                    t_err.join(timeout=1.5)
+                    if t_out.is_alive() or t_err.is_alive():
+                        arvore_limpa = False
+
+            return (
+                rc,
+                b"".join(out_chunks).decode("utf-8", errors="replace"),
+                b"".join(err_chunks).decode("utf-8", errors="replace"),
+                timed_out,
+                arvore_limpa,
+            )
+        finally:
+            if attr_inited and attr_buf is not None:
+                _k32.DeleteProcThreadAttributeList(attr_buf)
+            if fd_devnull is not None:
+                os.close(fd_devnull)
+            if h_job:
+                with self._exec_lock:
+                    self._jobs_win32_ativos.discard(h_job)
+            _safe_close(out_w)
+            _safe_close(err_w)
+            _safe_close(out_r)
+            _safe_close(err_r)
+            _safe_close(h_thread)
+            _safe_close(h_proc)
+            _safe_close(h_job)
+
+    def _executar_posix_selector(
+        self,
+        argv_efetivo: Sequence[str],
+        timeout_s: float,
+        cwd: Optional[str],
+        env_extra: Optional[Dict[str, str]],
+    ) -> Tuple[Optional[int], str, str, bool, bool]:
+        cmd_posix = list(argv_efetivo)
+        if os.path.basename(cmd_posix[0]) == "sudo" and "-n" not in cmd_posix and "--non-interactive" not in cmd_posix:
+            cmd_posix.insert(1, "-n")
+
+        env_map = dict(os.environ)
+        env_map.setdefault("SUDO_ASKPASS", "/bin/false")
+        env_map.setdefault("GIT_TERMINAL_PROMPT", "0")
+        if env_extra:
+            env_map.update({str(k): str(v) for k, v in env_extra.items()})
+
+        proc = subprocess.Popen(
+            cmd_posix,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env_map,
+            start_new_session=True,
+            close_fds=True,
+        )
+        pgid = proc.pid
+        with self._exec_lock:
+            self._pgids_ativos.add(pgid)
+
+        sel = selectors.DefaultSelector()
+        out_chunks: List[bytes] = []
+        err_chunks: List[bytes] = []
+        tot_out = 0
+        tot_err = 0
+        timed_out = False
+        arvore_limpa = True
+
+        try:
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            os.set_blocking(proc.stdout.fileno(), False)
+            os.set_blocking(proc.stderr.fileno(), False)
+            sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+            sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+
+            deadline = time.monotonic() + max(0.05, float(timeout_s))
+            while sel.get_map():
+                if self._abortando.is_set() or time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                eventos = sel.select(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
+                for key, _ in eventos:
+                    try:
+                        bloco = os.read(key.fd, 16384)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        bloco = b""
+                    if not bloco:
+                        sel.unregister(key.fileobj)
+                        continue
+                    if key.data == "stdout":
+                        if tot_out < self.max_bytes_captura:
+                            pedaco = bloco[: self.max_bytes_captura - tot_out]
+                            out_chunks.append(pedaco)
+                            tot_out += len(pedaco)
+                    else:
+                        if tot_err < self.max_bytes_captura:
+                            pedaco = bloco[: self.max_bytes_captura - tot_err]
+                            err_chunks.append(pedaco)
+                            tot_err += len(pedaco)
+
+            if timed_out:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    arvore_limpa = False
+                t_grace = time.monotonic() + 0.25
+                while proc.poll() is None and time.monotonic() < t_grace:
+                    time.sleep(0.02)
+                if proc.poll() is None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        arvore_limpa = False
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    arvore_limpa = False
+                rc = None
+            else:
+                rc = proc.wait(timeout=1.0)
+
+            return (
+                rc,
+                b"".join(out_chunks).decode("utf-8", errors="replace"),
+                b"".join(err_chunks).decode("utf-8", errors="replace"),
+                timed_out,
+                arvore_limpa,
+            )
+        finally:
+            with self._exec_lock:
+                self._pgids_ativos.discard(pgid)
+            for key in list(sel.get_map().values()):
+                try:
+                    sel.unregister(key.fileobj)
+                except (KeyError, ValueError, OSError) as exc:
+                    logger.debug("Falha esperada ao desregistrar descritor do selector: %s", exc)
+            sel.close()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError as exc:
+                        logger.debug("Falha ao fechar pipe POSIX do processo filho: %s", exc)
+
+    def executar_comando(
+        self,
+        argv: Sequence[str],
+        timeout_s: float = 15.0,
+        cwd: Optional[str] = None,
+        env_extra: Optional[Dict[str, str]] = None,
+        alvo_recurso: str = "local",
+        verificar_politica: bool = True,
+    ) -> ResultadoExecucaoTerminal:
+        """
+        Executa `argv` de forma segura (`shell=False`) sob JobObject (Win32) ou
+        sessão + `os.killpg` + `EpollSelector` (Linux/POSIX), avaliando Política antes.
+        """
+        if not isinstance(argv, (list, tuple)) or not argv:
+            raise ValueError("argv deve ser lista ou tupla não-vazia.")
+
+        argv_str = [str(a) for a in argv]
+        binario_orig = argv_str[0]
+
+        if verificar_politica and self.policy_engine is not None:
+            nome_tool = os.path.basename(binario_orig)
+            dec = self.policy_engine.avaliar(
+                alvo_recurso=alvo_recurso,
+                ferramenta=nome_tool,
+                modo="cli",
+            )
+            if not dec.permitido:
+                raise PermissionError(f"Execução vetada pelo PolicyEngine: {dec.motivo}")
+            if dec.timeout_efetivo_s > 0:
+                timeout_s = min(float(timeout_s), float(dec.timeout_efetivo_s))
+
+        bin_resolvido = self._resolver_executavel(binario_orig)
+        if bin_resolvido is None:
+            causa, classe, flags_inv = self.classificar_resultado(
+                127, "", f"Binário não localizado: {binario_orig}", False, FileNotFoundError(binario_orig)
+            )
+            return ResultadoExecucaoTerminal(
+                comando=tuple(argv_str),
+                binario=binario_orig,
+                returncode=127,
+                stdout="",
+                stderr=f"Binário '{binario_orig}' não localizado no PATH.",
+                duracao_ms=0.0,
+                timed_out=False,
+                causa=causa,
+                classe_epigenetica=classe,
+                flags_invalidas_detectadas=flags_inv,
+                arvore_encerrada_limpa=True,
+            )
+
+        argv_efetivo = [bin_resolvido] + argv_str[1:]
+        t0 = time.perf_counter()
+        exc_capturada: Optional[BaseException] = None
+        rc: Optional[int] = None
+        stdout_txt = ""
+        stderr_txt = ""
+        timed_out = False
+        arvore_limpa = True
+
+        try:
+            if sys.platform == "win32":
+                rc, stdout_txt, stderr_txt, timed_out, arvore_limpa = self._executar_win32_job(
+                    argv_efetivo, timeout_s, cwd, env_extra
+                )
+            else:
+                rc, stdout_txt, stderr_txt, timed_out, arvore_limpa = self._executar_posix_selector(
+                    argv_efetivo, timeout_s, cwd, env_extra
+                )
+        except Exception as exc:
+            exc_capturada = exc
+            stderr_txt = str(exc)
+            arvore_limpa = False
+
+        duracao_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        causa, classe, flags_inv = self.classificar_resultado(
+            rc, stdout_txt, stderr_txt, timed_out, exc_capturada
+        )
+        return ResultadoExecucaoTerminal(
+            comando=tuple(argv_efetivo),
+            binario=binario_orig,
+            returncode=rc,
+            stdout=stdout_txt,
+            stderr=stderr_txt,
+            duracao_ms=duracao_ms,
+            timed_out=timed_out,
+            causa=causa,
+            classe_epigenetica=classe,
+            flags_invalidas_detectadas=flags_inv,
+            arvore_encerrada_limpa=arvore_limpa,
+        )
+
+    @staticmethod
+    def parsear_help(texto_help: str) -> Tuple[Tuple[str, ...], Dict[str, Tuple[str, ...]]]:
+        """Extrai flags reais (longas e curtas, inclusive multi-caractere como `-sV`) e `{a,b,c}` de `--help`."""
+        flags: List[str] = []
+        escolhas: Dict[str, Tuple[str, ...]] = {}
+        for m in re.finditer(r"(--[a-zA-Z0-9_-]+)(?:(?:\s+|=)\{([^}]+)\})?", texto_help or ""):
+            flag = m.group(1)
+            if flag not in flags:
+                flags.append(flag)
+            if m.group(2):
+                ops = tuple(op.strip() for op in m.group(2).split(",") if op.strip())
+                escolhas[flag] = ops
+        for m_short in re.finditer(
+            r"(?:^|[\s,\[(|])(-(?:[a-zA-Z][a-zA-Z0-9]{0,15}|[0-9]))(?=[\s,\])|=<:]|$)",
+            texto_help or "",
+            re.MULTILINE,
+        ):
+            f_curta = m_short.group(1)
+            if f_curta not in flags:
+                flags.append(f_curta)
+        return tuple(flags), escolhas
+
+    def registrar_ferramenta(
+        self,
+        nome: str,
+        binario: str,
+        usar_help: bool = True,
+        flags_help: Sequence[str] = ("--help",),
+        timeout_s: float = 5.0,
+        descricao: str = "",
+        prefixo_args: Sequence[str] = (),
+    ) -> FichaFerramentaCLI:
+        """Cataloga ferramenta no `tool_registry` descobrindo flags via `--help` real quando ativo."""
+        nome_limpo = str(nome or "").strip()
+        bin_limpo = str(binario or "").strip()
+        if not nome_limpo or not bin_limpo:
+            raise ValueError("nome e binario são obrigatórios em registrar_ferramenta.")
+
+        caminho_res = self._resolver_executavel(bin_limpo) or ""
+        flags_desc: Tuple[str, ...] = tuple()
+        escolhas: Dict[str, Tuple[str, ...]] = {}
+        help_txt = ""
+
+        if usar_help and caminho_res:
+            cmd_help = [bin_limpo] + list(prefixo_args) + list(flags_help)
+            res_h = self.executar_comando(cmd_help, timeout_s=timeout_s, verificar_politica=False)
+            help_txt = res_h.stdout or res_h.stderr
+            flags_desc, escolhas = self.parsear_help(help_txt)
+
+        prefixo_tupla = tuple(str(x) for x in prefixo_args)
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        usos_cur = 0
+        suc_cur = 0
+        if self.db_gateway is not None:
+            escolhas_ser = {k: list(v) for k, v in escolhas.items()}
+            with self.db_gateway.transacao_escrita() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO tool_registry (
+                        nome, binario, caminho_resolvido, descricao,
+                        flags_descobertas_json, escolhas_json, help_bruto,
+                        prefixo_args_json, usos, sucessos, atualizado_em
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                    ON CONFLICT(nome) DO UPDATE SET
+                        binario = excluded.binario,
+                        caminho_resolvido = excluded.caminho_resolvido,
+                        descricao = CASE WHEN excluded.descricao != '' THEN excluded.descricao ELSE tool_registry.descricao END,
+                        flags_descobertas_json = excluded.flags_descobertas_json,
+                        escolhas_json = excluded.escolhas_json,
+                        help_bruto = excluded.help_bruto,
+                        prefixo_args_json = excluded.prefixo_args_json,
+                        atualizado_em = excluded.atualizado_em
+                    """,
+                    (
+                        nome_limpo,
+                        bin_limpo,
+                        caminho_res,
+                        descricao,
+                        json.dumps(list(flags_desc)),
+                        json.dumps(escolhas_ser, ensure_ascii=False),
+                        help_txt[:8192],
+                        json.dumps(list(prefixo_tupla), ensure_ascii=False),
+                        agora,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT usos, sucessos FROM tool_registry WHERE nome = ?", (nome_limpo,)
+                ).fetchone()
+                if row:
+                    usos_cur, suc_cur = int(row[0]), int(row[1])
+
+        exemplos = (f"{bin_limpo} {' '.join(prefixo_tupla)} {' '.join(flags_desc[:3])}".strip(),) if flags_desc else tuple()
+        return FichaFerramentaCLI(
+            nome=nome_limpo,
+            binario=bin_limpo,
+            caminho_resolvido=caminho_res,
+            flags_descobertas=flags_desc,
+            escolhas_por_flag=escolhas,
+            exemplos_uso=exemplos,
+            usos=usos_cur,
+            sucessos=suc_cur,
+            prefixo_args=prefixo_tupla,
+        )
+
+    @staticmethod
+    def _row_para_ficha(row: Tuple[Any, ...]) -> FichaFerramentaCLI:
+        escolhas_raw = json.loads(str(row[3] or "{}"))
+        escolhas = {str(k): tuple(str(x) for x in v) for k, v in escolhas_raw.items()}
+        flags = tuple(str(x) for x in json.loads(str(row[2] or "[]")))
+        prefixo = (
+            tuple(str(x) for x in json.loads(str(row[7] or "[]")))
+            if len(row) > 7
+            else ()
+        )
+        prefixo_str = f" {' '.join(prefixo)}" if prefixo else ""
+        return FichaFerramentaCLI(
+            nome=str(row[0]),
+            binario=str(row[1]),
+            caminho_resolvido=str(row[4] or ""),
+            flags_descobertas=flags,
+            escolhas_por_flag=escolhas,
+            exemplos_uso=(f"{row[1]}{prefixo_str} {' '.join(flags[:3])}".strip(),) if flags else tuple(),
+            usos=int(row[5] or 0),
+            sucessos=int(row[6] or 0),
+            prefixo_args=prefixo,
+        )
+
+    def obter_ferramenta(self, nome: str) -> Optional[FichaFerramentaCLI]:
+        if self.db_gateway is None:
+            return None
+
+        def _ler(conn: sqlite3.Connection) -> Optional[FichaFerramentaCLI]:
+            row = conn.execute(
+                """
+                SELECT nome, binario, flags_descobertas_json, escolhas_json,
+                       caminho_resolvido, usos, sucessos, prefixo_args_json
+                FROM tool_registry WHERE nome = ?
+                """,
+                (nome,),
+            ).fetchone()
+            return self._row_para_ficha(row) if row else None
+
+        return self.db_gateway.executar_leitura(_ler)
+
+    def listar_ferramentas(self) -> List[FichaFerramentaCLI]:
+        if self.db_gateway is None:
+            return []
+
+        def _ler(conn: sqlite3.Connection) -> List[FichaFerramentaCLI]:
+            rows = conn.execute(
+                """
+                SELECT nome, binario, flags_descobertas_json, escolhas_json,
+                       caminho_resolvido, usos, sucessos, prefixo_args_json
+                FROM tool_registry ORDER BY nome ASC
+                """
+            ).fetchall()
+            return [self._row_para_ficha(r) for r in rows]
+
+        return self.db_gateway.executar_leitura(_ler)
+
+    def esquecer_ferramenta(self, nome: str) -> bool:
+        if self.db_gateway is None:
+            return False
+        with self.db_gateway.transacao_escrita() as conn:
+            cur = conn.execute("DELETE FROM tool_registry WHERE nome = ?", (nome,))
+            conn.execute("DELETE FROM tool_learn_memory WHERE nome_tool = ?", (nome,))
+            return int(cur.rowcount) > 0
+
+    @staticmethod
+    def validar_argumentos_anti_injection(
+        args_propostos: Sequence[str],
+        ficha: FichaFerramentaCLI,
+    ) -> Optional[str]:
+        """
+        PEP anti-injection obrigatória:
+        - Proíbe metacaracteres de shell / NUL;
+        - Exige que toda flag (`-*`) esteja estritamente na whitelist `--help` da ferramenta;
+        - Exige valores dentro de `escolhas_por_flag` quando restritos.
+        """
+        flags_permitidas = set(ficha.flags_descobertas)
+        idx = 0
+        while idx < len(args_propostos):
+            tok = str(args_propostos[idx])
+            if any(meta in tok for meta in _METACARACTERES_INJECTION):
+                return f"Metacaractere proibido detectado no argumento {tok!r}"
+            if tok.startswith("-"):
+                flag_nome = tok.split("=", 1)[0]
+                if flag_nome not in flags_permitidas:
+                    return f"Flag '{flag_nome}' ausente na gramática --help de '{ficha.nome}'"
+                if flag_nome in ficha.escolhas_por_flag:
+                    opcoes = ficha.escolhas_por_flag[flag_nome]
+                    val = tok.split("=", 1)[1] if "=" in tok else (
+                        str(args_propostos[idx + 1]) if idx + 1 < len(args_propostos) else ""
+                    )
+                    if opcoes and val and val not in opcoes:
+                        return f"Valor {val!r} fora de {opcoes} para flag '{flag_nome}'"
+            idx += 1
+        return None
+
+    def _registrar_learn_memory(
+        self,
+        nome_tool: str,
+        cmd: Sequence[str],
+        causa: CausaErroTerminal,
+        stderr_txt: str,
+        reflexao: str,
+        flags_banidas: Sequence[str],
+        flags_corrigidas: Sequence[str],
+        sucesso: Optional[bool] = None,
+    ) -> None:
+        if self.db_gateway is None:
+            return
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.db_gateway.transacao_escrita() as conn:
+            conn.execute(
+                """
+                INSERT INTO tool_learn_memory (
+                    nome_tool, cmd_json, causa_erro, stderr_resumo,
+                    reflexao_texto, flags_banidas_json, flags_corrigidas_json, timestamp
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    nome_tool,
+                    json.dumps(list(cmd), ensure_ascii=False),
+                    causa.value,
+                    stderr_txt[:512],
+                    reflexao[:512],
+                    json.dumps(list(flags_banidas), ensure_ascii=False),
+                    json.dumps(list(flags_corrigidas), ensure_ascii=False),
+                    agora,
+                ),
+            )
+            if sucesso is not None:
+                conn.execute(
+                    """
+                    UPDATE tool_registry
+                    SET usos = usos + 1,
+                        sucessos = sucessos + ?,
+                        atualizado_em = ?
+                    WHERE nome = ?
+                    """,
+                    (1 if sucesso else 0, agora, nome_tool),
+                )
+
+    def aprender_e_executar(
+        self,
+        nome_tool: str,
+        args_iniciais: Sequence[str],
+        alvo_recurso: str = "local",
+        max_tentativas: int = 3,
+        timeout_s: float = 10.0,
+        exigir_json: bool = False,
+        binario_fallback: Optional[str] = None,
+        prefixo_args: Sequence[str] = (),
+    ) -> Tuple[ResultadoExecucaoTerminal, FichaFerramentaCLI, Optional[Any]]:
+        """
+        Executa ciclo `tool learn` sobre ferramenta cadastrada (ou cadastra via `--help`):
+        - Suporta saída em texto puro (`exigir_json=False`) ou JSON estrito (`exigir_json=True`);
+        - Aplica PEP anti-injection antes de toda tentativa corrigida;
+        - Em impasse ou bloqueio anti-injection, retorna `RelatorioImpasseRegra4` sem falsos sucessos.
+        """
+        from Spores.motor_aprendizado_cli import RelatorioImpasseRegra4
+
+        ficha = self.obter_ferramenta(nome_tool)
+        if ficha is None:
+            bin_reg = binario_fallback or nome_tool
+            ficha = self.registrar_ferramenta(
+                nome=nome_tool,
+                binario=bin_reg,
+                usar_help=True,
+                prefixo_args=prefixo_args,
+            )
+
+        flags_banidas: set[str] = set()
+        args_correntes = list(args_iniciais)
+        ultimo_res: Optional[ResultadoExecucaoTerminal] = None
+
+        for tentativa in range(1, max(1, int(max_tentativas)) + 1):
+            # Na primeira iteração pode conter flag ruim para disparar aprendizado; a partir da tentativa >= 2
+            # ou se contiver metacaractere em qualquer tentativa, aplica PEP estrita antes do spawn.
+            erro_sec = self.validar_argumentos_anti_injection(args_correntes, ficha)
+            if erro_sec and (tentativa > 1 or any(m in tok for tok in args_correntes for m in _METACARACTERES_INJECTION)):
+                rel_inj = RelatorioImpasseRegra4(
+                    status_epistemico="ABORTO_REGRA_4_ANTI_INJECTION",
+                    ferramenta=nome_tool,
+                    causa_raiz=erro_sec,
+                    evidencia_terminal=ultimo_res.stderr if ultimo_res else "",
+                    tentativas_executadas=tentativa - 1,
+                    acao_humana_requerida="Fornecer flags válidas presentes no --help ou aprovar manualmente.",
+                )
+                res_veto = ultimo_res or ResultadoExecucaoTerminal(
+                    comando=(ficha.binario, *prefixo_args, *args_correntes),
+                    binario=ficha.binario,
+                    returncode=2,
+                    stdout="",
+                    stderr=erro_sec,
+                    duracao_ms=0.0,
+                    timed_out=False,
+                    causa=CausaErroTerminal.CLI_SYNTAX_ERROR,
+                    classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                    flags_invalidas_detectadas=tuple(t for t in args_correntes if t.startswith("-")),
+                    arvore_encerrada_limpa=True,
+                )
+                self._registrar_learn_memory(
+                    nome_tool, res_veto.comando, res_veto.causa, erro_sec, "PEP_ANTI_INJECTION", list(flags_banidas), args_correntes, sucesso=False
+                )
+                return res_veto, ficha, rel_inj
+
+            cmd = [ficha.binario] + list(prefixo_args) + args_correntes
+            res = self.executar_comando(
+                cmd,
+                timeout_s=timeout_s,
+                alvo_recurso=alvo_recurso,
+                verificar_politica=True,
+            )
+            ultimo_res = res
+
+            if res.returncode == 0 and res.causa == CausaErroTerminal.SUCESSO:
+                if exigir_json:
+                    try:
+                        parsed = json.loads(res.stdout)
+                        if not isinstance(parsed, dict) or not parsed:
+                            raise ValueError("JSON vazio")
+                    except Exception as exc_j:
+                        rel_j = RelatorioImpasseRegra4(
+                            status_epistemico="ABORTO_REGRA_4_SAIDA_INCONSISTENTE",
+                            ferramenta=nome_tool,
+                            causa_raiz=f"Saída não é JSON válido (exigir_json=True): {exc_j}",
+                            evidencia_terminal=res.stdout[:200],
+                            tentativas_executadas=tentativa,
+                            acao_humana_requerida="Desabilitar exigir_json ou verificar versão da ferramenta.",
+                        )
+                        self._registrar_learn_memory(
+                            nome_tool, cmd, CausaErroTerminal.RUNTIME_ERROR, str(exc_j), "JSON_INVALIDO", list(flags_banidas), args_correntes, sucesso=False
+                        )
+                        return res, ficha, rel_j
+                self._registrar_learn_memory(
+                    nome_tool, cmd, CausaErroTerminal.SUCESSO, res.stderr, "DOMINADA_SUCESSO", list(flags_banidas), args_correntes, sucesso=True
+                )
+                return res, ficha, None
+
+            for f_inv in res.flags_invalidas_detectadas:
+                flags_banidas.add(f_inv)
+            for tok in args_correntes:
+                if tok.startswith("-") and ficha.flags_descobertas and tok.split("=", 1)[0] not in ficha.flags_descobertas:
+                    flags_banidas.add(tok.split("=", 1)[0])
+
+            # Atualiza flags --help caso não tenha sido carregado antes
+            if not ficha.flags_descobertas and ficha.caminho_resolvido:
+                ficha = self.registrar_ferramenta(
+                    nome=nome_tool,
+                    binario=ficha.binario,
+                    usar_help=True,
+                    prefixo_args=prefixo_args,
+                )
+
+            if res.causa in (
+                CausaErroTerminal.BINARY_NOT_FOUND,
+                CausaErroTerminal.PERMISSION_DENIED,
+            ):
+                rel_sys = RelatorioImpasseRegra4(
+                    status_epistemico=f"ABORTO_REGRA_4_{res.causa.value}",
+                    ferramenta=nome_tool,
+                    causa_raiz=res.stderr or res.causa.value,
+                    evidencia_terminal=res.stderr[:250],
+                    tentativas_executadas=tentativa,
+                    acao_humana_requerida=f"Verificar instalação/permissão de '{ficha.binario}'.",
+                )
+                self._registrar_learn_memory(
+                    nome_tool, cmd, res.causa, res.stderr, rel_sys.status_epistemico, list(flags_banidas), [], sucesso=False
+                )
+                return res, ficha, rel_sys
+
+            # Sintetiza próximo vetor filtrando flags inválidas e mantendo valores posicionais/associados
+            novos_args, erro_llm_inj = self._reparar_com_estado(
+                args_anteriores=args_correntes,
+                ficha=ficha,
+                flags_banidas=flags_banidas,
+                alvo_recurso=alvo_recurso,
+            )
+
+            erro_novos = erro_llm_inj or self.validar_argumentos_anti_injection(novos_args, ficha)
+            if erro_novos:
+                rel_guard = RelatorioImpasseRegra4(
+                    status_epistemico="ABORTO_REGRA_4_ANTI_INJECTION",
+                    ferramenta=nome_tool,
+                    causa_raiz=erro_novos,
+                    evidencia_terminal=res.stderr[:250],
+                    tentativas_executadas=tentativa,
+                    acao_humana_requerida="Ajustar argumentos compatíveis com --help.",
+                )
+                self._registrar_learn_memory(
+                    nome_tool, cmd, res.causa, res.stderr, erro_novos, list(flags_banidas), novos_args, sucesso=False
+                )
+                return res, ficha, rel_guard
+
+            self._registrar_learn_memory(
+                nome_tool, cmd, res.causa, res.stderr, "REPARO_COM_HELP", list(flags_banidas), novos_args, sucesso=None
+            )
+            args_correntes = novos_args
+
+        assert ultimo_res is not None
+        rel_lim = RelatorioImpasseRegra4(
+            status_epistemico="ABORTO_REGRA_4_LIMITE_TENTATIVAS",
+            ferramenta=nome_tool,
+            causa_raiz=f"Ferramenta '{nome_tool}' não convergiu em {max_tentativas} tentativas ({ultimo_res.causa.value}).",
+            evidencia_terminal=ultimo_res.stderr[:250] or ultimo_res.stdout[:250],
+            tentativas_executadas=max_tentativas,
+            acao_humana_requerida="Revisar sintaxe ou argumentos da ferramenta.",
+        )
+        self._registrar_learn_memory(
+            nome_tool, ultimo_res.comando, ultimo_res.causa, ultimo_res.stderr, "LIMITE_TENTATIVAS", list(flags_banidas), args_correntes, sucesso=False
+        )
+        return ultimo_res, ficha, rel_lim
+
+    def _reparar_argumentos_com_help(
+        self,
+        args_anteriores: Sequence[str],
+        ficha: FichaFerramentaCLI,
+        flags_banidas: set[str],
+        alvo_recurso: str,
+    ) -> List[str]:
+        """Remove flags banidas e tenta casar flags válidas descobertas no `--help`."""
+        novos_args, _ = self._reparar_com_estado(
+            args_anteriores=args_anteriores,
+            ficha=ficha,
+            flags_banidas=flags_banidas,
+            alvo_recurso=alvo_recurso,
+        )
+        return novos_args
+
+    def _reparar_com_estado(
+        self,
+        args_anteriores: Sequence[str],
+        ficha: FichaFerramentaCLI,
+        flags_banidas: set[str],
+        alvo_recurso: str,
+    ) -> Tuple[List[str], Optional[str]]:
+        """Syntetiza reparo com `--help` + PEP estrita e reporta veto LLM se injetado."""
+        limpos: List[str] = []
+        pular_proximo = False
+        flags_presentes: set[str] = set()
+        for idx, tok in enumerate(args_anteriores):
+            if pular_proximo:
+                pular_proximo = False
+                continue
+            if tok.startswith("-"):
+                f_nome = tok.split("=", 1)[0]
+                if f_nome in flags_banidas:
+                    if "=" not in tok and idx + 1 < len(args_anteriores) and not str(args_anteriores[idx + 1]).startswith("-"):
+                        pular_proximo = True
+                    continue
+                flags_presentes.add(f_nome)
+            limpos.append(str(tok))
+
+        erro_llm_pep: Optional[str] = None
+        # Opcionalmente consulta OllamaAdapter se injetado, sempre filtrando via PEP estrita
+        if self.llm_adapter is not None and hasattr(self.llm_adapter, "inferir_impasse"):
+            try:
+                resp = self.llm_adapter.inferir_impasse(
+                    {
+                        "ferramenta": ficha.nome,
+                        "flags_descobertas": list(ficha.flags_descobertas),
+                        "flags_banidas": sorted(flags_banidas),
+                        "args_anteriores": list(args_anteriores),
+                    },
+                    timeout_segundos=3.0,
+                )
+                if not getattr(resp, "erro_ou_fallback", True):
+                    sugestao: List[str] = []
+                    for acao in getattr(resp, "acoes_recomendadas", []):
+                        if isinstance(acao, str) and acao.strip():
+                            tokens_sug = acao.split()
+                            sugestao.extend(tokens_sug)
+                    if sugestao:
+                        erro_sug = self.validar_argumentos_anti_injection(sugestao, ficha)
+                        if erro_sug is None:
+                            return sugestao, None
+                        erro_llm_pep = f"Sugestão LLM vetada pelo PEP anti-injection: {erro_sug}"
+            except Exception as exc:
+                logger.debug("Fallback determinístico de síntese CLI após erro LLM: %s", exc)
+
+        adicionou_flag_help = False
+        for flag in ficha.flags_descobertas:
+            if flag in flags_banidas or flag == "--help" or flag in flags_presentes:
+                continue
+            if any(k in flag for k in ("alvo", "host", "target")):
+                limpos.extend([flag, alvo_recurso])
+                adicionou_flag_help = True
+            elif flag in ficha.escolhas_por_flag and ficha.escolhas_por_flag[flag]:
+                limpos.extend([flag, ficha.escolhas_por_flag[flag][0]])
+                adicionou_flag_help = True
+        if erro_llm_pep is not None and not adicionou_flag_help:
+            return limpos, erro_llm_pep
+        return limpos, None
