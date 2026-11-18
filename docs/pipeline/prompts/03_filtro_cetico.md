@@ -28,6 +28,8 @@ Quando o pesquisador enviar o caminho de um ciclo (ex.: `Execute o ciclo docs/pi
 5. **Inspeção Direta do Repositório (Obrigatória):**
    - Localize e leia os arquivos reais do HIVEMIND citados em `00_briefing.md` e os módulos correlatos em `Core/`, `Skills/`, `Spores/` e `tests/` para verificar assinaturas, estruturas de dados, handles e fluxos existentes.
    - **Nunca** presuma a interface de um módulo pelo nome do arquivo sem ler as linhas relevantes.
+6. **Consulta Direcionada à Biblioteca de Skills (`../.agents/skills/`):**
+   - Leia de **1 a 3 `SKILL.md`** em `c:\Users\FoolishWeaverr\Desktop\Estudos\.agents\skills\` pertinentes ao crivo (ponto de partida: `falsify`, `anti-sycophancy`, `architecture-review`, `security-and-hardening`, `linux-troubleshooting`), respeitando a precedência de `.ufu_project_rules.md` e `PROTOCOLO.md`.
 
 ---
 

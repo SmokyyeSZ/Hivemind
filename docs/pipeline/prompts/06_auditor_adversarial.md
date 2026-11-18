@@ -27,6 +27,8 @@ Quando o pesquisador enviar o caminho de um ciclo (ex.: `Execute o ciclo docs/pi
    - Se `status` for `BLOCKED_DIAGNOSTICO`, **pare imediatamente** e informe ao operador que o ciclo aguarda o **Chat 1 (Co-PI — Modo 2: Diagnóstico de Guerra)**.
 5. **Inspeção Direta do Código Real (Zero Confiança Cega):**
    - Nunca confie apenas no resumo de `04_implementacao.md`. Leia diretamente os arquivos criados/alterados e verifique `git status` / `git diff`.
+6. **Consulta Direcionada à Biblioteca de Skills (`../.agents/skills/`):**
+   - Consulte a seção 5 de `docs/pipeline/PROTOCOLO.md` e leia de **1 a 3 `SKILL.md`** em `c:\Users\FoolishWeaverr\Desktop\Estudos\.agents\skills\` pertinentes ao tipo de auditoria (ponto de partida: `find-bugs`, `differential-review`, `logic-diff`, `verification-before-completion`, `falsify`, `security-and-hardening`).
 
 ---
 

@@ -76,3 +76,23 @@ Ordem estrita dos artefatos dentro do ciclo:
 6. `05_auditoria.md`
 
 Todo arquivo do ciclo **deve iniciar com um bloco YAML frontmatter** identificando `cycle_id`, `stage`, `author_role`, `status`, `based_on` (caminhos exatos lidos) e `updated_at`, impedindo descompasso de versão entre chats.
+
+---
+
+## 5. Uso Direcionado da Biblioteca Local de Skills (`2.874` Skills)
+
+O workspace raiz mantém uma biblioteca especializada de **2.874 skills** em:
+- Caminho a partir de `Estudos/Hivemind/`: `../.agents/skills/<nome>/SKILL.md`
+- Caminho absoluto Windows: `c:\Users\FoolishWeaverr\Desktop\Estudos\.agents\skills\<nome>\SKILL.md`
+
+**Protocolo obrigatório de economia de contexto e precedência:**
+1. **Descoberta seletiva:** Antes de executar um ciclo, cada cadeira lista/filtra apenas os nomes relevantes ao domínio da tarefa (ex.: Linux, async Python, POSIX shell, pentest/recon, segurança, testes, git) e lê o `SKILL.md` de **1 a 3 skills mais aderentes** — jamais carregue dezenas de skills de uma vez.
+2. **Precedência Normativa:** `.ufu_project_rules.md` (14 Regras) e `AGENTS.md` (Zero Mocks + Air-Gap Git) prevalecem sobre qualquer instrução genérica de uma skill. Skills como `git-pushing` são **terminantemente proibidas**, e qualquer exemplo de teste usando mocks em alguma skill deve ser adaptado para execução real sem mocks (Regra 1).
+3. **Referência curada por cadeira (ponto de partida verificado):**
+   - **Chat 1 (Co-PI):** `using-agent-skills`, `deep-research-framework`, `architecture`, `anti-sycophancy`, `phase-gated-debugging`
+   - **Chat 2 (Pesquisador):** `deep-research`, `efficient-web-research`, `architecture-patterns`, `async-python-patterns`, `linux-hardening`, `pentest-tools`, `web2-recon`, `ssh-penetration-testing` *(sempre checando contra Tier 1–3)*
+   - **Chat 3 (Filtro Cético):** `falsify`, `anti-sycophancy`, `architecture-review`, `security-and-hardening`, `linux-troubleshooting`
+   - **Chat 4 (Arquiteto):** `spec-driven-development`, `architecture-decision-records`, `error-handling-patterns`, `database-design`, `python-patterns`, `async-python-patterns`, `posix-shell-pro`, `windows-shell-reliability`
+   - **Chat 5 (Programador):** `python-pro`, `python-testing-patterns`, `test-driven-development`, `bash-defensive-patterns`, `powershell-windows`, `systematic-debugging`, `logic-locate`
+   - **Chat 6 (Auditor):** `find-bugs`, `differential-review`, `logic-diff`, `verification-before-completion`, `falsify`, `security-and-hardening`
+   - **Chat 7 (Guardião Git Local):** `git-workflow-and-versioning`, `git-commit-message`, `git-hooks-automation`, `resolving-merge-conflicts` *(proibida `git-pushing`)*

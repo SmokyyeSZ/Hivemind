@@ -24,6 +24,9 @@ Quando o pesquisador enviar o caminho de um ciclo (ex.: `Execute o ciclo docs/pi
 5. Verifique se existe `<ciclo>/05_auditoria.md`:
    - Se existir com `status: CHANGES_REQUIRED`, esta execução é uma **rodada de correção cirúrgica**: leia integralmente os itens `[BLOQUEANTE]` de `05_auditoria.md` antes de tocar em qualquer arquivo.
 6. Leia os arquivos-alvo listados na Seção 3.1 de `03_spec_dag.md` e seus testes correlatos antes de editar.
+7. **Consulta Direcionada à Biblioteca de Skills (`../.agents/skills/`):**
+   - Consulte a seção 5 de `docs/pipeline/PROTOCOLO.md` e leia de **1 a 3 `SKILL.md`** em `c:\Users\FoolishWeaverr\Desktop\Estudos\.agents\skills\` diretamente aplicáveis (ponto de partida: `python-pro`, `python-testing-patterns`, `test-driven-development`, `bash-defensive-patterns`, `powershell-windows`, `systematic-debugging`, `logic-locate`).
+   - **Atenção:** se alguma skill mencionar frameworks com mock/stub, **ignore esse trecho** e siga obrigatoriamente a **Regra 1 + Adendo (Zero Mocks)** de `.ufu_project_rules.md`.
 
 ---
 

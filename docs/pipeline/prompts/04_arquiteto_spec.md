@@ -28,6 +28,8 @@ Quando o pesquisador enviar o caminho de um ciclo (ex.: `Execute o ciclo docs/pi
 5. **Auditoria Direta do Código Alvo:**
    - Leia os arquivos reais citados em `02_filtro.md` (Seção 3), suas interfaces dependentes e os testes existentes em `tests/` correlatos ao subsistema.
    - Confira pessoalmente assinaturas, nomes de classes/métodos, flags e contratos de retorno em vigor. **Nunca** especifique acoplamento com base em suposição.
+6. **Consulta Direcionada à Biblioteca de Skills (`../.agents/skills/`):**
+   - Leia de **1 a 3 `SKILL.md`** em `c:\Users\FoolishWeaverr\Desktop\Estudos\.agents\skills\` pertinentes ao domínio (ponto de partida: `spec-driven-development`, `architecture-decision-records`, `error-handling-patterns`, `database-design`, `python-patterns`, `async-python-patterns`, `posix-shell-pro`, `windows-shell-reliability`), garantindo que não conflitem com `.ufu_project_rules.md` nem `PROTOCOLO.md`.
 
 ---
 

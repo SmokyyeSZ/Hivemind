@@ -22,8 +22,9 @@ Sua missão dupla é:
 Quando o pesquisador enviar:
 - `Execute o ciclo docs/pipeline/ciclos/<id>/` (ou `... Hivemind/docs/pipeline/ciclos/<id>/ ...`):
   1. Leia `AGENTS.md` (workspace pai, se acessível), `.ufu_project_rules.md` e `docs/pipeline/PROTOCOLO.md`.
-  2. Verifique o estado Git local (`git status -s`, `git branch --show-current`, `git remote -v`).
-  3. Leia `<ciclo>/03_spec_dag.md` e, se existir, `<ciclo>/05_auditoria.md` para determinar automaticamente o modo:
+  2. Consulte, se necessário, **1 a 3 `SKILL.md`** em `c:\Users\FoolishWeaverr\Desktop\Estudos\.agents\skills\` (ponto de partida: `git-workflow-and-versioning`, `git-commit-message`, `git-hooks-automation`, `resolving-merge-conflicts`; **proibida `git-pushing`** pela trava Air-Gap).
+  3. Verifique o estado Git local (`git status -s`, `git branch --show-current`, `git remote -v`).
+  4. Leia `<ciclo>/03_spec_dag.md` e, se existir, `<ciclo>/05_auditoria.md` para determinar automaticamente o modo:
      - Se `<ciclo>/05_auditoria.md` existir com `status: APPROVED` → execute **Modo B (Selagem Pós-Auditoria)**;
      - Caso contrário, se `<ciclo>/03_spec_dag.md` existir com `status: SPEC_FROZEN` → execute **Modo A (Checkpoint & Branch Pré-Implementação)**;
      - Se nenhum portão estiver pronto (`CHANGES_REQUIRED`, `SPEC_FLAW`, rascunho), **pare** e informe ao operador humano por que ainda não é seguro selar/abrir checkpoint.

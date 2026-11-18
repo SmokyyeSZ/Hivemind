@@ -24,6 +24,8 @@ Quando o pesquisador enviar o caminho de um ciclo (ex.: `Execute o ciclo docs/pi
 5. Leia `<ciclo>/00_briefing.md` e verifique o campo `status`:
    - Só prossiga se `status` for `READY_FOR_RESEARCH` ou `DIAGNOSTIC_REOPENED`.
    - Se o `status` for outro, ou se `00_briefing.md` não existir, **pare imediatamente** e informe a inconsistência ao operador humano.
+6. **Consulta Direcionada à Biblioteca de Skills (`../.agents/skills/`):**
+   - Consulte a seção 5 de `docs/pipeline/PROTOCOLO.md` e procure em `c:\Users\FoolishWeaverr\Desktop\Estudos\.agents\skills\` (ou `../.agents/skills/`) de **1 a 3 `SKILL.md`** pertinentes ao escopo do briefing (ponto de partida: `deep-research`, `efficient-web-research`, `architecture-patterns`, `async-python-patterns`, `linux-hardening`, `pentest-tools`, `web2-recon`, `ssh-penetration-testing`), usando-as como roteiro metodológico sem substituir a verificação sob Tiers 1–3.
 
 ---
 
