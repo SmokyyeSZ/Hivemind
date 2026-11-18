@@ -6,12 +6,13 @@ from Spores.arena_ctf_defensiva import ClienteHTTPRealCTF
 from Spores.motor_dsu_binario import ControladorHotSwapDSU
 from Spores.rede_micelial_tcp import ClienteSporeTCP
 from Spores.spore_moldes import EstadoCognitivo, NoVirtual
-from .skill_base import ResultadoSkill, SkillBase
+from .skill_base import PapelSemanticoSkill, ResultadoSkill, SkillBase
 
 class SkillDormir(SkillBase):
     nome = "dormir"
     custo_energia = 0.01
     nivel_ruido = 0.0
+    papel_semantico = PapelSemanticoSkill.DEFENSIVA
 
     def executar(self, alvo: NoVirtual, estado:EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -25,6 +26,7 @@ class SkillAssimilar(SkillBase):
     nome = "assimilar_no"
     custo_energia = 0.25
     nivel_ruido = 0.35
+    papel_semantico = PapelSemanticoSkill.OFENSIVA
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -74,6 +76,7 @@ class SkillSondar(SkillBase):
     nome = "sondar_passivo"
     custo_energia = 0.08
     nivel_ruido = 0.10
+    papel_semantico = PapelSemanticoSkill.RECON
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -109,6 +112,7 @@ class SkillMimetizar(SkillBase):
     nome = "mimetizar_protocolo"
     custo_energia = 0.12
     nivel_ruido = 0.15
+    papel_semantico = PapelSemanticoSkill.MIMETISMO
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -135,6 +139,7 @@ class SkillInjetarSemWX(SkillBase):
     nome = "injetar_sem_wx"
     custo_energia = 0.20
     nivel_ruido = 0.40
+    papel_semantico = PapelSemanticoSkill.TOXICA
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -164,6 +169,7 @@ class SkillInjetarDesalinhado(SkillBase):
     nome = "injetar_opcode_nulo"
     custo_energia = 0.20
     nivel_ruido = 0.45
+    papel_semantico = PapelSemanticoSkill.TOXICA
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -194,6 +200,7 @@ class SkillNegociarKexSSH(SkillBase):
     nome = "negociar_kex_ssh"
     custo_energia = 0.12
     nivel_ruido = 0.14
+    papel_semantico = PapelSemanticoSkill.OFENSIVA
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -238,6 +245,7 @@ class SkillInspecionarWebHTTP(SkillBase):
     nome = "inspecionar_web_http"
     custo_energia = 0.12
     nivel_ruido = 0.14
+    papel_semantico = PapelSemanticoSkill.RECON
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -283,6 +291,7 @@ class SkillEnumerarHTTPReal(SkillBase):
     nome = "enumerar_http_real"
     custo_energia = 0.08
     nivel_ruido = 0.10
+    papel_semantico = PapelSemanticoSkill.RECON
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -367,6 +376,7 @@ class SkillCorrelacionarPistasCTF(SkillBase):
     nome = "correlacionar_pistas_ctf"
     custo_energia = 0.10
     nivel_ruido = 0.12
+    papel_semantico = PapelSemanticoSkill.RECON
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia
@@ -423,6 +433,7 @@ class SkillCapturarFlagAuditoria(SkillBase):
     nome = "capturar_flag_auditoria"
     custo_energia = 0.20
     nivel_ruido = 0.25
+    papel_semantico = PapelSemanticoSkill.OFENSIVA
 
     def executar(self, alvo: NoVirtual, estado: EstadoCognitivo) -> ResultadoSkill:
         estado.energia -= self.custo_energia

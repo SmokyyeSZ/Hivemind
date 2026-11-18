@@ -521,6 +521,7 @@ class TestHivemindColonia(unittest.TestCase):
         self.mother.registrar_colonia("Colonia_Alpha", "batedor", 4, [honeypot_rede])
         self.mother.registrar_colonia("Colonia_Beta", "assimilador", 6, [honeypot_rede, fw_rede])
 
+        random.seed(1)
         rel_rede = self.mother.orquestrar_rede_de_colonias(yuki, nythral, exploracao_base=0.05)
         self.assertIn("SIG_MULTI_COL", self.mother.extrair_epigenetica())
         # Colônia Beta já recebe o anticorpo descoberto pela Colônia Alpha na mesma rodada e tem 0 baixas!

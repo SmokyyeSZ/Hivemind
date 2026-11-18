@@ -1,0 +1,751 @@
+"""
+========================================================================================
+HIVEMIND — ADAPTADOR LLM REST LOCAL (OLLAMA)
+Arquivo: Core/ollama_adapter.py
+Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
+
+CONTRATOS E INVARIANTES:
+1. REST Local Loopback: Conecta-se a http://localhost:11434 sem violar o air-gap.
+2. Não Bloqueante: Chamadas HTTP são despachadas em threading.Thread com retorno via queue.Queue.
+3. Tratamento Resiliente: Timeout (default 60s) ou recusa de conexão ativam fallback determinístico
+   com confianca = -1.0, auditando em historico_llm_inferencia quando db_path estiver configurado.
+4. Preservação: Herda BaseLLMAdapter de llm_adapter.py sem alterar arquivos existentes.
+========================================================================================
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import queue
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import weakref
+from dataclasses import dataclass
+from datetime import datetime
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
+
+# Garante acesso à raiz do repositório para importação de llm_adapter
+RAIZ_REPOSITORIO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if RAIZ_REPOSITORIO not in sys.path:
+    sys.path.insert(0, RAIZ_REPOSITORIO)
+
+logger = logging.getLogger("Hivemind.OllamaAdapter")
+
+try:
+    import requests
+    TEM_REQUESTS = True
+except ImportError:
+    # HIVEMIND-AUDIT-FIX-007
+    logger.warning(
+        "[%s] Dependência 'requests' indisponível. Operando em modo degradado com urllib.",
+        __name__,
+    )
+    TEM_REQUESTS = False
+    requests = None  # type: ignore
+
+from llm_adapter import BaseLLMAdapter, RespostaLLMEstruturada
+
+try:
+    from Core.sqlite_gateway import GerenciadorSQLiteWAL, ModoBancoSQLite
+except ImportError:
+    try:
+        from sqlite_gateway import GerenciadorSQLiteWAL, ModoBancoSQLite
+    except ImportError:
+        GerenciadorSQLiteWAL = None  # type: ignore
+        ModoBancoSQLite = None  # type: ignore
+
+try:
+    from Core.context_builder import ContextBuilder
+    from Core.skill_registry import SkillRegistry
+    from Core.training_pipeline import TrainingPipeline
+except ImportError:
+    # HIVEMIND-AUDIT-FIX-007
+    logger.warning(
+        "[%s] Dependência 'Core.context_builder/skill_registry/training_pipeline' indisponível. "
+        "Operando em modo degradado — funcionalidade reduzida.",
+        __name__,
+    )
+    ContextBuilder = object  # type: ignore
+    SkillRegistry = object  # type: ignore
+    TrainingPipeline = object  # type: ignore
+
+
+class EstadoCircuitBreaker(str, Enum):
+    """Estados canônicos do disjuntor (Circuit Breaker) de inferência Ollama."""
+
+    FECHADO = "FECHADO"
+    ABERTO = "ABERTO"
+    SEMI_ABERTO = "SEMI_ABERTO"
+
+
+@dataclass(frozen=True)
+class TelemetriaCircuitBreaker:
+    """Snapshot auditável do estado atual do Circuit Breaker HTTP."""
+
+    estado: EstadoCircuitBreaker
+    falhas_consecutivas: int
+    total_aberturas: int
+    ultimo_erro: str
+    restante_cooldown_s: float
+
+
+def _encerrar_gateway_finalizer(gw: Any) -> None:
+    if gw is not None:
+        try:
+            gw.fechar()
+        except Exception:
+            pass
+
+
+class OllamaAdapter(BaseLLMAdapter):
+    """
+    Adaptador de inferência REST local para o daemon Ollama (http://localhost:11434).
+    Implementa a interface BaseLLMAdapter com Circuit Breaker determinístico,
+    política HTTP anti-retry 4xx, zero vazamento de descritores/sockets e suporte WAL.
+    """
+
+    SYSTEM_PROMPT_ESTRUTURADO = (
+        "Você é o núcleo analítico de deliberação do projeto HIVEMIND (UFU/FACOM). "
+        "Sua resposta deve ser EXCLUSIVAMENTE um objeto JSON válido, sem texto introdutório, "
+        "sem blocos markdown e sem explicações externas. "
+        "Campos obrigatórios: 'decisao', 'justificativa', 'confianca_estimada', 'acoes_recomendadas'."
+    )
+
+    def __init__(
+        self,
+        endpoint_url: str = "http://localhost:11434",
+        modelo: str = "mothermind",  # HIVEMIND-MOTHER-PATCH-v1: Modelo soberano padrão mothermind
+        timeout_segundos: float = 15.0,
+        db_path: Optional[str] = None,
+        context_builder: Optional[ContextBuilder] = None,  # HIVEMIND-MOTHER-PATCH-v2: Injeção de ContextBuilder
+        training_pipeline: Optional[TrainingPipeline] = None,  # HIVEMIND-MOTHER-PATCH-v2: Injeção de TrainingPipeline
+        skill_registry: Optional[SkillRegistry] = None,  # HIVEMIND-MOTHER-PATCH-v2: Injeção de SkillRegistry
+        db_gateway: Optional[Any] = None,
+        auditoria_interna: bool = True,
+        limiar_falhas_cb: int = 3,
+        janela_reset_cb_s: float = 30.0,
+        max_tentativas: int = 2,
+        usar_urllib: bool = False,
+    ) -> None:
+        self.endpoint_url = endpoint_url.rstrip("/")
+        self.modelo = modelo
+        self.timeout_segundos = max(0.05, float(timeout_segundos))
+        self.db_path = db_path
+        self.context_builder = context_builder
+        self.training_pipeline = training_pipeline
+        self.skill_registry = skill_registry
+        self.db_gateway = db_gateway
+        self.auditoria_interna = bool(auditoria_interna)
+        self.limiar_falhas_cb = max(1, int(limiar_falhas_cb))
+        self.janela_reset_cb_s = max(0.01, float(janela_reset_cb_s))
+        self.max_tentativas = max(1, int(max_tentativas))
+        self.usar_urllib = bool(usar_urllib)
+
+        self.lock = threading.Lock()
+        self._cb_lock = threading.RLock()
+        self._semi_aberto_lock = threading.RLock()
+        self._cb_estado = EstadoCircuitBreaker.FECHADO
+        self._cb_falhas_consecutivas = 0
+        self._cb_total_aberturas = 0
+        self._cb_ts_abertura = 0.0
+        self._cb_ultimo_erro = ""
+        self._gateway_interno: Optional[Any] = None
+        self._gateway_finalizer: Optional[weakref.finalize] = None
+
+    @staticmethod
+    def _eh_loopback(url: str) -> bool:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+        return host in {"127.0.0.1", "localhost", "::1"}
+
+    def vincular_governanca(
+        self,
+        db_gateway: Optional[Any],
+        context_builder: Optional[Any] = None,
+        training_pipeline: Optional[Any] = None,
+        skill_registry: Optional[Any] = None,
+        auditoria_interna: bool = False,
+    ) -> None:
+        """Vincula a infraestrutura WAL/Meta-Córtex da MotherMind evitando dupla auditoria."""
+        with self.lock:
+            if db_gateway is not None:
+                self.db_gateway = db_gateway
+            if context_builder is not None:
+                self.context_builder = context_builder
+            if training_pipeline is not None:
+                self.training_pipeline = training_pipeline
+            if skill_registry is not None:
+                self.skill_registry = skill_registry
+            self.auditoria_interna = bool(auditoria_interna)
+
+    def fechar(self) -> None:
+        """Libera eventual gateway SQLite `:memory:` interno de forma determinística."""
+        with self.lock:
+            gw = self._gateway_interno
+            self._gateway_interno = None
+            if self._gateway_finalizer is not None:
+                self._gateway_finalizer.detach()
+                self._gateway_finalizer = None
+        if gw is not None:
+            gw.fechar()
+
+    def _atualizar_estado_cb_bloqueado(self) -> None:
+        if self._cb_estado == EstadoCircuitBreaker.ABERTO:
+            decorrido = time.monotonic() - self._cb_ts_abertura
+            if decorrido >= self.janela_reset_cb_s:
+                self._cb_estado = EstadoCircuitBreaker.SEMI_ABERTO
+
+    def obter_estado_circuit_breaker(self) -> TelemetriaCircuitBreaker:
+        """Retorna snapshot atual do Circuit Breaker com cooldown restante calculado."""
+        with self._cb_lock:
+            self._atualizar_estado_cb_bloqueado()
+            restante = 0.0
+            if self._cb_estado == EstadoCircuitBreaker.ABERTO:
+                restante = max(0.0, self.janela_reset_cb_s - (time.monotonic() - self._cb_ts_abertura))
+            return TelemetriaCircuitBreaker(
+                estado=self._cb_estado,
+                falhas_consecutivas=self._cb_falhas_consecutivas,
+                total_aberturas=self._cb_total_aberturas,
+                ultimo_erro=self._cb_ultimo_erro,
+                restante_cooldown_s=round(restante, 3),
+            )
+
+    def _registrar_resultado_cb(self, sucesso: bool, erro: Optional[str], retentavel: bool) -> None:
+        with self._cb_lock:
+            if sucesso:
+                self._cb_estado = EstadoCircuitBreaker.FECHADO
+                self._cb_falhas_consecutivas = 0
+                self._cb_ultimo_erro = ""
+                return
+
+            self._cb_ultimo_erro = str(erro or "")
+            if not retentavel:
+                if self._cb_estado == EstadoCircuitBreaker.SEMI_ABERTO:
+                    self._cb_estado = EstadoCircuitBreaker.FECHADO
+                    self._cb_falhas_consecutivas = 0
+                return
+
+            if self._cb_estado == EstadoCircuitBreaker.SEMI_ABERTO:
+                self._cb_estado = EstadoCircuitBreaker.ABERTO
+                self._cb_ts_abertura = time.monotonic()
+                self._cb_total_aberturas += 1
+                self._cb_falhas_consecutivas = max(
+                    self._cb_falhas_consecutivas + 1, self.limiar_falhas_cb
+                )
+            else:
+                self._cb_falhas_consecutivas += 1
+                if self._cb_falhas_consecutivas >= self.limiar_falhas_cb:
+                    self._cb_estado = EstadoCircuitBreaker.ABERTO
+                    self._cb_ts_abertura = time.monotonic()
+                    self._cb_total_aberturas += 1
+
+    def verificar_ollama_disponivel(self) -> bool:
+        """Verifica se o daemon Ollama está ouvindo em loopback (timeout de 2 segundos)."""
+        url = f"{self.endpoint_url}/"
+        loopback = self._eh_loopback(url)
+        try:
+            if TEM_REQUESTS and requests is not None and not self.usar_urllib:
+                with requests.Session() as sessao:
+                    if loopback:
+                        sessao.trust_env = False
+                    with sessao.get(url, timeout=2.0) as resp:
+                        return resp.status_code == 200
+            else:
+                req = urllib.request.Request(url, method="GET")
+                opener = (
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    if loopback
+                    else urllib.request.build_opener()
+                )
+                try:
+                    with opener.open(req, timeout=2.0) as resp:
+                        return getattr(resp, "status", 200) == 200
+                except urllib.error.HTTPError as exc:
+                    if hasattr(exc, "close"):
+                        exc.close()
+                    return False
+        except Exception:
+            return False
+
+    def _garantir_e_inserir_auditoria(
+        self,
+        conn: sqlite3.Connection,
+        agora: str,
+        tipo: str,
+        contexto_hash: str,
+        resposta_raw: str,
+        confianca: float,
+        tokens: int,
+        latencia_ms: int,
+    ) -> None:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS historico_llm_inferencia (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp       TEXT    NOT NULL,
+                tipo_chamada    TEXT    NOT NULL,
+                contexto_hash   TEXT    NOT NULL,
+                resposta_raw    TEXT    NOT NULL,
+                confianca       REAL,
+                tokens_gerados  INTEGER,
+                latencia_ms     INTEGER
+            )
+        """)
+        cur.execute(
+            """
+            INSERT INTO historico_llm_inferencia
+            (timestamp, tipo_chamada, contexto_hash, resposta_raw, confianca, tokens_gerados, latencia_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (agora, tipo, contexto_hash, resposta_raw, confianca, tokens, latencia_ms),
+        )
+
+    def _auditar_em_sqlite(
+        self,
+        tipo: str,
+        contexto_hash: str,
+        resposta_raw: str,
+        confianca: float,
+        tokens: int,
+        latencia_ms: int,
+    ) -> None:
+        """Grava auditoria via GerenciadorSQLiteWAL somente quando `auditoria_interna=True`."""
+        if not self.auditoria_interna:
+            return
+        if self.db_gateway is None and not self.db_path:
+            return
+
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            if self.db_gateway is not None:
+                with self.db_gateway.transacao_escrita() as conn:
+                    self._garantir_e_inserir_auditoria(
+                        conn, agora, tipo, contexto_hash, resposta_raw, confianca, tokens, latencia_ms
+                    )
+                return
+
+            assert self.db_path is not None
+            if self.db_path == ":memory:" and GerenciadorSQLiteWAL is not None:
+                with self.lock:
+                    if self._gateway_interno is None:
+                        self._gateway_interno = GerenciadorSQLiteWAL(":memory:")
+                        self._gateway_finalizer = weakref.finalize(
+                            self, _encerrar_gateway_finalizer, self._gateway_interno
+                        )
+                    gw_mem = self._gateway_interno
+                with gw_mem.transacao_escrita() as conn:
+                    self._garantir_e_inserir_auditoria(
+                        conn, agora, tipo, contexto_hash, resposta_raw, confianca, tokens, latencia_ms
+                    )
+                return
+
+            if GerenciadorSQLiteWAL is not None:
+                gw_disco = GerenciadorSQLiteWAL(self.db_path)
+                try:
+                    with gw_disco.transacao_escrita() as conn:
+                        self._garantir_e_inserir_auditoria(
+                            conn, agora, tipo, contexto_hash, resposta_raw, confianca, tokens, latencia_ms
+                        )
+                finally:
+                    gw_disco.fechar()
+                return
+
+            conn = sqlite3.connect(self.db_path)
+            try:
+                self._garantir_e_inserir_auditoria(
+                    conn, agora, tipo, contexto_hash, resposta_raw, confianca, tokens, latencia_ms
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"[OLLAMA-AUDIT] Falha ao auditar em SQLite: {e}")
+
+    def _executar_requisicao_unica_threaded(
+        self,
+        payload: Dict[str, Any],
+        timeout: float,
+    ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool]:
+        """Executa 1 tentativa POST /api/chat isolada garantindo fechamento completo de socket."""
+        resultado_q: queue.Queue = queue.Queue()
+        url = f"{self.endpoint_url}/api/chat"
+        loopback = self._eh_loopback(url)
+
+        def _worker() -> None:
+            t0 = time.perf_counter()
+            try:
+                if TEM_REQUESTS and requests is not None and not self.usar_urllib:
+                    with requests.Session() as sessao:
+                        if loopback:
+                            sessao.trust_env = False
+                        with sessao.post(url, json=payload, timeout=timeout) as resp:
+                            t_total = int((time.perf_counter() - t0) * 1000)
+                            status = int(resp.status_code)
+                            if status == 200:
+                                data = resp.json()
+                                resultado_q.put((data, t_total, None, False))
+                            else:
+                                nao_retentavel = 400 <= status < 500 and status != 429
+                                texto_err = resp.text
+                                resultado_q.put(
+                                    (None, t_total, f"HTTP Status {status}: {texto_err}", not nao_retentavel)
+                                )
+                else:
+                    corpo_bytes = json.dumps(payload).encode("utf-8")
+                    req = urllib.request.Request(
+                        url,
+                        data=corpo_bytes,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    opener = (
+                        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                        if loopback
+                        else urllib.request.build_opener()
+                    )
+                    try:
+                        with opener.open(req, timeout=timeout) as resp:
+                            t_total = int((time.perf_counter() - t0) * 1000)
+                            status = int(getattr(resp, "status", 200))
+                            if status == 200:
+                                data = json.loads(resp.read().decode("utf-8"))
+                                resultado_q.put((data, t_total, None, False))
+                            else:
+                                nao_retentavel = 400 <= status < 500 and status != 429
+                                resultado_q.put((None, t_total, f"HTTP Status {status}", not nao_retentavel))
+                    except urllib.error.HTTPError as exc:
+                        try:
+                            t_total = int((time.perf_counter() - t0) * 1000)
+                            status = int(getattr(exc, "code", 500))
+                            nao_retentavel = 400 <= status < 500 and status != 429
+                            try:
+                                corpo_err = exc.read().decode("utf-8", errors="replace")
+                            except Exception as read_err:
+                                corpo_err = str(read_err)
+                            resultado_q.put(
+                                (None, t_total, f"HTTP Status {status}: {corpo_err}", not nao_retentavel)
+                            )
+                        finally:
+                            if hasattr(exc, "close"):
+                                exc.close()
+            except Exception as exc:
+                t_total = int((time.perf_counter() - t0) * 1000)
+                resultado_q.put((None, t_total, str(exc), True))
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join(timeout=timeout + 1.0)
+
+        if t.is_alive():
+            return None, 0, int(timeout * 1000), "Timeout na thread de inferência Ollama", True
+
+        try:
+            dados, latencia, erro, retentavel = resultado_q.get_nowait()
+            tokens = 0
+            if dados and isinstance(dados, dict):
+                tokens = dados.get("eval_count", 0) or dados.get("prompt_eval_count", 0)
+            return dados, tokens, latencia, erro, retentavel
+        except queue.Empty:
+            return None, 0, int(timeout * 1000), "Fila de resultado vazia", True
+
+    def _executar_tentativas(
+        self,
+        payload: Dict[str, Any],
+        timeout: float,
+        tentativas: int,
+    ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool]:
+        ultimo_resultado: Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool] = (
+            None,
+            0,
+            0,
+            "Sem tentativas executadas",
+            True,
+        )
+        total = max(1, tentativas)
+        for idx in range(1, total + 1):
+            dados, tokens, latencia, erro, retentavel = self._executar_requisicao_unica_threaded(
+                payload, timeout
+            )
+            ultimo_resultado = (dados, tokens, latencia, erro, retentavel)
+            if not erro and dados is not None:
+                return ultimo_resultado
+            if not retentavel:
+                return ultimo_resultado
+            if idx < total:
+                time.sleep(min(0.05 * idx, 0.2))
+        return ultimo_resultado
+
+    def _executar_requisicao_threaded(
+        self,
+        payload: Dict[str, Any],
+        timeout: float,
+    ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str]]:
+        """
+        Executa POST /api/chat protegido por Circuit Breaker e política anti-retry para 4xx.
+        """
+        with self._cb_lock:
+            self._atualizar_estado_cb_bloqueado()
+            if self._cb_estado == EstadoCircuitBreaker.ABERTO:
+                return None, 0, 0, f"CIRCUIT_BREAKER_ABERTO: {self._cb_ultimo_erro}"
+            em_sondagem = self._cb_estado == EstadoCircuitBreaker.SEMI_ABERTO
+
+        if em_sondagem:
+            with self._semi_aberto_lock:
+                with self._cb_lock:
+                    self._atualizar_estado_cb_bloqueado()
+                    if self._cb_estado == EstadoCircuitBreaker.ABERTO:
+                        return None, 0, 0, f"CIRCUIT_BREAKER_ABERTO: {self._cb_ultimo_erro}"
+                    sondagem_agora = self._cb_estado == EstadoCircuitBreaker.SEMI_ABERTO
+                tentativas = 1 if sondagem_agora else self.max_tentativas
+                dados, tokens, latencia, erro, retentavel = self._executar_tentativas(
+                    payload, timeout, tentativas
+                )
+                sucesso = (erro is None) and (dados is not None)
+                self._registrar_resultado_cb(sucesso, erro, retentavel)
+                return dados, tokens, latencia, erro
+
+        dados, tokens, latencia, erro, retentavel = self._executar_tentativas(
+            payload, timeout, self.max_tentativas
+        )
+        sucesso = (erro is None) and (dados is not None)
+        self._registrar_resultado_cb(sucesso, erro, retentavel)
+        return dados, tokens, latencia, erro
+
+    def _processar_chamada_estruturada(
+        self,
+        tipo: str,
+        contexto: Dict[str, Any],
+        timeout: float,
+    ) -> RespostaLLMEstruturada:
+        contexto_limpo = self.sanitizar_contexto_llm(contexto)
+        json_entrada = json.dumps(contexto_limpo, ensure_ascii=False)
+        ctx_hash = hashlib.sha256(json_entrada.encode("utf-8")).hexdigest()
+
+        payload = {
+            "model": self.modelo,
+            "messages": [
+                {"role": "system", "content": f"{self.SYSTEM_PROMPT_ESTRUTURADO} Tarefa: {tipo}"},
+                {"role": "user", "content": f"Contexto de entrada:\n{json_entrada}"},
+            ],
+            "stream": False,
+            "options": {"temperature": 0.1},
+        }
+
+        dados, tokens, latencia, erro = self._executar_requisicao_threaded(payload, timeout)
+
+        if erro or not dados:
+            logger.warning(f"[OLLAMA] Erro na requisição estruturada ({tipo}): {erro}")
+            erro_str = str(erro or "Resposta vazia")
+            prefixo = "CIRCUIT_BREAKER_ABERTO: " if "CIRCUIT_BREAKER_ABERTO" in erro_str else ""
+            resposta_fallback = RespostaLLMEstruturada(
+                decisao="FALLBACK_DETERMINISTICO",
+                justificativa=f"{prefixo}Ollama indisponível ou falha de rede: {erro_str}",
+                confianca_estimada=-1.0,
+                acoes_recomendadas=["ATIVAR_MODO_LEGADO"],
+                resposta_raw=erro_str,
+                tokens_gerados=0,
+                latencia_ms=latencia,
+                erro_ou_fallback=True,
+            )
+            self._auditar_em_sqlite(tipo, ctx_hash, erro_str, -1.0, 0, latencia)
+            return resposta_fallback
+
+        conteudo_raw = dados.get("message", {}).get("content", "").strip()
+
+        # Parse seguro de JSON
+        match_json = re.search(r"\{.*\}", conteudo_raw, re.DOTALL)
+        if match_json:
+            try:
+                parsed = json.loads(match_json.group(0))
+                resp_sucesso = RespostaLLMEstruturada(
+                    decisao=str(parsed.get("decisao", "INDEFINIDO")),
+                    justificativa=str(parsed.get("justificativa", "Sem justificativa fornecida")),
+                    confianca_estimada=float(parsed.get("confianca_estimada", 0.85)),
+                    acoes_recomendadas=list(parsed.get("acoes_recomendadas", [])),
+                    resposta_raw=conteudo_raw,
+                    tokens_gerados=tokens,
+                    latencia_ms=latencia,
+                    erro_ou_fallback=False,
+                )
+                self._auditar_em_sqlite(
+                    tipo, ctx_hash, conteudo_raw, resp_sucesso.confianca_estimada, tokens, latencia
+                )
+                return resp_sucesso
+            except Exception as exc:
+                logger.warning(f"[OLLAMA] Falha no parse JSON retornado: {exc}")
+
+        # Fallback de formatação
+        resp_invalida = RespostaLLMEstruturada(
+            decisao="FALLBACK_DETERMINISTICO",
+            justificativa="Resposta do Ollama não seguiu a estrutura JSON requisitada.",
+            confianca_estimada=-1.0,
+            acoes_recomendadas=["ATIVAR_MODO_LEGADO"],
+            resposta_raw=conteudo_raw,
+            tokens_gerados=tokens,
+            latencia_ms=latencia,
+            erro_ou_fallback=True,
+        )
+        self._auditar_em_sqlite(tipo, ctx_hash, conteudo_raw, -1.0, tokens, latencia)
+        return resp_invalida
+
+    # HIVEMIND-MOTHER-PATCH-v2: Pipeline de Treinamento e Calibração de Confiança
+    def _pos_processar_e_treinar(
+        self,
+        tipo: str,
+        contexto_enviado: Dict[str, Any],
+        resposta: RespostaLLMEstruturada,
+    ) -> None:
+        """Registra a interação no training_pipeline e atualiza SkillRegistry se disponíveis."""
+        if self.training_pipeline and not resposta.erro_ou_fallback:
+            try:
+                dict_resp = {
+                    "decisao": resposta.decisao,
+                    "justificativa": resposta.justificativa,
+                    "confianca_estimada": resposta.confianca_estimada,
+                    "acoes_recomendadas": resposta.acoes_recomendadas,
+                }
+                self.training_pipeline.registrar_interacao(
+                    tipo_chamada=tipo,
+                    contexto=contexto_enviado,
+                    resposta=dict_resp,
+                    confianca=resposta.confianca_estimada,
+                )
+            except Exception as e:
+                logger.warning(f"[OLLAMA-TRAIN] Falha ao registrar interação no pipeline: {e}")
+
+        if self.skill_registry and not resposta.erro_ou_fallback and resposta.confianca_estimada > 0.0:
+            try:
+                # HIVEMIND-AUDIT-FIX-006: Calibração direcionada pela skill aplicada exata
+                nome_skill = contexto_enviado.get("skill_aplicada")
+                if nome_skill:
+                    self.skill_registry.atualizar_confianca(nome_skill, resposta.confianca_estimada)
+                else:
+                    skills_cat = self.skill_registry.buscar_por_categoria(tipo, limite=1)
+                    if skills_cat:
+                        self.skill_registry.atualizar_confianca(
+                            skills_cat[0]["nome"], resposta.confianca_estimada
+                        )
+            except Exception as e:
+                logger.warning(f"[OLLAMA-SKILL] Falha ao atualizar confiança de skill: {e}")
+
+    @staticmethod
+    def _contexto_ja_construido(contexto: Any) -> bool:
+        return (
+            isinstance(contexto, dict)
+            and "schema_resposta_esperado" in contexto
+            and "skills_relevantes" in contexto
+        )
+
+    # HIVEMIND-MOTHER-PATCH-v2: Métodos de Inferência com Enriquecimento e Treinamento
+    def inferir_impasse(
+        self, contexto_impasse: Dict[str, Any], timeout_segundos: Optional[float] = None
+    ) -> RespostaLLMEstruturada:
+        ctx_final = contexto_impasse
+        if self.context_builder and not self._contexto_ja_construido(contexto_impasse):
+            try:
+                ctx_final = self.context_builder.construir_contexto_impasse(
+                    divergencia_yin=contexto_impasse.get("divergencia_yin", contexto_impasse),
+                    divergencia_yang=contexto_impasse.get("divergencia_yang", {}),
+                    historico_epigenetico=contexto_impasse.get("historico_epigenetico", []),
+                )
+            except Exception as e:
+                logger.warning(f"[OLLAMA-CTX] Falha ao construir contexto de impasse: {e}")
+        to = self.timeout_segundos if timeout_segundos is None else float(timeout_segundos)
+        resp = self._processar_chamada_estruturada("impasse", ctx_final, to)
+        self._pos_processar_e_treinar("impasse", ctx_final, resp)
+        return resp
+
+    def inferir_homeostase(
+        self, estado_enxame: Dict[str, Any], timeout_segundos: Optional[float] = None
+    ) -> RespostaLLMEstruturada:
+        ctx_final = estado_enxame
+        if self.context_builder and not self._contexto_ja_construido(estado_enxame):
+            try:
+                ctx_final = self.context_builder.construir_contexto_homeostase(
+                    estado_enxame=estado_enxame,
+                    metricas_sinapticas=estado_enxame.get("metricas", {}),
+                )
+            except Exception as e:
+                logger.warning(f"[OLLAMA-CTX] Falha ao construir contexto de homeostase: {e}")
+        to = self.timeout_segundos if timeout_segundos is None else float(timeout_segundos)
+        resp = self._processar_chamada_estruturada("homeostase", ctx_final, to)
+        self._pos_processar_e_treinar("homeostase", ctx_final, resp)
+        return resp
+
+    def enriquecer_evidencias_bayesianas(
+        self,
+        alvo_contexto: Dict[str, Any],
+        evidencias_disponiveis: List[str],
+        timeout_segundos: Optional[float] = None,
+    ) -> RespostaLLMEstruturada:
+        if self._contexto_ja_construido(alvo_contexto):
+            ctx_final = dict(alvo_contexto)
+        else:
+            ctx_final = {"alvo": alvo_contexto, "candidatas": evidencias_disponiveis}
+            if self.context_builder:
+                try:
+                    ctx_final = self.context_builder.construir_contexto_bayesiano(
+                        hipotese=str(alvo_contexto.get("hipotese", "ASSIMILACAO_ALVO")),
+                        evidencias_brutas=[{"evidencia": e} for e in evidencias_disponiveis],
+                    )
+                except Exception as e:
+                    logger.warning(f"[OLLAMA-CTX] Falha ao construir contexto bayesiano: {e}")
+        to = self.timeout_segundos if timeout_segundos is None else float(timeout_segundos)
+        resp = self._processar_chamada_estruturada("bayesiano", ctx_final, to)
+        self._pos_processar_e_treinar("bayesiano", ctx_final, resp)
+        return resp
+
+    def sintetizar_estrategia(
+        self, contexto_campanha: Dict[str, Any], timeout_segundos: Optional[float] = None
+    ) -> RespostaLLMEstruturada:
+        ctx_final = contexto_campanha
+        if self.context_builder and not self._contexto_ja_construido(contexto_campanha):
+            try:
+                ctx_final = self.context_builder.construir_contexto_estrategia(
+                    objetivo_campanha=str(contexto_campanha.get("objetivo", "COLONIZACAO_DISCRETA")),
+                    surface_map=contexto_campanha.get("surface_map", contexto_campanha),
+                )
+            except Exception as e:
+                logger.warning(f"[OLLAMA-CTX] Falha ao construir contexto de estratégia: {e}")
+        to = self.timeout_segundos if timeout_segundos is None else float(timeout_segundos)
+        resp = self._processar_chamada_estruturada("estrategia", ctx_final, to)
+        self._pos_processar_e_treinar("estrategia", ctx_final, resp)
+        return resp
+
+    def pet_chat(
+        self,
+        historico_mensagens: List[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Tuple[str, int, int, Optional[str]]:
+        """
+        Conversação interativa em linguagem natural para o Pet Terminal.
+        Retorna (texto_resposta, tokens_gerados, latencia_ms, erro).
+        """
+        mensagens: List[Dict[str, str]] = []
+        if system_prompt:
+            mensagens.append({"role": "system", "content": system_prompt})
+        mensagens.extend(historico_mensagens)
+
+        payload = {
+            "model": self.modelo,
+            "messages": mensagens,
+            "stream": False,
+        }
+        to = self.timeout_segundos if timeout is None else float(timeout)
+        dados, tokens, latencia, erro = self._executar_requisicao_threaded(payload, to)
+
+        if erro or not dados:
+            return "", 0, latencia, erro
+
+        texto = dados.get("message", {}).get("content", "").strip()
+        return texto, tokens, latencia, None

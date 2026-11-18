@@ -1,14 +1,21 @@
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+import sys
 
 from Skills.skill_base import SkillBase
 from .cerebro_neural import MicroCerebroSpore
 from .spore_base import SporeBase
 from .spore_moldes import CategoriaIntel, NoVirtual, PacotesSpore
 
+
 class SporeChassis(SporeBase):
-    def __init__(self, chave_feromonio: bytes, skills: List[SkillBase], geracao: int = 1,
-                epigenetica: Optional[Dict[str, float]] = None,
-                pesos_herdados: Optional[List[List[float]]] = None,) -> None:
+    def __init__(
+        self,
+        chave_feromonio: bytes,
+        skills: List[SkillBase],
+        geracao: int = 1,
+        epigenetica: Optional[Dict[str, float]] = None,
+        pesos_herdados: Optional[List[List[float]]] = None,
+    ) -> None:
         super().__init__(chave_feromonio, geracao, epigenetica)
         self.skills = skills
         self.cerebro = MicroCerebroSpore(num_sensores=4, num_skills=len(skills))
@@ -26,8 +33,202 @@ class SporeChassis(SporeBase):
             self.estado.energia * 0.5,
             self.estado.paranoia - 0.40,
             (self.estado.confianca - 0.75) * 5.0,
-            alerta_latencia
+            alerta_latencia,
         ]
+
+    def projetar_sensores_operacionais(self, intel: Any) -> List[float]:
+        """Projeta um IntelReport Win32/CPython para o vetor de 4 sensores do MicroCerebroSpore."""
+        tem_alerta = bool(
+            getattr(intel, "cfg_ativo", False)
+            or getattr(intel, "acg_ativo", False)
+            or any((getattr(intel, "hooks_ntdll", None) or {}).values())
+        )
+        return [
+            self.estado.energia * 0.5,
+            self.estado.paranoia - 0.40,
+            (self.estado.confianca - 0.75) * 5.0,
+            1.5 if tem_alerta else -0.5,
+        ]
+
+    def _resultado_erro_operacional(
+        self,
+        token: Any,
+        mensagem: str,
+    ) -> Any:
+        from Core.ciclo_operacional import ResultadoMissao
+        from Core.escudo_simplex import ModoOperacaoSpore
+        from Skills.assimilador_nativo import ResultadoDesassimilacao
+
+        if getattr(token, "modo", None) == ModoOperacaoSpore.BLUE_CONTER_REVERTER:
+            return ResultadoDesassimilacao(
+                sucesso=False,
+                pid_alvo=int(getattr(token, "pid_alvo", 0)),
+                nome_funcao=str(getattr(token, "nome_funcao", "")),
+                endereco_funcao=0,
+                bytes_restaurados=0,
+                paginas_liberadas=0,
+                erro=mensagem,
+            )
+        return ResultadoMissao(
+            sucesso=False,
+            pid_alvo=int(getattr(token, "pid_alvo", 0)),
+            vetores_tentados=[],
+            vetor_vencedor=None,
+            anticorpos_gerados=[],
+            duracao_total_ms=0.0,
+            kill_switch_ativado=True,
+            relatorio_completo=mensagem,
+            erro_final=mensagem,
+        )
+
+    def executar_missao_operacional(
+        self,
+        token: Any,  # TokenCapacidadeMissao
+        ciclo: Any,  # CicloOperacional
+        valor_original: str = "BLOQUEADO",
+        valor_assimilado: str = "ASSIMILADO",
+        timeout_total_ms: int = 60000,
+    ) -> Tuple[Any, List[PacotesSpore]]:
+        """
+        Execução polimórfica Red/Blue no Plano Rápido governada por TokenCapacidadeMissao HMAC:
+        - Valida chassi vivo, HMAC-SHA256, PID alvo, TTL e anti-PID-reuse (GetProcessTimes)
+          tanto para RED_ASSIMILAR quanto para BLUE_CONTER_REVERTER.
+        - RED_ASSIMILAR: valida crença Bayesiana >= 0.85 e aciona CicloOperacional com token.
+        - BLUE_CONTER_REVERTER: aciona CicloOperacional.reverter_missao com quiescência DSU e token.
+        Nunca chama LLM nem escreve diretamente no SQLite durante o plano rápido.
+        """
+        from Core.escudo_simplex import ModoOperacaoSpore
+
+        pacotes: List[PacotesSpore] = []
+        if not self.vivo or self._chave_feromonio is None:
+            return (
+                self._resultado_erro_operacional(
+                    token,
+                    "VETOED_FAIL_CLOSED: Chassi inativo ou chave de feromônio ausente.",
+                ),
+                pacotes,
+            )
+
+        pid_token = int(getattr(token, "pid_alvo", 0))
+        creation_atual: Optional[int] = None
+        if sys.platform == "win32":
+            try:
+                from Skills.driver_mmu_win32 import DriverMMUWin32
+                creation_atual = DriverMMUWin32().obter_creation_time_processo(pid_token)
+            except Exception as exc:
+                creation_atual = None
+                erro_pre = token.validar_execucao(
+                    chave_colonia=self._chave_feromonio,
+                    pid=pid_token,
+                    modo_esperado=getattr(token, "modo", None),
+                    creation_time_atual=0,
+                )
+                if erro_pre and "GetProcessTimes" in erro_pre:
+                    erro_pre = f"VETOED_FAIL_CLOSED: Falha na captura GetProcessTimes ({exc})."
+                return (
+                    self._resultado_erro_operacional(
+                        token,
+                        erro_pre or f"VETOED_FAIL_CLOSED: Falha na captura GetProcessTimes ({exc}).",
+                    ),
+                    pacotes,
+                )
+
+        erro_token = token.validar_execucao(
+            chave_colonia=self._chave_feromonio,
+            pid=pid_token,
+            modo_esperado=getattr(token, "modo", None),
+            creation_time_atual=creation_atual,
+        )
+        if erro_token:
+            return self._resultado_erro_operacional(token, erro_token), pacotes
+
+        # Atualiza crença Bayesiana do chassi usando o posterior SPRT validado pelo Escudo
+        self.estado.confianca = 0.50
+        p_post = max(0.01, min(0.99, float(token.probabilidade_posterior)))
+        self.atualizar_crenca_bayesiana(
+            prob_evidencia_se_seguro=p_post,
+            prob_evidencia_se_armadilha=1.0 - p_post,
+        )
+
+        if token.modo == ModoOperacaoSpore.BLUE_CONTER_REVERTER:
+            res_blue = ciclo.reverter_missao(
+                pid=token.pid_alvo,
+                nome_funcao=token.nome_funcao,
+                token_capacidade=token,
+                chave_feromonio=self._chave_feromonio,
+            )
+            if getattr(res_blue, "sucesso", False):
+                pkt_blue = self.emitir_pacote(
+                    CategoriaIntel.CONHECIMENTO,
+                    str(token.pid_alvo),
+                    f"SporeChassis_Blue_Rollback_{token.nome_funcao}",
+                    (
+                        f"BytesRestaurados={res_blue.bytes_restaurados};"
+                        f"PaginasLiberadas={res_blue.paginas_liberadas}"
+                    ),
+                )
+                if pkt_blue:
+                    pacotes.append(pkt_blue)
+            return res_blue, pacotes
+
+        # Modo RED_ASSIMILAR: exige limiar Bayesiano >= 0.85
+        if self.estado.confianca < self.LIMIAR_BAYESIANO_ACAO:
+            erro_bayes = (
+                f"VETOED_FAIL_CLOSED: Crença Bayesiana insuficiente no chassi "
+                f"({self.estado.confianca:.4f} < {self.LIMIAR_BAYESIANO_ACAO:.2f})."
+            )
+            return self._resultado_erro_operacional(token, erro_bayes), pacotes
+
+        res_red = ciclo.executar_missao(
+            pid=token.pid_alvo,
+            nome_funcao=token.nome_funcao,
+            valor_original=valor_original,
+            valor_assimilado=valor_assimilado,
+            timeout_total_ms=timeout_total_ms,
+            token_capacidade=token,
+            chave_feromonio=self._chave_feromonio,
+        )
+
+        if res_red.sucesso:
+            pkt_red = self.emitir_pacote(
+                CategoriaIntel.ASSIMILACAO,
+                str(token.pid_alvo),
+                f"SporeChassis_Red_{token.nome_funcao}",
+                res_red.relatorio_completo,
+            )
+            if pkt_red:
+                pacotes.append(pkt_red)
+        else:
+            hostil_confirmado = any(
+                str(a.get("classe_causa", "")) in ("HARD_KERNEL_DEFENSE", "AMBIENT_HOSTILE")
+                for a in getattr(res_red, "anticorpos_gerados", [])
+            )
+            if hostil_confirmado:
+                self.estado.paranoia = max(
+                    self.estado.paranoia,
+                    self.LIMIAR_PARANOIA_KILL if res_red.kill_switch_ativado else 0.45,
+                )
+            if res_red.kill_switch_ativado and self.estado.paranoia >= self.LIMIAR_PARANOIA_KILL and hostil_confirmado:
+                self.cerebro.limpar_ram()
+                assinatura_kill = (
+                    str(res_red.anticorpos_gerados[0].get("assinatura", f"KILL_PID_{token.pid_alvo}"))
+                    if res_red.anticorpos_gerados
+                    else f"KILL_PID_{token.pid_alvo}"
+                )
+                alvo_rep = NoVirtual(
+                    hostname=f"pid_{token.pid_alvo}",
+                    tipo="Process",
+                    protocolo_nativo="WIN32",
+                    latencia_ms=0,
+                    sensibilidade_edr=0.95,
+                    eh_honeypot=False,
+                    assinatura_comportamental=assinatura_kill,
+                )
+                alerta = self.kill_switch(alvo_rep, res_red.erro_final or "Kill-switch operacional", silencioso=True)
+                if alerta:
+                    pacotes.append(alerta)
+
+        return res_red, pacotes
 
     def agir(self, alvo: NoVirtual, exploracao: float = 0.15, silencioso: bool = False) -> List[PacotesSpore]:
         pacotes: List[PacotesSpore] = []
@@ -68,7 +269,12 @@ class SporeChassis(SporeBase):
                 return pacotes
 
             if alvo.grau_assimilacao >= 1.0:
-                pkt = self.emitir_pacote( CategoriaIntel.ASSIMILACAO, alvo.hostname, f"Chassis_Assimilou_{alvo.tipo}", resultado.descricao,)
+                pkt = self.emitir_pacote(
+                    CategoriaIntel.ASSIMILACAO,
+                    alvo.hostname,
+                    f"Chassis_Assimilou_{alvo.tipo}",
+                    resultado.descricao,
+                )
                 if pkt:
                     pacotes.append(pkt)
                 break

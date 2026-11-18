@@ -7,17 +7,51 @@ import hashlib
 import hmac
 import inspect
 import json
+import logging
 import math
 import os
 import re
 import secrets
 import sqlite3
+import sys
 import textwrap
+import threading
+import time
 import types
-from typing import Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
+logger = logging.getLogger("Hivemind.MotherMind")
+
+# HIVEMIND-LLM-PATCH: Tipagem para o adaptador de inferência LLM local
+try:
+    from llm_adapter import BaseLLMAdapter, RespostaLLMEstruturada
+except ImportError:
+    # HIVEMIND-AUDIT-FIX-004
+    logger.warning(
+        "[%s] Dependência 'llm_adapter' indisponível. "
+        "Operando em modo degradado — funcionalidade reduzida.",
+        __name__,
+    )
+    BaseLLMAdapter = object  # type: ignore
+    RespostaLLMEstruturada = object  # type: ignore
+
+from Core.context_builder import ContextBuilder
+from Core.epigenetica_updater import EpigeneticaUpdater
+from Core.escudo_simplex import (
+    AdaptadorEspacoBicameral,
+    DiagnosticoBootCapacidades,
+    EscudoSimplexRTA,
+    ModoOperacaoSpore,
+)
+from Core.llm_factory import ConfiguracaoLLM, FabricaAdaptadorLLM, ModoBackendLLM
+from Core.skill_registry import SkillRegistry
+from Core.sqlite_gateway import GerenciadorSQLiteWAL, ModoBancoSQLite
+from Core.training_pipeline import TrainingPipeline
+from Skills.skill_base import PapelSemanticoSkill
 from Spores.spore_base import SporeBase
+from Spores.spore_chassis import SporeChassis
 from Spores.spore_moldes import CategoriaIntel, NoVirtual, PacotesSpore
+from yuki_e_nythral import HemisferioNythral, HemisferioYuki
 
 
 @dataclass
@@ -144,83 +178,224 @@ class MotherMind:
 
     Categoria = CategoriaIntel
 
-    def __init__(self, db_path: str = "hivemind.db", silencioso: bool = False) -> None:
+    def __init__(
+        self,
+        db_path: str = "hivemind.db",
+        silencioso: bool = False,
+        llm_adapter: Optional[BaseLLMAdapter] = None,  # HIVEMIND-LLM-PATCH: injeção de dependência opcional
+        modo_llm: Optional[Union[str, ModoBackendLLM]] = None,
+        config_llm: Optional[ConfiguracaoLLM] = None,
+    ) -> None:
+        if llm_adapter is not None and (config_llm is not None or modo_llm is not None):
+            raise ValueError(
+                "Conflito de configuração LLM em MotherMind: "
+                "informe apenas `llm_adapter` ou `modo_llm`/`config_llm`."
+            )
+        if config_llm is not None and modo_llm is not None:
+            raise ValueError(
+                "Conflito de configuração LLM em MotherMind: informe apenas `config_llm` ou `modo_llm`."
+            )
+
         self._chave_feromonio: bytes = secrets.token_bytes(32)
         self.db_path = db_path
         self.silencioso = silencioso
-        self.conexao = sqlite3.connect(db_path)
-        self.cursor = self.conexao.cursor()
+        self.llm_adapter: Optional[BaseLLMAdapter] = None
+        self._fechado: bool = False
+        self.db_gateway = GerenciadorSQLiteWAL(db_path)
+        self.conexao = self.db_gateway.conexao
+        self.cursor = self.db_gateway.cursor
+        self._db_lock = self.db_gateway.lock
+        self._state_lock = threading.RLock()
+        self._boot_lock = threading.RLock()
+        self.epigenetica_updater = EpigeneticaUpdater()
+        self.yuki = HemisferioYuki()
+        self.nythral = HemisferioNythral()
+        self.escudo_rta = EscudoSimplexRTA()
+        self.diagnostico_boot: Optional[DiagnosticoBootCapacidades] = None
+        self._ciclo_operacional_ativo: Optional[Any] = None
         self.memoria: Dict[str, PacotesSpore] = {}
         self.geracao_atual: int = 1
         self.colonias: Dict[str, ColoniaRegistrada] = {}
         self._codigo_fonte_homeostase: Optional[str] = None
-        self._inicializar_esquema()
+        try:
+            self._inicializar_esquema()
+            self.skill_registry = SkillRegistry(
+                self.conexao,
+                db_lock=self._db_lock,
+                db_gateway=self.db_gateway,
+            )
+            self.context_builder = ContextBuilder(
+                self.conexao,
+                self.skill_registry,
+                db_lock=self._db_lock,
+                db_gateway=self.db_gateway,
+            )
+            self.training_pipeline = TrainingPipeline(
+                self.conexao,
+                db_lock=self._db_lock,
+                db_gateway=self.db_gateway,
+            )
+            if llm_adapter is not None:
+                self.llm_adapter = llm_adapter
+                if hasattr(self.llm_adapter, "vincular_governanca"):
+                    self.llm_adapter.vincular_governanca(
+                        db_gateway=self.db_gateway,
+                        context_builder=self.context_builder,
+                        training_pipeline=self.training_pipeline,
+                        skill_registry=self.skill_registry,
+                        auditoria_interna=False,
+                    )
+            elif config_llm is not None or modo_llm is not None:
+                cfg_llm = config_llm if config_llm is not None else ConfiguracaoLLM(modo=modo_llm)  # type: ignore[arg-type]
+                self.llm_adapter = FabricaAdaptadorLLM.criar_para_mothermind(
+                    config=cfg_llm,
+                    db_gateway=self.db_gateway,
+                    context_builder=self.context_builder,
+                    training_pipeline=self.training_pipeline,
+                    skill_registry=self.skill_registry,
+                    db_path=None,
+                )
+        except Exception:
+            self.fechar()
+            raise
 
     def _inicializar_esquema(self) -> None:
-        self.cursor.execute("""
-            CREATE TABLE IF NOT EXISTS estrategias (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                spore_dna TEXT,
-                geracao INTEGER DEFAULT 1,
-                categoria TEXT NOT NULL,
-                alvo_id TEXT DEFAULT 'local',
-                nome TEXT NOT NULL,
-                conteudo TEXT NOT NULL,
-                confianca REAL DEFAULT 1.0,
-                data TEXT NOT NULL
-            )
-        """)
-        colunas_existentes = {
-            row[1] for row in self.cursor.execute("PRAGMA table_info(estrategias)").fetchall()
-        }
-        novas_colunas = {
-            "spore_dna": "TEXT DEFAULT 'manual'",
-            "geracao": "INTEGER DEFAULT 1",
-            "alvo_id": "TEXT DEFAULT 'local'",
-            "confianca": "REAL DEFAULT 1.0",
-        }
-        for col, definicao in novas_colunas.items():
-            if col not in colunas_existentes:
-                self.cursor.execute(f"ALTER TABLE estrategias ADD COLUMN {col} {definicao}")
+        with self.db_gateway.transacao_escrita():
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS estrategias (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    spore_dna TEXT,
+                    geracao INTEGER DEFAULT 1,
+                    categoria TEXT NOT NULL,
+                    alvo_id TEXT DEFAULT 'local',
+                    nome TEXT NOT NULL,
+                    conteudo TEXT NOT NULL,
+                    confianca REAL DEFAULT 1.0,
+                    data TEXT NOT NULL
+                )
+            """)
+            colunas_existentes = {
+                row[1] for row in self.cursor.execute("PRAGMA table_info(estrategias)").fetchall()
+            }
+            novas_colunas = {
+                "spore_dna": "TEXT DEFAULT 'manual'",
+                "geracao": "INTEGER DEFAULT 1",
+                "alvo_id": "TEXT DEFAULT 'local'",
+                "confianca": "REAL DEFAULT 1.0",
+            }
+            for col, definicao in novas_colunas.items():
+                if col not in colunas_existentes:
+                    self.cursor.execute(f"ALTER TABLE estrategias ADD COLUMN {col} {definicao}")
 
-        self.cursor.execute("""
-            CREATE TABLE IF NOT EXISTS epigenetica (
-                padrao_assinatura TEXT PRIMARY KEY,
-                risco_aprendido REAL NOT NULL,
-                observacoes TEXT NOT NULL
-            )
-        """)
-        self.cursor.execute("""
-            CREATE TABLE IF NOT EXISTS sinapses_yuki (
-                perfil TEXT PRIMARY KEY,
-                recorde REAL NOT NULL,
-                pesos_json TEXT NOT NULL,
-                opcodes_hex TEXT DEFAULT '',
-                sha256_integridade TEXT NOT NULL
-            )
-        """)
-        self.cursor.execute("""
-            CREATE TABLE IF NOT EXISTS historico_autorecodificacao (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                alvo_recodificado TEXT NOT NULL,
-                motivo TEXT NOT NULL,
-                codigo_antes TEXT NOT NULL,
-                codigo_depois TEXT NOT NULL,
-                sha256_patch TEXT NOT NULL
-            )
-        """)
-        self.cursor.execute("""
-            CREATE TABLE IF NOT EXISTS curriculo_dificuldade (
-                tier_nivel INTEGER PRIMARY KEY,
-                nome_desafio TEXT NOT NULL,
-                rota_descoberta TEXT NOT NULL,
-                flag_capturada TEXT NOT NULL,
-                pontuacao REAL NOT NULL,
-                timestamp TEXT NOT NULL
-            )
-        """)
-        self.conexao.commit()
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS epigenetica (
+                    padrao_assinatura TEXT PRIMARY KEY,
+                    risco_aprendido REAL NOT NULL,
+                    observacoes TEXT NOT NULL
+                )
+            """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS sinapses_yuki (
+                    perfil TEXT PRIMARY KEY,
+                    recorde REAL NOT NULL,
+                    pesos_json TEXT NOT NULL,
+                    opcodes_hex TEXT DEFAULT '',
+                    sha256_integridade TEXT NOT NULL
+                )
+            """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS historico_autorecodificacao (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    alvo_recodificado TEXT NOT NULL,
+                    motivo TEXT NOT NULL,
+                    codigo_antes TEXT NOT NULL,
+                    codigo_depois TEXT NOT NULL,
+                    sha256_patch TEXT NOT NULL
+                )
+            """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS curriculo_dificuldade (
+                    tier_nivel INTEGER PRIMARY KEY,
+                    nome_desafio TEXT NOT NULL,
+                    rota_descoberta TEXT NOT NULL,
+                    flag_capturada TEXT NOT NULL,
+                    pontuacao REAL NOT NULL,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+            # HIVEMIND-LLM-PATCH: Tabela de auditoria forense de inferência LLM local
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS historico_llm_inferencia (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp       TEXT    NOT NULL,
+                    tipo_chamada    TEXT    NOT NULL,
+                    contexto_hash   TEXT    NOT NULL,
+                    resposta_raw    TEXT    NOT NULL,
+                    confianca       REAL,
+                    tokens_gerados  INTEGER,
+                    latencia_ms     INTEGER
+                )
+            """)
+            # HIVEMIND-MOTHER-PATCH-v3: Tabelas do SkillRegistry e TrainingPipeline do Meta-Córtex
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS skill_registry (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nome            TEXT    NOT NULL UNIQUE,
+                    categoria       TEXT    NOT NULL,
+                    descricao       TEXT    NOT NULL,
+                    exemplo_input   TEXT    NOT NULL,
+                    exemplo_output  TEXT    NOT NULL,
+                    confianca_media REAL    DEFAULT 0.0,
+                    usos            INTEGER DEFAULT 0,
+                    criado_em       TEXT    NOT NULL,
+                    atualizado_em   TEXT    NOT NULL
+                )
+            """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS dataset_treinamento (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp       TEXT    NOT NULL,
+                    tipo_chamada    TEXT    NOT NULL,
+                    contexto_json   TEXT    NOT NULL,
+                    resposta_json   TEXT    NOT NULL,
+                    confianca       REAL    NOT NULL,
+                    aprovado        INTEGER DEFAULT 0,
+                    anotacao        TEXT,
+                    hash_contexto   TEXT    NOT NULL
+                )
+            """)
+        self.epigenetica_updater.garantir_schema(self.conexao, db_lock=self._db_lock)
+
+    def migrar_esquema(self) -> None:
+        """Alias para _inicializar_esquema em conformidade com rotinas de setup."""
+        self._inicializar_esquema()
+
+    # HIVEMIND-LLM-PATCH: Gravação de telemetria de inferência no SQLite
+    def _auditar_inferencia_llm(
+        self,
+        tipo: str,
+        contexto_raw: Dict[str, Any],
+        resultado: Any,
+    ) -> None:
+        ctx_hash = hashlib.sha256(
+            json.dumps(contexto_raw, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.db_gateway.transacao_escrita():
+            self.cursor.execute("""
+                INSERT INTO historico_llm_inferencia
+                (timestamp, tipo_chamada, contexto_hash, resposta_raw, confianca, tokens_gerados, latencia_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                agora,
+                tipo,
+                ctx_hash,
+                getattr(resultado, "resposta_raw", str(resultado)),
+                getattr(resultado, "confianca_estimada", -1.0),
+                getattr(resultado, "tokens_gerados", 0),
+                getattr(resultado, "latencia_ms", 0),
+            ))
 
     def _politica_homeostase_sinaptica(self, peso: float) -> float:
         limiar = 4.2
@@ -238,31 +413,32 @@ class MotherMind:
         reescreve os nós `ast.Assign` (`limiar` e `amortecimento`), compila o novo bytecode
         e substitui seu próprio método em tempo de execução, gravando auditoria SHA-256 no SQLite.
         """
-        if self._codigo_fonte_homeostase is None:
-            fonte_bruta = inspect.getsource(self._politica_homeostase_sinaptica)
-            self._codigo_fonte_homeostase = textwrap.dedent(fonte_bruta)
+        with self._state_lock:
+            if self._codigo_fonte_homeostase is None:
+                fonte_bruta = inspect.getsource(self._politica_homeostase_sinaptica)
+                self._codigo_fonte_homeostase = textwrap.dedent(fonte_bruta)
 
-        codigo_antes = self._codigo_fonte_homeostase
-        arvore = ast.parse(codigo_antes)
-        transformador = _TransformadorHomeostaseAST(novo_limiar, novo_amortecimento)
-        arvore_mutada = ast.fix_missing_locations(transformador.visit(arvore))
-        codigo_depois = ast.unparse(arvore_mutada)
+            codigo_antes = self._codigo_fonte_homeostase
+            arvore = ast.parse(codigo_antes)
+            transformador = _TransformadorHomeostaseAST(novo_limiar, novo_amortecimento)
+            arvore_mutada = ast.fix_missing_locations(transformador.visit(arvore))
+            codigo_depois = ast.unparse(arvore_mutada)
 
-        bytecode = compile(arvore_mutada, filename="<mothermind_self_ast>", mode="exec")
-        escopo_local: Dict[str, object] = {}
-        exec(bytecode, globals(), escopo_local)
-        nova_funcao = escopo_local["_politica_homeostase_sinaptica"]
-        self._politica_homeostase_sinaptica = types.MethodType(nova_funcao, self)
-        self._codigo_fonte_homeostase = codigo_depois
+            bytecode = compile(arvore_mutada, filename="<mothermind_self_ast>", mode="exec")
+            escopo_local: Dict[str, object] = {}
+            exec(bytecode, globals(), escopo_local)
+            nova_funcao = escopo_local["_politica_homeostase_sinaptica"]
+            self._politica_homeostase_sinaptica = types.MethodType(nova_funcao, self)
+            self._codigo_fonte_homeostase = codigo_depois
 
         sha256_patch = hashlib.sha256(codigo_depois.encode("utf-8")).hexdigest()
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.cursor.execute("""
-            INSERT INTO historico_autorecodificacao
-            (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (agora, "MotherMind._politica_homeostase_sinaptica", motivo, codigo_antes, codigo_depois, sha256_patch))
-        self.conexao.commit()
+        with self.db_gateway.transacao_escrita():
+            self.cursor.execute("""
+                INSERT INTO historico_autorecodificacao
+                (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (agora, "MotherMind._politica_homeostase_sinaptica", motivo, codigo_antes, codigo_depois, sha256_patch))
 
         return RegistroRecodificacaoAST(
             alvo_recodificado="MotherMind._politica_homeostase_sinaptica",
@@ -273,20 +449,35 @@ class MotherMind:
             bytecode_compilado_ok=True,
         )
 
-    def supervisionar_e_curar_yuki(self, yuki, perfil: str, skills: List[object]) -> RelatorioIntervencaoMother:
+    def supervisionar_e_curar_yuki(
+        self, yuki, perfil: str, skills: Sequence[Any]
+    ) -> RelatorioIntervencaoMother:
         """
         Atua como extensão cientista do operador sobre a Yuki:
         1. Identifica Delírios Sinápticos: neurônios que atribuíram pesos excitatórios (> 0)
-           a skills destrutivas/falhas em campo (taxa de sucesso < 30% ou recompensa média < 0)
-           e inverte esses pesos para regime inibitório;
-        2. Aplica a política de Homeostase Sináptica (auto-recodificável via AST) para conter
-           saturação de pesos e estabilizar a norma de Frobenius da matriz W.
+           a skills intrinsecamente tóxicas (`PapelSemanticoSkill.TOXICA`), falhas AST ou ofensivas
+           sob histórico negativo (`PapelSemanticoSkill.OFENSIVA` com `recorde < 0.0`);
+        2. Aplica a política de Homeostase Sináptica (auto-recodificável via AST) e contenção
+           espectral para estabilizar a norma de Frobenius da matriz W.
         """
         if perfil not in yuki.cerebros_mestre:
             return RelatorioIntervencaoMother(perfil, 0, 0, 0.0, 0.0, 0.05)
 
         matriz = yuki.cerebros_mestre[perfil]
+        esperado_linhas = len(skills)
+        if (
+            esperado_linhas == 0
+            or len(matriz) != esperado_linhas
+            or any(not isinstance(linha, (list, tuple)) or len(linha) != 4 for linha in matriz)
+        ):
+            larguras = [len(l) if isinstance(l, (list, tuple)) else -1 for l in matriz]
+            raise ValueError(
+                f"Incompatibilidade dimensional em supervisionar_e_curar_yuki para '{perfil}': "
+                f"recebido {len(matriz)} linhas x {larguras}, esperado {esperado_linhas}x4."
+            )
+
         norma_antes = math.sqrt(sum(w * w for linha in matriz for w in linha))
+        recorde_perfil = float(getattr(yuki, "recorde_recompensa", {}).get(perfil, 0.0))
 
         delirios = 0
         amortecidas = 0
@@ -294,11 +485,12 @@ class MotherMind:
         from Spores.cortex_ia_local import AnalisadorASTCodigoFonte
 
         regras_ast = {
-            r.nome_skill: r for r in AnalisadorASTCodigoFonte.inspecionar_skills(skills)
+            r.nome_skill: r for r in AnalisadorASTCodigoFonte.inspecionar_skills(list(skills))
         }
 
         for idx_s, skill_obj in enumerate(skills):
             nome_sk = getattr(skill_obj, "nome", "")
+            papel = getattr(skill_obj, "papel_semantico", None)
             stats = yuki.telemetria_skills.get(nome_sk)
             regra_sk = regras_ast.get(nome_sk)
             max_recompensa_ast = (
@@ -306,13 +498,14 @@ class MotherMind:
                 if (regra_sk and regra_sk.recompensas_possiveis)
                 else 1.0
             )
-            # Uma skill só é intrinsecamente tóxica (delírio sináptico) se a própria AST comprovar
-            # que ela jamais retorna recompensa positiva (max_recompensa_ast <= 0.0) ou se nunca teve
-            # sucesso em campo E não possui ramo de alta recompensa na AST.
             skill_toxica = False
             if max_recompensa_ast <= 0.0:
                 skill_toxica = True
             elif stats and stats["usos"] >= 5 and stats["sucessos"] == 0 and max_recompensa_ast < 10.0:
+                skill_toxica = True
+            elif papel == PapelSemanticoSkill.TOXICA:
+                skill_toxica = True
+            elif recorde_perfil < 0.0 and papel == PapelSemanticoSkill.OFENSIVA:
                 skill_toxica = True
 
             for i in range(len(matriz[idx_s])):
@@ -327,6 +520,22 @@ class MotherMind:
                 if w_novo != w_atual:
                     amortecidas += 1
                 matriz[idx_s][i] = w_novo
+
+        # 3. Contenção espectral/saturação pós-AST para garantir saída real de delírio no Escudo Simplex
+        total_pesos = sum(len(linha) for linha in matriz)
+        teto_norma = max(12.0, 3.0 * math.sqrt(max(1, total_pesos)))
+        max_abs = max((abs(w) for linha in matriz for w in linha), default=0.0)
+        norma_pos_ast = math.sqrt(sum(w * w for linha in matriz for w in linha))
+        if max_abs >= 4.5 or norma_pos_ast > teto_norma:
+            fator_sat = (4.35 / max_abs) if max_abs >= 4.5 else 1.0
+            fator_norma = ((0.95 * teto_norma) / norma_pos_ast) if norma_pos_ast > teto_norma else 1.0
+            fator = min(fator_sat, fator_norma)
+            for idx_l, linha in enumerate(matriz):
+                for j, w in enumerate(linha):
+                    w_esc = round(w * fator, 4)
+                    if w_esc != w:
+                        amortecidas += 1
+                    matriz[idx_l][j] = w_esc
 
         norma_depois = math.sqrt(sum(w * w for linha in matriz for w in linha))
         taxa_mut_rec = 0.02 if (delirios == 0 and amortecidas == 0) else 0.06
@@ -352,6 +561,30 @@ class MotherMind:
         """
         if relatorio_impasse is None:
             return None
+
+        # HIVEMIND-LLM-PATCH: Arbitragem de Impasse (Regra 4) assistida por LLM com Fallback Seguro
+        if self.llm_adapter is not None:
+            ctx_impasse = {
+                "causa_raiz": str(getattr(relatorio_impasse, "causa_raiz", "")),
+                "protocolo_faltante": str(getattr(relatorio_impasse, "protocolo_faltante", "")),
+                "geracao": self.geracao_atual,
+                "timestamp": datetime.now().isoformat(),
+            }
+            decisao_llm = self.llm_adapter.inferir_impasse(ctx_impasse)
+            self._auditar_inferencia_llm("impasse", ctx_impasse, decisao_llm)
+
+            # HIVEMIND-AUDIT-FIX-002: Veto soberano do LLM sobre mutação AST
+            if decisao_llm.erro_ou_fallback or decisao_llm.decisao in (
+                "EXECUTAR_FALLBACK_REGRA4",
+                "ABORTAR",
+            ):
+                logger.warning(
+                    "[MOTHERMIND] Recodificação AST vetada pelo Meta-Córtex. "
+                    "Decisão LLM: %s | Confiança: %.2f",
+                    decisao_llm.decisao,
+                    decisao_llm.confianca_estimada,
+                )
+                return None
 
         match_proto = re.search(r"objetivo exige '([^']+)'", str(relatorio_impasse.causa_raiz))
         if not match_proto:
@@ -381,12 +614,12 @@ class MotherMind:
         sha256_patch = hashlib.sha256(codigo_novo.encode("utf-8")).hexdigest()
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         motivo = f"Resolução autônoma de Impasse Regra 4: injeção AST do protocolo '{protocolo_faltante}'"
-        self.cursor.execute("""
-            INSERT INTO historico_autorecodificacao
-            (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (agora, "_cli_verificador_compliance", motivo, fonte_original, codigo_novo, sha256_patch))
-        self.conexao.commit()
+        with self.db_gateway.transacao_escrita():
+            self.cursor.execute("""
+                INSERT INTO historico_autorecodificacao
+                (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (agora, "_cli_verificador_compliance", motivo, fonte_original, codigo_novo, sha256_patch))
 
         return RegistroRecodificacaoAST(
             alvo_recodificado="Spores.motor_aprendizado_cli._cli_verificador_compliance",
@@ -470,9 +703,12 @@ class MotherMind:
 
     def listar_autorecodificacoes(self) -> List[Tuple[str, str, str]]:
         """Retorna os registros de auditoria das recodificações AST feitas pela MotherMind."""
-        return self.cursor.execute(
-            "SELECT alvo_recodificado, motivo, sha256_patch FROM historico_autorecodificacao ORDER BY id ASC"
-        ).fetchall()
+        def _ler(conn: sqlite3.Connection) -> List[Tuple[str, str, str]]:
+            return conn.execute(
+                "SELECT alvo_recodificado, motivo, sha256_patch FROM historico_autorecodificacao ORDER BY id ASC"
+            ).fetchall()
+
+        return self.db_gateway.executar_leitura(_ler)
 
     def evoluir_skill_dormir_via_ast(self) -> RegistroRecodificacaoAST:
         """
@@ -507,12 +743,12 @@ class MotherMind:
         sha256_patch = hashlib.sha256(codigo_novo.encode("utf-8")).hexdigest()
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         motivo = "Co-Evolução AST: injeção de resfriamento homeostático (estado.paranoia -= 0.25) em SkillDormir"
-        self.cursor.execute("""
-            INSERT INTO historico_autorecodificacao
-            (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (agora, "SkillDormir.executar", motivo, fonte_atual, codigo_novo, sha256_patch))
-        self.conexao.commit()
+        with self.db_gateway.transacao_escrita():
+            self.cursor.execute("""
+                INSERT INTO historico_autorecodificacao
+                (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (agora, "SkillDormir.executar", motivo, fonte_atual, codigo_novo, sha256_patch))
 
         return RegistroRecodificacaoAST(
             alvo_recodificado="Skills.catalogo_skills.SkillDormir.executar",
@@ -555,12 +791,12 @@ class MotherMind:
         sha256_patch = hashlib.sha256(codigo_novo.encode("utf-8")).hexdigest()
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         motivo = "Co-Evolução AST: injeção de handshake DPI via ClienteSporeTCP em SkillMimetizar"
-        self.cursor.execute("""
-            INSERT INTO historico_autorecodificacao
-            (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (agora, "SkillMimetizar.executar", motivo, fonte_atual, codigo_novo, sha256_patch))
-        self.conexao.commit()
+        with self.db_gateway.transacao_escrita():
+            self.cursor.execute("""
+                INSERT INTO historico_autorecodificacao
+                (timestamp, alvo_recodificado, motivo, codigo_antes, codigo_depois, sha256_patch)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (agora, "SkillMimetizar.executar", motivo, fonte_atual, codigo_novo, sha256_patch))
 
         return RegistroRecodificacaoAST(
             alvo_recodificado="Skills.catalogo_skills.SkillMimetizar.executar",
@@ -1464,19 +1700,19 @@ class MotherMind:
                 )
                 agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 if dominou:
-                    self.cursor.execute("""
-                        INSERT OR REPLACE INTO curriculo_dificuldade
-                        (tier_nivel, nome_desafio, rota_descoberta, flag_capturada, pontuacao, timestamp)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                    """, (
-                        tier_atual,
-                        nomes_tiers[tier_atual],
-                        alvo_t.ctf_rota_oculta,
-                        alvo_t.flag_ctf_capturada,
-                        sp_t.recompensa_acumulada,
-                        agora,
-                    ))
-                    self.conexao.commit()
+                    with self.db_gateway.transacao_escrita():
+                        self.cursor.execute("""
+                            INSERT OR REPLACE INTO curriculo_dificuldade
+                            (tier_nivel, nome_desafio, rota_descoberta, flag_capturada, pontuacao, timestamp)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                        """, (
+                            tier_atual,
+                            nomes_tiers[tier_atual],
+                            alvo_t.ctf_rota_oculta,
+                            alvo_t.flag_ctf_capturada,
+                            sp_t.recompensa_acumulada,
+                            agora,
+                        ))
 
                 historico_tiers.append({
                     "tier": tier_atual,
@@ -1505,18 +1741,20 @@ class MotherMind:
         Carrega do SQLite (`sinapses_yuki`) todas as castas já treinadas em execuções anteriores,
         validando o hash SHA-256 de integridade de cada cérebro antes de restaurar na Yuki.
         """
-        perfis_salvos = [
-            row[0] for row in self.cursor.execute("SELECT perfil FROM sinapses_yuki").fetchall()
-        ]
+        def _ler_perfis(conn: sqlite3.Connection) -> List[str]:
+            return [row[0] for row in conn.execute("SELECT perfil FROM sinapses_yuki").fetchall()]
+
+        perfis_salvos = self.db_gateway.executar_leitura(_ler_perfis)
         restaurados: Dict[str, float] = {}
         for p in perfis_salvos:
             dados = self.carregar_sinapses_yuki(p)
             if dados is not None:
                 rec, matriz, opcodes = dados
-                yuki.recorde_recompensa[p] = rec
-                yuki.cerebros_mestre[p] = matriz
-                if opcodes and yuki.ultimo_binario_sintetizado is None:
-                    yuki.ultimo_binario_sintetizado = opcodes
+                with self._state_lock:
+                    yuki.recorde_recompensa[p] = rec
+                    yuki.cerebros_mestre[p] = matriz
+                    if opcodes and yuki.ultimo_binario_sintetizado is None:
+                        yuki.ultimo_binario_sintetizado = opcodes
                 restaurados[p] = rec
         return restaurados
 
@@ -1537,18 +1775,24 @@ class MotherMind:
         import socket as _sock
         import urllib.request
 
-        castas_db = self.cursor.execute(
-            "SELECT perfil, recorde, sha256_integridade FROM sinapses_yuki ORDER BY perfil ASC"
-        ).fetchall()
-        anticorpos_db = self.cursor.execute(
-            "SELECT padrao_assinatura, risco_aprendido FROM epigenetica"
-        ).fetchall()
-        patches_ast_db = self.cursor.execute(
-            "SELECT alvo_recodificado, sha256_patch FROM historico_autorecodificacao"
-        ).fetchall()
-        tiers_db = self.cursor.execute(
-            "SELECT tier_nivel, nome_desafio, flag_capturada FROM curriculo_dificuldade ORDER BY tier_nivel ASC"
-        ).fetchall()
+        def _ler_estado_deliberacao(conn: sqlite3.Connection) -> Tuple[List[Any], List[Any], List[Any], List[Any]]:
+            castas = conn.execute(
+                "SELECT perfil, recorde, sha256_integridade FROM sinapses_yuki ORDER BY perfil ASC"
+            ).fetchall()
+            anticorpos = conn.execute(
+                "SELECT padrao_assinatura, risco_aprendido FROM epigenetica"
+            ).fetchall()
+            patches_ast = conn.execute(
+                "SELECT alvo_recodificado, sha256_patch FROM historico_autorecodificacao"
+            ).fetchall()
+            tiers = conn.execute(
+                "SELECT tier_nivel, nome_desafio, flag_capturada FROM curriculo_dificuldade ORDER BY tier_nivel ASC"
+            ).fetchall()
+            return castas, anticorpos, patches_ast, tiers
+
+        castas_db, anticorpos_db, patches_ast_db, tiers_db = self.db_gateway.executar_leitura(
+            _ler_estado_deliberacao
+        )
 
         resumo_castas = {r[0]: round(float(r[1]), 1) for r in castas_db}
         lista_anticorpos = [r[0] for r in anticorpos_db]
@@ -1580,8 +1824,13 @@ class MotherMind:
                     resposta_llm_local = str(dados_json.get("response", "")).strip()
                     if resposta_llm_local:
                         modo_motor = "LLM_LOCAL_OLLAMA_11434"
-        except Exception:
-            pass
+        except Exception as exc:
+            if hasattr(exc, "close"):
+                try:
+                    exc.close()
+                except Exception as close_exc:
+                    logger.debug("Falha ao fechar resposta HTTP de erro: %s", close_exc)
+            logger.debug("Ollama local indisponível em 127.0.0.1:11434: %s", exc)
 
         cadeia_raciocinio = [
             f"[PASSO 1 - MEMÓRIA SQLITE] Inspecionei {len(castas_db)} castas sinápticas salvas com SHA-256: {resumo_castas}.",
@@ -1642,26 +1891,41 @@ class MotherMind:
                 print(f"  [MOTHER-FILTRO] Pacote descartado: categoria '{pacote.categoria}' inválida.")
             return False
 
-        self.salvar_estrategia(
-            nome=pacote.titulo,
-            conteudo=pacote.conteudo,
-            categoria=cat_validada,
-            data=pacote.timestamp,
-            spore_dna=pacote.spore_dna,
-            geracao=pacote.geracao,
-            alvo_id=pacote.alvo_id,
-            confianca=pacote.confianca_bayesiana,
-        )
-        self.memoria[pacote.spore_dna] = pacote
+        with self.db_gateway.transacao_escrita():
+            self.salvar_estrategia(
+                nome=pacote.titulo,
+                conteudo=pacote.conteudo,
+                categoria=cat_validada,
+                data=pacote.timestamp,
+                spore_dna=pacote.spore_dna,
+                geracao=pacote.geracao,
+                alvo_id=pacote.alvo_id,
+                confianca=pacote.confianca_bayesiana,
+            )
 
-        if cat_validada == CategoriaIntel.ALERTA_MORTE.value:
-            self.cursor.execute("""
-                INSERT OR REPLACE INTO epigenetica (padrao_assinatura, risco_aprendido, observacoes)
-                VALUES (?, ?, ?)
-            """, (pacote.titulo, 0.95, pacote.conteudo))
-            self.conexao.commit()
-            if not self.silencioso:
-                print(f"  [MOTHER-EVOLUÇÃO] Assinatura letal '{pacote.titulo}' gravada na memória epigenética!")
+            if cat_validada == CategoriaIntel.ALERTA_MORTE.value:
+                agora_ts = datetime.now().isoformat()
+                self.cursor.execute("""
+                    INSERT INTO epigenetica (
+                        padrao_assinatura, risco_aprendido, observacoes,
+                        s_hostil, f_seguro, cusum_acumulado, eh_estrutural,
+                        classe_causa, atualizado_ts
+                    )
+                    VALUES (?, ?, ?, 1.0, 0.0, 1.5, 1, 'HARD_KERNEL_DEFENSE', ?)
+                    ON CONFLICT(padrao_assinatura) DO UPDATE SET
+                        risco_aprendido = 0.95,
+                        observacoes = excluded.observacoes,
+                        s_hostil = epigenetica.s_hostil + 1.0,
+                        cusum_acumulado = MAX(epigenetica.cusum_acumulado, 1.5),
+                        eh_estrutural = 1,
+                        classe_causa = 'HARD_KERNEL_DEFENSE',
+                        atualizado_ts = excluded.atualizado_ts
+                """, (pacote.titulo, 0.95, pacote.conteudo, agora_ts))
+                if not self.silencioso:
+                    print(f"  [MOTHER-EVOLUÇÃO] Assinatura letal '{pacote.titulo}' gravada na memória epigenética!")
+
+        with self._state_lock:
+            self.memoria[pacote.spore_dna] = pacote
 
         return True
 
@@ -1686,19 +1950,155 @@ class MotherMind:
                 print(f"[-] Alerta: Categoria '{categoria}' não pertence ao Enum.")
             return False
 
-        self.cursor.execute("""
-            INSERT INTO estrategias
-            (spore_dna, geracao, categoria, alvo_id, nome, conteudo, confianca, data)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (spore_dna, geracao, cat_valida, alvo_id, nome, conteudo, confianca, data))
-        self.conexao.commit()
+        with self.db_gateway.transacao_escrita():
+            self.cursor.execute("""
+                INSERT INTO estrategias
+                (spore_dna, geracao, categoria, alvo_id, nome, conteudo, confianca, data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (spore_dna, geracao, cat_valida, alvo_id, nome, conteudo, confianca, data))
         return True
+
+    # HIVEMIND-LLM-PATCH: Geração de Estratégias Táticas Assistidas por LLM
+    def sintetizar_estrategia_llm(self, contexto_campanha: Dict[str, Any]) -> Optional[int]:
+        """
+        Geração de Estratégias Táticas: A tabela estrategias aceita entradas
+        sintetizadas pelo LLM com base no contexto operacional, preservando o schema existente.
+        """
+        if self.llm_adapter is None:
+            return None
+
+        resposta = self.llm_adapter.sintetizar_estrategia(contexto_campanha)
+        self._auditar_inferencia_llm("estrategia", contexto_campanha, resposta)
+
+        if resposta.erro_ou_fallback or resposta.confianca_estimada < 0.5:
+            return None
+
+        nome_estrategia = f"LLM_STRAT_{contexto_campanha.get('alvo_id', 'local')}_{int(time.time())}"
+        conteudo_estrategia = json.dumps({
+            "decisao": resposta.decisao,
+            "justificativa": resposta.justificativa,
+            "acoes": resposta.acoes_recomendadas,
+        })
+        categoria = contexto_campanha.get("categoria", CategoriaIntel.EXPLOIT.value)
+        data_hora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        with self.db_gateway.transacao_escrita():
+            sucesso = self.salvar_estrategia(
+                nome=nome_estrategia,
+                conteudo=conteudo_estrategia,
+                categoria=categoria,
+                data=data_hora,
+                spore_dna="llm_synthesized",
+                geracao=self.geracao_atual,
+                alvo_id=str(contexto_campanha.get("alvo_id", "local")),
+                confianca=resposta.confianca_estimada,
+            )
+            if sucesso:
+                return self.cursor.lastrowid
+        return None
+
+    # HIVEMIND-LLM-PATCH: Síntese Homeostática Assistida por LLM
+    def executar_ciclo_homeostatico(self, yuki=None, nythral=None) -> Dict[str, Any]:
+        """
+        Síntese Homeostática: Submete o estado agregado do enxame ao LLM para inferência
+        de ajustes epigenéticos, substituindo limiares estáticos por raciocínio contextual
+        sobre o histórico da tabela `epigenetica`.
+        """
+        def _ler_anti(conn: sqlite3.Connection) -> List[Any]:
+            return conn.execute(
+                "SELECT padrao_assinatura, risco_aprendido, observacoes FROM epigenetica"
+            ).fetchall()
+
+        anticorpos = self.db_gateway.executar_leitura(_ler_anti)
+        historico_epigenetico = [
+            {"assinatura": r[0], "risco": r[1], "observacoes": r[2]} for r in anticorpos
+        ]
+        estado_enxame = {
+            "geracao": self.geracao_atual,
+            "total_colonias": len(self.colonias),
+            "epigenetica": historico_epigenetico,
+            "timestamp": datetime.now().isoformat(),
+        }
+
+        if self.llm_adapter is not None:
+            resposta = self.llm_adapter.inferir_homeostase(estado_enxame)
+            self._auditar_inferencia_llm("homeostase", estado_enxame, resposta)
+
+            if not resposta.erro_ou_fallback and resposta.confianca_estimada >= 0.85:
+                # HIVEMIND-AUDIT-FIX-003: Extração dinâmica do amortecimento do LLM
+                novo_amortecimento: float = 0.85  # fallback seguro se LLM não especificar
+                for acao in resposta.acoes_recomendadas:
+                    if "ajustar_amortecimento:" in acao:
+                        try:
+                            val = float(acao.split(":", 1)[1])
+                            novo_amortecimento = min(max(val, 0.5), 0.99)
+                        except (ValueError, IndexError):
+                            logger.warning(
+                                "[MOTHERMIND] Falha ao extrair amortecimento de '%s'. "
+                                "Usando fallback 0.85.", acao
+                            )
+                        break  # primeira ocorrência válida é suficiente
+
+                for acao in resposta.acoes_recomendadas:
+                    if "ajustar_limiar:" in acao:
+                        try:
+                            val = float(acao.split(":", 1)[1])
+                            limiar_clamped = min(max(val, 1.0), 10.0)
+                            self.recodar_propria_heuristica_ast(
+                                novo_limiar=limiar_clamped,
+                                novo_amortecimento=novo_amortecimento,
+                                motivo=f"Homeostase LLM: {resposta.justificativa}",
+                            )
+                        except (ValueError, IndexError) as exc:
+                            logger.debug("Valor inválido em ajustar_limiar '%s': %s", acao, exc)
+                return {
+                    "modo": "LLM_ASSISTIDO",
+                    "decisao": resposta.decisao,
+                    "justificativa": resposta.justificativa,
+                    "confianca": resposta.confianca_estimada,
+                }
+
+        return {
+            "modo": "DETERMINISTICO_LEGADO",
+            "decisao": "MANTER_EQUILIBRIO_PADRAO",
+            "justificativa": "Execução homeostática via heurística paramétrica clássica",
+            "confianca": 1.0,
+        }
+
+    # HIVEMIND-LLM-PATCH: Avaliação Bayesiana Assistida por LLM
+    def avaliar_evidencias_bayesianas_assistida(
+        self, alvo_contexto: Dict[str, Any], evidencias_candidatas: List[str]
+    ) -> List[str]:
+        """
+        O cálculo de P(H|E) >= 0.85 permanece como primitiva matemática local inalterada.
+        O LLM atua como camada de reasoning para selecionar quais evidências (E) compõem a matriz condicional.
+        """
+        if self.llm_adapter is not None:
+            resposta = self.llm_adapter.enriquecer_evidencias_bayesianas(
+                alvo_contexto=alvo_contexto,
+                evidencias_disponiveis=evidencias_candidatas,
+            )
+            self._auditar_inferencia_llm(
+                "bayesiano",
+                {"alvo": alvo_contexto, "evidencias": evidencias_candidatas},
+                resposta,
+            )
+            if not resposta.erro_ou_fallback and resposta.confianca_estimada >= 0.85:
+                selecionadas = [
+                    ev for ev in resposta.acoes_recomendadas if ev in evidencias_candidatas
+                ]
+                if selecionadas:
+                    return selecionadas
+
+        return list(evidencias_candidatas)
 
     def achar_dado(self, categoria_busca: str) -> List[Tuple[str, str]]:
         try:
             cat_valida = CategoriaIntel(categoria_busca).value
             sql = "SELECT nome, conteudo FROM estrategias WHERE categoria = ?"
-            resultados = self.cursor.execute(sql, (cat_valida,)).fetchall()
+            resultados = self.db_gateway.executar_leitura(
+                lambda conn: conn.execute(sql, (cat_valida,)).fetchall()
+            )
             if not self.silencioso:
                 for nome, conteudo in resultados:
                     print(f"Nome: {nome} | Conteúdo: {conteudo}")
@@ -1711,26 +2111,27 @@ class MotherMind:
     def del_memory(self, categoria_busca: str, info_del: str) -> int:
         try:
             cat_valida = CategoriaIntel(categoria_busca).value
-            self.cursor.execute(
-                "DELETE FROM estrategias WHERE categoria = ? AND nome = ?",
-                (cat_valida, info_del),
-            )
-            self.conexao.commit()
-            removidos = self.cursor.rowcount
+            with self.db_gateway.transacao_escrita():
+                self.cursor.execute(
+                    "DELETE FROM estrategias WHERE categoria = ? AND nome = ?",
+                    (cat_valida, info_del),
+                )
+                removidos = self.cursor.rowcount
             if not self.silencioso:
                 print(f"Registros removidos: {removidos}")
             return removidos
         except Exception as exc:
-            self.conexao.rollback()
             if not self.silencioso:
                 print(f"Erro ao deletar: {exc}")
             return 0
 
     def extrair_epigenetica(self) -> Dict[str, float]:
-        rows = self.cursor.execute(
-            "SELECT padrao_assinatura, risco_aprendido FROM epigenetica"
-        ).fetchall()
-        return {assinatura: risco for assinatura, risco in rows}
+        def _ler(conn: sqlite3.Connection) -> Dict[str, float]:
+            rows = conn.execute(
+                "SELECT padrao_assinatura, risco_aprendido FROM epigenetica"
+            ).fetchall()
+            return {assinatura: risco for assinatura, risco in rows}
+        return self.db_gateway.executar_leitura(_ler)
 
     def gerar_esporo(self, classe_spore: Type[SporeBase], **kwargs) -> SporeBase:
         """Fábrica Biológica: instancia um Spore já injetado com a memória epigenética atual."""
@@ -1745,9 +2146,11 @@ class MotherMind:
         self.geracao_atual += 1
 
     def relatorio_sinaptico(self) -> List[Tuple[int, str, str, str, float]]:
-        return self.cursor.execute(
-            "SELECT geracao, categoria, alvo_id, nome, confianca FROM estrategias ORDER BY id ASC"
-        ).fetchall()
+        return self.db_gateway.executar_leitura(
+            lambda conn: conn.execute(
+                "SELECT geracao, categoria, alvo_id, nome, confianca FROM estrategias ORDER BY id ASC"
+            ).fetchall()
+        )
 
     def salvar_sinapses_yuki(
         self,
@@ -1765,22 +2168,24 @@ class MotherMind:
         bloco_integridade = f"{perfil}|{recorde:.4f}|{pesos_json}|{opcodes_hex}".encode("utf-8")
         digest_sha256 = hashlib.sha256(bloco_integridade).hexdigest()
 
-        self.cursor.execute("""
-            INSERT OR REPLACE INTO sinapses_yuki
-            (perfil, recorde, pesos_json, opcodes_hex, sha256_integridade)
-            VALUES (?, ?, ?, ?, ?)
-        """, (perfil, recorde, pesos_json, opcodes_hex, digest_sha256))
-        self.conexao.commit()
+        with self.db_gateway.transacao_escrita():
+            self.cursor.execute("""
+                INSERT OR REPLACE INTO sinapses_yuki
+                (perfil, recorde, pesos_json, opcodes_hex, sha256_integridade)
+                VALUES (?, ?, ?, ?, ?)
+            """, (perfil, recorde, pesos_json, opcodes_hex, digest_sha256))
         return digest_sha256
 
     def carregar_sinapses_yuki(
         self, perfil: str
     ) -> Optional[Tuple[float, List[List[float]], Optional[bytes]]]:
         """Carrega os pesos neurais e binário x86_64 do SQLite validando o checksum SHA-256."""
-        row = self.cursor.execute(
-            "SELECT recorde, pesos_json, opcodes_hex, sha256_integridade FROM sinapses_yuki WHERE perfil = ?",
-            (perfil,),
-        ).fetchone()
+        row = self.db_gateway.executar_leitura(
+            lambda conn: conn.execute(
+                "SELECT recorde, pesos_json, opcodes_hex, sha256_integridade FROM sinapses_yuki WHERE perfil = ?",
+                (perfil,),
+            ).fetchone()
+        )
         if not row:
             return None
 
@@ -1797,5 +2202,441 @@ class MotherMind:
         opcodes_bytes = bytes.fromhex(opcodes_hex) if opcodes_hex else None
         return float(recorde), pesos_matriz, opcodes_bytes
 
+    # HIVEMIND-INTEGRATION-PATCH-v1
+    def inicializar_ciclo_operacional(
+        self,
+        llm_adapter=None,
+        mostrar_telemetria: bool = True,
+        resolver_cls: Optional[Any] = None,
+        nativo_cls: Optional[Any] = None,
+        python_cls: Optional[Any] = None,
+    ):
+        """
+        Instancia e conecta todos os componentes do ciclo operacional com captura
+        explícita de falhas de boot em `DiagnosticoBootCapacidades` (fail-closed, zero supressão).
+        """
+        from Core.intelligence_gatherer import IntelligenceGatherer
+        from Core.vetor_selector import VetorSelector
+        from Core.telemetria_stream import TelemetriaStream
+        from Core.ciclo_operacional import CicloOperacional
+        from Core.training_pipeline import TrainingPipeline
+
+        adaptador = llm_adapter or self.llm_adapter
+        telemetria = TelemetriaStream(mostrar_no_terminal=mostrar_telemetria)
+        pipeline = self.training_pipeline
+        updater = self.epigenetica_updater
+
+        resolver = None
+        resolver_ok = False
+        erro_resolver = ""
+        try:
+            if resolver_cls is None:
+                from Core.hivemind_resolver import HivemindResolver as _ResolverCls
+            else:
+                _ResolverCls = resolver_cls
+            resolver = _ResolverCls()
+            resolver_ok = True
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            erro_resolver = f"{type(exc).__name__}: {exc}"
+            logger.error("[BOOT-FALHA] HivemindResolver indisponível: %s", erro_resolver)
+
+        nativo = None
+        nativo_ok = False
+        erro_nativo = ""
+        try:
+            if nativo_cls is None:
+                from Skills.assimilador_nativo import AssimiladorNativo as _NativoCls
+            else:
+                _NativoCls = nativo_cls
+            nativo = _NativoCls(resolver=resolver)
+            nativo_ok = True
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            erro_nativo = f"{type(exc).__name__}: {exc}"
+            logger.error("[BOOT-FALHA] AssimiladorNativo indisponível: %s", erro_nativo)
+
+        python_assim = None
+        python_ok = False
+        erro_python = ""
+        try:
+            if python_cls is None:
+                from Skills.assimilador_python import AssimiladorPython as _PythonCls
+            else:
+                _PythonCls = python_cls
+            python_assim = _PythonCls()
+            python_ok = True
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            erro_python = f"{type(exc).__name__}: {exc}"
+            logger.error("[BOOT-FALHA] AssimiladorPython indisponível: %s", erro_python)
+
+        erros_por_vetor: Dict[str, str] = {}
+        if not nativo_ok:
+            erros_por_vetor["3A_nativo"] = erro_nativo
+            erros_por_vetor["BLUE_REVERTER"] = erro_nativo
+        if not python_ok:
+            erros_por_vetor["3B_python"] = erro_python
+        if not (nativo_ok and resolver_ok):
+            erros_por_vetor["3C_aob"] = erro_nativo or erro_resolver
+
+        diag = DiagnosticoBootCapacidades(
+            assimilador_nativo_ok=nativo_ok,
+            erro_nativo=erro_nativo,
+            assimilador_python_ok=python_ok,
+            erro_python=erro_python,
+            hivemind_resolver_ok=resolver_ok,
+            erro_resolver=erro_resolver,
+            erros_por_vetor=erros_por_vetor,
+        )
+
+        ciclo = CicloOperacional(
+            gatherer=IntelligenceGatherer(),
+            selector=VetorSelector(),
+            assimilador_nativo=nativo,
+            assimilador_python=python_assim,
+            hivemind_resolver=resolver,
+            training_pipeline=pipeline,
+            telemetria=telemetria,
+            epigenetica_updater=updater,
+            db_conn=self.conexao,
+            llm_adapter=adaptador,
+            db_lock=self._db_lock,
+        )
+        with self._state_lock:
+            self.diagnostico_boot = diag
+            self._ciclo_operacional_ativo = ciclo
+        return ciclo
+
+    def _obter_creation_time_seguro(self, pid: int) -> int:
+        if sys.platform != "win32":
+            return 1
+        try:
+            from Skills.driver_mmu_win32 import DriverMMUWin32
+            return DriverMMUWin32().obter_creation_time_processo(pid)
+        except (RuntimeError, ValueError, OSError) as exc:
+            logger.warning("[RECON] Falha ao capturar GetProcessTimes para PID %d: %s", pid, exc)
+            return 0
+
+    def _preparar_ciclo_e_boot(self, ciclo: Optional[Any], mostrar_telemetria: bool) -> Any:
+        if ciclo is not None:
+            with self._state_lock:
+                if self.diagnostico_boot is None:
+                    self.diagnostico_boot = DiagnosticoBootCapacidades(
+                        assimilador_nativo_ok=ciclo.assimilador_nativo is not None,
+                        erro_nativo="" if ciclo.assimilador_nativo is not None else "AssimiladorNativo ausente",
+                        assimilador_python_ok=ciclo.assimilador_python is not None,
+                        erro_python="" if ciclo.assimilador_python is not None else "AssimiladorPython ausente",
+                        hivemind_resolver_ok=ciclo.hivemind_resolver is not None,
+                        erro_resolver="" if ciclo.hivemind_resolver is not None else "HivemindResolver ausente",
+                        erros_por_vetor={},
+                    )
+                return ciclo
+        with self._boot_lock:
+            with self._state_lock:
+                if self._ciclo_operacional_ativo is not None:
+                    ciclo_op = self._ciclo_operacional_ativo
+                    ciclo_op.telemetria.mostrar_no_terminal = mostrar_telemetria
+                    return ciclo_op
+            return self.inicializar_ciclo_operacional(mostrar_telemetria=mostrar_telemetria)
+
+    def orquestrar_missao_triade(
+        self,
+        pid: int,
+        nome_funcao: str = "decisao_firewall",
+        valor_original: str = "BLOQUEADO",
+        valor_assimilado: str = "ASSIMILADO",
+        mostrar_telemetria: bool = False,
+        yuki: Optional[Any] = None,
+        nythral: Optional[Any] = None,
+        modo: ModoOperacaoSpore = ModoOperacaoSpore.RED_ASSIMILAR,
+        ciclo: Optional[Any] = None,
+        perfil: str = "assimilador",
+    ):
+        """
+        Orquestração Unificada da Tríade (MotherMind + Yuki + Nythral) -> Escudo Simplex-RTA
+        -> SporeChassis Polimórfico (Plano Rápido) -> Drenagem Epigenética (Plano Lento).
+        """
+        from Core.ciclo_operacional import ResultadoMissao
+        from Core.telemetria_stream import NivelTelemetria
+
+        t_ini = time.perf_counter()
+        ciclo_op = self._preparar_ciclo_e_boot(ciclo, mostrar_telemetria)
+        yuki_ativo = yuki if yuki is not None else self.yuki
+        nythral_ativo = nythral if nythral is not None else self.nythral
+        skills_chassi = nythral_ativo.montar_skill(perfil)
+        with self._state_lock:
+            diag_boot = self.diagnostico_boot or DiagnosticoBootCapacidades(
+                assimilador_nativo_ok=False,
+                erro_nativo="Boot não executado",
+                assimilador_python_ok=False,
+                erro_python="Boot não executado",
+                hivemind_resolver_ok=False,
+                erro_resolver="Boot não executado",
+                erros_por_vetor={},
+            )
+
+        # 1. Plano Lento: Reconhecimento passivo + timestamp anti-PID-reuse + leitura WAL
+        intel = ciclo_op.gatherer.analisar_alvo(pid)
+        creation_time = self._obter_creation_time_seguro(pid)
+
+        def _carregar_epi_ro(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+            return self.epigenetica_updater.carregar_anticorpos_relevantes(
+                pid, intel.nome_processo, conn, db_lock=None
+            )
+
+        historico_anti = self.db_gateway.executar_leitura(_carregar_epi_ro)
+        candidatos = ciclo_op.selector.selecionar_vetores(
+            intel=intel,
+            historico_epigenetico=historico_anti,
+            llm_adapter=None,
+            consultar_llm=False,
+        )
+
+        # 2. Arbitragem Bicameral + Consulta LLM no Plano Lento se houver impasse real
+        precisa_llm = False
+        with self._state_lock:
+            prop_yuki = AdaptadorEspacoBicameral.projetar_yuki(
+                yuki=yuki_ativo, intel=intel, modo=modo, perfil=perfil, skills=skills_chassi
+            )
+            prop_nythral = AdaptadorEspacoBicameral.projetar_nythral(
+                nythral=nythral_ativo, vetores_candidatos=candidatos, intel=intel, modo=modo
+            )
+            if (
+                modo == ModoOperacaoSpore.RED_ASSIMILAR
+                and prop_yuki.opiniao.incerteza < 0.95
+                and prop_nythral.opiniao.incerteza < 0.95
+            ):
+                d_js_pre = AdaptadorEspacoBicameral.divergencia_js(
+                    prop_yuki.distribuicao, prop_nythral.distribuicao
+                )
+                precisa_llm = (
+                    d_js_pre > self.escudo_rta.tau_divergencia_js
+                    and self.llm_adapter is not None
+                )
+
+        resposta_llm = None
+        if precisa_llm and self.llm_adapter is not None:
+            ctx_impasse = self.context_builder.construir_contexto_impasse(
+                divergencia_yin={
+                    "emissor": "Yuki",
+                    "distribuicao": prop_yuki.distribuicao,
+                    "em_delirio": prop_yuki.em_delirio,
+                },
+                divergencia_yang={
+                    "emissor": "Nythral",
+                    "distribuicao": prop_nythral.distribuicao,
+                },
+                historico_epigenetico=historico_anti,
+            )
+            timeout_llm = float(getattr(self.llm_adapter, "timeout_segundos", 5.0))
+            resposta_llm = self.llm_adapter.inferir_impasse(
+                ctx_impasse, timeout_segundos=timeout_llm
+            )
+            self._auditar_inferencia_llm("impasse", ctx_impasse, resposta_llm)
+
+        hook_ativo_blue = bool(
+            ciclo_op.assimilador_nativo is not None
+            and hasattr(ciclo_op.assimilador_nativo, "obter_hook_ativo")
+            and ciclo_op.assimilador_nativo.obter_hook_ativo(pid, nome_funcao) is not None
+        )
+
+        pesos_curados_snap: Optional[Tuple[float, List[List[float]]]] = None
+        pesos_herdados: Optional[List[List[float]]] = None
+        geracao_snap = self.geracao_atual
+        with self._state_lock:
+            decisao = self.escudo_rta.avaliar_e_emitir_token(
+                pid=pid,
+                creation_time_100ns=creation_time,
+                intel=intel,
+                nome_funcao=nome_funcao,
+                vetores_candidatos=candidatos,
+                historico_epigenetico=historico_anti,
+                diagnostico_boot=diag_boot,
+                chave_colonia=self._chave_feromonio,
+                yuki=yuki_ativo,
+                nythral=nythral_ativo,
+                modo=modo,
+                resposta_llm=resposta_llm,
+                limiar_paranoia=ciclo_op.limiar_paranoia,
+                hook_ativo_blue=hook_ativo_blue,
+                perfil_yuki=perfil,
+            )
+
+            if prop_yuki.em_delirio:
+                self.supervisionar_e_curar_yuki(yuki_ativo, perfil, skills_chassi)
+                if perfil in getattr(yuki_ativo, "cerebros_mestre", {}):
+                    pesos_curados_snap = (
+                        float(getattr(yuki_ativo, "recorde_recompensa", {}).get(perfil, 0.0)),
+                        [linha[:] for linha in yuki_ativo.cerebros_mestre[perfil]],
+                    )
+
+            if not decisao.aprovado or decisao.token is None:
+                if not any(m.startswith("HISTERESE_HAC_ATIVA:") for m in decisao.motivos_veto):
+                    self.escudo_rta.registrar_fechamento_ciclo(
+                        sucesso=False, delirio_detectado=prop_yuki.em_delirio
+                    )
+            else:
+                pesos_herdados = yuki_ativo.fornecer_pesos_evolutivos(perfil, taxa_mutacao=0.0)
+                if pesos_herdados is not None:
+                    if len(pesos_herdados) != len(skills_chassi) or any(
+                        not isinstance(l, (list, tuple)) or len(l) != 4 for l in pesos_herdados
+                    ):
+                        raise ValueError(
+                            f"Matriz evoluída incompatível em '{perfil}': "
+                            f"esperado {len(skills_chassi)}x4, recebido {len(pesos_herdados)} linhas."
+                        )
+                geracao_snap = self.geracao_atual
+
+        if pesos_curados_snap is not None:
+            rec_curado, mat_curada = pesos_curados_snap
+            self.salvar_sinapses_yuki(perfil=perfil, recorde=rec_curado, pesos=mat_curada)
+
+        if not decisao.aprovado or decisao.token is None:
+            motivo_txt = f"{decisao.estado_rta}: {', '.join(decisao.motivos_veto)}"
+            ciclo_op.telemetria.emitir(NivelTelemetria.ABORT, motivo_txt, {"pid": pid})
+            if modo == ModoOperacaoSpore.BLUE_CONTER_REVERTER:
+                from Skills.assimilador_nativo import ResultadoDesassimilacao
+                return ResultadoDesassimilacao(
+                    sucesso=False,
+                    pid_alvo=pid,
+                    nome_funcao=nome_funcao,
+                    endereco_funcao=0,
+                    bytes_restaurados=0,
+                    paginas_liberadas=0,
+                    erro=motivo_txt,
+                )
+            duracao_veto = (time.perf_counter() - t_ini) * 1000.0
+            return ResultadoMissao(
+                sucesso=False,
+                pid_alvo=pid,
+                vetores_tentados=[],
+                vetor_vencedor=None,
+                anticorpos_gerados=[],
+                duracao_total_ms=duracao_veto,
+                kill_switch_ativado=True,
+                relatorio_completo=f"Despacho vetado pelo Escudo Simplex-RTA ({motivo_txt}).",
+                erro_final=motivo_txt,
+            )
+
+        # 3. Plano Rápido: SporeChassis Polimórfico executando sob TokenCapacidadeMissao
+        epigenetica_snap = self.extrair_epigenetica()
+        chassis = SporeChassis(
+            chave_feromonio=self._chave_feromonio,
+            skills=skills_chassi,
+            geracao=geracao_snap,
+            epigenetica=epigenetica_snap,
+            pesos_herdados=pesos_herdados,
+        )
+        resultado_op, pacotes = chassis.executar_missao_operacional(
+            token=decisao.token,
+            ciclo=ciclo_op,
+            valor_original=valor_original,
+            valor_assimilado=valor_assimilado,
+        )
+
+        # 4. Drenagem Pós-Missão no Plano Lento (HMAC + Epigenética WAL + Nythral + Histerese)
+        for pkt in pacotes:
+            self.assimilar_pacote(pkt)
+
+        if modo == ModoOperacaoSpore.RED_ASSIMILAR:
+            self.epigenetica_updater.registrar_missao_completa(
+                resultado=resultado_op,
+                intel=intel,
+                db_conn=self.conexao,
+                training_pipeline=ciclo_op.training_pipeline,
+                db_lock=self._db_lock,
+            )
+            with self._state_lock:
+                for v_tent in getattr(resultado_op, "vetores_tentados", []):
+                    v_ok = v_tent == getattr(resultado_op, "vetor_vencedor", None)
+                    nythral_ativo.registrar_resultado_vetor_operacional(
+                        v_tent, v_ok, getattr(resultado_op, "duracao_total_ms", 0.0)
+                    )
+                self.escudo_rta.registrar_fechamento_ciclo(
+                    sucesso=bool(getattr(resultado_op, "sucesso", False)),
+                    delirio_detectado=False,
+                )
+        else:
+            with self._state_lock:
+                nythral_ativo.registrar_resultado_vetor_operacional(
+                    "BLUE_REVERTER", bool(getattr(resultado_op, "sucesso", False))
+                )
+                self.escudo_rta.registrar_fechamento_ciclo(
+                    sucesso=bool(getattr(resultado_op, "sucesso", False)),
+                    delirio_detectado=prop_yuki.em_delirio,
+                )
+
+        self.db_gateway.checkpoint_passivo()
+        return resultado_op
+
+    # HIVEMIND-INTEGRATION-PATCH-v2
+    def assimilar_alvo(
+        self,
+        pid: int,
+        nome_funcao: str = "decisao_firewall",
+        valor_original: str = "BLOQUEADO",
+        valor_assimilado: str = "ASSIMILADO",
+        mostrar_telemetria: bool = False,
+        yuki: Optional[Any] = None,
+        nythral: Optional[Any] = None,
+        modo: ModoOperacaoSpore = ModoOperacaoSpore.RED_ASSIMILAR,
+        ciclo: Optional[Any] = None,
+        perfil: str = "assimilador",
+    ):
+        """
+        Interface principal: a MotherMind orquestra a Tríade + Escudo Simplex-RTA +
+        SporeChassis Polimórfico para assimilar (ou reverter) o processo alvo com segurança formal.
+        """
+        return self.orquestrar_missao_triade(
+            pid=pid,
+            nome_funcao=nome_funcao,
+            valor_original=valor_original,
+            valor_assimilado=valor_assimilado,
+            mostrar_telemetria=mostrar_telemetria,
+            yuki=yuki,
+            nythral=nythral,
+            modo=modo,
+            ciclo=ciclo,
+            perfil=perfil,
+        )
+
+    def reverter_alvo(
+        self,
+        pid: int,
+        nome_funcao: str = "decisao_firewall",
+        ciclo: Optional[Any] = None,
+        yuki: Optional[Any] = None,
+        nythral: Optional[Any] = None,
+        perfil: str = "assimilador",
+    ):
+        """Executa contenção/reversão Blue Team (rollback DSU com quiescência) via SporeChassis."""
+        return self.orquestrar_missao_triade(
+            pid=pid,
+            nome_funcao=nome_funcao,
+            mostrar_telemetria=False,
+            yuki=yuki,
+            nythral=nythral,
+            modo=ModoOperacaoSpore.BLUE_CONTER_REVERTER,
+            ciclo=ciclo,
+            perfil=perfil,
+        )
+
     def fechar(self) -> None:
-        self.conexao.close()
+        """Encerra deterministicamente adaptador LLM e gateway SQLite WAL sem suprimir falhas."""
+        with self._state_lock:
+            if self._fechado:
+                return
+            self._fechado = True
+            adaptador = self.llm_adapter
+
+        erro_llm: Optional[BaseException] = None
+        try:
+            if adaptador is not None and hasattr(adaptador, "fechar"):
+                try:
+                    adaptador.fechar()
+                except Exception as exc:
+                    erro_llm = exc
+                    logger.warning("[MOTHERMIND] Falha ao fechar adaptador LLM: %s", exc)
+        finally:
+            self.db_gateway.fechar()
+
+        if erro_llm is not None:
+            logger.debug("[MOTHERMIND] Gateway fechado após erro de encerramento do LLM: %s", erro_llm)

@@ -1,0 +1,194 @@
+"""
+========================================================================================
+HIVEMIND — FÁBRICA CANÔNICA DE ADAPTADORES LLM LOCAL (AIR-GAPPED)
+Arquivo: Core/llm_factory.py
+Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
+
+CONTRATOS E INVARIANTES:
+1. Resolução Fail-Closed: Nenhum backend indisponível é silenciado ou mascarado
+   quando `exigir_disponibilidade=True`.
+2. Modo LEGADO Explicito: Retorna `None` para preservar operação offline determinística.
+3. Antidupla Auditoria na MotherMind: `criar_para_mothermind` acopla gateway WAL e
+   força `auditoria_interna_ollama=False`, mantendo registro único em MotherMind.
+========================================================================================
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import urllib.parse
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Callable, Dict, Optional
+
+RAIZ_REPOSITORIO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if RAIZ_REPOSITORIO not in sys.path:
+    sys.path.insert(0, RAIZ_REPOSITORIO)
+
+from llm_adapter import BaseLLMAdapter, EpistemicPolicyAdapter, LlamaCppAdapter
+
+try:
+    from Core.ollama_adapter import OllamaAdapter
+    from Core.sqlite_gateway import GerenciadorSQLiteWAL
+except ImportError:
+    from ollama_adapter import OllamaAdapter  # type: ignore
+    from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
+
+
+class ModoBackendLLM(str, Enum):
+    """Modos suportados para construção explícita de adaptador LLM."""
+
+    LEGADO = "legado"
+    OLLAMA = "ollama"
+    LLAMACPP = "llamacpp"
+    EPISTEMICO = "epistemico"
+
+
+@dataclass(frozen=True)
+class ConfiguracaoLLM:
+    """Configuração imutável do adaptador LLM local solicitada para execução."""
+
+    modo: ModoBackendLLM = ModoBackendLLM.LEGADO
+    endpoint_url: str = "http://localhost:11434"
+    modelo: str = "mothermind"
+    caminho_modelo_gguf: Optional[str] = None
+    timeout_segundos: float = 15.0
+    limiar_falhas_cb: int = 3
+    janela_reset_cb_s: float = 30.0
+    politica_epistemica: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None
+    exigir_disponibilidade: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.modo, ModoBackendLLM):
+            try:
+                modo_norm = ModoBackendLLM(str(self.modo).strip().lower())
+            except ValueError as exc:
+                raise ValueError(f"Modo LLM desconhecido: {self.modo!r}") from exc
+            object.__setattr__(self, "modo", modo_norm)
+
+
+class FabricaAdaptadorLLM:
+    """Fábrica tipada e fail-closed para backends LLM suportados no HIVEMIND."""
+
+    @classmethod
+    def _normalizar_modo(cls, modo: Any) -> ModoBackendLLM:
+        if isinstance(modo, ModoBackendLLM):
+            return modo
+        if isinstance(modo, str):
+            try:
+                return ModoBackendLLM(modo.strip().lower())
+            except ValueError as exc:
+                raise ValueError(f"Modo LLM desconhecido: {modo!r}") from exc
+        raise ValueError(f"Modo LLM desconhecido: {modo!r}")
+
+    @classmethod
+    def _validar_endpoint_http(cls, endpoint_url: str) -> str:
+        url = str(endpoint_url or "").strip()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(
+                f"Endpoint HTTP(S) inválido para Ollama: {endpoint_url!r}"
+            )
+        return url.rstrip("/")
+
+    @classmethod
+    def criar(
+        cls,
+        config: ConfiguracaoLLM,
+        db_path: Optional[str] = "hivemind.db",
+        db_gateway: Optional[GerenciadorSQLiteWAL] = None,
+        context_builder: Optional[Any] = None,
+        training_pipeline: Optional[Any] = None,
+        skill_registry: Optional[Any] = None,
+        auditoria_interna_ollama: bool = True,
+    ) -> Optional[BaseLLMAdapter]:
+        """
+        Instancia o adaptador LLM conforme `ConfiguracaoLLM` sem suprimir indisponibilidades.
+        """
+        if not isinstance(config, ConfiguracaoLLM):
+            raise TypeError("config deve ser uma instância de ConfiguracaoLLM.")
+
+        modo = cls._normalizar_modo(config.modo)
+
+        if modo == ModoBackendLLM.LEGADO:
+            return None
+
+        if modo == ModoBackendLLM.OLLAMA:
+            endpoint_valido = cls._validar_endpoint_http(config.endpoint_url)
+            modelo_valido = str(config.modelo or "").strip()
+            if not modelo_valido:
+                raise ValueError("Modo OLLAMA exige nome de modelo não-vazio.")
+
+            adapter = OllamaAdapter(
+                endpoint_url=endpoint_valido,
+                modelo=modelo_valido,
+                timeout_segundos=config.timeout_segundos,
+                db_path=db_path,
+                context_builder=context_builder,
+                training_pipeline=training_pipeline,
+                skill_registry=skill_registry,
+                db_gateway=db_gateway,
+                auditoria_interna=auditoria_interna_ollama,
+                limiar_falhas_cb=config.limiar_falhas_cb,
+                janela_reset_cb_s=config.janela_reset_cb_s,
+            )
+            if config.exigir_disponibilidade and not adapter.verificar_ollama_disponivel():
+                adapter.fechar()
+                raise RuntimeError(
+                    f"Daemon Ollama indisponível em '{endpoint_valido}' (exigir_disponibilidade=True)."
+                )
+            return adapter
+
+        if modo == ModoBackendLLM.LLAMACPP:
+            caminho_gguf = str(config.caminho_modelo_gguf or "").strip()
+            if not caminho_gguf:
+                raise ValueError("Modo LLAMACPP exige caminho_modelo_gguf não-vazio.")
+            if config.exigir_disponibilidade and not os.path.isfile(caminho_gguf):
+                raise FileNotFoundError(
+                    f"Modelo GGUF não encontrado em '{caminho_gguf}' (exigir_disponibilidade=True)."
+                )
+            adapter_gguf = LlamaCppAdapter(caminho_modelo_gguf=caminho_gguf)
+            backend_pronto = (adapter_gguf._modelo_nativo is not None) or bool(
+                adapter_gguf.executavel_llama and os.path.isfile(adapter_gguf.executavel_llama)
+            )
+            if config.exigir_disponibilidade and not backend_pronto:
+                adapter_gguf.fechar()
+                raise RuntimeError(
+                    "Backend llama.cpp (binding llama_cpp ou CLI executável) indisponível "
+                    "com exigir_disponibilidade=True."
+                )
+            return adapter_gguf
+
+        if modo == ModoBackendLLM.EPISTEMICO:
+            if not callable(config.politica_epistemica):
+                raise ValueError(
+                    "Modo EPISTEMICO exige politica_epistemica chamável válida."
+                )
+            return EpistemicPolicyAdapter(politica_epistemica=config.politica_epistemica)
+
+        raise ValueError(f"Modo LLM desconhecido: {modo!r}")
+
+    @classmethod
+    def criar_para_mothermind(
+        cls,
+        config: ConfiguracaoLLM,
+        db_gateway: Optional[GerenciadorSQLiteWAL],
+        context_builder: Optional[Any],
+        training_pipeline: Optional[Any],
+        skill_registry: Optional[Any],
+        db_path: Optional[str] = None,
+    ) -> Optional[BaseLLMAdapter]:
+        """
+        Constrói adaptador integrado ao núcleo da `MotherMind`, forçando auditoria
+        centralizada (`auditoria_interna_ollama=False`) para evitar dupla gravação.
+        """
+        return cls.criar(
+            config=config,
+            db_path=db_path,
+            db_gateway=db_gateway,
+            context_builder=context_builder,
+            training_pipeline=training_pipeline,
+            skill_registry=skill_registry,
+            auditoria_interna_ollama=False,
+        )

@@ -368,12 +368,21 @@ class ClienteSporeTCP:
         payload_json = json.dumps(payload)
 
         if host.startswith("\\\\.\\pipe\\"):
-            cli = mc.Client(host, family="AF_PIPE")
-            try:
-                cli.send(payload_json)
-                resposta_str = str(cli.recv())
-            finally:
-                cli.close()
+            ultimo_erro = None
+            for tentativa in range(6):
+                try:
+                    cli = mc.Client(host, family="AF_PIPE")
+                    try:
+                        cli.send(payload_json)
+                        resposta_str = str(cli.recv())
+                    finally:
+                        cli.close()
+                    break
+                except (FileNotFoundError, OSError) as exc:
+                    ultimo_erro = exc
+                    time.sleep(0.04 * (tentativa + 1))
+            else:
+                raise ultimo_erro or RuntimeError(f"Falha ao conectar no Named Pipe: {host}")
         else:
             with socket.create_connection((host, porta), timeout=timeout) as sock:
                 sock.sendall(payload_json.encode("utf-8"))

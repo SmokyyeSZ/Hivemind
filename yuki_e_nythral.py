@@ -1,9 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import logging
 import math
 import random
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from Skills import (
     SkillAssimilar,
@@ -26,6 +27,19 @@ from Spores.cortex_ia_local import (
 )
 from Spores.spore_chassis import SporeChassis
 from Spores.spore_moldes import NoVirtual, PacotesSpore
+
+logger = logging.getLogger("Hivemind.YukiNythral")
+
+PERFIS_CASTA_CANONICOS: Tuple[str, ...] = (
+    "batedor",
+    "engenheiro_binario",
+    "operador_ssh",
+    "operador_web",
+    "cacador_ctf",
+    "especialista_multissuperficie",
+    "assimilador",
+    "operador_dpi",
+)
 
 
 class HemisferioYuki:
@@ -470,6 +484,47 @@ class HemisferioYuki:
             "ast_regras": regras_ast,
         }
 
+    def projetar_ativacao_operacional(
+        self, intel: Any, perfil: str = "assimilador"
+    ) -> Dict[str, Any]:
+        """
+        Projeta os 4 sensores operacionais de um IntelReport sobre a matriz sináptica `perfil`
+        sem alterar a assinatura nem a dinâmica dos testes `NoVirtual`.
+        """
+        if perfil not in self.cerebros_mestre:
+            return {
+                "presente": False,
+                "norma_frobenius": 0.0,
+                "ativacoes": [],
+                "recorde": 0.0,
+                "saturado": False,
+            }
+        pesos = self.cerebros_mestre[perfil]
+        tem_alerta = bool(
+            getattr(intel, "cfg_ativo", False)
+            or getattr(intel, "acg_ativo", False)
+            or any((getattr(intel, "hooks_ntdll", None) or {}).values())
+        )
+        x = [
+            0.5,
+            float(getattr(intel, "nivel_paranoia_inicial", 0.0)) - 0.40,
+            (0.50 - 0.75) * 5.0,
+            1.5 if tem_alerta else -0.5,
+        ]
+        ativacoes = [
+            math.tanh(sum(x[i] * linha[i] for i in range(min(4, len(linha)))))
+            for linha in pesos
+        ]
+        norma = math.sqrt(sum(w * w for linha in pesos for w in linha))
+        saturado = any(abs(w) >= 4.5 for linha in pesos for w in linha)
+        return {
+            "presente": True,
+            "norma_frobenius": round(norma, 4),
+            "ativacoes": ativacoes,
+            "recorde": float(self.recorde_recompensa.get(perfil, 0.0)),
+            "saturado": saturado,
+        }
+
 
 class HemisferioNythral:
     """
@@ -486,6 +541,50 @@ class HemisferioNythral:
         self.total_ondas_bandit: int = 0
         self.usos_braco: Dict[float, int] = {b: 0 for b in self.BRACOS_MUTACAO}
         self.ganho_medio_braco: Dict[float, float] = {b: 0.0 for b in self.BRACOS_MUTACAO}
+        self.total_missoes_op: int = 0
+        self.estatisticas_vetores_op: Dict[str, Dict[str, float]] = {
+            v: {"usos": 0.0, "sucessos": 0.0, "ganho_medio": 0.5}
+            for v in ("3A_nativo", "3B_python", "3C_aob", "BLUE_REVERTER")
+        }
+
+    def registrar_resultado_vetor_operacional(
+        self, vetor: str, sucesso: bool, duracao_ms: float = 0.0
+    ) -> None:
+        """Atualiza estatística UCB1 operacional por vetor após missão real."""
+        if vetor not in self.estatisticas_vetores_op:
+            self.estatisticas_vetores_op[vetor] = {"usos": 0.0, "sucessos": 0.0, "ganho_medio": 0.5}
+        st = self.estatisticas_vetores_op[vetor]
+        self.total_missoes_op += 1
+        st["usos"] += 1.0
+        if sucesso:
+            st["sucessos"] += 1.0
+        n = st["usos"]
+        recompensa = 1.0 if sucesso else 0.0
+        st["ganho_medio"] = round(st["ganho_medio"] + (recompensa - st["ganho_medio"]) / n, 4)
+
+    def avaliar_vetores_operacionais(
+        self,
+        vetores_candidatos: List[Any],
+        intel: Any,
+        modo: str = "RED_ASSIMILAR",
+    ) -> Dict[str, float]:
+        """Combina confiança estrutural dos candidatos com UCB1 operacional do Nythral."""
+        acg_ativo = bool(getattr(intel, "acg_ativo", False))
+        scores: Dict[str, float] = {}
+        log_n = math.log(max(1, self.total_missoes_op))
+        for v in vetores_candidatos:
+            nome = getattr(v, "nome", "")
+            conf = float(getattr(v, "confianca_estimada", 0.0))
+            if modo == "RED_ASSIMILAR" and acg_ativo and nome in ("3A_nativo", "3B_python", "3C_aob"):
+                scores[nome] = 0.0
+                continue
+            st = self.estatisticas_vetores_op.get(nome)
+            if st and st["usos"] > 0:
+                ucb = st["ganho_medio"] + 0.35 * math.sqrt(log_n / st["usos"])
+                scores[nome] = max(0.0, min(1.0, round(0.65 * conf + 0.35 * min(1.0, ucb), 4)))
+            else:
+                scores[nome] = conf
+        return scores
 
     def selecionar_regime_mutacao_ucb1(self, constante_exploracao: float = 1.41) -> float:
         """
@@ -546,7 +645,10 @@ class HemisferioNythral:
                 SkillInspecionarWebHTTP(),
                 SkillAssimilar(),
             ]
+        if perfil in ("assimilador", "operador_dpi"):
+            return [SkillDormir(), SkillSondar(), SkillMimetizar(), SkillAssimilar()]
 
+        logger.debug("Perfil experimental legado '%s' resolvido via fallback de 4 skills.", perfil)
         return [SkillDormir(), SkillSondar(), SkillMimetizar(), SkillAssimilar()]
 
     def sintentizar_spore(
@@ -560,12 +662,39 @@ class HemisferioNythral:
     ) -> SporeChassis:
         skills_missao = self.montar_skill(perfil)
         pesos = yuki.fornecer_pesos_evolutivos(perfil, taxa_mutacao=taxa_mutacao)
+        if pesos is not None:
+            if len(pesos) != len(skills_missao) or any(
+                not isinstance(linha, (list, tuple)) or len(linha) != 4 for linha in pesos
+            ):
+                raise ValueError(
+                    f"Matriz de pesos incompatível com perfil '{perfil}': "
+                    f"esperado {len(skills_missao)}x4, recebido {len(pesos)} linhas."
+                )
         return SporeChassis(
             chave_feromonio=chave_feromonio,
             skills=skills_missao,
             geracao=geracao,
             epigenetica=epigenetica,
             pesos_herdados=pesos,
+        )
+
+    def gerar_chassi_spore(
+        self,
+        perfil: str,
+        chave_feromonio: bytes,
+        geracao: int,
+        epigenetica: dict[str, float],
+        yuki: HemisferioYuki,
+        taxa_mutacao: float = 0.03,
+    ) -> SporeChassis:
+        """Alias explícito canônico para `sintentizar_spore` com validação dimensional."""
+        return self.sintentizar_spore(
+            perfil=perfil,
+            chave_feromonio=chave_feromonio,
+            geracao=geracao,
+            epigenetica=epigenetica,
+            yuki=yuki,
+            taxa_mutacao=taxa_mutacao,
         )
 
     def despachar_exercito_paralelo(
