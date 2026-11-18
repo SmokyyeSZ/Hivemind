@@ -1,0 +1,1729 @@
+"""
+========================================================================================
+HIVEMIND — MOTOR TUI ESTILO btop++ (PURE STDLIB), BRAILLE & OBSERVADOR SQLITE WAL
+Arquivo: Core/tui_colonia.py
+Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
+
+CONTRATOS E INVARIANTES:
+1. 100% Python Stdlib: zero dependências externas (`curses`, `rich`, `textual`, `PyQt6`,
+   `tkinter`). Suporte nativo Truecolor 24-bit e fallback ANSI-256.
+2. Paleta Tríade Imutável (`PaletaTriade`): Vantablack (`#050508`/`#08070d`), Yuki Roxo
+   Meia-Noite (`#140a24`/`#4c1d95`/`#7e22ce`/`#d8b4fe`) e MotherMind Vermelho Carmesim
+   (`#7f1d1d`/`#dc2626`/`#f87171`).
+3. Renderização Diferencial (`CellGrid`): double-buffer sem `\033[2J\033[H`, envolvido
+   por Synchronized Output `\033[?2026h...\033[?2026l`, desabilitando auto-wrap `\033[?7l`
+   e nunca escrevendo na célula inferior direita `(linhas-1, colunas-1)`.
+4. Entrada Não-Bloqueante & Guarda de Terminal (`ParserEntradaVT` + `TerminalRawGuard`):
+   - Win32: `ctypes.WinDLL("kernel32", use_last_error=True)` tipado com `wintypes.HANDLE`
+     e `wintypes.DWORD`, desativando `ENABLE_QUICK_EDIT_MODE` com `ENABLE_EXTENDED_FLAGS`;
+     leitura somente quando `msvcrt.kbhit()` for verdadeiro (ESC timeout 35 ms).
+   - POSIX: `os.read(fd, 1024)` sobre `selectors.DefaultSelector` (`EpollSelector`),
+     `termios.TCSAFLUSH` e `SIGWINCH`/`SIGINT`/`SIGTERM` signal-safe (sem locks em handlers).
+5. Observador SQLite Híbrido (`ObservadorSQLiteHibrido`): zero `PRAGMA data_version`,
+   pré-filtro `os.stat` tolerando `.db-wal` ausente, conexões `?mode=ro` efêmeras
+   (`timeout=0.15`) fechadas incondicionalmente em `finally`, sem criar `.db` fantasma.
+========================================================================================
+"""
+
+from __future__ import annotations
+
+import atexit
+from collections import deque
+import ctypes
+from dataclasses import dataclass
+import logging
+import os
+from pathlib import Path
+import re
+import selectors
+import shutil
+import signal
+import sqlite3
+import sys
+import time
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+import unicodedata
+
+if sys.platform == "win32":
+    import ctypes.wintypes as wintypes
+    import msvcrt
+else:
+    import fcntl
+    import struct
+    import termios
+    import tty
+
+logger = logging.getLogger("Hivemind.TUIColonia")
+
+
+# ======================================================================================
+# 1. PALETA TRÍADE 24-BIT & CONSTANTES WIN32 CONSOLE
+# ======================================================================================
+
+class PaletaTriade:
+    """Paleta oficial da Tríade HIVEMIND (Vantablack / Yuki / MotherMind)."""
+
+    VANTABLACK_BG: Tuple[int, int, int] = (5, 5, 8)        # #050508
+    VANTABLACK_PANEL: Tuple[int, int, int] = (8, 7, 13)    # #08070d
+    YUKI_BAR: Tuple[int, int, int] = (20, 10, 36)          # #140a24
+    YUKI_BORDER: Tuple[int, int, int] = (76, 29, 149)      # #4c1d95
+    YUKI_ACCENT: Tuple[int, int, int] = (126, 34, 206)     # #7e22ce
+    YUKI_TEXT: Tuple[int, int, int] = (216, 180, 254)      # #d8b4fe
+    MOTHER_DARK: Tuple[int, int, int] = (127, 29, 29)      # #7f1d1d
+    MOTHER_CRIMSON: Tuple[int, int, int] = (220, 38, 38)   # #dc2626
+    MOTHER_BRIGHT: Tuple[int, int, int] = (248, 113, 113)  # #f87171
+    TEXT_MUTED: Tuple[int, int, int] = (148, 128, 178)
+    TEXT_BRIGHT: Tuple[int, int, int] = (240, 232, 252)
+
+
+STD_INPUT_HANDLE = 0xFFFFFFF6
+STD_OUTPUT_HANDLE = 0xFFFFFFF5
+ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+DISABLE_NEWLINE_AUTO_RETURN = 0x0008
+ENABLE_QUICK_EDIT_MODE = 0x0040
+ENABLE_EXTENDED_FLAGS = 0x0080
+ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+if sys.platform == "win32":
+    _k32_console = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32_console.GetStdHandle.argtypes = [wintypes.DWORD]
+    _k32_console.GetStdHandle.restype = wintypes.HANDLE
+    _k32_console.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _k32_console.GetConsoleMode.restype = wintypes.BOOL
+    _k32_console.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32_console.SetConsoleMode.restype = wintypes.BOOL
+else:
+    _k32_console = None
+
+
+# ======================================================================================
+# 2. SANITIZAÇÃO ANTI-ANSI-INJECTION & CELLGRID DIFERENCIAL
+# ======================================================================================
+
+_RE_OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)")
+_RE_DCS_APC = re.compile(r"\x1b[PX^_][^\x1b]*(?:\x1b\\|$)")
+_RE_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_RE_ESC_2B = re.compile(r"\x1b[@-Z\\-_]")
+
+
+def sanitizar_texto_tui(texto: str) -> str:
+    """
+    Neutraliza sequências ANSI/CSI/OSC/ESC, normaliza em NFC, substitui controles C0/C1
+    por espaço, remove marcas combinantes (`Mn`/`Me`/`Cf`) e substitui caracteres de
+    largura dupla East Asian (`W`/`F`) por `?` garantindo largura exata de 1 célula/char.
+    """
+    if not texto:
+        return ""
+    limpo = _RE_OSC.sub("", str(texto))
+    limpo = _RE_DCS_APC.sub("", limpo)
+    limpo = _RE_CSI.sub("", limpo)
+    limpo = _RE_ESC_2B.sub("", limpo)
+    limpo = limpo.replace("\x1b", "")
+    limpo = unicodedata.normalize("NFC", limpo)
+
+    saida: List[str] = []
+    for ch in limpo:
+        code = ord(ch)
+        if code < 32 or (0x7F <= code <= 0x9F):
+            saida.append(" ")
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me", "Cf", "Cc", "Cs"):
+            if cat == "Cc":
+                saida.append(" ")
+            continue
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            saida.append("?")
+            continue
+        saida.append(ch)
+    return "".join(saida)
+
+
+def _rgb_para_ansi256(rgb: Tuple[int, int, int]) -> int:
+    r, g, b = rgb
+    ri = int(round((max(0, min(255, r)) / 255.0) * 5.0))
+    gi = int(round((max(0, min(255, g)) / 255.0) * 5.0))
+    bi = int(round((max(0, min(255, b)) / 255.0) * 5.0))
+    return 16 + (36 * ri) + (6 * gi) + bi
+
+
+@dataclass(frozen=True)
+class CelulaTUI:
+    """Unidade atômica do grid de renderização diferencial."""
+
+    char: str
+    fg: Tuple[int, int, int]
+    bg: Tuple[int, int, int]
+    negrito: bool = False
+    sublinhado: bool = False
+
+
+class CellGrid:
+    """
+    Motor de double-buffering terminal estilo btop++ com diff mínimo por célula,
+    Synchronized Output (`?2026h`/`?2026l`), desativação de auto-wrap (`?7l`) e
+    guarda explícita da célula inferior direita `(linhas-1, colunas-1)`.
+    """
+
+    def __init__(self, colunas: int, linhas: int, modo_cor: str = "truecolor") -> None:
+        self.modo_cor = "ansi256" if str(modo_cor).lower() == "ansi256" else "truecolor"
+        self.colunas: int = max(20, int(colunas))
+        self.linhas: int = max(10, int(linhas))
+        self._celula_padrao = CelulaTUI(
+            char=" ",
+            fg=PaletaTriade.YUKI_TEXT,
+            bg=PaletaTriade.VANTABLACK_BG,
+        )
+        self._back: List[List[CelulaTUI]] = self._criar_matriz(self._celula_padrao)
+        self._front: Optional[List[List[CelulaTUI]]] = None
+        self._ultimas_coords_escritas: List[Tuple[int, int]] = []
+
+    def _criar_matriz(self, celula: CelulaTUI) -> List[List[CelulaTUI]]:
+        return [[celula for _ in range(self.colunas)] for _ in range(self.linhas)]
+
+    def redimensionar(self, colunas: int, linhas: int) -> None:
+        nc = max(20, int(colunas))
+        nl = max(10, int(linhas))
+        if nc == self.colunas and nl == self.linhas:
+            return
+        self.colunas = nc
+        self.linhas = nl
+        self._back = self._criar_matriz(self._celula_padrao)
+        self._front = None
+
+    def invalidar_front(self) -> None:
+        self._front = None
+
+    def limpar(self, bg: Tuple[int, int, int] = PaletaTriade.VANTABLACK_BG) -> None:
+        cel = CelulaTUI(char=" ", fg=PaletaTriade.YUKI_TEXT, bg=bg)
+        self._back = self._criar_matriz(cel)
+
+    def _pode_escrever(self, x: int, y: int) -> bool:
+        if x < 0 or y < 0 or x >= self.colunas or y >= self.linhas:
+            return False
+        if y == self.linhas - 1 and x == self.colunas - 1:
+            return False
+        return True
+
+    def definir_celula(
+        self,
+        x: int,
+        y: int,
+        char: str,
+        fg: Tuple[int, int, int],
+        bg: Tuple[int, int, int],
+        negrito: bool = False,
+        sublinhado: bool = False,
+    ) -> None:
+        if not self._pode_escrever(x, y):
+            return
+        ch = char[0] if char else " "
+        self._back[y][x] = CelulaTUI(
+            char=ch, fg=fg, bg=bg, negrito=bool(negrito), sublinhado=bool(sublinhado)
+        )
+
+    def obter_celula(self, x: int, y: int) -> CelulaTUI:
+        return self._back[y][x]
+
+    def extrair_linhas_texto(self) -> List[str]:
+        return ["".join(c.char for c in linha) for linha in self._back]
+
+    def escrever_texto(
+        self,
+        x: int,
+        y: int,
+        texto: str,
+        fg: Tuple[int, int, int],
+        bg: Tuple[int, int, int],
+        max_largura: int,
+        negrito: bool = False,
+        sublinhado: bool = False,
+    ) -> None:
+        if y < 0 or y >= self.linhas or max_largura <= 0 or x >= self.colunas:
+            return
+        inicio_x = max(0, int(x))
+        limite_x = min(self.colunas, inicio_x + int(max_largura))
+        if y == self.linhas - 1:
+            limite_x = min(limite_x, self.colunas - 1)
+        largura_util = limite_x - inicio_x
+        if largura_util <= 0:
+            return
+
+        sanit = sanitizar_texto_tui(texto)
+        if len(sanit) > largura_util:
+            if largura_util >= 2:
+                sanit = sanit[: largura_util - 1] + "…"
+            else:
+                sanit = sanit[:largura_util]
+
+        linha = self._back[y]
+        for idx, ch in enumerate(sanit):
+            cx = inicio_x + idx
+            if cx >= limite_x:
+                break
+            linha[cx] = CelulaTUI(
+                char=ch, fg=fg, bg=bg, negrito=bool(negrito), sublinhado=bool(sublinhado)
+            )
+
+    def preencher_retangulo(
+        self,
+        x: int,
+        y: int,
+        largura: int,
+        altura: int,
+        bg: Tuple[int, int, int],
+        fg: Tuple[int, int, int] = PaletaTriade.YUKI_TEXT,
+    ) -> None:
+        cel = CelulaTUI(char=" ", fg=fg, bg=bg)
+        y_ini = max(0, int(y))
+        y_fim = min(self.linhas, int(y) + int(altura))
+        x_ini = max(0, int(x))
+        x_fim = min(self.colunas, int(x) + int(largura))
+        for cy in range(y_ini, y_fim):
+            linha = self._back[cy]
+            lim = x_fim - 1 if (cy == self.linhas - 1 and x_fim == self.colunas) else x_fim
+            for cx in range(x_ini, max(x_ini, lim)):
+                linha[cx] = cel
+
+    def desenhar_caixa(
+        self,
+        x: int,
+        y: int,
+        largura: int,
+        altura: int,
+        titulo: str,
+        cor_borda: Tuple[int, int, int],
+        cor_titulo: Tuple[int, int, int],
+        bg: Tuple[int, int, int],
+    ) -> None:
+        if largura < 2 or altura < 2:
+            return
+        x0 = max(0, int(x))
+        y0 = max(0, int(y))
+        x1 = min(self.colunas - 1, x0 + int(largura) - 1)
+        y1 = min(self.linhas - 1, y0 + int(altura) - 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+
+        self.preencher_retangulo(x0, y0, (x1 - x0) + 1, (y1 - y0) + 1, bg=bg, fg=cor_titulo)
+
+        self.definir_celula(x0, y0, "╭", cor_borda, bg)
+        self.definir_celula(x1, y0, "╮", cor_borda, bg)
+        self.definir_celula(x0, y1, "╰", cor_borda, bg)
+        self.definir_celula(x1, y1, "╯", cor_borda, bg)
+
+        for cx in range(x0 + 1, x1):
+            self.definir_celula(cx, y0, "─", cor_borda, bg)
+            self.definir_celula(cx, y1, "─", cor_borda, bg)
+
+        for cy in range(y0 + 1, y1):
+            self.definir_celula(x0, cy, "│", cor_borda, bg)
+            self.definir_celula(x1, cy, "│", cor_borda, bg)
+
+        if titulo:
+            esp_tit = (x1 - x0) - 3
+            if esp_tit >= 2:
+                tit_clean = sanitizar_texto_tui(titulo)
+                if len(tit_clean) > esp_tit:
+                    tit_clean = tit_clean[: max(1, esp_tit - 1)] + "…"
+                self.escrever_texto(
+                    x0 + 2,
+                    y0,
+                    f" {tit_clean} ",
+                    fg=cor_titulo,
+                    bg=bg,
+                    max_largura=(x1 - x0) - 2,
+                    negrito=True,
+                )
+
+    def _sgr_para_celula(self, cel: CelulaTUI) -> str:
+        partes: List[str] = ["0"]
+        if cel.negrito:
+            partes.append("1")
+        if cel.sublinhado:
+            partes.append("4")
+        if self.modo_cor == "truecolor":
+            fr, fg, fb = cel.fg
+            br, bg, bb = cel.bg
+            partes.append(f"38;2;{fr};{fg};{fb}")
+            partes.append(f"48;2;{br};{bg};{bb}")
+        else:
+            partes.append(f"38;5;{_rgb_para_ansi256(cel.fg)}")
+            partes.append(f"48;5;{_rgb_para_ansi256(cel.bg)}")
+        return f"\033[{';'.join(partes)}m"
+
+    def commit_diff(self) -> str:
+        """
+        Calcula o diff mínimo entre `_back` e `_front`, envolvendo o delta em
+        Synchronized Output (`?2026h`..`?2026l`), desabilitando auto-wrap (`?7l`)
+        e omitindo a célula `(linhas-1, colunas-1)` sem jamais emitir `\\033[2J\\033[H`.
+        """
+        mudancas: List[Tuple[int, int, CelulaTUI]] = []
+        front = self._front
+        for r in range(self.linhas):
+            linha_b = self._back[r]
+            linha_f = front[r] if (front is not None and r < len(front)) else None
+            max_c = self.colunas - 1 if r == self.linhas - 1 else self.colunas
+            for c in range(max_c):
+                cel_b = linha_b[c]
+                if linha_f is None or c >= len(linha_f) or linha_f[c] != cel_b:
+                    mudancas.append((r, c, cel_b))
+
+        self._ultimas_coords_escritas = [(r, c) for r, c, _ in mudancas]
+        self._front = [linha[:] for linha in self._back]
+
+        if not mudancas:
+            return ""
+
+        out: List[str] = ["\033[?2026h\033[?7l"]
+        cur_r = -1
+        cur_c = -1
+        estilo_atual: Optional[Tuple[Tuple[int, int, int], Tuple[int, int, int], bool, bool]] = None
+
+        for r, c, cel in mudancas:
+            if r != cur_r or c != cur_c:
+                out.append(f"\033[{r + 1};{c + 1}H")
+            estilo = (cel.fg, cel.bg, cel.negrito, cel.sublinhado)
+            if estilo != estilo_atual:
+                out.append(self._sgr_para_celula(cel))
+                estilo_atual = estilo
+            out.append(cel.char)
+            cur_r = r
+            cur_c = c + 1
+
+        out.append("\033[0m\033[?2026l")
+        return "".join(out)
+
+
+# ======================================================================================
+# 3. RASTERIZADOR BRAILLE (U+2800..U+28FF)
+# ======================================================================================
+
+class RasterizadorBraille:
+    """Plotador vetorial de séries temporais em subpixels Braille (2x4 pontos/célula)."""
+
+    _MAPA_BITS: Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]] = (
+        (0x01, 0x02, 0x04, 0x40),  # dx = 0 (coluna esquerda)
+        (0x08, 0x10, 0x20, 0x80),  # dx = 1 (coluna direita)
+    )
+
+    @classmethod
+    def plotar_series(
+        cls,
+        largura_celulas: int,
+        altura_celulas: int,
+        serie: Sequence[float],
+        minimo: float = 0.0,
+        maximo: float = 1.0,
+    ) -> List[str]:
+        w_cel = max(1, int(largura_celulas))
+        h_cel = max(1, int(altura_celulas))
+        px_w = w_cel * 2
+        px_h = h_cel * 4
+
+        mascaras = [[0 for _ in range(w_cel)] for _ in range(h_cel)]
+        vals = [float(v) for v in serie]
+        span = float(maximo) - float(minimo)
+        if span <= 1e-12:
+            span = 1.0
+
+        if vals:
+            n_vals = len(vals)
+            for px in range(px_w):
+                if n_vals == 1:
+                    val = vals[0]
+                else:
+                    idx = int(round((px / max(1, px_w - 1)) * (n_vals - 1)))
+                    idx = max(0, min(n_vals - 1, idx))
+                    val = vals[idx]
+                norm = max(0.0, min(1.0, (val - float(minimo)) / span))
+                altura_dots = int(round(norm * px_h))
+                if norm > 0.0 and altura_dots == 0:
+                    altura_dots = 1
+                col_cel = px // 2
+                dx = px % 2
+                for k in range(altura_dots):
+                    py = (px_h - 1) - k
+                    if py < 0:
+                        break
+                    row_cel = py // 4
+                    dy = py % 4
+                    mascaras[row_cel][col_cel] |= cls._MAPA_BITS[dx][dy]
+
+        return ["".join(chr(0x2800 | m) for m in linha) for linha in mascaras]
+
+
+# ======================================================================================
+# 4. PARSER VT NÃO-BLOQUEANTE & GUARDA DE TERMINAL RAW (WIN32 + POSIX)
+# ======================================================================================
+
+@dataclass(frozen=True)
+class EventoEntradaTUI:
+    """Evento normalizado de teclado, mouse SGR, redimensionamento ou EOF."""
+
+    tipo: str  # "CHAR" | "KEY" | "MOUSE" | "RESIZE" | "EOF"
+    valor: str
+    x: int = 0
+    y: int = 0
+    botao: int = 0
+
+
+class ParserEntradaVT:
+    """
+    Máquina de estados VT100/xterm não-bloqueante com desambiguação de `ESC` solitário
+    via timeout de 35 ms (`drenar_esc_expirado`), suporte a CSI setas/PageUp/PageDown/F1,
+    teclas estendidas Win32 (`\\x00`/`\\xe0`) e mouse SGR (`\\x1b[<b;x;yM/m`).
+    """
+
+    _MAPA_WIN32_EXT: Dict[str, str] = {
+        "H": "UP",
+        "P": "DOWN",
+        "K": "LEFT",
+        "M": "RIGHT",
+        "I": "PAGEUP",
+        "Q": "PAGEDOWN",
+        "G": "HOME",
+        "O": "END",
+        "S": "DELETE",
+        ";": "F1",
+    }
+
+    _MAPA_CSI_FINAL: Dict[str, str] = {
+        "A": "UP",
+        "B": "DOWN",
+        "C": "RIGHT",
+        "D": "LEFT",
+        "H": "HOME",
+        "F": "END",
+    }
+
+    _MAPA_CSI_TILDE: Dict[str, str] = {
+        "1": "HOME",
+        "3": "DELETE",
+        "4": "END",
+        "5": "PAGEUP",
+        "6": "PAGEDOWN",
+        "11": "F1",
+    }
+
+    _RE_SGR_MOUSE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
+
+    def __init__(self, esc_timeout_s: float = 0.035) -> None:
+        self.esc_timeout_s = max(0.005, float(esc_timeout_s))
+        self._buf: str = ""
+        self._buf_ts: float = 0.0
+        self._aguardando_win32_ext: bool = False
+
+    def alimentar(self, dados: str, agora_monotonic: float) -> List[EventoEntradaTUI]:
+        eventos: List[EventoEntradaTUI] = []
+        for ch in dados:
+            if self._aguardando_win32_ext:
+                self._aguardando_win32_ext = False
+                nome_k = self._MAPA_WIN32_EXT.get(ch)
+                if nome_k:
+                    eventos.append(EventoEntradaTUI("KEY", nome_k))
+                continue
+
+            if self._buf:
+                self._buf += ch
+                if len(self._buf) == 2:
+                    if ch in ("[", "O"):
+                        continue
+                    # ESC seguido de tecla normal -> emite ESC e processa ch
+                    self._buf = ""
+                    eventos.append(EventoEntradaTUI("KEY", "ESC"))
+                    eventos.extend(self._processar_char_avulso(ch))
+                    continue
+
+                if self._buf.startswith("\x1bO"):
+                    seq = self._buf
+                    self._buf = ""
+                    if seq == "\x1bOP":
+                        eventos.append(EventoEntradaTUI("KEY", "F1"))
+                    elif seq == "\x1bOH":
+                        eventos.append(EventoEntradaTUI("KEY", "HOME"))
+                    elif seq == "\x1bOF":
+                        eventos.append(EventoEntradaTUI("KEY", "END"))
+                    else:
+                        eventos.append(EventoEntradaTUI("KEY", "ESC"))
+                    continue
+
+                if self._buf.startswith("\x1b["):
+                    code = ord(ch)
+                    if 0x40 <= code <= 0x7E:
+                        seq = self._buf
+                        self._buf = ""
+                        ev_csi = self._decodificar_csi(seq)
+                        if ev_csi is not None:
+                            eventos.append(ev_csi)
+                    elif len(self._buf) > 32:
+                        self._buf = ""
+                        eventos.append(EventoEntradaTUI("KEY", "ESC"))
+                    continue
+
+                self._buf = ""
+                continue
+
+            if ch == "\x1b":
+                self._buf = "\x1b"
+                self._buf_ts = float(agora_monotonic)
+                continue
+
+            if ch in ("\x00", "\xe0") and sys.platform == "win32":
+                self._aguardando_win32_ext = True
+                continue
+
+            eventos.extend(self._processar_char_avulso(ch))
+
+        return eventos
+
+    def _processar_char_avulso(self, ch: str) -> List[EventoEntradaTUI]:
+        if ch == "\x03":
+            return [EventoEntradaTUI("KEY", "CTRL_C")]
+        if ch == "\x04":
+            return [EventoEntradaTUI("EOF", "EOF")]
+        if ch in ("\r", "\n"):
+            return [EventoEntradaTUI("KEY", "ENTER")]
+        if ch in ("\x08", "\x7f"):
+            return [EventoEntradaTUI("KEY", "BACKSPACE")]
+        if ch == "\t":
+            return [EventoEntradaTUI("KEY", "TAB")]
+        if ch == "\x15":
+            return [EventoEntradaTUI("KEY", "CTRL_U")]
+        if ch == "\x0c":
+            return [EventoEntradaTUI("KEY", "CTRL_L")]
+        if ord(ch) >= 32:
+            return [EventoEntradaTUI("CHAR", ch)]
+        return []
+
+    def _decodificar_csi(self, seq: str) -> Optional[EventoEntradaTUI]:
+        m_mouse = self._RE_SGR_MOUSE.match(seq)
+        if m_mouse:
+            botao = int(m_mouse.group(1))
+            mx = int(m_mouse.group(2))
+            my = int(m_mouse.group(3))
+            acao = "PRESS" if m_mouse.group(4) == "M" else "RELEASE"
+            return EventoEntradaTUI("MOUSE", acao, x=mx, y=my, botao=botao)
+
+        corpo = seq[2:]
+        if corpo in self._MAPA_CSI_FINAL:
+            return EventoEntradaTUI("KEY", self._MAPA_CSI_FINAL[corpo])
+        if corpo.endswith("~"):
+            num = corpo[:-1].split(";")[0]
+            if num in self._MAPA_CSI_TILDE:
+                return EventoEntradaTUI("KEY", self._MAPA_CSI_TILDE[num])
+        return None
+
+    def drenar_esc_expirado(self, agora_monotonic: float) -> List[EventoEntradaTUI]:
+        if not self._buf:
+            return []
+        if (float(agora_monotonic) - self._buf_ts) >= self.esc_timeout_s:
+            self._buf = ""
+            return [EventoEntradaTUI("KEY", "ESC")]
+        return []
+
+
+class TerminalRawGuard:
+    """
+    Gerenciador de contexto idempotente para modo VT/Raw no Windows 11 e Linux/POSIX.
+    - Signal-safe: handlers `SIGINT`/`SIGTERM`/`SIGWINCH` apenas alteram flags booleanas.
+    - Restauração garantida em `__exit__` e `atexit` (mesmo sob exceção ou sinal).
+    - Degrada silenciosamente para no-op quando stdin/stdout não estão em TTY real.
+    """
+
+    def __init__(
+        self,
+        habilitar_mouse: bool = True,
+        ativar_alt_screen: bool = True,
+        fd_in: Optional[int] = None,
+        fd_out: Optional[int] = None,
+        stream_out: Optional[Any] = None,
+    ) -> None:
+        self.habilitar_mouse = bool(habilitar_mouse)
+        self.ativar_alt_screen = bool(ativar_alt_screen)
+        self._fd_in = fd_in
+        self._fd_out = fd_out
+        self._stream_out = stream_out
+
+        self._ativo: bool = False
+        self._restaurado: bool = False
+        self._sinal_interrupcao: bool = False
+        self._sinal_resize: bool = False
+
+        # Estado Win32 salvo
+        self._win_h_in: Optional[int] = None
+        self._win_h_out: Optional[int] = None
+        self._win_orig_in: Optional[int] = None
+        self._win_orig_out: Optional[int] = None
+
+        # Estado POSIX salvo
+        self._posix_fd_in: Optional[int] = None
+        self._posix_orig_termios: Optional[Any] = None
+
+        # Handlers de sinal originais
+        self._orig_sigint: Optional[Any] = None
+        self._orig_sigterm: Optional[Any] = None
+        self._orig_sigwinch: Optional[Any] = None
+        self._sinais_instalados: bool = False
+
+    def sinal_interrupcao_recebido(self) -> bool:
+        return self._sinal_interrupcao
+
+    def consumir_sinal_resize(self) -> bool:
+        if self._sinal_resize:
+            self._sinal_resize = False
+            return True
+        return False
+
+    def _escrever_saida(self, seq: str) -> None:
+        if not seq:
+            return
+        try:
+            if self._fd_out is not None:
+                os.write(self._fd_out, seq.encode("utf-8"))
+            else:
+                out = self._stream_out if self._stream_out is not None else sys.stdout
+                out.write(seq)
+                out.flush()
+        except OSError as exc:
+            logger.debug("[TUI-GUARD] Saída indisponível durante escrita VT: %s", exc)
+
+    def _on_interrupcao(self, _signum: int, _frame: Any) -> None:
+        self._sinal_interrupcao = True
+
+    def _on_resize(self, _signum: int, _frame: Any) -> None:
+        self._sinal_resize = True
+
+    def _instalar_sinais(self) -> None:
+        try:
+            self._orig_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, self._on_interrupcao)
+            if hasattr(signal, "SIGTERM"):
+                self._orig_sigterm = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, self._on_interrupcao)
+            if hasattr(signal, "SIGWINCH"):
+                self._orig_sigwinch = signal.getsignal(signal.SIGWINCH)
+                signal.signal(signal.SIGWINCH, self._on_resize)
+            self._sinais_instalados = True
+        except ValueError as exc:
+            # Em threads secundárias `signal.signal` lança ValueError; degrada de forma limpa.
+            logger.debug("[TUI-GUARD] Registro de sinais ignorado fora da thread principal: %s", exc)
+
+    def _restaurar_sinais(self) -> None:
+        if not self._sinais_instalados:
+            return
+        self._sinais_instalados = False
+        try:
+            if self._orig_sigint is not None:
+                signal.signal(signal.SIGINT, self._orig_sigint)
+            if self._orig_sigterm is not None and hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, self._orig_sigterm)
+            if self._orig_sigwinch is not None and hasattr(signal, "SIGWINCH"):
+                signal.signal(signal.SIGWINCH, self._orig_sigwinch)
+        except ValueError as exc:
+            logger.debug("[TUI-GUARD] Restauração de sinais ignorada: %s", exc)
+
+    def __enter__(self) -> "TerminalRawGuard":
+        self._restaurado = False
+        self._sinal_interrupcao = False
+        self._sinal_resize = False
+
+        self._instalar_sinais()
+
+        if sys.platform == "win32":
+            if _k32_console is not None:
+                h_in = _k32_console.GetStdHandle(wintypes.DWORD(STD_INPUT_HANDLE))
+                h_out = _k32_console.GetStdHandle(wintypes.DWORD(STD_OUTPUT_HANDLE))
+                mode_in = wintypes.DWORD(0)
+                mode_out = wintypes.DWORD(0)
+                ok_in = bool(
+                    h_in
+                    and h_in != INVALID_HANDLE_VALUE
+                    and _k32_console.GetConsoleMode(h_in, ctypes.byref(mode_in))
+                )
+                ok_out = bool(
+                    h_out
+                    and h_out != INVALID_HANDLE_VALUE
+                    and _k32_console.GetConsoleMode(h_out, ctypes.byref(mode_out))
+                )
+                if ok_in and ok_out:
+                    self._win_h_in = int(h_in)
+                    self._win_h_out = int(h_out)
+                    self._win_orig_in = int(mode_in.value)
+                    self._win_orig_out = int(mode_out.value)
+                    novo_in = (
+                        (self._win_orig_in & ~ENABLE_QUICK_EDIT_MODE)
+                        | ENABLE_EXTENDED_FLAGS
+                        | ENABLE_VIRTUAL_TERMINAL_INPUT
+                    )
+                    novo_out = (
+                        self._win_orig_out
+                        | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                        | DISABLE_NEWLINE_AUTO_RETURN
+                    )
+                    _k32_console.SetConsoleMode(wintypes.HANDLE(self._win_h_in), wintypes.DWORD(novo_in))
+                    _k32_console.SetConsoleMode(wintypes.HANDLE(self._win_h_out), wintypes.DWORD(novo_out))
+                    self._ativo = True
+        else:
+            fd_in = self._fd_in
+            if fd_in is None:
+                try:
+                    if sys.stdin.isatty() and sys.stdout.isatty():
+                        fd_in = sys.stdin.fileno()
+                except (OSError, ValueError):
+                    fd_in = None
+            if fd_in is not None and os.isatty(fd_in):
+                try:
+                    orig = termios.tcgetattr(fd_in)
+                    self._posix_fd_in = fd_in
+                    self._posix_orig_termios = orig
+                    raw = list(orig)
+                    # cbreak/raw preservando ISIG para SIGINT limpo ou processando Ctrl+C em bytes
+                    tty.setraw(fd_in, when=termios.TCSAFLUSH)
+                    self._ativo = True
+                except (OSError, termios.error) as exc:
+                    logger.debug("[TUI-GUARD] termios indisponível no fd %s: %s", fd_in, exc)
+
+        if self._ativo:
+            seqs = []
+            if self.ativar_alt_screen:
+                seqs.append("\033[?1049h")
+            seqs.append("\033[?25l\033[?7l")
+            if self.habilitar_mouse:
+                seqs.append("\033[?1000h\033[?1006h")
+            self._escrever_saida("".join(seqs))
+            atexit.register(self.restaurar)
+
+        return self
+
+    def restaurar(self) -> None:
+        if self._restaurado:
+            return
+        self._restaurado = True
+
+        if self._ativo:
+            seqs = ["\033[?2026l\033[?1006l\033[?1000l\033[?7h\033[0m\033[?25h"]
+            if self.ativar_alt_screen:
+                seqs.append("\033[?1049l")
+            self._escrever_saida("".join(seqs))
+
+            if sys.platform == "win32" and _k32_console is not None:
+                if self._win_h_in is not None and self._win_orig_in is not None:
+                    _k32_console.SetConsoleMode(
+                        wintypes.HANDLE(self._win_h_in), wintypes.DWORD(self._win_orig_in)
+                    )
+                if self._win_h_out is not None and self._win_orig_out is not None:
+                    _k32_console.SetConsoleMode(
+                        wintypes.HANDLE(self._win_h_out), wintypes.DWORD(self._win_orig_out)
+                    )
+            elif sys.platform != "win32":
+                if self._posix_fd_in is not None and self._posix_orig_termios is not None:
+                    try:
+                        termios.tcsetattr(
+                            self._posix_fd_in, termios.TCSAFLUSH, self._posix_orig_termios
+                        )
+                    except (OSError, termios.error) as exc:
+                        logger.debug("[TUI-GUARD] Falha ao restaurar termios: %s", exc)
+            self._ativo = False
+
+        self._restaurar_sinais()
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.restaurar()
+
+
+# ======================================================================================
+# 5. OBSERVADOR SQLITE HÍBRIDO (?mode=ro EFÊMERO + os.stat + MARCAS D'ÁGUA SQL)
+# ======================================================================================
+
+@dataclass(frozen=True)
+class SnapshotBancoExterno:
+    """Instantâneo imutável coletado de `hivemind.db` via conexão `?mode=ro` efêmera."""
+
+    estado_banco: str  # "OK" | "AGUARDANDO_BANCO" | "ERRO_TRANSIENTE"
+    versao_politica: int = 0
+    total_regras_ativas: int = 0
+    max_spores_db: int = 10
+    total_ferramentas: int = 0
+    total_epigenetica: int = 0
+    soma_risco_epigenetica: float = 0.0
+    ultimos_audits: Tuple[Dict[str, Any], ...] = ()
+    marca_dagua: Tuple[Any, ...] = ()
+
+
+class ObservadorSQLiteHibrido:
+    """
+    Observador multi-workspace de `hivemind.db` sem `PRAGMA data_version` e sem reter
+    conexões abertas (garantindo `busy == 0` no `checkpoint_truncar(estrito=True)`).
+    """
+
+    def __init__(
+        self,
+        db_path: str,
+        intervalo_stat_s: float = 0.25,
+        intervalo_reconciliacao_s: float = 1.5,
+    ) -> None:
+        self.db_path = str(db_path)
+        self.intervalo_stat_s = max(0.02, float(intervalo_stat_s))
+        self.intervalo_reconciliacao_s = max(0.1, float(intervalo_reconciliacao_s))
+
+        self._ultimo_stat_ts: float = 0.0
+        self._ultima_leitura_ts: float = 0.0
+        self._ultima_assinatura_stat: Optional[Tuple[int, int, int, int]] = None
+        self._ultimo_snapshot: SnapshotBancoExterno = SnapshotBancoExterno(
+            estado_banco="AGUARDANDO_BANCO"
+        )
+
+    def _ler_assinatura_stat(self) -> Optional[Tuple[int, int, int, int]]:
+        if not self.db_path or self.db_path == ":memory:":
+            return None
+        try:
+            st_db = os.stat(self.db_path)
+        except FileNotFoundError:
+            return None
+        wal_path = f"{self.db_path}-wal"
+        try:
+            st_wal = os.stat(wal_path)
+            wal_sig = (int(st_wal.st_mtime_ns), int(st_wal.st_size))
+        except FileNotFoundError:
+            wal_sig = (0, 0)
+        return (int(st_db.st_mtime_ns), int(st_db.st_size), wal_sig[0], wal_sig[1])
+
+    def _consultar_ro_efemero(self) -> SnapshotBancoExterno:
+        uri_ro = Path(os.path.abspath(self.db_path)).as_uri() + "?mode=ro"
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(uri_ro, uri=True, timeout=0.15, isolation_level=None)
+            tabs = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+
+            versao_pol = 0
+            regras_ativas = 0
+            max_id_regra = 0
+            max_upd_regra = ""
+            if "policy_rules" in tabs:
+                row_pr = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN ativa=1 THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(MAX(id), 0), COALESCE(MAX(atualizado_em), '') FROM policy_rules"
+                ).fetchone()
+                if row_pr:
+                    regras_ativas = int(row_pr[1] or 0)
+                    max_id_regra = int(row_pr[2] or 0)
+                    max_upd_regra = str(row_pr[3] or "")
+                    versao_pol = int(row_pr[0] or 0)
+
+            max_spores_db = 10
+            cfg_sig: Tuple[Tuple[str, str], ...] = ()
+            if "colony_runtime_config" in tabs:
+                rows_cfg = conn.execute(
+                    "SELECT chave, valor FROM colony_runtime_config ORDER BY chave ASC"
+                ).fetchall()
+                cfg_map = {str(k): str(v) for k, v in rows_cfg}
+                cfg_sig = tuple((str(k), str(v)) for k, v in rows_cfg)
+                if "max_spores" in cfg_map and cfg_map["max_spores"].isdigit():
+                    max_spores_db = int(cfg_map["max_spores"])
+                if "versao_politica" in cfg_map and cfg_map["versao_politica"].isdigit():
+                    versao_pol = int(cfg_map["versao_politica"])
+
+            total_tools = 0
+            max_upd_tool = ""
+            if "tool_registry" in tabs:
+                row_tl = conn.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(atualizado_em), '') FROM tool_registry"
+                ).fetchone()
+                if row_tl:
+                    total_tools = int(row_tl[0] or 0)
+                    max_upd_tool = str(row_tl[1] or "")
+
+            total_epi = 0
+            soma_risco_epi = 0.0
+            if "epigenetica" in tabs:
+                cols_ep = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(epigenetica)").fetchall()
+                }
+                if "risco_aprendido" in cols_ep:
+                    row_ep = conn.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(risco_aprendido), 0.0) FROM epigenetica"
+                    ).fetchone()
+                elif "peso_risco" in cols_ep:
+                    row_ep = conn.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(peso_risco), 0.0) FROM epigenetica"
+                    ).fetchone()
+                else:
+                    row_ep = conn.execute(
+                        "SELECT COUNT(*), 0.0 FROM epigenetica"
+                    ).fetchone()
+                if row_ep:
+                    total_epi = int(row_ep[0] or 0)
+                    soma_risco_epi = round(float(row_ep[1] or 0.0), 4)
+
+            max_id_audit = 0
+            audits: List[Dict[str, Any]] = []
+            if "policy_audit_log" in tabs:
+                cols_au = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(policy_audit_log)").fetchall()
+                }
+                if {"id", "timestamp", "acao", "detalhe_json"}.issubset(cols_au):
+                    row_am = conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM policy_audit_log"
+                    ).fetchone()
+                    max_id_audit = int(row_am[0] or 0) if row_am else 0
+                    rows_au = conn.execute(
+                        "SELECT id, timestamp, acao, detalhe_json "
+                        "FROM policy_audit_log ORDER BY id DESC LIMIT 8"
+                    ).fetchall()
+                    for r_au in rows_au:
+                        audits.append(
+                            {
+                                "id": int(r_au[0]),
+                                "timestamp": str(r_au[1]),
+                                "acao": str(r_au[2]),
+                                "detalhe": str(r_au[3])[:160],
+                            }
+                        )
+
+            marca_dagua = (
+                versao_pol,
+                regras_ativas,
+                max_id_regra,
+                max_upd_regra,
+                max_spores_db,
+                cfg_sig,
+                total_tools,
+                max_upd_tool,
+                total_epi,
+                soma_risco_epi,
+                max_id_audit,
+            )
+            return SnapshotBancoExterno(
+                estado_banco="OK",
+                versao_politica=versao_pol,
+                total_regras_ativas=regras_ativas,
+                max_spores_db=max_spores_db,
+                total_ferramentas=total_tools,
+                total_epigenetica=total_epi,
+                soma_risco_epigenetica=soma_risco_epi,
+                ultimos_audits=tuple(audits),
+                marca_dagua=marca_dagua,
+            )
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("[OBS-SQLITE] Erro transitório em leitura ?mode=ro: %s", exc)
+            return SnapshotBancoExterno(
+                estado_banco="ERRO_TRANSIENTE",
+                versao_politica=self._ultimo_snapshot.versao_politica,
+                total_regras_ativas=self._ultimo_snapshot.total_regras_ativas,
+                max_spores_db=self._ultimo_snapshot.max_spores_db,
+                total_ferramentas=self._ultimo_snapshot.total_ferramentas,
+                total_epigenetica=self._ultimo_snapshot.total_epigenetica,
+                soma_risco_epigenetica=self._ultimo_snapshot.soma_risco_epigenetica,
+                ultimos_audits=self._ultimo_snapshot.ultimos_audits,
+                marca_dagua=self._ultimo_snapshot.marca_dagua,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def poll(
+        self,
+        agora_monotonic: Optional[float] = None,
+        forcar: bool = False,
+    ) -> Tuple[bool, SnapshotBancoExterno]:
+        agora = float(time.monotonic() if agora_monotonic is None else agora_monotonic)
+        if (
+            not forcar
+            and self._ultimo_stat_ts > 0.0
+            and (agora - self._ultimo_stat_ts) < self.intervalo_stat_s
+            and (agora - self._ultima_leitura_ts) < self.intervalo_reconciliacao_s
+        ):
+            return False, self._ultimo_snapshot
+
+        self._ultimo_stat_ts = agora
+        stat_sig = self._ler_assinatura_stat()
+        if stat_sig is None:
+            mudou = self._ultimo_snapshot.estado_banco != "AGUARDANDO_BANCO"
+            self._ultima_assinatura_stat = None
+            self._ultimo_snapshot = SnapshotBancoExterno(estado_banco="AGUARDANDO_BANCO")
+            return mudou, self._ultimo_snapshot
+
+        precisa_ler = (
+            forcar
+            or self._ultima_assinatura_stat is None
+            or stat_sig != self._ultima_assinatura_stat
+            or (agora - self._ultima_leitura_ts) >= self.intervalo_reconciliacao_s
+        )
+        if not precisa_ler:
+            return False, self._ultimo_snapshot
+
+        self._ultima_assinatura_stat = stat_sig
+        self._ultima_leitura_ts = agora
+        novo = self._consultar_ro_efemero()
+        mudou = (
+            novo.estado_banco != self._ultimo_snapshot.estado_banco
+            or novo.marca_dagua != self._ultimo_snapshot.marca_dagua
+        )
+        self._ultimo_snapshot = novo
+        return mudou, novo
+
+
+# ======================================================================================
+# 6. COCKPIT TUI ESTILO btop++ DA COLÔNIA HIVEMIND
+# ======================================================================================
+
+class CockpitColoniaTUI:
+    """
+    Cockpit operacional 4-quadrantes estilo `btop++` para o HIVEMIND:
+    - Q1: Atividade da Colônia & Paranoia Epigenética (gráficos Braille 24-bit);
+    - Q2: Slots individuais da Colônia Viva (`SlotSporeEstado`) & Circuit Breakers;
+    - Q3: Stream unificado de Telemetria RAM + Auditoria WAL externa;
+    - Q4: Mini-Terminal Soberano da MotherMind com prompt vivo e abstenção numerada.
+    """
+
+    def __init__(
+        self,
+        db_path: str = "hivemind.db",
+        mother: Optional[Any] = None,
+        colonia: Optional[Any] = None,
+        telemetria: Optional[Any] = None,
+        console_worker: Optional[Any] = None,
+        observador_db: Optional[ObservadorSQLiteHibrido] = None,
+        somente_observador: bool = False,
+        fps: float = 20.0,
+        habilitar_mouse: bool = True,
+        modo_cor: str = "truecolor",
+    ) -> None:
+        self.db_path = str(db_path)
+        self.mother = mother
+        self.colonia = colonia
+        self.telemetria = telemetria
+        self.console_worker = console_worker
+        self.somente_observador = bool(somente_observador)
+        self.fps = max(5.0, min(30.0, float(fps)))
+        self.habilitar_mouse = bool(habilitar_mouse)
+        self.modo_cor = modo_cor
+
+        self.observador_db = observador_db or ObservadorSQLiteHibrido(db_path=self.db_path)
+        self._grid: Optional[CellGrid] = None
+        self._parser_vt = ParserEntradaVT(esc_timeout_s=0.035)
+
+        self._serie_atividade: Deque[float] = deque(maxlen=120)
+        self._serie_paranoia: Deque[float] = deque(maxlen=120)
+        self._ultima_assinatura_amostra: Optional[Tuple[Any, ...]] = None
+
+        self._buffer_prompt: str = ""
+        self._historico_comandos: List[str] = []
+        self._idx_hist_cmd: int = -1
+        self._scroll_log: int = 0
+        self._quadrante_foco: int = 4
+        self._mostrar_ajuda: bool = False
+        self._encerrar_solicitado: bool = False
+
+        self._historico_mother: Deque[Tuple[str, str]] = deque(maxlen=80)
+        self._deliberacao_ativa: Optional[Any] = None
+        if self.somente_observador:
+            self._historico_mother.append(
+                ("INFO", "Modo Observador ativo (?mode=ro): zero escrita em hivemind.db.")
+            )
+        else:
+            self._historico_mother.append(
+                ("MOTHER", "MotherMind pronta. Digite comando (help, status, policy, tool, swarm) ou pergunta.")
+            )
+
+    def _coletar_telemetria_atual(self) -> Tuple[Optional[Any], SnapshotBancoExterno, List[Any]]:
+        tel_col = self.colonia.obter_telemetria() if self.colonia is not None else None
+        _, snap_db = self.observador_db.poll()
+        eventos_stream = (
+            self.telemetria.obter_ultimos_eventos(limite=80)
+            if self.telemetria is not None and hasattr(self.telemetria, "obter_ultimos_eventos")
+            else []
+        )
+
+        # Drena respostas prontas do worker assíncrono da MotherMind sem bloquear
+        if self.console_worker is not None:
+            for resp in self.console_worker.drenar_respostas():
+                self._incorporar_resposta_mother(resp)
+
+        # Atualiza séries Braille de forma determinística (evita churn em frames idênticos)
+        if tel_col is not None:
+            denom = max(1, int(tel_col.max_spores))
+            ativ = min(1.0, float(tel_col.spores_executando) / float(denom))
+            par = max(0.0, min(1.0, float(tel_col.paranoia_colonia)))
+            ass_amostra: Tuple[Any, ...] = (
+                tel_col.spores_executando,
+                tel_col.concluidas,
+                tel_col.falhas,
+                round(par, 3),
+                snap_db.marca_dagua,
+            )
+        else:
+            ativ = 0.0
+            par = min(1.0, float(snap_db.soma_risco_epigenetica) / max(1.0, float(max(1, snap_db.total_epigenetica)))) if snap_db.total_epigenetica > 0 else 0.0
+            ass_amostra = (snap_db.estado_banco, snap_db.marca_dagua)
+
+        if not self._serie_atividade or ass_amostra != self._ultima_assinatura_amostra:
+            self._serie_atividade.append(ativ)
+            self._serie_paranoia.append(par)
+            self._ultima_assinatura_amostra = ass_amostra
+
+        return tel_col, snap_db, eventos_stream
+
+    def _incorporar_resposta_mother(self, resp: Any) -> None:
+        if getattr(resp, "encerrar_ui", False):
+            self._encerrar_solicitado = True
+        if getattr(resp, "requer_escolha_operador", False):
+            self._deliberacao_ativa = getattr(resp, "deliberacao_pendente", None)
+            self._historico_mother.append(("ALERT", str(getattr(resp, "resumo_texto", ""))))
+        else:
+            self._deliberacao_ativa = None
+            self._historico_mother.append(("MOTHER", str(getattr(resp, "resumo_texto", ""))))
+        for linha in getattr(resp, "linhas_detalhe", ()) or ():
+            self._historico_mother.append(("DETAIL", str(linha)))
+
+    def processar_evento_entrada(self, ev: EventoEntradaTUI) -> None:
+        if ev.tipo == "EOF":
+            self._encerrar_solicitado = True
+            return
+        if ev.tipo == "KEY":
+            val = ev.valor
+            if val == "CTRL_C":
+                self._encerrar_solicitado = True
+            elif val == "ESC":
+                if self._mostrar_ajuda:
+                    self._mostrar_ajuda = False
+                else:
+                    self._buffer_prompt = ""
+            elif val == "F1":
+                self._mostrar_ajuda = not self._mostrar_ajuda
+            elif val == "BACKSPACE":
+                self._buffer_prompt = self._buffer_prompt[:-1]
+            elif val == "CTRL_U":
+                self._buffer_prompt = ""
+            elif val == "CTRL_L":
+                if self._grid is not None:
+                    self._grid.invalidar_front()
+            elif val == "PAGEUP":
+                self._scroll_log = min(200, self._scroll_log + 5)
+            elif val == "PAGEDOWN":
+                self._scroll_log = max(0, self._scroll_log - 5)
+            elif val == "UP":
+                if self._historico_comandos:
+                    if self._idx_hist_cmd < 0:
+                        self._idx_hist_cmd = len(self._historico_comandos) - 1
+                    elif self._idx_hist_cmd > 0:
+                        self._idx_hist_cmd -= 1
+                    self._buffer_prompt = self._historico_comandos[self._idx_hist_cmd]
+            elif val == "DOWN":
+                if self._historico_comandos and self._idx_hist_cmd >= 0:
+                    if self._idx_hist_cmd < len(self._historico_comandos) - 1:
+                        self._idx_hist_cmd += 1
+                        self._buffer_prompt = self._historico_comandos[self._idx_hist_cmd]
+                    else:
+                        self._idx_hist_cmd = -1
+                        self._buffer_prompt = ""
+            elif val == "ENTER":
+                self._submeter_prompt_atual()
+            elif val == "TAB":
+                self._quadrante_foco = (self._quadrante_foco % 4) + 1
+        elif ev.tipo == "CHAR":
+            if ev.valor == "?" and not self._buffer_prompt:
+                self._mostrar_ajuda = not self._mostrar_ajuda
+            else:
+                self._buffer_prompt += ev.valor
+        elif ev.tipo == "MOUSE" and ev.valor == "PRESS" and self._grid is not None:
+            mid_x = self._grid.colunas // 2
+            mid_y = self._grid.linhas // 2
+            if ev.y <= mid_y:
+                self._quadrante_foco = 1 if ev.x <= mid_x else 2
+            else:
+                self._quadrante_foco = 3 if ev.x <= mid_x else 4
+
+    def _submeter_prompt_atual(self) -> None:
+        cmd = self._buffer_prompt.strip()
+        self._buffer_prompt = ""
+        self._idx_hist_cmd = -1
+        if not cmd:
+            return
+        self._historico_comandos.append(cmd)
+        self._historico_mother.append(("USER", f"> {cmd}"))
+
+        low = cmd.lstrip("/").lower()
+        if low in ("exit", "quit", "sair"):
+            self._encerrar_solicitado = True
+            return
+
+        if self.somente_observador or self.console_worker is None:
+            if low in ("help", "?", "ajuda"):
+                self._historico_mother.append(
+                    ("INFO", "Modo Observador: comandos locais disponíveis: /help | /status | /spores | /quit")
+                )
+            elif low in ("status", "spores", "slots"):
+                _, snap = self.observador_db.poll(forcar=True)
+                self._historico_mother.append(
+                    (
+                        "INFO",
+                        f"DB={snap.estado_banco} regras={snap.total_regras_ativas} "
+                        f"tools={snap.total_ferramentas} epi={snap.total_epigenetica} max_spores={snap.max_spores_db}",
+                    )
+                )
+            else:
+                self._historico_mother.append(
+                    ("ALERT", "Modo --somente-observador ativo: execute sem essa flag para operar a MotherMind.")
+                )
+            return
+
+        ok = self.console_worker.submeter(cmd)
+        if not ok:
+            self._historico_mother.append(
+                ("ALERT", "Fila do Mini-Terminal Soberano saturada; aguarde processamento atual.")
+            )
+
+    def _desenhar_header(
+        self,
+        grid: CellGrid,
+        tel_col: Optional[Any],
+        snap_db: SnapshotBancoExterno,
+    ) -> None:
+        cols = grid.colunas
+        grid.preencher_retangulo(0, 0, cols, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.YUKI_TEXT)
+
+        if tel_col is not None:
+            est_col = "PAUSADA" if tel_col.pausado else ("ATIVA" if tel_col.ativo else "PARADA")
+            sp_txt = f"SPORES {tel_col.spores_executando}/{tel_col.max_spores}"
+            par_txt = f"PAR {tel_col.paranoia_colonia:.2f}"
+            sprt_txt = f"SPRT {tel_col.confianca_media_sprt:.2f}"
+            hac_txt = "HAC:ATIVO" if tel_col.modo_contingencia_hac else "HAC:OK"
+            hac_fg = PaletaTriade.MOTHER_BRIGHT if tel_col.modo_contingencia_hac else PaletaTriade.YUKI_TEXT
+        else:
+            est_col = "OBSERVADOR"
+            sp_txt = f"SPORES-DB {snap_db.max_spores_db}"
+            par_txt = f"EPI {snap_db.total_epigenetica}"
+            sprt_txt = f"TOOLS {snap_db.total_ferramentas}"
+            hac_txt = "RO"
+            hac_fg = PaletaTriade.YUKI_TEXT
+
+        titulo = " HIVEMIND COCKPIT "
+        grid.escrever_texto(
+            0, 0, titulo, fg=PaletaTriade.MOTHER_BRIGHT, bg=PaletaTriade.MOTHER_DARK, max_largura=min(20, cols), negrito=True
+        )
+        resumo = f" {est_col} | {sp_txt} | {par_txt} | {sprt_txt} | DB:{snap_db.estado_banco} | {hac_txt}"
+        grid.escrever_texto(
+            min(20, cols),
+            0,
+            resumo,
+            fg=hac_fg,
+            bg=PaletaTriade.YUKI_BAR,
+            max_largura=max(0, cols - 20),
+            negrito=False,
+        )
+
+    def _desenhar_q1_braille(
+        self,
+        grid: CellGrid,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        tel_col: Optional[Any],
+        snap_db: SnapshotBancoExterno,
+    ) -> None:
+        borda = PaletaTriade.YUKI_ACCENT if self._quadrante_foco == 1 else PaletaTriade.YUKI_BORDER
+        grid.desenhar_caixa(
+            x, y, w, h, "1:ATIVIDADE & PARANOIA", borda, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL
+        )
+        iw = max(1, w - 2)
+        ih = max(1, h - 2)
+        if ih < 2:
+            return
+
+        ativ_atual = self._serie_atividade[-1] if self._serie_atividade else 0.0
+        par_atual = self._serie_paranoia[-1] if self._serie_paranoia else 0.0
+        lat_txt = f"{tel_col.latencia_media_ms:.1f}ms" if tel_col is not None else "0.0ms"
+        kpi = f"Ativ:{ativ_atual * 100:4.0f}%  Par:{par_atual:.2f}  Lat:{lat_txt}  Pol:{snap_db.total_regras_ativas}"
+        grid.escrever_texto(
+            x + 1, y + 1, kpi, fg=PaletaTriade.TEXT_BRIGHT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+        )
+
+        altura_disp = ih - 1
+        if altura_disp <= 0:
+            return
+        h_ativ = max(1, altura_disp // 2)
+        h_par = max(0, altura_disp - h_ativ - (1 if altura_disp >= 3 else 0))
+
+        linhas_ativ = RasterizadorBraille.plotar_series(iw, h_ativ, list(self._serie_atividade), 0.0, 1.0)
+        for i, ln in enumerate(linhas_ativ):
+            grid.escrever_texto(
+                x + 1, y + 2 + i, ln, fg=PaletaTriade.YUKI_ACCENT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+            )
+
+        y_par = y + 2 + h_ativ
+        if altura_disp >= 3 and y_par < y + h - 1:
+            grid.escrever_texto(
+                x + 1,
+                y_par,
+                f"Paranoia Epigenética ({par_atual:.2f})",
+                fg=PaletaTriade.MOTHER_BRIGHT,
+                bg=PaletaTriade.VANTABLACK_PANEL,
+                max_largura=iw,
+            )
+            y_par += 1
+        if h_par > 0 and y_par < y + h - 1:
+            linhas_par = RasterizadorBraille.plotar_series(iw, h_par, list(self._serie_paranoia), 0.0, 1.0)
+            for i, ln in enumerate(linhas_par):
+                if y_par + i >= y + h - 1:
+                    break
+                grid.escrever_texto(
+                    x + 1,
+                    y_par + i,
+                    ln,
+                    fg=PaletaTriade.MOTHER_CRIMSON,
+                    bg=PaletaTriade.VANTABLACK_PANEL,
+                    max_largura=iw,
+                )
+
+    def _desenhar_q2_slots(
+        self,
+        grid: CellGrid,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        tel_col: Optional[Any],
+        snap_db: SnapshotBancoExterno,
+    ) -> None:
+        borda = PaletaTriade.YUKI_ACCENT if self._quadrante_foco == 2 else PaletaTriade.YUKI_BORDER
+        grid.desenhar_caixa(
+            x, y, w, h, "2:COLONIA SPORES & CB", borda, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL
+        )
+        iw = max(1, w - 2)
+        ih = max(1, h - 2)
+        cy = y + 1
+        y_lim = y + h - 1
+
+        if tel_col is not None:
+            resumo_cb = (
+                f"Fila:{tel_col.fila_pendente}/{tel_col.capacidade_fila} OK:{tel_col.concluidas} "
+                f"Err:{tel_col.falhas} CB:{len(tel_col.circuit_breakers_abertos)}"
+            )
+            grid.escrever_texto(
+                x + 1, cy, resumo_cb, fg=PaletaTriade.TEXT_BRIGHT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+            )
+            cy += 1
+            for slot in tel_col.slots_spores:
+                if cy >= y_lim:
+                    break
+                cor_st = PaletaTriade.YUKI_TEXT
+                if slot.estado == "EXECUTANDO":
+                    cor_st = PaletaTriade.TEXT_BRIGHT
+                elif slot.estado in ("ERRO", "BLOQUEADO_POLICY"):
+                    cor_st = PaletaTriade.MOTHER_BRIGHT
+                elif slot.estado == "PAUSADO":
+                    cor_st = PaletaTriade.TEXT_MUTED
+                alvo_t = f"{slot.ferramenta}->{slot.alvo_recurso}" if slot.ferramenta else "ocioso"
+                ln = f"S{slot.slot_id:02d} [{slot.estado[:4]}] {alvo_t} P={slot.confianca_sprt:.2f} {slot.ultima_latencia_ms:.0f}ms"
+                grid.escrever_texto(
+                    x + 1, cy, ln, fg=cor_st, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                )
+                cy += 1
+            if cy < y_lim and tel_col.circuit_breakers_abertos:
+                grid.escrever_texto(
+                    x + 1,
+                    cy,
+                    f"CB ABERTO: {', '.join(tel_col.circuit_breakers_abertos)}",
+                    fg=PaletaTriade.MOTHER_CRIMSON,
+                    bg=PaletaTriade.VANTABLACK_PANEL,
+                    max_largura=iw,
+                    negrito=True,
+                )
+        else:
+            linhas_obs = [
+                f"Banco: {snap_db.estado_banco} ({os.path.basename(self.db_path)})",
+                f"max_spores (DB): {snap_db.max_spores_db}",
+                f"Regras Policy ativas: {snap_db.total_regras_ativas} (v{snap_db.versao_politica})",
+                f"Ferramentas ToolRegistry: {snap_db.total_ferramentas}",
+                f"Anticorpos Epigenética: {snap_db.total_epigenetica} (risco={snap_db.soma_risco_epigenetica:.2f})",
+            ]
+            for ln in linhas_obs:
+                if cy >= y_lim:
+                    break
+                grid.escrever_texto(
+                    x + 1, cy, ln, fg=PaletaTriade.YUKI_TEXT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                )
+                cy += 1
+
+    def _desenhar_q3_telemetria(
+        self,
+        grid: CellGrid,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        eventos_stream: Sequence[Any],
+        snap_db: SnapshotBancoExterno,
+    ) -> None:
+        borda = PaletaTriade.YUKI_ACCENT if self._quadrante_foco == 3 else PaletaTriade.YUKI_BORDER
+        grid.desenhar_caixa(
+            x, y, w, h, "3:TELEMETRIA & AUDIT WAL", borda, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL
+        )
+        iw = max(1, w - 2)
+        ih = max(1, h - 2)
+        itens: List[Tuple[Tuple[int, int, int], str]] = []
+
+        for ev in eventos_stream:
+            niv = str(getattr(getattr(ev, "nivel", None), "value", "INFO"))
+            cor = PaletaTriade.YUKI_TEXT
+            if niv in ("FALHA", "ABORT"):
+                cor = PaletaTriade.MOTHER_BRIGHT
+            elif niv in ("AVISO", "EPIGEN"):
+                cor = PaletaTriade.MOTHER_CRIMSON
+            elif niv == "SUCESSO":
+                cor = PaletaTriade.TEXT_BRIGHT
+            ts_short = str(getattr(ev, "timestamp", ""))[-8:]
+            itens.append((cor, f"[{ts_short}] {niv[:4]} {getattr(ev, 'mensagem', '')}"))
+
+        for au in reversed(snap_db.ultimos_audits):
+            acao = str(au.get("acao", "AUDIT"))
+            cor_au = PaletaTriade.MOTHER_BRIGHT if ("ABSTENTION" in acao or "DENY" in acao) else PaletaTriade.TEXT_MUTED
+            itens.append((cor_au, f"[DB#{au.get('id', 0)}] {acao}: {au.get('detalhe', '')}"))
+
+        if not itens:
+            itens.append((PaletaTriade.TEXT_MUTED, "Aguardando eventos da colônia ou mutações em hivemind.db..."))
+
+        fim = max(0, len(itens) - self._scroll_log)
+        ini = max(0, fim - ih)
+        visiveis = itens[ini:fim]
+        for idx, (cor, texto) in enumerate(visiveis):
+            if y + 1 + idx >= y + h - 1:
+                break
+            grid.escrever_texto(
+                x + 1, y + 1 + idx, texto, fg=cor, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+            )
+
+    def _desenhar_q4_mothermind(
+        self,
+        grid: CellGrid,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+    ) -> None:
+        tem_pend = self._deliberacao_ativa is not None
+        borda = (
+            PaletaTriade.MOTHER_CRIMSON
+            if tem_pend
+            else (PaletaTriade.YUKI_ACCENT if self._quadrante_foco == 4 else PaletaTriade.YUKI_BORDER)
+        )
+        titulo = "4:MOTHERMIND [DELIBERACAO PENDENTE]" if tem_pend else "4:MINI-TERMINAL SOBERANO"
+        cor_tit = PaletaTriade.MOTHER_BRIGHT if tem_pend else PaletaTriade.YUKI_TEXT
+        grid.desenhar_caixa(x, y, w, h, titulo, borda, cor_tit, PaletaTriade.VANTABLACK_PANEL)
+
+        iw = max(1, w - 2)
+        ih = max(1, h - 2)
+        if ih < 2:
+            return
+
+        # Linha de prompt fixa no rodapé interno do quadrante 4
+        y_prompt = y + h - 2
+        proc_ativo = bool(self.console_worker is not None and self.console_worker.esta_processando())
+        prefixo = "mother[...]> " if proc_ativo else "mother> "
+        texto_prompt = f"{prefixo}{self._buffer_prompt}_"
+        if len(texto_prompt) > iw:
+            texto_prompt = prefixo + self._buffer_prompt[-(max(1, iw - len(prefixo) - 1)) :] + "_"
+        grid.preencher_retangulo(x + 1, y_prompt, iw, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.TEXT_BRIGHT)
+        grid.escrever_texto(
+            x + 1,
+            y_prompt,
+            texto_prompt,
+            fg=PaletaTriade.TEXT_BRIGHT,
+            bg=PaletaTriade.YUKI_BAR,
+            max_largura=iw,
+            negrito=True,
+        )
+
+        # Histórico da conversa + opções de abstenção acima da linha de prompt
+        linhas_log_disp = ih - 1
+        hist = list(self._historico_mother)[-linhas_log_disp:]
+        for idx, (tag, txt) in enumerate(hist):
+            cy = y + 1 + idx
+            if cy >= y_prompt:
+                break
+            cor = PaletaTriade.YUKI_TEXT
+            neg = False
+            if tag == "ALERT":
+                cor = PaletaTriade.MOTHER_BRIGHT
+                neg = True
+            elif tag == "USER":
+                cor = PaletaTriade.TEXT_BRIGHT
+            elif tag == "DETAIL":
+                cor = PaletaTriade.MOTHER_BRIGHT if "(Recomendado)" in txt else PaletaTriade.TEXT_MUTED
+            grid.escrever_texto(
+                x + 1, cy, txt, fg=cor, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw, negrito=neg
+            )
+
+    def _desenhar_footer(self, grid: CellGrid) -> None:
+        r = grid.linhas - 1
+        cols = grid.colunas
+        grid.preencher_retangulo(0, r, cols, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.YUKI_TEXT)
+        dica = (
+            " AJUDA: Enter=Enviar | 1..4=Resolver Abstenção | PgUp/PgDn=Scroll | Esc=Limpar | F1=Fechar Ajuda | Ctrl+C=Sair"
+            if self._mostrar_ajuda
+            else " Enter:Enviar | Tab:Foco | PgUp/PgDn:Log | Esc:Limpar | F1:Ajuda | Ctrl+C:Sair"
+        )
+        grid.escrever_texto(
+            0, r, dica, fg=PaletaTriade.YUKI_TEXT, bg=PaletaTriade.YUKI_BAR, max_largura=max(1, cols - 1)
+        )
+
+    def renderizar_frame_em_buffer(self, colunas: int, linhas: int) -> Tuple[CellGrid, str]:
+        """Ponto determinístico de renderização em RAM (usado pelo loop vivo e testes E2E)."""
+        cols = max(20, int(colunas))
+        rows = max(10, int(linhas))
+        if self._grid is None:
+            self._grid = CellGrid(cols, rows, modo_cor=self.modo_cor)
+        else:
+            self._grid.redimensionar(cols, rows)
+
+        grid = self._grid
+        grid.limpar(PaletaTriade.VANTABLACK_BG)
+        tel_col, snap_db, eventos_stream = self._coletar_telemetria_atual()
+
+        self._desenhar_header(grid, tel_col, snap_db)
+
+        body_y = 1
+        body_h = max(4, rows - 2)
+        h_top = max(2, (body_h * 45) // 100)
+        h_bot = max(2, body_h - h_top)
+        w_left = max(10, (cols * 48) // 100)
+        w_right = max(10, cols - w_left)
+
+        self._desenhar_q1_braille(grid, 0, body_y, w_left, h_top, tel_col, snap_db)
+        self._desenhar_q2_slots(grid, w_left, body_y, w_right, h_top, tel_col, snap_db)
+        self._desenhar_q3_telemetria(grid, 0, body_y + h_top, w_left, h_bot, eventos_stream, snap_db)
+        self._desenhar_q4_mothermind(grid, w_left, body_y + h_top, w_right, h_bot)
+        self._desenhar_footer(grid)
+
+        delta = grid.commit_diff()
+        return grid, delta
+
+    @staticmethod
+    def _stdin_eh_tty() -> bool:
+        try:
+            return bool(sys.stdin is not None and sys.stdin.isatty())
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _eh_tty_interativo() -> bool:
+        try:
+            return bool(
+                sys.stdin is not None
+                and sys.stdout is not None
+                and sys.stdin.isatty()
+                and sys.stdout.isatty()
+            )
+        except (OSError, ValueError):
+            return False
+
+    def _ler_entrada_nao_bloqueante(self, timeout_s: float) -> List[EventoEntradaTUI]:
+        agora = time.monotonic()
+        eventos: List[EventoEntradaTUI] = []
+        if sys.platform == "win32":
+            if not self._stdin_eh_tty():
+                return [EventoEntradaTUI("EOF", "EOF")]
+            chars: List[str] = []
+            while msvcrt.kbhit():
+                chars.append(msvcrt.getwch())
+            if chars:
+                eventos.extend(self._parser_vt.alimentar("".join(chars), agora))
+            else:
+                time.sleep(min(0.02, max(0.001, timeout_s)))
+            eventos.extend(self._parser_vt.drenar_esc_expirado(time.monotonic()))
+            return eventos
+
+        # POSIX: selectors.DefaultSelector (EpollSelector) + os.read não-bloqueante
+        try:
+            fd_in = sys.stdin.fileno()
+        except (OSError, ValueError):
+            time.sleep(min(0.02, max(0.001, timeout_s)))
+            return []
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(fd_in, selectors.EVENT_READ)
+            prontos = sel.select(timeout=max(0.001, min(0.02, timeout_s)))
+            if prontos:
+                bruto = os.read(fd_in, 1024)
+                if not bruto:
+                    eventos.append(EventoEntradaTUI("EOF", "EOF"))
+                else:
+                    texto_in = bruto.decode("utf-8", errors="replace")
+                    eventos.extend(self._parser_vt.alimentar(texto_in, time.monotonic()))
+            eventos.extend(self._parser_vt.drenar_esc_expirado(time.monotonic()))
+            return eventos
+        finally:
+            sel.close()
+
+    @staticmethod
+    def _obter_geometria_terminal(
+        colunas_fixas: Optional[int], linhas_fixas: Optional[int]
+    ) -> Tuple[int, int]:
+        if colunas_fixas is not None and linhas_fixas is not None:
+            return max(20, int(colunas_fixas)), max(10, int(linhas_fixas))
+        sz = shutil.get_terminal_size(fallback=(120, 40))
+        c = int(colunas_fixas) if colunas_fixas is not None else sz.columns
+        r = int(linhas_fixas) if linhas_fixas is not None else sz.lines
+        return max(20, c), max(10, r)
+
+    def executar_loop(
+        self,
+        max_frames_headless: Optional[int] = None,
+        colunas_fixas: Optional[int] = None,
+        linhas_fixas: Optional[int] = None,
+    ) -> int:
+        """Executa o cockpit em modo headless determinístico ou interativo 20–30 FPS."""
+        if max_frames_headless is not None or not self._eh_tty_interativo():
+            total = max(1, int(max_frames_headless)) if max_frames_headless is not None else 1
+            cols, rows = self._obter_geometria_terminal(colunas_fixas or 120, linhas_fixas or 40)
+            ultimo_grid: Optional[CellGrid] = None
+            for _ in range(total):
+                ultimo_grid, delta = self.renderizar_frame_em_buffer(cols, rows)
+                if delta:
+                    sys.stdout.write(delta)
+            if ultimo_grid is not None:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+            return 0
+
+        periodo = 1.0 / self.fps
+        with TerminalRawGuard(
+            habilitar_mouse=self.habilitar_mouse,
+            ativar_alt_screen=True,
+        ) as guard:
+            cols_ant, rows_ant = self._obter_geometria_terminal(colunas_fixas, linhas_fixas)
+            while not self._encerrar_solicitado and not guard.sinal_interrupcao_recebido():
+                t0 = time.monotonic()
+
+                cols_now, rows_now = self._obter_geometria_terminal(colunas_fixas, linhas_fixas)
+                if guard.consumir_sinal_resize() or (cols_now, rows_now) != (cols_ant, rows_ant):
+                    cols_ant, rows_ant = cols_now, rows_now
+                    if self._grid is not None:
+                        self._grid.redimensionar(cols_now, rows_now)
+
+                _, delta = self.renderizar_frame_em_buffer(cols_now, rows_now)
+                if delta:
+                    sys.stdout.write(delta)
+                    sys.stdout.flush()
+
+                restante = periodo - (time.monotonic() - t0)
+                evs = self._ler_entrada_nao_bloqueante(max(0.005, restante))
+                for ev in evs:
+                    self.processar_evento_entrada(ev)
+
+                sobra = periodo - (time.monotonic() - t0)
+                if sobra > 0.002 and not self._encerrar_solicitado:
+                    time.sleep(min(0.02, sobra))
+
+        return 0

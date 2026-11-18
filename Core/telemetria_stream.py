@@ -8,16 +8,18 @@ para o operador e captura de comandos/sinais (ABORT, OVERRIDE, STATUS).
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from itertools import islice
 import json
 import logging
 import queue
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Union
 
 logger = logging.getLogger("Hivemind.TelemetriaStream")
 
@@ -67,21 +69,48 @@ class TelemetriaStream:
         self,
         mostrar_no_terminal: bool = True,
         arquivo_log: Optional[str] = None,
+        limite_historico: Optional[int] = None,
     ) -> None:
         self.mostrar_no_terminal = mostrar_no_terminal
         self.arquivo_log = arquivo_log
+        self._modo_tui: bool = False
 
         # Fila de saída (eventos para o operador)
         self._fila_eventos: queue.Queue[EventoTelemetria] = queue.Queue(maxsize=0)
         # Fila de entrada (sinais do operador para o ciclo)
         self._fila_sinais: queue.Queue[str] = queue.Queue(maxsize=0)
 
-        self._historico_eventos: List[EventoTelemetria] = []
+        if limite_historico is not None:
+            self._historico_eventos: Union[List[EventoTelemetria], Deque[EventoTelemetria]] = deque(
+                maxlen=max(1, int(limite_historico))
+            )
+        else:
+            self._historico_eventos = []
         self._lock_historico = threading.Lock()
 
         self._ativo = False
         self._thread_exibicao: Optional[threading.Thread] = None
         self._thread_stdin: Optional[threading.Thread] = None
+
+    def configurar_modo_tui(self, ativo: bool, limite_historico: int = 500) -> None:
+        """Habilita/desabilita modo silencioso TUI (sem print em stdout, sem _worker_stdin, ring buffer)."""
+        with self._lock_historico:
+            self._modo_tui = bool(ativo)
+            if self._modo_tui:
+                self.mostrar_no_terminal = False
+                lim = max(50, int(limite_historico))
+                atuais = list(self._historico_eventos)
+                self._historico_eventos = deque(atuais[-lim:], maxlen=lim)
+
+    def obter_ultimos_eventos(self, limite: int = 100) -> List[EventoTelemetria]:
+        """Retorna cópia não-destrutiva dos últimos `limite` eventos em O(min(N, limite))."""
+        lim = max(0, int(limite))
+        if lim == 0:
+            return []
+        with self._lock_historico:
+            total = len(self._historico_eventos)
+            inicio = max(0, total - lim)
+            return list(islice(self._historico_eventos, inicio, total))
 
     def emitir(
         self,
@@ -134,8 +163,14 @@ class TelemetriaStream:
         )
         self._thread_exibicao.start()
 
-        # Só inicializa leitor de stdin se for terminal interativo
-        if self.mostrar_no_terminal and sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+        # Só inicializa leitor de stdin se for terminal interativo fora do modo TUI
+        if (
+            not self._modo_tui
+            and self.mostrar_no_terminal
+            and sys.stdin
+            and hasattr(sys.stdin, "isatty")
+            and sys.stdin.isatty()
+        ):
             self._thread_stdin = threading.Thread(
                 target=self._worker_stdin,
                 daemon=True,
@@ -156,7 +191,7 @@ class TelemetriaStream:
                 f"[{evento.timestamp}] [{evento.nivel.value:<7}] {evento.mensagem}"
             )
 
-            if self.mostrar_no_terminal:
+            if self.mostrar_no_terminal and not self._modo_tui:
                 print(f"{cor}{linha_formatada}{RESET_ANSI}", flush=True)
 
             if self.arquivo_log:

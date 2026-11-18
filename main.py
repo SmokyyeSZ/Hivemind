@@ -15,6 +15,7 @@ Subcomandos canônicos:
   - swarm  : Orquestração contínua em lote limitada por `max_spores`.
   - db     : Portabilidade SQLite WAL (`checkpoint`, `snapshot`, `integrity`).
   - shell  : REPL Actor interativo contínuo para governo da Colônia Viva.
+  - ui     : Cockpit TUI estilo btop++ (alias `monitor`) + Mini-Terminal Soberano.
 ========================================================================================
 """
 
@@ -39,14 +40,17 @@ if RAIZ_REPOSITORIO not in sys.path:
     sys.path.insert(0, RAIZ_REPOSITORIO)
 
 from Core.colonia_viva import OrquestradorColoniaViva, TarefaColonia
+from Core.console_soberano import MotherMindConsoleWorker, ProcessadorSoberanoMotherMind
 from Core.escudo_simplex import DominioOperacional, ModoOperacaoSpore
 from Core.intelligence_gatherer import IntelligenceGatherer
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.skill_registry import SkillRegistry
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
+from Core.telemetria_stream import TelemetriaStream
 from Core.terminal_harness import CausaErroTerminal, TerminalToolHarness
 from Core.training_pipeline import TrainingPipeline
+from Core.tui_colonia import CockpitColoniaTUI, ObservadorSQLiteHibrido
 from mother import MotherMind
 from yuki_e_nythral import PERFIS_CASTA_CANONICOS
 
@@ -216,7 +220,7 @@ def _instanciar_mothermind_cli(
     silencioso: bool,
 ) -> tuple[Optional[MotherMind], int]:
     """Instancia `MotherMind` para comandos CLI mapeando falhas para `CodigoSaidaCLI`."""
-    usar_json = bool(args.json)
+    usar_json = bool(getattr(args, "json", False))
     try:
         cfg_llm = _construir_config_llm(args)
         mother = MotherMind(
@@ -1252,6 +1256,101 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         mother.fechar()
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    """Inicia o Cockpit TUI estilo btop++ (`ui` / `monitor`) em modo completo ou observador."""
+    db_path = str(args.db)
+    fps = max(5.0, min(30.0, float(args.fps)))
+    somente_obs = bool(args.somente_observador)
+    habilitar_mouse = not bool(args.sem_mouse)
+    cols_fixas = int(args.cols) if args.cols is not None else None
+    rows_fixas = int(args.rows) if args.rows is not None else None
+
+    max_frames: Optional[int] = None
+    if bool(args.once):
+        max_frames = 1
+    elif args.headless_frames is not None:
+        max_frames = max(1, int(args.headless_frames))
+
+    if somente_obs:
+        try:
+            obs = ObservadorSQLiteHibrido(db_path=db_path)
+            tui = CockpitColoniaTUI(
+                db_path=db_path,
+                observador_db=obs,
+                somente_observador=True,
+                fps=fps,
+                habilitar_mouse=habilitar_mouse,
+            )
+            tui.executar_loop(
+                max_frames_headless=max_frames,
+                colunas_fixas=cols_fixas,
+                linhas_fixas=rows_fixas,
+            )
+            return int(CodigoSaidaCLI.SUCESSO)
+        except KeyboardInterrupt:
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            return _emitir_erro_estruturado(
+                "ui", str(exc), False, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
+            )
+
+    telemetria = TelemetriaStream(mostrar_no_terminal=False, limite_historico=500)
+    telemetria.configurar_modo_tui(True, limite_historico=500)
+    telemetria.iniciar()
+
+    mother, cod_boot = _instanciar_mothermind_cli(args, "ui", silencioso=True)
+    if mother is None:
+        telemetria.encerrar()
+        return cod_boot
+
+    orq: Optional[OrquestradorColoniaViva] = None
+    worker: Optional[MotherMindConsoleWorker] = None
+    try:
+        mother.vincular_telemetria_stream(telemetria)
+        if args.max_spores is not None and mother.policy_engine is not None:
+            mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
+
+        orq = OrquestradorColoniaViva(mother, telemetria=telemetria)
+        orq.iniciar()
+
+        proc = ProcessadorSoberanoMotherMind(mother=mother, colonia=orq)
+        worker = MotherMindConsoleWorker(proc)
+        worker.iniciar()
+
+        obs = ObservadorSQLiteHibrido(db_path=db_path)
+        tui = CockpitColoniaTUI(
+            db_path=db_path,
+            mother=mother,
+            colonia=orq,
+            telemetria=telemetria,
+            console_worker=worker,
+            observador_db=obs,
+            somente_observador=False,
+            fps=fps,
+            habilitar_mouse=habilitar_mouse,
+        )
+        tui.executar_loop(
+            max_frames_headless=max_frames,
+            colunas_fixas=cols_fixas,
+            linhas_fixas=rows_fixas,
+        )
+        return int(CodigoSaidaCLI.SUCESSO)
+    except KeyboardInterrupt:
+        return int(CodigoSaidaCLI.SUCESSO)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        return _emitir_erro_estruturado(
+            "ui", str(exc), False, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
+        )
+    finally:
+        if worker is not None:
+            worker.encerrar(timeout_s=3.0)
+        if orq is not None:
+            orq.parar(aguardar_s=5.0)
+        mother.vincular_telemetria_stream(None)
+        telemetria.encerrar()
+        mother.fechar()
+
+
 def _adicionar_flags_comuns_subparser(p: argparse.ArgumentParser, usar_default_global: bool) -> None:
     dflt_db = "hivemind.db" if usar_default_global else argparse.SUPPRESS
     dflt_json = False if usar_default_global else argparse.SUPPRESS
@@ -1477,6 +1576,26 @@ def construir_parser() -> argparse.ArgumentParser:
     _adicionar_flags_llm(p_shell, True)
     p_shell.add_argument("--json", action="store_true", help="Saída em JSON.")
 
+    p_ui = sub.add_parser(
+        "ui",
+        aliases=("monitor",),
+        help="Cockpit TUI estilo btop++ com monitoramento silencioso e Mini-Terminal Soberano.",
+    )
+    p_ui.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+    p_ui.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial.")
+    p_ui.add_argument("--fps", type=float, default=20.0, help="Taxa de quadros alvo (5.0 a 30.0 FPS).")
+    p_ui.add_argument(
+        "--somente-observador",
+        action="store_true",
+        help="Modo observador puro (?mode=ro): não inicia workers nem abre escrita no banco.",
+    )
+    p_ui.add_argument("--once", action="store_true", help="Renderiza 1 frame limpo e encerra com código 0.")
+    p_ui.add_argument("--headless-frames", type=int, default=None, help="Renderiza N frames sem raw mode e encerra.")
+    p_ui.add_argument("--cols", type=int, default=None, help="Largura fixa em colunas para renderização.")
+    p_ui.add_argument("--rows", type=int, default=None, help="Altura fixa em linhas para renderização.")
+    p_ui.add_argument("--sem-mouse", action="store_true", help="Desativa captura de cliques SGR do mouse.")
+    _adicionar_flags_llm(p_ui, True)
+
     return parser
 
 
@@ -1502,6 +1621,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "swarm": _cmd_swarm,
         "db": _cmd_db,
         "shell": _cmd_shell,
+        "ui": _cmd_ui,
+        "monitor": _cmd_ui,
     }
     handler = despacho.get(args.subcomando)
     if handler is None:
