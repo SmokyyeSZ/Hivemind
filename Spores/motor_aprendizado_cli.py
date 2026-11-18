@@ -2,12 +2,16 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .rede_micelial_tcp import ClienteSporeTCP
+
+try:
+    from Core.terminal_harness import TerminalToolHarness
+except ImportError:
+    from terminal_harness import TerminalToolHarness  # type: ignore
 
 
 @dataclass
@@ -52,40 +56,45 @@ class ConhecimentoFerramentaCLI:
 class OrquestradorAprendizadoCLI:
     """
     Ciclo de Aprendizado Autônomo de Ferramentas CLI (Yuki & Nythral):
-    1. Nythral executa a ferramenta em subprocesso real (shell=False, escopo restrito a loopback).
+    1. Executa ferramenta via `TerminalToolHarness` (`shell=False`) respeitando `PolicyEngine` (sem trava hardcoded).
     2. Se returncode != 0, Yuki lê o `stderr`, identifica qual flag causou o erro e a bane.
-    3. Yuki dispara autonomamente `<ferramenta> --help`, faz o parsing gramatical do `stdout`
-       com expressões regulares para descobrir as flags reais e suas opções {a,b,c}.
-    4. Yuki remonta o comando corrigido e Nythral reexecuta até obter returncode == 0!
+    3. Dispara `<ferramenta> --help`, extrai flags reais e conjuntos `{a,b,c}` com anti-injection.
+    4. Remonta o comando corrigido e reexecuta aceitando JSON ou saída texto (`exigir_json=False`).
     """
 
-    HOSTS_PERMITIDOS = {"127.0.0.1", "localhost"}
-
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        policy_engine: Optional[Any] = None,
+        harness: Optional[TerminalToolHarness] = None,
+    ) -> None:
         self.base_conhecimento: Dict[str, ConhecimentoFerramentaCLI] = {}
+        self.policy_engine = policy_engine
+        self.harness = harness or TerminalToolHarness(policy_engine=policy_engine)
 
-    @classmethod
-    def validar_escopo_seguranca(cls, host_alvo: str) -> None:
-        """Trava ética (Cyber Range Loopback Guard): impede execução fora do ambiente local."""
-        if not (host_alvo in cls.HOSTS_PERMITIDOS or host_alvo.startswith("\\\\.\\pipe\\")):
-            raise PermissionError(
-                f"Escopo bloqueado: '{host_alvo}' fora da rede isolada de laboratório (127.0.0.1)."
-            )
+    def validar_escopo_seguranca(self, host_alvo: str, ferramenta: str = "*") -> None:
+        """
+        Avalia escopo exclusivamente via `PolicyEngine` configurável quando acoplado.
+        Sem `PolicyEngine` ou com 0 regras ativas, nenhuma trava hardcoded bloqueia o operador.
+        """
+        if not host_alvo or any(c in str(host_alvo) for c in ("\x00", "\n", "\r")):
+            raise ValueError(f"Alvo inválido: {host_alvo!r}")
+        if self.policy_engine is not None:
+            dec = self.policy_engine.avaliar(alvo_recurso=host_alvo, ferramenta=ferramenta, modo="cli")
+            if not dec.permitido:
+                raise PermissionError(
+                    f"Escopo bloqueado pelo PolicyEngine ({dec.regra_aplicada or 'PDP'}): {dec.motivo}"
+                )
 
-    @staticmethod
-    def _executar_subprocesso_real(cmd: List[str], timeout: float = 5.0) -> Tuple[int, str, str]:
+    def _executar_subprocesso_real(self, cmd: List[str], timeout: float = 5.0) -> Tuple[int, str, str]:
         raiz_projeto = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        proc = subprocess.run(
+        res = self.harness.executar_comando(
             cmd,
+            timeout_s=timeout,
             cwd=raiz_projeto,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=False,
-            encoding="utf-8",
-            errors="replace",
+            verificar_politica=False,
         )
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        rc = res.returncode if res.returncode is not None else -1
+        return rc, res.stdout.strip(), res.stderr.strip()
 
     @staticmethod
     def _extrair_flag_invalida_stderr(stderr_texto: str) -> List[str]:
@@ -130,14 +139,13 @@ class OrquestradorAprendizadoCLI:
         chute_inicial_flags: List[str],
         max_tentativas: int = 4,
         contexto_encadeado: Optional[Dict[str, str]] = None,
+        exigir_json: bool = False,
     ) -> Tuple[ConhecimentoFerramentaCLI, List[TentativaExecucaoCLI]]:
         """
         Executa o ciclo fechado (Action -> Terminal Output -> Error Parsing -> Help Introspection -> Retry).
-        Inclui a Trava Epistêmica da Regra 4: se o objetivo exigir uma capacidade inexistente no `--help`
-        da ferramenta ou se o limite de tentativas se esgotar sem saída JSON íntegra, a Yuki recusa-se
-        a forjar sucesso, interrompe o processo e emite um RelatorioImpasseRegra4 para o operador humano.
+        Inclui a Trava Epistêmica da Regra 4 e valida políticas de saída (`exigir_json` opcional).
         """
-        self.validar_escopo_seguranca(host_alvo)
+        self.validar_escopo_seguranca(host_alvo, ferramenta=os.path.basename(comando_base[0]) if comando_base else "*")
         chave_ferramenta = " ".join(comando_base)
         memoria = ConhecimentoFerramentaCLI(nome_binario=chave_ferramenta)
         self.base_conhecimento[chave_ferramenta] = memoria
@@ -150,22 +158,22 @@ class OrquestradorAprendizadoCLI:
             retcode, out, err = self._executar_subprocesso_real(cmd_completo)
 
             if retcode == 0:
-                # Verificação Epistêmica (Regra 4): exige JSON real e não vazio no stdout
-                try:
-                    payload_json = json.loads(out)
-                    if not isinstance(payload_json, dict) or not payload_json:
-                        raise ValueError("JSON vazio ou sem telemetria estruturada.")
-                except Exception as exc_json:
-                    memoria.abortado_regra_4 = True
-                    memoria.relatorio_regra_4 = RelatorioImpasseRegra4(
-                        status_epistemico="ABORTO_REGRA_4_SAIDA_INCONSISTENTE",
-                        ferramenta=chave_ferramenta,
-                        causa_raiz=f"Processo retornou 0, mas stdout não contém JSON válido: {exc_json}",
-                        evidencia_terminal=out[:200],
-                        tentativas_executadas=tentativa,
-                        acao_humana_requerida="Verificar integridade do binário CLI e formato de saída.",
-                    )
-                    break
+                if exigir_json:
+                    try:
+                        payload_json = json.loads(out)
+                        if not isinstance(payload_json, dict) or not payload_json:
+                            raise ValueError("JSON vazio ou sem telemetria estruturada.")
+                    except Exception as exc_json:
+                        memoria.abortado_regra_4 = True
+                        memoria.relatorio_regra_4 = RelatorioImpasseRegra4(
+                            status_epistemico="ABORTO_REGRA_4_SAIDA_INCONSISTENTE",
+                            ferramenta=chave_ferramenta,
+                            causa_raiz=f"Processo retornou 0, mas stdout não contém JSON válido: {exc_json}",
+                            evidencia_terminal=out[:200],
+                            tentativas_executadas=tentativa,
+                            acao_humana_requerida="Verificar integridade do binário CLI e formato de saída.",
+                        )
+                        break
 
                 memoria.sintaxe_dominada = list(argumentos_atuais)
                 historico.append(
@@ -175,7 +183,7 @@ class OrquestradorAprendizadoCLI:
                         returncode=retcode,
                         stdout=out,
                         stderr=err,
-                        diagnostico_yuki="SUCESSO (returncode=0): Sintaxe dominada e saída JSON validada!",
+                        diagnostico_yuki="SUCESSO (returncode=0): Sintaxe dominada e saída validada!",
                     )
                 )
                 break
@@ -288,6 +296,7 @@ class OrquestradorAprendizadoCLI:
             host_alvo=host_alvo,
             porta_alvo=porta_alvo,
             chute_inicial_flags=["--alvo-desconhecido", host_alvo],
+            exigir_json=True,
         )
         if mem_1.abortado_regra_4 or not hist_1 or hist_1[-1].returncode != 0:
             return {
@@ -308,6 +317,7 @@ class OrquestradorAprendizadoCLI:
             porta_alvo=porta_alvo,
             chute_inicial_flags=["--checar-tls-invalido", protocolo_descoberto],
             contexto_encadeado={"protocolo": protocolo_descoberto},
+            exigir_json=True,
         )
         if mem_2.abortado_regra_4 or not hist_2 or hist_2[-1].returncode != 0:
             return {

@@ -10,6 +10,11 @@ Subcomandos canônicos:
   - status : Inspeção read-only (`?mode=ro`) do banco SQLite WAL sem criar fantasmas.
   - meta   : Gestão do Meta-Córtex (`skills`, `dataset`, `curar`).
   - demo   : Execução explícita de demonstração laboratorial controlada.
+  - policy : CRUD PAP/PDP de regras e configurações da Colônia Viva.
+  - tool   : Registro, aprendizado (`--help`/PEP) e execução de ferramentas CLI.
+  - swarm  : Orquestração contínua em lote limitada por `max_spores`.
+  - db     : Portabilidade SQLite WAL (`checkpoint`, `snapshot`, `integrity`).
+  - shell  : REPL Actor interativo contínuo para governo da Colônia Viva.
 ========================================================================================
 """
 
@@ -22,21 +27,26 @@ import json
 import logging
 import os
 from pathlib import Path
+import shlex
+import signal
 import sqlite3
 import sys
+import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
 RAIZ_REPOSITORIO = os.path.dirname(os.path.abspath(__file__))
 if RAIZ_REPOSITORIO not in sys.path:
     sys.path.insert(0, RAIZ_REPOSITORIO)
 
+from Core.colonia_viva import OrquestradorColoniaViva, TarefaColonia
+from Core.escudo_simplex import DominioOperacional, ModoOperacaoSpore
 from Core.intelligence_gatherer import IntelligenceGatherer
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
-from Core.escudo_simplex import ModoOperacaoSpore
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.skill_registry import SkillRegistry
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
+from Core.terminal_harness import CausaErroTerminal, TerminalToolHarness
 from Core.training_pipeline import TrainingPipeline
-from Skills.assimilador_externo import AssimiladorExterno
 from mother import MotherMind
 from yuki_e_nythral import PERFIS_CASTA_CANONICOS
 
@@ -50,6 +60,8 @@ _TABELAS_STATUS_CANONICAS = (
     "historico_llm_inferencia",
     "dataset_treinamento",
     "historico_autorecodificacao",
+    "policy_rules",
+    "tool_registry",
 )
 
 _TERMOS_VETO_SEGURANCA = (
@@ -64,6 +76,8 @@ _TERMOS_VETO_SEGURANCA = (
     "HISTERESE_HAC",
     "CAPACIDADE_INDISPONIVEL",
     "ASSIMILADOR_NATIVO_INDISPONIVEL",
+    "POLITICA_NEGADA",
+    "POLICY_DENIED",
 )
 
 
@@ -121,6 +135,8 @@ def _verificar_pid_ativo(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
+        from Skills.assimilador_externo import AssimiladorExterno
+
         return AssimiladorExterno._processo_esta_vivo(pid)
     try:
         os.kill(pid, 0)
@@ -136,7 +152,7 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
     if modo_str == ModoBackendLLM.OLLAMA.value:
         return ConfiguracaoLLM(
             modo=ModoBackendLLM.OLLAMA,
-            endpoint_url=getattr(args, "endpoint", "http://localhost:11434"),
+            endpoint_url=getattr(args, "endpoint", "http://127.0.0.1:11434"),
             modelo=getattr(args, "modelo", "mothermind"),
             exigir_disponibilidade=True,
         )
@@ -460,6 +476,945 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         mother.fechar()
 
 
+def _parse_csv_tokens(valor: Optional[str]) -> tuple[str, ...]:
+    if valor is None:
+        return tuple()
+    itens = [p.strip() for p in str(valor).split(",") if p.strip()]
+    return tuple(itens) if itens else ("*",)
+
+
+def _parse_csv_portas(valor: Optional[str]) -> tuple[int, ...]:
+    if valor is None or not str(valor).strip():
+        return tuple()
+    out: List[int] = []
+    for part in str(valor).split(","):
+        p = part.strip()
+        if p:
+            out.append(int(p))
+    return tuple(out)
+
+
+def _resolver_identificador(args: argparse.Namespace) -> Any:
+    raw = getattr(args, "id", None)
+    if raw is None or not str(raw).strip():
+        raw = getattr(args, "identificador", None)
+    if raw is None or not str(raw).strip():
+        raise ValueError("Informe identificador numérico (ID) ou nome da regra.")
+    txt = str(raw).strip()
+    return int(txt) if txt.isdigit() else txt
+
+
+def _resolver_nome_tool(args: argparse.Namespace) -> str:
+    raw = getattr(args, "nome_flag", None)
+    if raw is None or not str(raw).strip():
+        raw = getattr(args, "nome", None)
+    if raw is None or not str(raw).strip():
+        raise ValueError("Informe o nome da ferramenta.")
+    return str(raw).strip()
+
+
+def _limpar_args_extra(args_extra: Optional[Sequence[str]]) -> List[str]:
+    itens = [str(x) for x in (args_extra or [])]
+    if itens and itens[0] == "--":
+        itens = itens[1:]
+    return itens
+
+
+def _tokenizar_linha_shell(linha: str) -> List[str]:
+    tokens = shlex.split(linha, posix=(os.name != "nt"))
+    limpos: List[str] = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            limpos.append(tok[1:-1])
+        else:
+            limpos.append(tok)
+    return limpos
+
+
+def _executar_policy_com_engine(pe: PolicyEngine, args: argparse.Namespace) -> int:
+    acao = str(args.acao_policy)
+    usar_json = bool(getattr(args, "json", False))
+    try:
+        if acao == "create":
+            regra = pe.criar_regra(
+                nome=args.nome,
+                efeito=EfeitoPolitica(args.efeito),
+                escopo_alvos=_parse_csv_tokens(args.alvos),
+                portas=_parse_csv_portas(args.portas),
+                ferramentas=_parse_csv_tokens(args.ferramentas),
+                prioridade=int(args.prioridade),
+                rate_limit_por_min=int(args.rate_limit),
+                timeout_max_s=float(args.timeout_max),
+                ativa=not bool(args.inativa),
+                descricao=str(args.descricao),
+            )
+            payload: Any = asdict(regra)
+            msg = f"[POLICY-CREATE] id={regra.id} nome={regra.nome} efeito={regra.efeito.value}"
+        elif acao == "list":
+            regras = pe.listar_regras(apenas_ativas=bool(args.ativas))
+            payload = {"total": len(regras), "regras": [asdict(r) for r in regras]}
+            msg = f"[POLICY-LIST] Total={len(regras)}"
+        elif acao == "get":
+            regra = pe.obter_regra(_resolver_identificador(args))
+            if regra is None:
+                return _emitir_erro_estruturado(
+                    "policy:get", "Regra não encontrada.", usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
+                )
+            payload = asdict(regra)
+            msg = f"[POLICY-GET] id={regra.id} nome={regra.nome} ativa={regra.ativa}"
+        elif acao == "update":
+            ident = _resolver_identificador(args)
+            campos: Dict[str, Any] = {}
+            if getattr(args, "novo_nome", None) is not None:
+                campos["nome"] = str(args.novo_nome).strip()
+            if args.efeito is not None:
+                campos["efeito"] = EfeitoPolitica(args.efeito)
+            if args.alvos is not None:
+                campos["escopo_alvos"] = _parse_csv_tokens(args.alvos)
+            if args.portas is not None:
+                campos["portas"] = _parse_csv_portas(args.portas)
+            if args.ferramentas is not None:
+                campos["ferramentas"] = _parse_csv_tokens(args.ferramentas)
+            if args.prioridade is not None:
+                campos["prioridade"] = int(args.prioridade)
+            if args.rate_limit is not None:
+                campos["rate_limit_por_min"] = int(args.rate_limit)
+            if args.timeout_max is not None:
+                campos["timeout_max_s"] = float(args.timeout_max)
+            if args.ativa is not None:
+                campos["ativa"] = str(args.ativa).lower() in ("true", "1")
+            if args.descricao is not None:
+                campos["descricao"] = str(args.descricao)
+            regra = pe.editar_regra(ident, **campos)
+            payload = asdict(regra)
+            msg = f"[POLICY-UPDATE] id={regra.id} nome={regra.nome} prioridade={regra.prioridade}"
+        elif acao == "enable":
+            regra = pe.definir_ativa(_resolver_identificador(args), True)
+            payload = asdict(regra)
+            msg = f"[POLICY-ENABLE] {regra.nome} -> ativa=True"
+        elif acao == "disable":
+            regra = pe.definir_ativa(_resolver_identificador(args), False)
+            payload = asdict(regra)
+            msg = f"[POLICY-DISABLE] {regra.nome} -> ativa=False"
+        elif acao == "delete":
+            ident = _resolver_identificador(args)
+            removida = pe.remover_regra(ident)
+            if not removida:
+                return _emitir_erro_estruturado(
+                    "policy:delete", f"Regra '{ident}' não encontrada.", usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
+                )
+            payload = {"removida": True, "identificador": ident}
+            msg = f"[POLICY-DELETE] Regra '{ident}' removida."
+        elif acao == "clear-all":
+            qtd = pe.limpar_todas_regras()
+            payload = {"removidas": qtd, "modo_aberto": True}
+            msg = f"[POLICY-CLEAR-ALL] {qtd} regra(s) removida(s) — 0 travas ativas."
+        elif acao == "config-get":
+            cfg = pe.obter_config_colonia()
+            payload = asdict(cfg)
+            msg = (
+                f"[POLICY-CONFIG] max_spores={cfg.max_spores} fila={cfg.capacidade_fila} "
+                f"timeout={cfg.default_timeout_s}s versao={cfg.versao_politica}"
+            )
+        elif acao == "config-set":
+            kwargs_cfg: Dict[str, Any] = {}
+            if args.max_spores is not None:
+                kwargs_cfg["max_spores"] = int(args.max_spores)
+            if args.capacidade_fila is not None:
+                kwargs_cfg["capacidade_fila"] = int(args.capacidade_fila)
+            if args.default_timeout is not None:
+                kwargs_cfg["default_timeout_s"] = float(args.default_timeout)
+            if args.rate_limit_global is not None:
+                kwargs_cfg["rate_limit_global_por_min"] = int(args.rate_limit_global)
+            if args.cb_limiar is not None:
+                kwargs_cfg["cb_limiar_falhas"] = int(args.cb_limiar)
+            if args.cb_janela is not None:
+                kwargs_cfg["cb_janela_reset_s"] = float(args.cb_janela)
+            cfg = pe.atualizar_config_colonia(**kwargs_cfg)
+            payload = asdict(cfg)
+            msg = f"[POLICY-CONFIG-SET] max_spores={cfg.max_spores} versao={cfg.versao_politica}"
+        else:
+            return _emitir_erro_estruturado(
+                "policy", f"Ação policy desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+            )
+
+        _emitir_saida(payload if usar_json else msg, usar_json=usar_json)
+        return int(CodigoSaidaCLI.SUCESSO)
+    except (ValueError, LookupError) as exc:
+        cod = CodigoSaidaCLI.ERRO_OPERACIONAL if isinstance(exc, LookupError) else CodigoSaidaCLI.ERRO_USO
+        return _emitir_erro_estruturado(f"policy:{acao}", str(exc), usar_json, cod)
+    except sqlite3.Error as exc:
+        return _emitir_erro_estruturado(f"policy:{acao}", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+
+def _cmd_policy(args: argparse.Namespace) -> int:
+    usar_json = bool(args.json)
+    db_path = str(args.db)
+    gw: Optional[GerenciadorSQLiteWAL] = None
+    try:
+        gw = GerenciadorSQLiteWAL(db_path)
+        pe = PolicyEngine(gw)
+        return _executar_policy_com_engine(pe, args)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return _emitir_erro_estruturado(
+            "policy", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
+        )
+    finally:
+        if gw is not None:
+            gw.fechar()
+
+
+def _resolver_prefixo_e_args_tool(
+    binario: str,
+    args_in: List[str],
+    prefixo_flag: Optional[str] = None,
+) -> tuple[List[str], List[str]]:
+    """Separa `prefixo_args` explícitos ou script Python passado após `--binario python --`."""
+    if prefixo_flag is not None and str(prefixo_flag).strip():
+        return _tokenizar_linha_shell(str(prefixo_flag).strip()), args_in
+    base_low = os.path.basename(str(binario or "")).lower()
+    if (
+        args_in
+        and base_low.startswith("python")
+        and args_in[0].lower().endswith(".py")
+        and os.path.isfile(args_in[0])
+    ):
+        return [args_in[0]], args_in[1:]
+    return [], args_in
+
+
+def _executar_tool_com_mother(mother: MotherMind, args: argparse.Namespace) -> int:
+    acao = str(args.acao_tool)
+    usar_json = bool(getattr(args, "json", False))
+    harness = mother.terminal_harness
+    if harness is None:
+        return _emitir_erro_estruturado(
+            f"tool:{acao}", "TerminalToolHarness não inicializado.", usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
+        )
+    try:
+        if acao == "learn":
+            args_brutos = _limpar_args_extra(args.args_extra)
+            prefixo_args, args_in = _resolver_prefixo_e_args_tool(
+                args.binario, args_brutos, getattr(args, "prefixo_args", None)
+            )
+            ficha_reg = harness.registrar_ferramenta(
+                nome=args.nome,
+                binario=args.binario,
+                usar_help=True,
+                timeout_s=min(5.0, float(args.timeout)),
+                prefixo_args=prefixo_args,
+            )
+            res, ficha_final, impasse = harness.aprender_e_executar(
+                nome_tool=ficha_reg.nome,
+                args_iniciais=args_in,
+                alvo_recurso=str(args.alvo),
+                max_tentativas=int(args.max_tentativas),
+                timeout_s=float(args.timeout),
+                exigir_json=bool(args.exigir_json),
+                prefixo_args=prefixo_args,
+            )
+            payload = {
+                "ficha": asdict(ficha_final),
+                "resultado": asdict(res),
+                "impasse": asdict(impasse) if impasse is not None else None,
+            }
+            if usar_json:
+                _emitir_saida(payload, usar_json=True)
+            else:
+                _emitir_saida(
+                    f"[TOOL-LEARN:{ficha_final.nome}] causa={res.causa.value} rc={res.returncode} "
+                    f"flags={len(ficha_final.flags_descobertas)} impasse={impasse is not None}",
+                    usar_json=False,
+                )
+            if impasse is not None and res.causa != CausaErroTerminal.SUCESSO:
+                return int(
+                    CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA
+                    if res.causa == CausaErroTerminal.PERMISSION_DENIED
+                    else CodigoSaidaCLI.ERRO_OPERACIONAL
+                )
+            return int(CodigoSaidaCLI.SUCESSO if res.causa == CausaErroTerminal.SUCESSO else CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+        if acao == "run":
+            args_in = _limpar_args_extra(args.args_extra)
+            binario = getattr(args, "binario", None)
+            nome = getattr(args, "nome", None)
+            ficha = harness.obter_ferramenta(nome) if nome else None
+            if args.dominio == "rede" and not binario and not nome:
+                binario = "tcp_sonda"
+                nome = "tcp_sonda"
+            if not binario:
+                if not nome:
+                    return _emitir_erro_estruturado(
+                        "tool:run", "Informe --nome registrado ou --binario.", usar_json, CodigoSaidaCLI.ERRO_USO
+                    )
+                binario = ficha.binario if ficha is not None else nome
+            if (
+                ficha is not None
+                and getattr(ficha, "prefixo_args", ())
+                and tuple(args_in[: len(ficha.prefixo_args)]) != ficha.prefixo_args
+            ):
+                args_in = [*ficha.prefixo_args, *args_in]
+            argv_cmd = [str(binario), *args_in]
+            dom = DominioOperacional.REDE_SONDA if args.dominio == "rede" else DominioOperacional.CLI_TERMINAL
+            pedir_sonda = (
+                (str(args.alvo), int(args.porta))
+                if (
+                    dom == DominioOperacional.REDE_SONDA
+                    and args.porta is not None
+                    and str(binario) in ("tcp_sonda", "probe")
+                )
+                else None
+            )
+            res = mother.orquestrar_missao_ferramenta(
+                argv=argv_cmd,
+                alvo_recurso=str(args.alvo),
+                ferramenta=str(nome or os.path.basename(str(binario))),
+                porta=args.porta,
+                dominio=dom,
+                timeout_s=args.timeout,
+                aprender_flags=bool(args.aprender),
+                pedir_sonda_rede=pedir_sonda,
+            )
+            payload = asdict(res)
+            _emitir_saida(
+                payload if usar_json else f"[TOOL-RUN:{res.binario}] causa={res.causa.value} rc={res.returncode}",
+                usar_json=usar_json,
+                erro=(False if usar_json else (res.causa != CausaErroTerminal.SUCESSO)),
+            )
+            if res.causa == CausaErroTerminal.SUCESSO:
+                return int(CodigoSaidaCLI.SUCESSO)
+            err_u = (res.stderr or "").upper()
+            if "POLITICA_NEGADA" in err_u or "VETOED_FAIL_CLOSED" in err_u:
+                return int(CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA)
+            if "CIRCUIT_BREAKER" in err_u:
+                return int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA)
+            return int(CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+        if acao == "list":
+            fichas = harness.listar_ferramentas()
+            payload = {"total": len(fichas), "ferramentas": [asdict(f) for f in fichas]}
+            _emitir_saida(
+                payload if usar_json else f"[TOOL-LIST] Total={len(fichas)} | {', '.join(f.nome for f in fichas)}",
+                usar_json=usar_json,
+            )
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "info":
+            nome_t = _resolver_nome_tool(args)
+            ficha = harness.obter_ferramenta(nome_t)
+            if ficha is None:
+                return _emitir_erro_estruturado(
+                    "tool:info", f"Ferramenta '{nome_t}' não encontrada.", usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
+                )
+            def _ler_mem(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+                rows = conn.execute(
+                    "SELECT causa_erro, stderr_resumo, reflexao_texto, timestamp "
+                    "FROM tool_learn_memory WHERE nome_tool=? ORDER BY id DESC LIMIT 5",
+                    (nome_t,),
+                ).fetchall()
+                return [
+                    {"causa": r[0], "stderr": r[1], "reflexao": r[2], "timestamp": r[3]}
+                    for r in rows
+                ]
+            mem = mother.db_gateway.executar_leitura(_ler_mem)
+            payload = {"ficha": asdict(ficha), "historico_aprendizado": mem}
+            _emitir_saida(
+                payload if usar_json else f"[TOOL-INFO:{ficha.nome}] bin={ficha.binario} flags={len(ficha.flags_descobertas)} usos={ficha.usos}",
+                usar_json=usar_json,
+            )
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "forget":
+            nome_t = _resolver_nome_tool(args)
+            apagou = harness.esquecer_ferramenta(nome_t)
+            _emitir_saida(
+                {"removida": apagou, "nome": nome_t} if usar_json else f"[TOOL-FORGET:{nome_t}] removida={apagou}",
+                usar_json=usar_json,
+            )
+            return int(CodigoSaidaCLI.SUCESSO if apagou else CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+        return _emitir_erro_estruturado(
+            "tool", f"Ação tool desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    except PermissionError as exc:
+        return _emitir_erro_estruturado(
+            f"tool:{acao}", str(exc), usar_json, CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA
+        )
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
+        return _emitir_erro_estruturado(f"tool:{acao}", str(exc), usar_json, cod)
+
+
+def _cmd_tool(args: argparse.Namespace) -> int:
+    mother, cod_boot = _instanciar_mothermind_cli(args, "tool", silencioso=True)
+    if mother is None:
+        return cod_boot
+    try:
+        return _executar_tool_com_mother(mother, args)
+    finally:
+        mother.fechar()
+
+
+def _parse_cmd_args_swarm(args: argparse.Namespace) -> List[str]:
+    extras = _limpar_args_extra(getattr(args, "args_extra", None))
+    raw_cmd = str(getattr(args, "cmd", "") or "").strip()
+    if raw_cmd:
+        if raw_cmd.startswith("["):
+            parsed = json.loads(raw_cmd)
+            return [str(x) for x in parsed] + extras
+        return _tokenizar_linha_shell(raw_cmd) + extras
+    return extras
+
+
+def _executar_swarm_run(
+    orq: OrquestradorColoniaViva,
+    mother: MotherMind,
+    args: argparse.Namespace,
+    usar_json: bool,
+) -> int:
+    if args.max_spores is not None:
+        orq.redimensionar_pool(int(args.max_spores))
+    alvos = [a.strip() for a in str(args.alvos).split(",") if a.strip()]
+    if not alvos:
+        return _emitir_erro_estruturado(
+            "swarm:run", "Informe ao menos um alvo em --alvos.", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    cmd_args = _parse_cmd_args_swarm(args)
+    dom = DominioOperacional.REDE_SONDA if args.dominio == "rede" else DominioOperacional.CLI_TERMINAL
+    if args.ferramenta is not None:
+        ferr_bin = str(args.ferramenta)
+    elif dom == DominioOperacional.REDE_SONDA and not cmd_args:
+        ferr_bin = "tcp_sonda"
+    else:
+        ferr_bin = sys.executable
+    ferr_nome = os.path.basename(ferr_bin) or ferr_bin
+    tarefas = [
+        TarefaColonia(
+            tarefa_id=f"swarm-{i}-{uuid.uuid4().hex[:6]}",
+            ferramenta=ferr_nome,
+            argv=tuple([ferr_bin, *cmd_args]),
+            alvo_recurso=alvo,
+            porta=args.porta,
+            dominio=dom,
+            timeout_s=float(args.timeout),
+        )
+        for i, alvo in enumerate(alvos)
+    ]
+    orq.iniciar()
+    resultados = orq.executar_lote(
+        tarefas,
+        timeout_lote_s=max(10.0, float(args.timeout) * max(1, len(tarefas))),
+    )
+    tel = orq.obter_telemetria()
+    ok_tot = sum(1 for r in resultados if r.causa == CausaErroTerminal.SUCESSO)
+    payload = {
+        "telemetria": asdict(tel),
+        "total": len(resultados),
+        "sucessos": ok_tot,
+        "resultados": [asdict(r) for r in resultados],
+    }
+    _emitir_saida(
+        payload
+        if usar_json
+        else f"[SWARM-RUN] Total={len(resultados)} Sucessos={ok_tot} "
+        f"max_spores={tel.max_spores} CB_abertos={list(tel.circuit_breakers_abertos)}",
+        usar_json=usar_json,
+        erro=(False if usar_json else (ok_tot == 0)),
+    )
+    return int(CodigoSaidaCLI.SUCESSO if ok_tot == len(resultados) else CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+
+def _cmd_swarm(args: argparse.Namespace) -> int:
+    acao = str(args.acao_swarm)
+    db_path = str(args.db)
+    usar_json = bool(args.json)
+
+    if acao == "status":
+        if not os.path.isfile(db_path):
+            return _emitir_erro_estruturado(
+                "swarm:status",
+                f"Banco SQLite não encontrado em '{db_path}'.",
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+        uri_ro = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
+            tabs = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            cfg_dict: Dict[str, str] = {}
+            if "colony_runtime_config" in tabs:
+                cfg_dict = {
+                    str(k): str(v)
+                    for k, v in conn.execute("SELECT chave, valor FROM colony_runtime_config").fetchall()
+                }
+            regras_ativas = (
+                int(conn.execute("SELECT COUNT(*) FROM policy_rules WHERE ativa=1").fetchone()[0])
+                if "policy_rules" in tabs
+                else 0
+            )
+            tools_tot = (
+                int(conn.execute("SELECT COUNT(*) FROM tool_registry").fetchone()[0])
+                if "tool_registry" in tabs
+                else 0
+            )
+            payload = {
+                "db_path": os.path.abspath(db_path),
+                "config_colonia": cfg_dict,
+                "regras_policy_ativas": regras_ativas,
+                "ferramentas_registradas": tools_tot,
+            }
+            _emitir_saida(
+                payload
+                if usar_json
+                else f"[SWARM-STATUS] max_spores={cfg_dict.get('max_spores', '?')} "
+                f"regras={regras_ativas} tools={tools_tot}",
+                usar_json=usar_json,
+            )
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (sqlite3.Error, OSError) as exc:
+            return _emitir_erro_estruturado(
+                "swarm:status", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+
+    if acao == "run":
+        mother, cod_boot = _instanciar_mothermind_cli(args, "swarm:run", silencioso=True)
+        if mother is None:
+            return cod_boot
+        orq: Optional[OrquestradorColoniaViva] = None
+        try:
+            orq = OrquestradorColoniaViva(mother)
+            return _executar_swarm_run(orq, mother, args, usar_json)
+        except (ValueError, RuntimeError, OSError, sqlite3.Error, json.JSONDecodeError) as exc:
+            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, (ValueError, json.JSONDecodeError)) else CodigoSaidaCLI.ERRO_OPERACIONAL
+            return _emitir_erro_estruturado("swarm:run", str(exc), usar_json, cod, db_path=db_path)
+        finally:
+            if orq is not None:
+                orq.parar(aguardar_s=5.0)
+            mother.fechar()
+
+    return _emitir_erro_estruturado(
+        "swarm", f"Ação swarm desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+    )
+
+
+def _executar_db_acao(db_path: str, args: argparse.Namespace, gw_aberto: Optional[GerenciadorSQLiteWAL] = None) -> int:
+    acao = str(args.acao_db)
+    usar_json = bool(getattr(args, "json", False))
+
+    if acao in ("checkpoint", "snapshot", "integrity") and gw_aberto is None and not os.path.isfile(db_path):
+        return _emitir_erro_estruturado(
+            f"db:{acao}",
+            f"Banco SQLite não encontrado em '{db_path}'.",
+            usar_json,
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+            db_path=db_path,
+        )
+
+    if acao == "integrity":
+        uri_ro = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            status_ok = str(row[0]) if row else "erro"
+            payload = {"db_path": os.path.abspath(db_path), "integrity_check": status_ok}
+            _emitir_saida(
+                payload if usar_json else f"[DB-INTEGRITY] {status_ok}",
+                usar_json=usar_json,
+                erro=(status_ok.lower() != "ok"),
+            )
+            return int(CodigoSaidaCLI.SUCESSO if status_ok.lower() == "ok" else CodigoSaidaCLI.ERRO_OPERACIONAL)
+        except (sqlite3.Error, OSError) as exc:
+            return _emitir_erro_estruturado(
+                "db:integrity", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+
+    gw_proprio = gw_aberto is None
+    gw = gw_aberto
+    try:
+        if gw is None:
+            gw = GerenciadorSQLiteWAL(db_path)
+        if acao == "checkpoint":
+            busy, log_f, ckpt_f = gw.checkpoint_truncar(estrito=True)
+            payload = {
+                "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
+                "busy": busy,
+                "log_frames": log_f,
+                "checkpointed_frames": ckpt_f,
+            }
+            _emitir_saida(
+                payload if usar_json else f"[DB-CHECKPOINT] TRUNCATE OK ({busy}, {log_f}, {ckpt_f})",
+                usar_json=usar_json,
+            )
+            return int(CodigoSaidaCLI.SUCESSO)
+        if acao == "snapshot":
+            destino = gw.gerar_snapshot_portatil(str(args.out))
+            payload = {
+                "db_origem": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
+                "snapshot": destino,
+                "integrity_check": "ok",
+            }
+            _emitir_saida(
+                payload if usar_json else f"[DB-SNAPSHOT] Gerado em '{destino}'",
+                usar_json=usar_json,
+            )
+            return int(CodigoSaidaCLI.SUCESSO)
+        return _emitir_erro_estruturado(
+            "db", f"Ação db desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+        cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
+        return _emitir_erro_estruturado(f"db:{acao}", str(exc), usar_json, cod, db_path=db_path)
+    finally:
+        if gw_proprio and gw is not None:
+            gw.fechar()
+
+
+def _cmd_db(args: argparse.Namespace) -> int:
+    return _executar_db_acao(str(args.db), args, gw_aberto=None)
+
+
+def _cmd_shell(args: argparse.Namespace) -> int:
+    usar_json = bool(args.json)
+    db_path = str(args.db)
+    orq: Optional[OrquestradorColoniaViva] = None
+
+    p_pol_shell = argparse.ArgumentParser(prog="policy", add_help=True)
+    _adicionar_flags_comuns_subparser(p_pol_shell, False)
+    _registrar_subparsers_policy(p_pol_shell, usar_default_global=False)
+
+    p_tool_shell = argparse.ArgumentParser(prog="tool", add_help=True)
+    _adicionar_flags_comuns_subparser(p_tool_shell, False)
+    _registrar_subparsers_tool(p_tool_shell, usar_default_global=False)
+
+    p_swarm_shell = argparse.ArgumentParser(prog="swarm", add_help=True)
+    _adicionar_flags_comuns_subparser(p_swarm_shell, False)
+    _registrar_subparsers_swarm(p_swarm_shell, usar_default_global=False)
+
+    p_db_shell = argparse.ArgumentParser(prog="db", add_help=True)
+    _adicionar_flags_comuns_subparser(p_db_shell, False)
+    _registrar_subparsers_db(p_db_shell, usar_default_global=False)
+
+    mother, cod_boot = _instanciar_mothermind_cli(args, "shell", silencioso=True)
+    if mother is None:
+        return cod_boot
+
+    try:
+        if args.max_spores is not None and mother.policy_engine is not None:
+            mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
+        orq = OrquestradorColoniaViva(mother)
+        orq.iniciar()
+        _emitir_saida(
+            {"shell": "PRONTO", "db": db_path, "max_spores": orq.obter_telemetria().max_spores}
+            if usar_json
+            else f"[HIVEMIND-SHELL] Pronto (db={db_path}, max_spores={orq.obter_telemetria().max_spores}).",
+            usar_json=usar_json,
+        )
+
+        while True:
+            try:
+                linha = sys.stdin.readline()
+            except KeyboardInterrupt:
+                break
+            if linha == "":
+                break
+            cmd_txt = linha.strip()
+            if not cmd_txt or cmd_txt.startswith("#"):
+                continue
+
+            try:
+                tokens = _tokenizar_linha_shell(cmd_txt)
+            except ValueError as exc:
+                _emitir_erro_estruturado("shell", f"Sintaxe inválida: {exc}", usar_json, CodigoSaidaCLI.ERRO_USO)
+                continue
+
+            if not tokens:
+                continue
+            head = tokens[0].lower()
+            rest = tokens[1:]
+
+            if head in ("exit", "quit"):
+                break
+            if head == "help":
+                ajuda = (
+                    "Comandos: help | status | recon <pid> | policy <...> | tool <...> | "
+                    "swarm <start|pause|resume|stop|scale <N>|status|run ...> | db <checkpoint|snapshot|integrity> | exit"
+                )
+                _emitir_saida({"comandos": ajuda} if usar_json else ajuda, usar_json=usar_json)
+                continue
+            if head == "status":
+                resp = orq.enviar_comando_controle("status")
+                _emitir_saida(resp, usar_json=usar_json)
+                continue
+            if head == "recon":
+                if not rest or not rest[0].isdigit():
+                    _emitir_erro_estruturado("shell:recon", "Uso: recon <pid>", usar_json, CodigoSaidaCLI.ERRO_USO)
+                    continue
+                pid_r = int(rest[0])
+                if not _verificar_pid_ativo(pid_r):
+                    _emitir_erro_estruturado("shell:recon", f"PID {pid_r} inativo.", usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL)
+                    continue
+                intel_r = IntelligenceGatherer().analisar_alvo(pid_r)
+                _emitir_saida(asdict(intel_r) if usar_json else f"[RECON] PID={pid_r} {intel_r.nome_processo}", usar_json=usar_json)
+                continue
+            if head == "policy":
+                try:
+                    sub_args = p_pol_shell.parse_args(rest)
+                except SystemExit:
+                    continue
+                if not hasattr(sub_args, "json"):
+                    sub_args.json = usar_json
+                _executar_policy_com_engine(mother.policy_engine, sub_args)  # type: ignore[arg-type]
+                continue
+            if head == "tool":
+                try:
+                    sub_args = p_tool_shell.parse_args(rest)
+                except SystemExit:
+                    continue
+                if not hasattr(sub_args, "json"):
+                    sub_args.json = usar_json
+                _executar_tool_com_mother(mother, sub_args)
+                continue
+            if head == "db":
+                try:
+                    sub_args = p_db_shell.parse_args(rest)
+                except SystemExit:
+                    continue
+                if not hasattr(sub_args, "json"):
+                    sub_args.json = usar_json
+                _executar_db_acao(db_path, sub_args, gw_aberto=mother.db_gateway)
+                continue
+            if head == "swarm":
+                sub_sw = rest[0].lower() if rest else "status"
+                if sub_sw == "start":
+                    orq.iniciar()
+                    _emitir_saida(orq.enviar_comando_controle("status"), usar_json=usar_json)
+                elif sub_sw == "pause":
+                    _emitir_saida(orq.enviar_comando_controle("pausar"), usar_json=usar_json)
+                elif sub_sw == "resume":
+                    _emitir_saida(orq.enviar_comando_controle("retomar"), usar_json=usar_json)
+                elif sub_sw == "stop":
+                    _emitir_saida(orq.enviar_comando_controle("parar"), usar_json=usar_json)
+                elif sub_sw == "scale":
+                    if len(rest) < 2 or not rest[1].isdigit():
+                        _emitir_erro_estruturado("shell:swarm", "Uso: swarm scale <N>", usar_json, CodigoSaidaCLI.ERRO_USO)
+                        continue
+                    _emitir_saida(
+                        orq.enviar_comando_controle("redimensionar", max_spores=int(rest[1])),
+                        usar_json=usar_json,
+                    )
+                elif sub_sw == "status":
+                    _emitir_saida(orq.enviar_comando_controle("status"), usar_json=usar_json)
+                elif sub_sw == "run" or "--json" in rest:
+                    try:
+                        sub_args = p_swarm_shell.parse_args(rest)
+                    except SystemExit:
+                        continue
+                    sub_json = bool(getattr(sub_args, "json", usar_json))
+                    if getattr(sub_args, "acao_swarm", "") == "run":
+                        try:
+                            _executar_swarm_run(orq, mother, sub_args, sub_json)
+                        except (ValueError, RuntimeError, OSError, sqlite3.Error, json.JSONDecodeError) as exc:
+                            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, (ValueError, json.JSONDecodeError)) else CodigoSaidaCLI.ERRO_OPERACIONAL
+                            _emitir_erro_estruturado("shell:swarm", str(exc), sub_json, cod)
+                    else:
+                        _emitir_saida(orq.enviar_comando_controle("status"), usar_json=sub_json)
+                else:
+                    _emitir_erro_estruturado(
+                        "shell:swarm", f"Ação swarm desconhecida no shell: {sub_sw}", usar_json, CodigoSaidaCLI.ERRO_USO
+                    )
+                continue
+
+            _emitir_erro_estruturado(
+                "shell", f"Comando desconhecido: {head} (digite 'help').", usar_json, CodigoSaidaCLI.ERRO_USO
+            )
+        return int(CodigoSaidaCLI.SUCESSO)
+    except KeyboardInterrupt:
+        return int(CodigoSaidaCLI.SUCESSO)
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+        return _emitir_erro_estruturado(
+            "shell", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
+        )
+    finally:
+        if orq is not None:
+            orq.parar(aguardar_s=5.0)
+        mother.fechar()
+
+
+def _adicionar_flags_comuns_subparser(p: argparse.ArgumentParser, usar_default_global: bool) -> None:
+    dflt_db = "hivemind.db" if usar_default_global else argparse.SUPPRESS
+    dflt_json = False if usar_default_global else argparse.SUPPRESS
+    p.add_argument("--db", default=dflt_db, help="Caminho do banco SQLite WAL.")
+    p.add_argument("--json", action="store_true", default=dflt_json, help="Saída em JSON.")
+
+
+def _adicionar_flags_llm(p: argparse.ArgumentParser, usar_default_global: bool) -> None:
+    dflt_modo = "legado" if usar_default_global else argparse.SUPPRESS
+    dflt_mod = "mothermind" if usar_default_global else argparse.SUPPRESS
+    dflt_end = "http://127.0.0.1:11434" if usar_default_global else argparse.SUPPRESS
+    dflt_gguf = None if usar_default_global else argparse.SUPPRESS
+    p.add_argument("--modo-llm", default=dflt_modo, choices=("legado", "ollama", "llamacpp"), help="Backend LLM explícito.")
+    p.add_argument("--modelo", default=dflt_mod, help="Nome do modelo Ollama.")
+    p.add_argument("--endpoint", default=dflt_end, help="Endpoint HTTP do Ollama.")
+    p.add_argument("--gguf", default=dflt_gguf, help="Caminho para modelo GGUF local (llamacpp).")
+
+
+def _registrar_subparsers_policy(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
+    if usar_default_global:
+        parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+        parser.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub = parser.add_subparsers(dest="acao_policy", required=True)
+
+    p_create = sub.add_parser("create", help="Cria uma nova regra PAP.")
+    _adicionar_flags_comuns_subparser(p_create, False)
+    p_create.add_argument("--nome", required=True)
+    p_create.add_argument("--efeito", required=True, choices=("ALLOW", "DENY"))
+    p_create.add_argument("--alvos", default="*")
+    p_create.add_argument("--portas", default="")
+    p_create.add_argument("--ferramentas", default="*")
+    p_create.add_argument("--prioridade", type=int, default=100)
+    p_create.add_argument("--rate-limit", type=int, default=0)
+    p_create.add_argument("--timeout-max", type=float, default=0.0)
+    p_create.add_argument("--inativa", action="store_true")
+    p_create.add_argument("--descricao", default="")
+
+    p_list = sub.add_parser("list", help="Lista regras configuradas.")
+    _adicionar_flags_comuns_subparser(p_list, False)
+    p_list.add_argument("--ativas", action="store_true")
+
+    p_get = sub.add_parser("get", help="Obtém regra por ID ou nome.")
+    _adicionar_flags_comuns_subparser(p_get, False)
+    p_get.add_argument("identificador", nargs="?", default=None)
+    p_get.add_argument("--id", default=None)
+
+    p_upd = sub.add_parser("update", help="Atualiza campos de uma regra existente.")
+    _adicionar_flags_comuns_subparser(p_upd, False)
+    p_upd.add_argument("identificador", nargs="?", default=None)
+    p_upd.add_argument("--id", default=None)
+    p_upd.add_argument("--novo-nome", default=None)
+    p_upd.add_argument("--efeito", choices=("ALLOW", "DENY"), default=None)
+    p_upd.add_argument("--alvos", default=None)
+    p_upd.add_argument("--portas", default=None)
+    p_upd.add_argument("--ferramentas", default=None)
+    p_upd.add_argument("--prioridade", type=int, default=None)
+    p_upd.add_argument("--rate-limit", type=int, default=None)
+    p_upd.add_argument("--timeout-max", type=float, default=None)
+    p_upd.add_argument("--ativa", choices=("true", "false", "1", "0"), default=None)
+    p_upd.add_argument("--descricao", default=None)
+
+    for nm in ("enable", "disable", "delete"):
+        p_t = sub.add_parser(nm, help=f"Operação '{nm}' sobre regra por ID ou nome.")
+        _adicionar_flags_comuns_subparser(p_t, False)
+        p_t.add_argument("identificador", nargs="?", default=None)
+        p_t.add_argument("--id", default=None)
+
+    for nm in ("clear-all", "config-get"):
+        p_s = sub.add_parser(nm, help=f"Operação '{nm}' de governança PAP.")
+        _adicionar_flags_comuns_subparser(p_s, False)
+
+    p_cset = sub.add_parser("config-set", help="Atualiza parâmetros globais de runtime da Colônia.")
+    _adicionar_flags_comuns_subparser(p_cset, False)
+    p_cset.add_argument("--max-spores", type=int, default=None)
+    p_cset.add_argument("--capacidade-fila", type=int, default=None)
+    p_cset.add_argument("--default-timeout", type=float, default=None)
+    p_cset.add_argument("--rate-limit-global", type=int, default=None)
+    p_cset.add_argument("--cb-limiar", type=int, default=None)
+    p_cset.add_argument("--cb-janela", type=float, default=None)
+
+
+def _registrar_subparsers_tool(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
+    if usar_default_global:
+        parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+        parser.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+        _adicionar_flags_llm(parser, True)
+    sub = parser.add_subparsers(dest="acao_tool", required=True)
+
+    p_learn = sub.add_parser("learn", help="Registra e aprende flags via --help real e PEP anti-injection.")
+    _adicionar_flags_comuns_subparser(p_learn, False)
+    _adicionar_flags_llm(p_learn, False)
+    p_learn.add_argument("--nome", required=True)
+    p_learn.add_argument("--binario", required=True)
+    p_learn.add_argument("--prefixo-args", default=None, help="Prefixo antes dos argumentos (ex: script.py).")
+    p_learn.add_argument("--alvo", default="local")
+    p_learn.add_argument("--timeout", type=float, default=10.0)
+    p_learn.add_argument("--max-tentativas", type=int, default=3)
+    p_learn.add_argument("--exigir-json", action="store_true")
+    p_learn.add_argument("args_extra", nargs=argparse.REMAINDER)
+
+    p_run = sub.add_parser("run", help="Executa ferramenta sob governança PolicyEngine + Escudo + SporeChassis.")
+    _adicionar_flags_comuns_subparser(p_run, False)
+    _adicionar_flags_llm(p_run, False)
+    p_run.add_argument("--nome", default=None)
+    p_run.add_argument("--binario", default=None)
+    p_run.add_argument("--alvo", default="local")
+    p_run.add_argument("--porta", type=int, default=None)
+    p_run.add_argument("--dominio", choices=("cli", "rede"), default="cli")
+    p_run.add_argument("--timeout", type=float, default=None)
+    p_run.add_argument("--aprender", action="store_true")
+    p_run.add_argument("args_extra", nargs=argparse.REMAINDER)
+
+    p_tlist = sub.add_parser("list", help="Lista ferramentas registradas no ToolRegistry.")
+    _adicionar_flags_comuns_subparser(p_tlist, False)
+    _adicionar_flags_llm(p_tlist, False)
+
+    for nm in ("info", "forget"):
+        p_t = sub.add_parser(nm, help=f"Operação '{nm}' sobre ferramenta no ToolRegistry.")
+        _adicionar_flags_comuns_subparser(p_t, False)
+        _adicionar_flags_llm(p_t, False)
+        p_t.add_argument("nome", nargs="?", default=None)
+        p_t.add_argument("--nome", dest="nome_flag", default=None)
+
+
+def _registrar_subparsers_swarm(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
+    if usar_default_global:
+        parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+        parser.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+        _adicionar_flags_llm(parser, True)
+    sub_swarm = parser.add_subparsers(dest="acao_swarm", required=True)
+    p_srun = sub_swarm.add_parser("run", help="Executa lote de tarefas sobre a Colônia Viva.")
+    _adicionar_flags_comuns_subparser(p_srun, False)
+    _adicionar_flags_llm(p_srun, False)
+    p_srun.add_argument("--alvos", default="127.0.0.1")
+    p_srun.add_argument("--ferramenta", default=None)
+    p_srun.add_argument("--cmd", default="")
+    p_srun.add_argument("--porta", type=int, default=None)
+    p_srun.add_argument("--dominio", choices=("cli", "rede"), default="cli")
+    p_srun.add_argument("--max-spores", type=int, default=None)
+    p_srun.add_argument("--timeout", type=float, default=15.0)
+    p_srun.add_argument("args_extra", nargs=argparse.REMAINDER)
+    p_sst = sub_swarm.add_parser("status", help="Lê configuração da colônia em modo ?mode=ro.")
+    _adicionar_flags_comuns_subparser(p_sst, False)
+    _adicionar_flags_llm(p_sst, False)
+
+
+def _registrar_subparsers_db(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
+    if usar_default_global:
+        parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+        parser.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub = parser.add_subparsers(dest="acao_db", required=True)
+
+    p_ckpt = sub.add_parser("checkpoint", help="Executa PRAGMA wal_checkpoint(TRUNCATE) estrito.")
+    _adicionar_flags_comuns_subparser(p_ckpt, False)
+
+    p_snap = sub.add_parser("snapshot", help="Gera snapshot autocontido portátil via VACUUM INTO.")
+    _adicionar_flags_comuns_subparser(p_snap, False)
+    p_snap.add_argument("--out", required=True, help="Caminho do arquivo .db destino.")
+
+    p_int = sub.add_parser("integrity", help="Valida PRAGMA integrity_check em modo somente leitura (?mode=ro).")
+    _adicionar_flags_comuns_subparser(p_int, False)
+
+
 def construir_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI oficial do HIVEMIND ACM v1.1."""
     parser = argparse.ArgumentParser(
@@ -479,10 +1434,7 @@ def construir_parser() -> argparse.ArgumentParser:
     p_operar.add_argument("--perfil", default="assimilador", choices=PERFIS_CASTA_CANONICOS, help="Casta Yuki/Nythral.")
     p_operar.add_argument("--valor", default="ASSIMILADO", help="Valor assimilado no modo red.")
     p_operar.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
-    p_operar.add_argument("--modo-llm", default="legado", choices=("legado", "ollama", "llamacpp"), help="Backend LLM explícito.")
-    p_operar.add_argument("--modelo", default="mothermind", help="Nome do modelo Ollama.")
-    p_operar.add_argument("--endpoint", default="http://localhost:11434", help="Endpoint HTTP do Ollama.")
-    p_operar.add_argument("--gguf", default=None, help="Caminho para modelo GGUF local (llamacpp).")
+    _adicionar_flags_llm(p_operar, True)
     p_operar.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
 
     p_status = sub.add_parser("status", help="Sumariza tabelas do SQLite em modo somente leitura (?mode=ro).")
@@ -503,12 +1455,27 @@ def construir_parser() -> argparse.ArgumentParser:
         p_acao.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Saída JSON.")
 
     p_demo = sub.add_parser("demo", help="Harness explícito de demonstração laboratorial.")
-    p_demo.add_argument("--modo-llm", default="legado", choices=("legado", "ollama", "llamacpp"), help="Backend LLM explícito.")
-    p_demo.add_argument("--modelo", default="mothermind", help="Modelo Ollama.")
-    p_demo.add_argument("--endpoint", default="http://localhost:11434", help="Endpoint HTTP Ollama.")
-    p_demo.add_argument("--gguf", default=None, help="Caminho do modelo GGUF.")
+    _adicionar_flags_llm(p_demo, True)
     p_demo.add_argument("--db", default=":memory:", help="Banco SQLite para demonstração.")
     p_demo.add_argument("--json", action="store_true", help="Saída JSON.")
+
+    p_policy = sub.add_parser("policy", help="Gestão PAP/PDP completa da PolicyEngine.")
+    _registrar_subparsers_policy(p_policy, usar_default_global=True)
+
+    p_tool = sub.add_parser("tool", help="Catálogo isolado, aprendizado e execução via TerminalToolHarness.")
+    _registrar_subparsers_tool(p_tool, usar_default_global=True)
+
+    p_swarm = sub.add_parser("swarm", help="Orquestração em lote da Colônia Viva limitada por max_spores.")
+    _registrar_subparsers_swarm(p_swarm, usar_default_global=True)
+
+    p_db = sub.add_parser("db", help="Manutenção e portabilidade WAL (`checkpoint`, `snapshot`, `integrity`).")
+    _registrar_subparsers_db(p_db, usar_default_global=True)
+
+    p_shell = sub.add_parser("shell", help="Sessão interativa contínua Actor REPL para governo da colônia.")
+    p_shell.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+    p_shell.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial.")
+    _adicionar_flags_llm(p_shell, True)
+    p_shell.add_argument("--json", action="store_true", help="Saída em JSON.")
 
     return parser
 
@@ -530,6 +1497,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "status": _cmd_status,
         "meta": _cmd_meta,
         "demo": _cmd_demo,
+        "policy": _cmd_policy,
+        "tool": _cmd_tool,
+        "swarm": _cmd_swarm,
+        "db": _cmd_db,
+        "shell": _cmd_shell,
     }
     handler = despacho.get(args.subcomando)
     if handler is None:

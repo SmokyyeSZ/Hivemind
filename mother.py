@@ -36,16 +36,23 @@ except ImportError:
     RespostaLLMEstruturada = object  # type: ignore
 
 from Core.context_builder import ContextBuilder
-from Core.epigenetica_updater import EpigeneticaUpdater
+from Core.epigenetica_updater import ClassificacaoCausaEpigenetica, EpigeneticaUpdater
 from Core.escudo_simplex import (
     AdaptadorEspacoBicameral,
     DiagnosticoBootCapacidades,
+    DominioOperacional,
     EscudoSimplexRTA,
     ModoOperacaoSpore,
 )
 from Core.llm_factory import ConfiguracaoLLM, FabricaAdaptadorLLM, ModoBackendLLM
+from Core.policy_engine import DecisaoPolitica, PolicyEngine
 from Core.skill_registry import SkillRegistry
 from Core.sqlite_gateway import GerenciadorSQLiteWAL, ModoBancoSQLite
+from Core.terminal_harness import (
+    CausaErroTerminal,
+    ResultadoExecucaoTerminal,
+    TerminalToolHarness,
+)
 from Core.training_pipeline import TrainingPipeline
 from Skills.skill_base import PapelSemanticoSkill
 from Spores.spore_base import SporeBase
@@ -213,12 +220,16 @@ class MotherMind:
         self.escudo_rta = EscudoSimplexRTA()
         self.diagnostico_boot: Optional[DiagnosticoBootCapacidades] = None
         self._ciclo_operacional_ativo: Optional[Any] = None
+        self.policy_engine: Optional[PolicyEngine] = None
+        self.terminal_harness: Optional[TerminalToolHarness] = None
+        self._colonia_viva: Optional[Any] = None
         self.memoria: Dict[str, PacotesSpore] = {}
         self.geracao_atual: int = 1
         self.colonias: Dict[str, ColoniaRegistrada] = {}
         self._codigo_fonte_homeostase: Optional[str] = None
         try:
             self._inicializar_esquema()
+            self.policy_engine = PolicyEngine(self.db_gateway)
             self.skill_registry = SkillRegistry(
                 self.conexao,
                 db_lock=self._db_lock,
@@ -255,6 +266,11 @@ class MotherMind:
                     skill_registry=self.skill_registry,
                     db_path=None,
                 )
+            self.terminal_harness = TerminalToolHarness(
+                db_gateway=self.db_gateway,
+                policy_engine=self.policy_engine,
+                llm_adapter=self.llm_adapter,
+            )
         except Exception:
             self.fechar()
             raise
@@ -2236,7 +2252,7 @@ class MotherMind:
                 _ResolverCls = resolver_cls
             resolver = _ResolverCls()
             resolver_ok = True
-        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError, NotImplementedError, AttributeError) as exc:
             erro_resolver = f"{type(exc).__name__}: {exc}"
             logger.error("[BOOT-FALHA] HivemindResolver indisponível: %s", erro_resolver)
 
@@ -2250,7 +2266,7 @@ class MotherMind:
                 _NativoCls = nativo_cls
             nativo = _NativoCls(resolver=resolver)
             nativo_ok = True
-        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError, NotImplementedError, AttributeError) as exc:
             erro_nativo = f"{type(exc).__name__}: {exc}"
             logger.error("[BOOT-FALHA] AssimiladorNativo indisponível: %s", erro_nativo)
 
@@ -2264,7 +2280,7 @@ class MotherMind:
                 _PythonCls = python_cls
             python_assim = _PythonCls()
             python_ok = True
-        except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError, NotImplementedError, AttributeError) as exc:
             erro_python = f"{type(exc).__name__}: {exc}"
             logger.error("[BOOT-FALHA] AssimiladorPython indisponível: %s", erro_python)
 
@@ -2277,6 +2293,8 @@ class MotherMind:
         if not (nativo_ok and resolver_ok):
             erros_por_vetor["3C_aob"] = erro_nativo or erro_resolver
 
+        terminal_ok = self.terminal_harness is not None
+        policy_ok = self.policy_engine is not None
         diag = DiagnosticoBootCapacidades(
             assimilador_nativo_ok=nativo_ok,
             erro_nativo=erro_nativo,
@@ -2285,6 +2303,12 @@ class MotherMind:
             hivemind_resolver_ok=resolver_ok,
             erro_resolver=erro_resolver,
             erros_por_vetor=erros_por_vetor,
+            terminal_harness_ok=terminal_ok,
+            erro_terminal="" if terminal_ok else "TerminalToolHarness não inicializado",
+            rede_tcp_ok=True,
+            erro_rede="",
+            policy_engine_ok=policy_ok,
+            erro_policy="" if policy_ok else "PolicyEngine não inicializado",
         )
 
         ciclo = CicloOperacional(
@@ -2619,24 +2643,366 @@ class MotherMind:
             perfil=perfil,
         )
 
+    def orquestrar_missao_ferramenta(
+        self,
+        argv: Sequence[str],
+        alvo_recurso: str = "local",
+        ferramenta: Optional[str] = None,
+        porta: Optional[int] = None,
+        dominio: DominioOperacional = DominioOperacional.CLI_TERMINAL,
+        timeout_s: Optional[float] = None,
+        aprender_flags: bool = False,
+        perfil: str = "assimilador",
+        circuit_breaker_aberto: bool = False,
+        pedir_sonda_rede: Optional[Tuple[str, int]] = None,
+        harness: Optional[TerminalToolHarness] = None,
+    ) -> ResultadoExecucaoTerminal:
+        """
+        Orquestração multi-domínio (`CLI_TERMINAL` e `REDE_SONDA`) governada por
+        PolicyEngine (PDP) -> Epigenética RO -> Escudo Simplex-RTA -> SporeChassis
+        -> TerminalToolHarness/TCP -> Drenagem WAL Pós-Missão.
+        Mantém separação estrita de locks (zero DB/IO/subprocess dentro de `_state_lock`).
+        """
+        from Core.intelligence_gatherer import IntelligenceGatherer
+        from Core.vetor_selector import VetorPrioritizado
+
+        harness_ativo = harness or self.terminal_harness
+        if harness_ativo is None:
+            raise RuntimeError("TerminalToolHarness não inicializado na MotherMind.")
+        if self.policy_engine is None:
+            raise RuntimeError("PolicyEngine não inicializado na MotherMind.")
+
+        argv_tupla = tuple(str(x) for x in argv)
+        ferr_nome = (ferramenta or (os.path.basename(argv_tupla[0]) if argv_tupla else "")).strip()
+        modo_sp = (
+            ModoOperacaoSpore.REDE_SONDA
+            if dominio == DominioOperacional.REDE_SONDA
+            else ModoOperacaoSpore.CLI_EXECUCAO
+        )
+        acao_dom = "REDE_SONDAR" if dominio == DominioOperacional.REDE_SONDA else "CLI_EXECUTAR"
+        alvo_epi = f"{alvo_recurso}:{int(porta)}" if porta is not None else alvo_recurso
+
+        # 1. Plano Lento: Avaliação PDP + Reconhecimento Portátil + Leitura WAL Epigenética (?mode=ro)
+        dec_pol = self.policy_engine.avaliar(
+            alvo_recurso=alvo_recurso,
+            ferramenta=ferr_nome or "*",
+            porta=porta,
+            modo="rede" if dominio == DominioOperacional.REDE_SONDA else "cli",
+        )
+        intel = IntelligenceGatherer().analisar_recurso_portatil(
+            alvo_recurso=alvo_recurso,
+            porta=porta,
+            tipo_recurso="rede" if dominio == DominioOperacional.REDE_SONDA else "cli",
+            ferramenta=(
+                argv_tupla[0]
+                if (argv_tupla and dominio == DominioOperacional.CLI_TERMINAL)
+                else (ferr_nome or None)
+            ),
+        )
+
+        def _carregar_epi_ferramenta(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+            return self.epigenetica_updater.carregar_anticorpos_relevantes(
+                0,
+                ferr_nome or alvo_epi,
+                conn,
+                db_lock=None,
+                alvo_recurso=alvo_epi,
+            )
+
+        historico_anti = self.db_gateway.executar_leitura(_carregar_epi_ferramenta)
+
+        with self._state_lock:
+            diag_boot = self.diagnostico_boot
+            yuki_ativo = self.yuki
+            nythral_ativo = self.nythral
+            geracao_snap = self.geracao_atual
+            epigenetica_snap = self.extrair_epigenetica()
+        if diag_boot is None:
+            diag_boot = DiagnosticoBootCapacidades(
+                assimilador_nativo_ok=sys.platform == "win32",
+                erro_nativo="" if sys.platform == "win32" else "Plataforma POSIX",
+                assimilador_python_ok=sys.platform == "win32",
+                erro_python="",
+                hivemind_resolver_ok=sys.platform == "win32",
+                erro_resolver="",
+                erros_por_vetor={},
+                terminal_harness_ok=True,
+                erro_terminal="",
+                rede_tcp_ok=True,
+                erro_rede="",
+                policy_engine_ok=True,
+                erro_policy="",
+            )
+
+        candidatos = [
+            VetorPrioritizado(
+                nome=acao_dom,
+                confianca_estimada=0.88 if dec_pol.permitido else 0.05,
+                justificativa="Arbitragem multi-domínio CLI/REDE governada por PDP",
+                requer_cfg_registro=False,
+                compativel_com_acg=True,
+            )
+        ]
+
+        skills_chassi = nythral_ativo.montar_skill(perfil)
+        precisa_llm = False
+        with self._state_lock:
+            prop_yuki = AdaptadorEspacoBicameral.projetar_yuki(
+                yuki=yuki_ativo, intel=intel, modo=modo_sp, perfil=perfil, skills=skills_chassi
+            )
+            prop_nythral = AdaptadorEspacoBicameral.projetar_nythral(
+                nythral=nythral_ativo, vetores_candidatos=candidatos, intel=intel, modo=modo_sp
+            )
+            if prop_yuki.opiniao.incerteza < 0.95 and prop_nythral.opiniao.incerteza < 0.95:
+                d_js_pre = AdaptadorEspacoBicameral.divergencia_js(
+                    prop_yuki.distribuicao, prop_nythral.distribuicao
+                )
+                precisa_llm = (
+                    d_js_pre > self.escudo_rta.tau_divergencia_js
+                    and self.llm_adapter is not None
+                )
+
+        resposta_llm = None
+        if precisa_llm and self.llm_adapter is not None:
+            ctx_impasse = self.context_builder.construir_contexto_impasse(
+                divergencia_yin={
+                    "emissor": "Yuki",
+                    "distribuicao": prop_yuki.distribuicao,
+                    "em_delirio": prop_yuki.em_delirio,
+                },
+                divergencia_yang={
+                    "emissor": "Nythral",
+                    "distribuicao": prop_nythral.distribuicao,
+                },
+                historico_epigenetico=historico_anti,
+            )
+            timeout_llm = float(getattr(self.llm_adapter, "timeout_segundos", 5.0))
+            resposta_llm = self.llm_adapter.inferir_impasse(
+                ctx_impasse, timeout_segundos=timeout_llm
+            )
+            self._auditar_inferencia_llm("impasse", ctx_impasse, resposta_llm)
+
+        pesos_curados_snap: Optional[Tuple[float, List[List[float]]]] = None
+        pesos_herdados: Optional[List[List[float]]] = None
+        with self._state_lock:
+            decisao = self.escudo_rta.avaliar_e_emitir_token(
+                pid=0,
+                creation_time_100ns=0,
+                intel=intel,
+                nome_funcao=ferr_nome or "cli_tool",
+                vetores_candidatos=candidatos,
+                historico_epigenetico=historico_anti,
+                diagnostico_boot=diag_boot,
+                chave_colonia=self._chave_feromonio,
+                yuki=yuki_ativo,
+                nythral=nythral_ativo,
+                modo=modo_sp,
+                resposta_llm=resposta_llm,
+                limiar_paranoia=0.80,
+                perfil_yuki=perfil,
+                dominio=dominio,
+                alvo_recurso=alvo_epi,
+                ferramenta_alvo=ferr_nome,
+                decisao_politica=dec_pol,
+                circuit_breaker_aberto=circuit_breaker_aberto,
+            )
+            if prop_yuki.em_delirio:
+                self.supervisionar_e_curar_yuki(yuki_ativo, perfil, skills_chassi)
+                if perfil in getattr(yuki_ativo, "cerebros_mestre", {}):
+                    pesos_curados_snap = (
+                        float(getattr(yuki_ativo, "recorde_recompensa", {}).get(perfil, 0.0)),
+                        [linha[:] for linha in yuki_ativo.cerebros_mestre[perfil]],
+                    )
+            if not decisao.aprovado or decisao.token is None:
+                if not any(m.startswith("HISTERESE_HAC_ATIVA:") for m in decisao.motivos_veto):
+                    self.escudo_rta.registrar_fechamento_ciclo(
+                        sucesso=False, delirio_detectado=prop_yuki.em_delirio
+                    )
+            else:
+                pesos_herdados = yuki_ativo.fornecer_pesos_evolutivos(perfil, taxa_mutacao=0.0)
+                if pesos_herdados is not None:
+                    if len(pesos_herdados) != len(skills_chassi) or any(
+                        not isinstance(l, (list, tuple)) or len(l) != 4 for l in pesos_herdados
+                    ):
+                        pesos_herdados = None
+
+        if pesos_curados_snap is not None:
+            rec_curado, mat_curada = pesos_curados_snap
+            self.salvar_sinapses_yuki(perfil=perfil, recorde=rec_curado, pesos=mat_curada)
+
+        if not decisao.aprovado or decisao.token is None:
+            motivo_txt = f"{decisao.estado_rta}: {', '.join(decisao.motivos_veto)}"
+            return ResultadoExecucaoTerminal(
+                comando=argv_tupla,
+                binario=ferr_nome,
+                returncode=-1,
+                stdout="",
+                stderr=motivo_txt,
+                duracao_ms=0.0,
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+
+        # 2. Plano Rápido: SporeChassis validando TokenCapacidadeMissao multi-domínio
+        chassis = SporeChassis(
+            chave_feromonio=self._chave_feromonio,
+            skills=skills_chassi,
+            geracao=geracao_snap,
+            epigenetica=epigenetica_snap,
+            pesos_herdados=pesos_herdados,
+        )
+        timeout_eff = timeout_s
+        if timeout_eff is None and dec_pol.timeout_efetivo_s > 0.0:
+            timeout_eff = dec_pol.timeout_efetivo_s
+        resultado, pacotes = chassis.executar_missao_ferramenta(
+            token=decisao.token,
+            harness=harness_ativo,
+            argv=argv_tupla,
+            alvo_recurso=alvo_epi,
+            politica_hash_atual=dec_pol.politica_hash,
+            timeout_s=timeout_eff,
+            pedir_sonda_rede=pedir_sonda_rede,
+        )
+
+        # Ciclo opcional de aprendizado/correção sintática fora do Plano Rápido
+        if (
+            aprender_flags
+            and resultado.causa == CausaErroTerminal.CLI_SYNTAX_ERROR
+            and argv_tupla
+            and ferr_nome
+        ):
+            try:
+                harness_ativo.registrar_ferramenta(ferr_nome, argv_tupla[0], usar_help=True)
+                res_ap, _, _ = harness_ativo.aprender_e_executar(
+                    nome_tool=ferr_nome,
+                    args_iniciais=argv_tupla[1:],
+                    alvo_recurso=alvo_recurso,
+                    timeout_s=timeout_eff or 10.0,
+                    exigir_json=False,
+                )
+                resultado = res_ap
+            except (PermissionError, ValueError, RuntimeError, OSError) as exc:
+                logger.warning("[MOTHERMIND] Falha na autocorreção CLI de '%s': %s", ferr_nome, exc)
+
+        # 3. Drenagem Pós-Missão no Plano Lento (WAL + Nythral + Histerese)
+        for pkt in pacotes:
+            self.assimilar_pacote(pkt)
+
+        if resultado.causa != CausaErroTerminal.SUCESSO:
+            assinatura_falha = f"ferramenta:{ferr_nome}:{resultado.causa.value}:{alvo_epi}"
+            eh_estrutural = (
+                resultado.classe_epigenetica == ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE
+                and resultado.causa == CausaErroTerminal.PROCESS_CRASH_SIGNAL
+            )
+            risco_inicial = (
+                0.85
+                if resultado.classe_epigenetica == ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE
+                else 0.15
+            )
+            try:
+                @dataclass
+                class _RegistroMissaoTerminal:
+                    sucesso: bool
+                    pid_alvo: int
+                    vetores_tentados: List[str]
+                    vetor_vencedor: Optional[str]
+                    anticorpos_gerados: List[Dict[str, Any]]
+                    duracao_total_ms: float
+                    kill_switch_ativado: bool = False
+
+                @dataclass
+                class _AlvoMissaoTerminal:
+                    pid: int
+                    nome_processo: str
+                    alvo_recurso: str
+                    tipo_processo: str = "cli"
+                    cfg_ativo: bool = False
+                    acg_ativo: bool = False
+                    hooks_ntdll: Dict[str, bool] = field(default_factory=dict)
+                    nivel_paranoia_inicial: float = 0.0
+
+                self.epigenetica_updater.registrar_missao_completa(
+                    resultado=_RegistroMissaoTerminal(
+                        sucesso=False,
+                        pid_alvo=0,
+                        vetores_tentados=[acao_dom],
+                        vetor_vencedor=None,
+                        anticorpos_gerados=[
+                            {
+                                "assinatura": assinatura_falha,
+                                "vetor_falhado": acao_dom,
+                                "classe_causa": resultado.classe_epigenetica.value,
+                                "eh_estrutural": eh_estrutural,
+                                "risco": risco_inicial,
+                                "alvo_recurso": alvo_epi,
+                            }
+                        ],
+                        duracao_total_ms=resultado.duracao_ms,
+                    ),
+                    intel=_AlvoMissaoTerminal(
+                        pid=0,
+                        nome_processo=ferr_nome or alvo_epi,
+                        alvo_recurso=alvo_epi,
+                        tipo_processo=str(getattr(intel, "tipo_processo", "cli")),
+                        cfg_ativo=bool(getattr(intel, "cfg_ativo", False)),
+                        acg_ativo=bool(getattr(intel, "acg_ativo", False)),
+                        hooks_ntdll=dict(getattr(intel, "hooks_ntdll", {}) or {}),
+                        nivel_paranoia_inicial=float(getattr(intel, "nivel_paranoia_inicial", 0.0)),
+                    ),
+                    db_conn=self.conexao,
+                    training_pipeline=self.training_pipeline,
+                    db_lock=self._db_lock,
+                )
+            except Exception as exc:
+                logger.warning("[MOTHERMIND] Falha ao registrar epigenética de ferramenta: %s", exc)
+
+        sucesso_exec = resultado.causa == CausaErroTerminal.SUCESSO
+        with self._state_lock:
+            nythral_ativo.registrar_resultado_vetor_operacional(
+                acao_dom, sucesso_exec, resultado.duracao_ms
+            )
+            self.escudo_rta.registrar_fechamento_ciclo(
+                sucesso=sucesso_exec,
+                delirio_detectado=False,
+            )
+        return resultado
+
     def fechar(self) -> None:
-        """Encerra deterministicamente adaptador LLM e gateway SQLite WAL sem suprimir falhas."""
+        """Encerra deterministicamente colônia ativa, subprocessos, LLM e SQLite WAL."""
         with self._state_lock:
             if self._fechado:
                 return
             self._fechado = True
             adaptador = self.llm_adapter
+            colonia = self._colonia_viva
+            self._colonia_viva = None
+            harness = self.terminal_harness
 
-        erro_llm: Optional[BaseException] = None
+        erro_enc: Optional[BaseException] = None
         try:
+            if colonia is not None and hasattr(colonia, "parar"):
+                try:
+                    colonia.parar(aguardar_s=5.0)
+                except Exception as exc:
+                    erro_enc = exc
+                    logger.warning("[MOTHERMIND] Falha ao parar OrquestradorColoniaViva: %s", exc)
+            if harness is not None and hasattr(harness, "abortar_execucoes_ativas"):
+                try:
+                    harness.abortar_execucoes_ativas()
+                except Exception as exc:
+                    erro_enc = exc
+                    logger.warning("[MOTHERMIND] Falha ao abortar execuções ativas: %s", exc)
             if adaptador is not None and hasattr(adaptador, "fechar"):
                 try:
                     adaptador.fechar()
                 except Exception as exc:
-                    erro_llm = exc
+                    erro_enc = exc
                     logger.warning("[MOTHERMIND] Falha ao fechar adaptador LLM: %s", exc)
         finally:
             self.db_gateway.fechar()
 
-        if erro_llm is not None:
-            logger.debug("[MOTHERMIND] Gateway fechado após erro de encerramento do LLM: %s", erro_llm)
+        if erro_enc is not None:
+            logger.debug("[MOTHERMIND] Gateway fechado após erro de encerramento: %s", erro_enc)

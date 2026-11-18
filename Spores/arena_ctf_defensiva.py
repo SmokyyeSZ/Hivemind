@@ -9,12 +9,17 @@ import multiprocessing.connection as mc
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import uuid
 from typing import Dict, List, Optional, Tuple
 
-from .rede_micelial_tcp import USAR_TCP_NATIVO
+from .rede_micelial_tcp import (
+    USAR_TCP_NATIVO,
+    _criar_diretorio_socket_af_unix,
+    _resolver_ipv4_estrito,
+)
 
 
 @dataclass
@@ -75,26 +80,38 @@ class ServidorCTFDefensivoHTTP:
         self.desativar_endpoint_debug: bool = False
         self.injetar_headers_seguranca: bool = False
 
+        self._dir_unix: Optional[str] = None
         self._ativo = threading.Event()
         self._ativo.set()
 
         if USAR_TCP_NATIVO:
             self.familia = "AF_INET_HTTP"
-            self.host = host
+            host_v4, porta_v4 = _resolver_ipv4_estrito(host, porta)
+            self.host = host_v4
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._sock.bind((self.host, porta))
+            self._sock.bind((self.host, porta_v4))
             self._sock.listen(8)
             self._sock.settimeout(0.1)
             self.porta: int = int(self._sock.getsockname()[1])
             self._thread = threading.Thread(target=self._loop_tcp_http, daemon=True)
-        else:
+        elif sys.platform == "win32":
             self.familia = "AF_PIPE_HTTP"
             pipe_id = uuid.uuid4().hex[:8]
             self.host = rf"\\.\pipe\hivemind_ctf_http_{hostname}_{os.getpid()}_{pipe_id}"
             self.porta = 8080
             self._listener_pipe = mc.Listener(self.host, family="AF_PIPE")
             self._thread = threading.Thread(target=self._loop_pipe_http, daemon=True)
+        else:
+            self.familia = "AF_UNIX_HTTP"
+            self._dir_unix, sock_path = _criar_diretorio_socket_af_unix()
+            self.host = sock_path
+            self.porta = 8080
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._sock.bind(self.host)
+            self._sock.listen(8)
+            self._sock.settimeout(0.1)
+            self._thread = threading.Thread(target=self._loop_tcp_http, daemon=True)
 
         self._thread.start()
 
@@ -326,7 +343,7 @@ class ServidorCTFDefensivoHTTP:
         if not self._ativo.is_set():
             return
         self._ativo.clear()
-        if self.familia == "AF_INET_HTTP":
+        if self.familia in ("AF_INET_HTTP", "AF_UNIX_HTTP"):
             try:
                 self._sock.close()
             except OSError:
@@ -343,6 +360,17 @@ class ServidorCTFDefensivoHTTP:
             except Exception:
                 pass
         self._thread.join(timeout=1.0)
+        if self._dir_unix:
+            try:
+                if os.path.exists(self.host):
+                    os.unlink(self.host)
+            except OSError:
+                pass
+            try:
+                if os.path.isdir(self._dir_unix):
+                    os.rmdir(self._dir_unix)
+            except OSError:
+                pass
 
 
 class ClienteHTTPRealCTF:
@@ -383,8 +411,15 @@ class ClienteHTTPRealCTF:
                 bruto_resp = str(cli.recv())
             finally:
                 cli.close()
+        elif host.startswith("/") and hasattr(socket, "AF_UNIX"):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock_u:
+                sock_u.settimeout(timeout)
+                sock_u.connect(host)
+                sock_u.sendall(pacote_req.encode("utf-8"))
+                bruto_resp = sock_u.recv(8192).decode("utf-8", errors="replace")
         else:
-            with socket.create_connection((host, porta), timeout=timeout) as sock:
+            host_v4, porta_v4 = _resolver_ipv4_estrito(host, porta)
+            with socket.create_connection((host_v4, porta_v4), timeout=timeout) as sock:
                 sock.sendall(pacote_req.encode("utf-8"))
                 bruto_resp = sock.recv(8192).decode("utf-8", errors="replace")
 

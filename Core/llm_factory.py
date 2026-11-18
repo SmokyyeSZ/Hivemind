@@ -50,7 +50,7 @@ class ConfiguracaoLLM:
     """Configuração imutável do adaptador LLM local solicitada para execução."""
 
     modo: ModoBackendLLM = ModoBackendLLM.LEGADO
-    endpoint_url: str = "http://localhost:11434"
+    endpoint_url: str = "http://127.0.0.1:11434"
     modelo: str = "mothermind"
     caminho_modelo_gguf: Optional[str] = None
     timeout_segundos: float = 15.0

@@ -26,9 +26,10 @@ Na arquitetura **ACM v1.1**, o núcleo unificado separa o **Plano Lento (Governa
 | :--- | :--- | :--- |
 | **Mente Soberana & Tríade** | `mother.py` (`MotherMind`), `yuki_e_nythral.py` (`HemisferioYuki`, `HemisferioNythral`) | Governa colônias, cura delírios sinápticos por `PapelSemanticoSkill`, executa recodificação AST auditável e sincroniza evolução bicameral. |
 | **Plano de Segurança (`Core/`)** | `Core/escudo_simplex.py` (`EscudoSimplexRTA`), `Core/ciclo_operacional.py`, `Core/intelligence_gatherer.py`, `Core/vetor_selector.py` | Arbitra propostas Yuki/Nythral via Divergência de Jensen-Shannon ($D_{JS}$), Lógica Subjetiva, SPRT Log-Odds, histerese pós-contingência e emissão de `TokenCapacidadeMissao` (`HMAC-SHA256`). |
-| **Persistência & Meta-Córtex (`Core/`)** | `Core/sqlite_gateway.py` (`GerenciadorSQLiteWAL`), `Core/skill_registry.py`, `Core/skill_registry_assimilacao.py`, `Core/context_builder.py`, `Core/training_pipeline.py` | Serializa escrita WAL (`BEGIN IMMEDIATE`), leituras isoladas (`?mode=ro`) e mantém o catálogo unificado de **12 skills canônicas** (4 fundacionais + 8 `SKILLS_ASSIMILACAO`). |
-| **Adaptação LLM Opt-in (`Core/`, `llm_adapter.py`)** | `Core/llm_factory.py` (`FabricaAdaptadorLLM`), `Core/ollama_adapter.py` (`OllamaAdapter`), `llm_adapter.py` (`BaseLLMAdapter`, `LlamaCppAdapter`, `EpistemicPolicyAdapter`) | Seleção explícita entre `legado`, `ollama` (com *Circuit Breaker* `FECHADO`/`ABERTO`/`SEMI_ABERTO`, sem *retry* `4xx`), `llamacpp` e `epistemico`. |
-| **Chassis & Micro-Córtex (`Spores/`)** | `Spores/spore_chassis.py`, `Spores/cerebro_neural.py`, `Spores/rede_micelial_tcp.py`, `Spores/cortex_ia_local.py`, `Spores/motor_dsu_binario.py` | Execução polimórfica Red/Blue de baixo overhead sob token HMAC, com sanitização RAM (`Kill Switch`) e rede loopback. |
+| **Persistência & Meta-Córtex (`Core/`)** | `Core/sqlite_gateway.py` (`GerenciadorSQLiteWAL`), `Core/policy_engine.py` (`PolicyEngine`), `Core/skill_registry.py`, `Core/skill_registry_assimilacao.py`, `Core/context_builder.py`, `Core/training_pipeline.py` | Serializa escrita WAL (`BEGIN IMMEDIATE`), portabilidade via `checkpoint_truncar` (`TRUNCATE`) + `VACUUM INTO`, governança PAP/PDP sem travas ocultas (0 regras = aberto) e catálogo canônico de **12 skills**. |
+| **Adaptação LLM Opt-in (`Core/`, `llm_adapter.py`)** | `Core/llm_factory.py` (`FabricaAdaptadorLLM`), `Core/ollama_adapter.py` (`OllamaAdapter`), `llm_adapter.py` (`BaseLLMAdapter`, `LlamaCppAdapter`, `EpistemicPolicyAdapter`) | Seleção explícita entre `legado`, `ollama` (com *Circuit Breaker* `FECHADO`/`ABERTO`/`SEMI_ABERTO`, sem *retry* `4xx`, loopback `http://127.0.0.1:11434`), `llamacpp` e `epistemico`. |
+| **Colônia Viva & Executor CLI (`Core/`)** | `Core/colonia_viva.py` (`OrquestradorColoniaViva`), `Core/terminal_harness.py` (`TerminalToolHarness`) | Pool SEDA/Actor limitado por `max_spores`, Circuit Breaker por alvo/ferramenta, `JobObject` (`CreateProcessW(..., CREATE_SUSPENDED)`) no Windows e `start_new_session` + `EpollSelector` + `killpg` + `sudo -n` em Linux Hardened, com `tool_registry`/`tool_learn_memory` e PEP `--help` anti-injection. |
+| **Chassis & Micro-Córtex (`Spores/`)** | `Spores/spore_chassis.py`, `Spores/cerebro_neural.py`, `Spores/rede_micelial_tcp.py`, `Spores/arena_ctf_defensiva.py`, `Spores/motor_aprendizado_cli.py` | Execução polimórfica multi-domínio (`WIN32_DSU`, `CLI_TERMINAL`, `REDE_SONDA`) sob token HMAC, com failover `AF_PIPE` (Win32) / `AF_UNIX` `0700` `<= 107 B` (POSIX) e IPv4 `AF_INET`. |
 | **Atuadores & MMU Win32 (`Skills/`)** | `Skills/skill_base.py` (`PapelSemanticoSkill`), `Skills/catalogo_skills.py`, `Skills/driver_mmu_win32.py`, `Skills/assimilador_nativo.py`, `Skills/assimilador_python.py`, `Skills/assimilador_externo.py` | DSU reversível com quiescência de threads e `SetProcessValidCallTargets` (CFG), veto fail-closed sob `ACG=1`, Toolhelp32 `PROCESSENTRY32W` (Win64) e sonda BIST Degrau 1 (`AssimiladorExterno`). |
 | **Entrypoint CLI & Subsistemas** | `main.py`, `scripts/`, `Pet/`, wrappers raiz (`setup_hivemind.py`, `setup_mothermind.py`, `treinar_assimilacao.py`, `validar_assimilacao_interativa.py`, `curador_dataset.py`, `acompanhar_missao.py`) | Interface de linha de comando portátil, utilitários de treinamento/curadoria de dataset e companheiro gráfico/terminal `Pet/`. |
 
@@ -70,7 +71,30 @@ python main.py meta curar --json
 
 # 5. Harness explícito de demonstração laboratorial
 python main.py demo --modo-llm legado --json
+
+# 6. Governança PAP/PDP (`PolicyEngine` sem travas ocultas: 0 regras = modo aberto)
+python main.py policy create --nome liberar_local --efeito ALLOW --alvos 127.0.0.1 --ferramentas "*" --json
+python main.py policy list --json
+python main.py policy config-set --max-spores 10 --json
+python main.py policy clear-all --json
+
+# 7. Ferramentas CLI universais (`tool_registry`, aprendizado `--help` / PEP anti-injection) e Colônia Viva
+python main.py tool learn --nome meu_cli --binario python -- script.py --bad-flag
+python main.py tool run --nome meu_cli --alvo 127.0.0.1 -- --help
+python main.py tool run --dominio rede --alvo 127.0.0.1 --porta 9000 --json
+python main.py swarm run --max-spores 10 --alvos 127.0.0.1 --ferramenta python --cmd '["-c","print(1)"]' --json
+python main.py swarm run --dominio rede --alvos 127.0.0.1 --porta 9000 --json
+
+# 8. Portabilidade SQLite WAL entre Linux Hardened e Windows (`TRUNCATE` + `VACUUM INTO`)
+python main.py db checkpoint --db hivemind.db --json
+python main.py db snapshot --db hivemind.db --out backup_portatil.db --json
+
+# 9. Shell contínuo Actor REPL (`start`/`pause`/`resume`/`scale N`/`swarm run`/`stop`, encerra limpo no EOF/SIGINT)
+python main.py shell --db hivemind.db --max-spores 10 --modo-llm ollama --endpoint http://127.0.0.1:11434
 ```
+
+> [!TIP]
+> **Operação Linux Hardened (Kali / Arch) & Windows 11:** Todos os defaults de transporte usam IPv4 estrito (`127.0.0.1` via `socket.getaddrinfo(..., AF_INET)`), fallback local POSIX em `AF_UNIX` com diretório `0700` sob `/tmp` (`sun_path <= 107` bytes), `selectors.DefaultSelector` (`EpollSelector`, zero `io_uring`) e `sudo -n` sob `stdin=DEVNULL`. Para migrar `hivemind.db` entre SOs distintos sem perder transações do WAL, execute `main.py db checkpoint` (truncamento estrito) ou `main.py db snapshot --out ...` antes da cópia. No Windows, regras de `PolicyEngine` avaliam o `basename` completo do binário (ex.: use `--ferramentas python.exe` ou glob `--ferramentas "python*"`).
 
 ### Tabela de Códigos de Saída (`CodigoSaidaCLI`)
 
