@@ -28,9 +28,10 @@ O fluxo opera em **6 cadeiras de engenharia/auditoria** protegidas pela **Cadeir
 
 ## 2. Invariantes Inegociáveis (Zero Compromissos)
 
-1. **Proibição Absoluta de Mocks e Teatro (Regra 1 + Adendo + Regra 9):**
+1. **Proibição Absoluta de Mocks, Teatro e `if/else` Fingindo ser IA (Regra 1 + Adendo + Regra 7 + Regra 9):**
    - Nenhuma camada de produção ou teste pode recorrer a mocks, stubs dissimulados, *monkeypatching* silencioso ou retornos cosméticos para forçar passagem de testes.
-   - Se uma chamada de SO, alinhamento x64, hook de EDR, alocação ou runtime real quebrar: **preserve o erro/dump bruto**, marque `status: BLOCKED_DIAGNOSTICO` em `04_implementacao.md` e devolva o controle imediato ao **Chat 1 (Co-PI)** e ao pesquisador humano.
+   - É terminantemente proibido usar "fallbacks determinísticos/simbólicos" (`CORTEX_SIMBOLICO_CAUSAL_NATIVO`, `ModoBackendLLM.LEGADO` silencioso) ou listas estáticas de `if/else` / verbos para fingir cognição quando o modelo de IA não está ativo. O HIVEMIND exige o motor de IA ativo no boot (com *fail-fast* e aviso claro ao operador caso o modelo/Ollama esteja offline) e usa o LLM real para interpretar intenção, selecionar ferramentas e planejar execuções multi-passo.
+   - Se uma chamada de SO, alinhamento x64, hook de EDR, alocação, motor LLM ou runtime real quebrar: **preserve o erro/dump bruto**, marque `status: BLOCKED_DIAGNOSTICO` em `04_implementacao.md` e devolva o controle imediato ao **Chat 1 (Co-PI)** e ao pesquisador humano.
 2. **Prontidão para o Mundo Real (Regra 14):**
    - Toda decisão, pesquisa, especificação e teste deve presumir ambiente hostil autêntico: ASLR ativo, W^X / ACG, CFG, hooks inline em `ntdll`, telemetria ETW, concorrência agressiva, handles inválidos e encerramento abrupto de processos.
 3. **Harmonia entre Regras 11, 12 e 13:**
