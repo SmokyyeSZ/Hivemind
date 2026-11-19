@@ -717,73 +717,123 @@ class TestUnificacaoTriadeChassi(unittest.TestCase):
         de MotherMind em disco WAL (assimilar_alvo contra alvo ACG real, assimilar_pacote HMAC,
         deliberar_em_linguagem_natural, ContextBuilder, SkillRegistry e TrainingPipeline).
         """
+        import http.server
+        import json as _json
+        import threading
+        from Core.ollama_adapter import OllamaAdapter
+
+        class _HandlerConcLLM(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+            def do_GET(self) -> None:
+                body = _json.dumps({"models": [{"name": "mothermind"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                tam = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(tam)
+                body = _json.dumps(
+                    {
+                        "message": {"role": "assistant", "content": "Estado concorrente íntegro."},
+                        "eval_count": 8,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
         proc_acg = _iniciar_subprocesso_acg_real()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_path = os.path.join(tmpdir, "hivemind_wal_concurrent.db")
-            mother = MotherMind(db_path=db_path, silencioso=True)
-            try:
-                ciclo_op = mother.inicializar_ciclo_operacional(mostrar_telemetria=False)
-
-                def _executar_worker(worker_id: int) -> None:
-                    for step in range(12):
-                        op = (worker_id + step) % 5
-                        if op == 0:
-                            res = mother.assimilar_alvo(pid=proc_acg.pid)
-                            if res.sucesso:
-                                raise AssertionError("ACG real deveria vetar assimilação!")
-                        elif op == 1:
-                            pkt = PacotesSpore(
-                                spore_dna=f"worker_{worker_id}_{step}",
-                                categoria=CategoriaIntel.CONHECIMENTO.value,
-                                alvo_id=str(proc_acg.pid),
-                                titulo=f"SIG_CONC_{worker_id}_{step}",
-                                conteudo="Telemetria concorrente WAL",
-                                confianca_bayesiana=0.90,
-                                timestamp="2026-11-17T20:55:00",
-                                geracao=mother.geracao_atual,
-                                feromonio_hmac=PacotesSpore.assinar(
-                                    mother._chave_feromonio,
-                                    f"worker_{worker_id}_{step}",
-                                    CategoriaIntel.CONHECIMENTO.value,
-                                    str(proc_acg.pid),
-                                    "Telemetria concorrente WAL",
-                                ),
-                            )
-                            if not mother.assimilar_pacote(pkt):
-                                raise AssertionError("Falha ao assimilar pacote HMAC válido!")
-                        elif op == 2:
-                            delib = mother.deliberar_em_linguagem_natural("Estado atual?")
-                            if "modo_motor" not in delib:
-                                raise AssertionError("Resposta deliberativa incompleta")
-                        elif op == 3:
-                            ctx = mother.context_builder.construir_contexto_impasse(
-                                {"w": worker_id}, {"s": step}, []
-                            )
-                            if ctx.get("tipo") != "impasse":
-                                raise AssertionError("ContextBuilder falhou sob concorrência")
-                        else:
-                            if ciclo_op.training_pipeline is not None:
-                                ciclo_op.training_pipeline.registrar_interacao(
-                                    "impasse",
-                                    {"worker": worker_id, "step": step},
-                                    {"decisao": "EXECUTAR_FALLBACK_REGRA4"},
-                                    0.8,
-                                )
-                            _ = mother.extrair_epigenetica()
-                            _ = mother.relatorio_sinaptico()
-
-                with ThreadPoolExecutor(max_workers=9) as pool:
-                    futures = [pool.submit(_executar_worker, wid) for wid in range(9)]
-                    for fut in futures:
-                        fut.result()
-
-                chk = mother.db_gateway.executar_leitura(
-                    lambda conn: conn.execute("PRAGMA integrity_check;").fetchone()[0]
+        srv_conc: http.server.ThreadingHTTPServer | None = None
+        t_conc: threading.Thread | None = None
+        try:
+            srv_conc = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HandlerConcLLM)
+            t_conc = threading.Thread(target=srv_conc.serve_forever, daemon=True)
+            t_conc.start()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = os.path.join(tmpdir, "hivemind_wal_concurrent.db")
+                adapter_conc = OllamaAdapter(
+                    endpoint_url=f"http://127.0.0.1:{srv_conc.server_address[1]}",
+                    modelo="mothermind",
+                    timeout_segundos=5.0,
+                    auditoria_interna=False,
                 )
-                self.assertEqual(chk, "ok")
-            finally:
-                mother.fechar()
-                _encerrar_subprocesso(proc_acg)
+                mother = MotherMind(db_path=db_path, silencioso=True, llm_adapter=adapter_conc)
+                try:
+                    ciclo_op = mother.inicializar_ciclo_operacional(mostrar_telemetria=False)
+
+                    def _executar_worker(worker_id: int) -> None:
+                        for step in range(12):
+                            op = (worker_id + step) % 5
+                            if op == 0:
+                                res = mother.assimilar_alvo(pid=proc_acg.pid)
+                                if res.sucesso:
+                                    raise AssertionError("ACG real deveria vetar assimilação!")
+                            elif op == 1:
+                                pkt = PacotesSpore(
+                                    spore_dna=f"worker_{worker_id}_{step}",
+                                    categoria=CategoriaIntel.CONHECIMENTO.value,
+                                    alvo_id=str(proc_acg.pid),
+                                    titulo=f"SIG_CONC_{worker_id}_{step}",
+                                    conteudo="Telemetria concorrente WAL",
+                                    confianca_bayesiana=0.90,
+                                    timestamp="2026-11-17T20:55:00",
+                                    geracao=mother.geracao_atual,
+                                    feromonio_hmac=PacotesSpore.assinar(
+                                        mother._chave_feromonio,
+                                        f"worker_{worker_id}_{step}",
+                                        CategoriaIntel.CONHECIMENTO.value,
+                                        str(proc_acg.pid),
+                                        "Telemetria concorrente WAL",
+                                    ),
+                                )
+                                if not mother.assimilar_pacote(pkt):
+                                    raise AssertionError("Falha ao assimilar pacote HMAC válido!")
+                            elif op == 2:
+                                delib = mother.deliberar_em_linguagem_natural("Estado atual?")
+                                if "modo_motor" not in delib:
+                                    raise AssertionError("Resposta deliberativa incompleta")
+                            elif op == 3:
+                                ctx = mother.context_builder.construir_contexto_impasse(
+                                    {"w": worker_id}, {"s": step}, []
+                                )
+                                if ctx.get("tipo") != "impasse":
+                                    raise AssertionError("ContextBuilder falhou sob concorrência")
+                            else:
+                                if ciclo_op.training_pipeline is not None:
+                                    ciclo_op.training_pipeline.registrar_interacao(
+                                        "impasse",
+                                        {"worker": worker_id, "step": step},
+                                        {"decisao": "EXECUTAR_FALLBACK_REGRA4"},
+                                        0.8,
+                                    )
+                                _ = mother.extrair_epigenetica()
+                                _ = mother.relatorio_sinaptico()
+
+                    with ThreadPoolExecutor(max_workers=9) as pool:
+                        futures = [pool.submit(_executar_worker, wid) for wid in range(9)]
+                        for fut in futures:
+                            fut.result()
+
+                    chk = mother.db_gateway.executar_leitura(
+                        lambda conn: conn.execute("PRAGMA integrity_check;").fetchone()[0]
+                    )
+                    self.assertEqual(chk, "ok")
+                finally:
+                    mother.fechar()
+        finally:
+            if srv_conc is not None:
+                srv_conc.shutdown()
+                srv_conc.server_close()
+            if t_conc is not None:
+                t_conc.join(timeout=2.0)
+            _encerrar_subprocesso(proc_acg)
 
     def test_8_recuperacao_autonoma_histerese_hac_sem_latch(self) -> None:
         """

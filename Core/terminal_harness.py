@@ -26,6 +26,7 @@ from enum import Enum
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import selectors
 import shutil
@@ -49,6 +50,26 @@ except ImportError:
 logger = logging.getLogger("Hivemind.TerminalHarness")
 
 _METACARACTERES_INJECTION = ("\x00", "\r", "\n", ";", "&&", "||", "|", "`", "$(", ">", "<")
+
+if sys.version_info >= (3, 11):
+    _RE_SUFIXO_CURTO_NUMERICO = re.compile(
+        r"^(?:(?:[TU]:)?[0-9]++(?:[-,:](?:[TU]:)?[0-9]++)*+|-)$"
+    )
+else:
+    _RE_SUFIXO_CURTO_NUMERICO = re.compile(
+        r"^(?:(?:[TU]:)?[0-9]+(?:[-,:](?:[TU]:)?[0-9]+)*|-)$"
+    )
+
+_FERRAMENTAS_SEM_ALVO_POSICIONAL: frozenset[str] = frozenset({
+    "ss", "ip", "ps", "df", "free", "uname", "id", "whoami",
+    "hostname", "netstat", "lsof", "uptime", "date", "env", "lsblk", "mount",
+})
+
+_CATALOGO_CANDIDATOS_PATH: Tuple[str, ...] = (
+    "nmap", "curl", "ss", "ip", "nc", "ncat", "dig", "whois", "ping",
+    "tracepath", "traceroute", "tcpdump", "openssl", "ssh",
+    "ps", "uname", "id", "df", "python3", "python",
+)
 
 
 class CausaErroTerminal(str, Enum):
@@ -95,6 +116,7 @@ class FichaFerramentaCLI:
     usos: int
     sucessos: int
     prefixo_args: Tuple[str, ...] = ()
+    aceita_alvo_posicional: bool = True
 
 
 if sys.platform == "win32":
@@ -308,6 +330,7 @@ class TerminalToolHarness:
                     escolhas_json TEXT NOT NULL,
                     help_bruto TEXT NOT NULL DEFAULT '',
                     prefixo_args_json TEXT NOT NULL DEFAULT '[]',
+                    aceita_alvo_posicional INTEGER NOT NULL DEFAULT 1,
                     usos INTEGER DEFAULT 0,
                     sucessos INTEGER DEFAULT 0,
                     atualizado_em TEXT NOT NULL
@@ -319,6 +342,10 @@ class TerminalToolHarness:
             if "prefixo_args_json" not in cols_tool:
                 conn.execute(
                     "ALTER TABLE tool_registry ADD COLUMN prefixo_args_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "aceita_alvo_posicional" not in cols_tool:
+                conn.execute(
+                    "ALTER TABLE tool_registry ADD COLUMN aceita_alvo_posicional INTEGER NOT NULL DEFAULT 1"
                 )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS tool_learn_memory (
@@ -962,25 +989,77 @@ class TerminalToolHarness:
         )
 
     @staticmethod
+    def _inferir_aceita_alvo_posicional(nome: str, binario: str, texto_help: str = "") -> bool:
+        stems = {
+            Path(str(nome or "")).stem.lower(),
+            Path(str(binario or "")).stem.lower(),
+        }
+        if stems & _FERRAMENTAS_SEM_ALVO_POSICIONAL:
+            linhas_usage = "\n".join(
+                ln for ln in (texto_help or "").splitlines()[:15] if "usage" in ln.lower()
+            ).lower()
+            if any(ph in linhas_usage for ph in ("<host>", "<target>", "<alvo>", "<url>", "{target")):
+                return True
+            return False
+        return True
+
+    @staticmethod
     def parsear_help(texto_help: str) -> Tuple[Tuple[str, ...], Dict[str, Tuple[str, ...]]]:
-        """Extrai flags reais (longas e curtas, inclusive multi-caractere como `-sV`) e `{a,b,c}` de `--help`."""
+        """
+        Extrai flags reais em 4 camadas determinísticas (L1–L4):
+        - L1: longas `--flag` + escolhas `{a,b,c}`;
+        - L2: grupos com barra (`-sS/sT/sA/sW/sM`, `-oN/-oX/-oS/-oG`, `-PS/PA/PU/PY`, `-PE/PP/PM`, `-n/-R`);
+        - L3: faixas numéricas (`-T<0-5>` -> `-T`, `-T0`..`-T5`);
+        - L4: flags curtas e multi-caractere (`-Pn`, `-sV`, `-v`, `-p`), excluindo números isolados.
+        """
+        texto = str(texto_help or "")
         flags: List[str] = []
         escolhas: Dict[str, Tuple[str, ...]] = {}
-        for m in re.finditer(r"(--[a-zA-Z0-9_-]+)(?:(?:\s+|=)\{([^}]+)\})?", texto_help or ""):
+
+        def _adicionar(flag_str: str) -> None:
+            if flag_str and flag_str not in flags:
+                flags.append(flag_str)
+
+        # L1: flags longas + escolhas {op1,op2}
+        for m in re.finditer(r"(--[A-Za-z0-9][A-Za-z0-9_-]*)(?:(?:\s+|=)\{([^}]+)\})?", texto):
             flag = m.group(1)
-            if flag not in flags:
-                flags.append(flag)
+            _adicionar(flag)
             if m.group(2):
                 ops = tuple(op.strip() for op in m.group(2).split(",") if op.strip())
                 escolhas[flag] = ops
-        for m_short in re.finditer(
-            r"(?:^|[\s,\[(|])(-(?:[a-zA-Z][a-zA-Z0-9]{0,15}|[0-9]))(?=[\s,\])|=<:]|$)",
-            texto_help or "",
+
+        # L2: grupos separados por barra '/'
+        for m_grp in re.finditer(
+            r"(?:^|[\s,\[(|])(-[A-Za-z][A-Za-z0-9_-]*(?:/-?[A-Za-z][A-Za-z0-9_-]*)+)(?=[\s,\[\])|=:<]|$)",
+            texto,
             re.MULTILINE,
         ):
-            f_curta = m_short.group(1)
-            if f_curta not in flags:
-                flags.append(f_curta)
+            for seg in m_grp.group(1).split("/"):
+                if not seg:
+                    continue
+                norm = seg if seg.startswith("-") else f"-{seg}"
+                _adicionar(norm)
+
+        # L3: faixas numéricas discretas (-T<0-5>)
+        for m_rng in re.finditer(
+            r"(?:^|[\s,\[(|])(-[A-Za-z])<(\d+)-(\d+)>",
+            texto,
+            re.MULTILINE,
+        ):
+            pref = m_rng.group(1)
+            ini, fim = int(m_rng.group(2)), int(m_rng.group(3))
+            _adicionar(pref)
+            if 0 <= (fim - ini) <= 16:
+                for val in range(ini, fim + 1):
+                    _adicionar(f"{pref}{val}")
+
+        # L4: flags curtas e multi-caractere (excluindo tokens numéricos isolados)
+        for m_short in re.finditer(
+            r"(?<![A-Za-z0-9_/-])(-[A-Za-z][A-Za-z0-9_-]{0,15})(?![A-Za-z0-9_-])",
+            texto,
+        ):
+            _adicionar(m_short.group(1))
+
         return tuple(flags), escolhas
 
     def registrar_ferramenta(
@@ -992,8 +1071,9 @@ class TerminalToolHarness:
         timeout_s: float = 5.0,
         descricao: str = "",
         prefixo_args: Sequence[str] = (),
+        aceita_alvo_posicional: Optional[bool] = None,
     ) -> FichaFerramentaCLI:
-        """Cataloga ferramenta no `tool_registry` descobrindo flags via `--help` real quando ativo."""
+        """Cataloga ferramenta no `tool_registry` descobrindo flags via `--help`/`-h` real quando ativo."""
         nome_limpo = str(nome or "").strip()
         bin_limpo = str(binario or "").strip()
         if not nome_limpo or not bin_limpo:
@@ -1009,6 +1089,25 @@ class TerminalToolHarness:
             res_h = self.executar_comando(cmd_help, timeout_s=timeout_s, verificar_politica=False)
             help_txt = res_h.stdout or res_h.stderr
             flags_desc, escolhas = self.parsear_help(help_txt)
+            if (
+                not flags_desc
+                and (res_h.returncode != 0 or not help_txt.strip())
+                and tuple(flags_help) == ("--help",)
+            ):
+                cmd_h2 = [bin_limpo] + list(prefixo_args) + ["-h"]
+                res_h2 = self.executar_comando(cmd_h2, timeout_s=timeout_s, verificar_politica=False)
+                help_txt_2 = res_h2.stdout or res_h2.stderr
+                flags_2, esc_2 = self.parsear_help(help_txt_2)
+                if flags_2 and not (res_h2.returncode != 0 and flags_2 == ("-h",)):
+                    help_txt = help_txt_2
+                    flags_desc = flags_2
+                    escolhas = esc_2
+
+        pos_flag = (
+            bool(aceita_alvo_posicional)
+            if aceita_alvo_posicional is not None
+            else self._inferir_aceita_alvo_posicional(nome_limpo, bin_limpo, help_txt)
+        )
 
         prefixo_tupla = tuple(str(x) for x in prefixo_args)
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1022,9 +1121,9 @@ class TerminalToolHarness:
                     INSERT INTO tool_registry (
                         nome, binario, caminho_resolvido, descricao,
                         flags_descobertas_json, escolhas_json, help_bruto,
-                        prefixo_args_json, usos, sucessos, atualizado_em
+                        prefixo_args_json, aceita_alvo_posicional, usos, sucessos, atualizado_em
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
                     ON CONFLICT(nome) DO UPDATE SET
                         binario = excluded.binario,
                         caminho_resolvido = excluded.caminho_resolvido,
@@ -1033,6 +1132,7 @@ class TerminalToolHarness:
                         escolhas_json = excluded.escolhas_json,
                         help_bruto = excluded.help_bruto,
                         prefixo_args_json = excluded.prefixo_args_json,
+                        aceita_alvo_posicional = excluded.aceita_alvo_posicional,
                         atualizado_em = excluded.atualizado_em
                     """,
                     (
@@ -1044,6 +1144,7 @@ class TerminalToolHarness:
                         json.dumps(escolhas_ser, ensure_ascii=False),
                         help_txt[:8192],
                         json.dumps(list(prefixo_tupla), ensure_ascii=False),
+                        1 if pos_flag else 0,
                         agora,
                     ),
                 )
@@ -1064,6 +1165,7 @@ class TerminalToolHarness:
             usos=usos_cur,
             sucessos=suc_cur,
             prefixo_args=prefixo_tupla,
+            aceita_alvo_posicional=pos_flag,
         )
 
     @staticmethod
@@ -1076,6 +1178,7 @@ class TerminalToolHarness:
             if len(row) > 7
             else ()
         )
+        aceita_pos = bool(int(row[8])) if len(row) > 8 and row[8] is not None else True
         prefixo_str = f" {' '.join(prefixo)}" if prefixo else ""
         return FichaFerramentaCLI(
             nome=str(row[0]),
@@ -1087,6 +1190,7 @@ class TerminalToolHarness:
             usos=int(row[5] or 0),
             sucessos=int(row[6] or 0),
             prefixo_args=prefixo,
+            aceita_alvo_posicional=aceita_pos,
         )
 
     def obter_ferramenta(self, nome: str) -> Optional[FichaFerramentaCLI]:
@@ -1097,7 +1201,8 @@ class TerminalToolHarness:
             row = conn.execute(
                 """
                 SELECT nome, binario, flags_descobertas_json, escolhas_json,
-                       caminho_resolvido, usos, sucessos, prefixo_args_json
+                       caminho_resolvido, usos, sucessos, prefixo_args_json,
+                       aceita_alvo_posicional
                 FROM tool_registry WHERE nome = ?
                 """,
                 (nome,),
@@ -1114,13 +1219,64 @@ class TerminalToolHarness:
             rows = conn.execute(
                 """
                 SELECT nome, binario, flags_descobertas_json, escolhas_json,
-                       caminho_resolvido, usos, sucessos, prefixo_args_json
+                       caminho_resolvido, usos, sucessos, prefixo_args_json,
+                       aceita_alvo_posicional
                 FROM tool_registry ORDER BY nome ASC
                 """
             ).fetchall()
             return [self._row_para_ficha(r) for r in rows]
 
         return self.db_gateway.executar_leitura(_ler)
+
+    def verificar_catalogo_inicial_rapido(self) -> int:
+        """Leitura rápida WAL (< 10 ms) do total de ferramentas em `tool_registry` sem subprocessos."""
+        if self.db_gateway is None:
+            return 0
+
+        def _contar(conn: sqlite3.Connection) -> int:
+            row = conn.execute("SELECT COUNT(*) FROM tool_registry").fetchone()
+            return int(row[0] or 0) if row else 0
+
+        return self.db_gateway.executar_leitura(_contar)
+
+    def autodescobrir_ferramentas_path(
+        self,
+        candidatos: Optional[Sequence[str]] = None,
+        aprender_help: bool = True,
+        timeout_help_s: float = 1.5,
+    ) -> Tuple[FichaFerramentaCLI, ...]:
+        """
+        Descobre idempotentemente utilitários presentes no `$PATH` sem reexecutar `--help`
+        nem zerar `usos`/`sucessos` de ferramentas já catalogadas com mesmo caminho resolvido.
+        """
+        lista = tuple(candidatos) if candidatos is not None else _CATALOGO_CANDIDATOS_PATH
+        descobertas: List[FichaFerramentaCLI] = []
+        for nome_raw in lista:
+            nome = str(nome_raw or "").strip()
+            if not nome:
+                continue
+            caminho = self._resolver_executavel(nome)
+            if not caminho:
+                continue
+            existente = self.obter_ferramenta(nome)
+            if (
+                existente is not None
+                and existente.caminho_resolvido == caminho
+                and (not aprender_help or len(existente.flags_descobertas) > 0)
+            ):
+                descobertas.append(existente)
+                continue
+            try:
+                ficha = self.registrar_ferramenta(
+                    nome=nome,
+                    binario=caminho,
+                    usar_help=aprender_help,
+                    timeout_s=max(0.2, float(timeout_help_s)),
+                )
+                descobertas.append(ficha)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                logger.warning("[TOOL-DISCOVERY] Falha ao catalogar '%s': %s", nome, exc)
+        return tuple(descobertas)
 
     def esquecer_ferramenta(self, nome: str) -> bool:
         if self.db_gateway is None:
@@ -1133,24 +1289,46 @@ class TerminalToolHarness:
     @staticmethod
     def validar_argumentos_anti_injection(
         args_propostos: Sequence[str],
-        ficha: FichaFerramentaCLI,
+        ficha: Optional[FichaFerramentaCLI] = None,
     ) -> Optional[str]:
         """
         PEP anti-injection obrigatória:
         - Proíbe metacaracteres de shell / NUL;
-        - Exige que toda flag (`-*`) esteja estritamente na whitelist `--help` da ferramenta;
+        - Exige que toda flag (`-*`) esteja estritamente na whitelist `--help` da ferramenta
+          ou seja flag curta conhecida combinada com sufixo numérico/porta linear O(n) (`-p80,443`, `-p-`, `-T4`);
         - Exige valores dentro de `escolhas_por_flag` quando restritos.
         """
+        for tok in args_propostos:
+            tok_s = str(tok)
+            if any(meta in tok_s for meta in _METACARACTERES_INJECTION):
+                return f"Metacaractere proibido detectado no argumento {tok_s!r}"
+
+        if ficha is None:
+            return None
+
         flags_permitidas = set(ficha.flags_descobertas)
         idx = 0
         while idx < len(args_propostos):
             tok = str(args_propostos[idx])
-            if any(meta in tok for meta in _METACARACTERES_INJECTION):
-                return f"Metacaractere proibido detectado no argumento {tok!r}"
             if tok.startswith("-"):
-                flag_nome = tok.split("=", 1)[0]
-                if flag_nome not in flags_permitidas:
-                    return f"Flag '{flag_nome}' ausente na gramática --help de '{ficha.nome}'"
+                if "=" in tok:
+                    flag_nome = tok.split("=", 1)[0]
+                    if flag_nome not in flags_permitidas:
+                        return f"Flag '{flag_nome}' ausente na gramática --help de '{ficha.nome}'"
+                elif tok not in flags_permitidas:
+                    if len(tok) > 2 and tok[:2] in flags_permitidas:
+                        sufixo = tok[2:]
+                        if _RE_SUFIXO_CURTO_NUMERICO.fullmatch(sufixo) is None:
+                            return (
+                                f"Flag combinada inválida/não permitida no --help: "
+                                f"{tok!r} (ferramenta '{ficha.nome}')"
+                            )
+                        flag_nome = tok[:2]
+                    else:
+                        return f"Flag '{tok}' ausente na gramática --help de '{ficha.nome}'"
+                else:
+                    flag_nome = tok
+
                 if flag_nome in ficha.escolhas_por_flag:
                     opcoes = ficha.escolhas_por_flag[flag_nome]
                     val = tok.split("=", 1)[1] if "=" in tok else (

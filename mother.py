@@ -18,7 +18,7 @@ import textwrap
 import threading
 import time
 import types
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 logger = logging.getLogger("Hivemind.MotherMind")
 
@@ -1801,15 +1801,17 @@ class MotherMind:
         nythral=None,
     ) -> Dict[str, object]:
         """
-        Córtex Deliberativo & Ponte LLM Local da MotherMind:
+        Córtex Deliberativo Ativo da MotherMind (Regras 7 & 9 — Fail-Fast sem LLM):
         1. Coleta o estado matemático real do banco SQLite (`sinapses_yuki`, `epigenetica`,
            `historico_autorecodificacao`, `curriculo_dificuldade`);
-        2. Verifica se há um servidor LLM local (`Ollama` em `127.0.0.1:11434`) disponível;
-        3. Caso o `Ollama` não esteja ativo no host, executa o Motor Deliberativo Simbólico-Causal
-           Nativo em Python puro (100% determinístico e fundamentado nas tabelas reais do SQLite).
+        2. Exige `self.llm_adapter` ativo (Ollama/llama.cpp/adaptador configurado) e
+           delibera exclusivamente via adaptador LLM real, sem fallback simbólico.
         """
-        import socket as _sock
-        import urllib.request
+        if self.llm_adapter is None:
+            raise RuntimeError(
+                "[MOTHER-LLM-INDISPONIVEL] Nenhum adaptador LLM ativo na MotherMind. "
+                "Conecte ao Ollama local (127.0.0.1:11434) ou informe --gguf."
+            )
 
         def _ler_estado_deliberacao(conn: sqlite3.Connection) -> Tuple[List[Any], List[Any], List[Any], List[Any]]:
             castas = conn.execute(
@@ -1835,53 +1837,6 @@ class MotherMind:
         lista_patches = [f"{r[0]} ({r[1][:8]})" for r in patches_ast_db]
         tiers_dominados = [int(r[0]) for r in tiers_db]
 
-        # Tenta detectar daemon LLM local (endpoint do adaptador ou 127.0.0.1:11434)
-        modo_motor = "CORTEX_SIMBOLICO_CAUSAL_NATIVO"
-        resposta_llm_local = ""
-        endpoint_base = "http://127.0.0.1:11434"
-        modelo_ollama = os.environ.get("HIVEMIND_OLLAMA_MODEL", "qwen2.5-coder:7b")
-        timeout_http = 1.5
-        if self.llm_adapter is not None and hasattr(self.llm_adapter, "endpoint_url"):
-            ep_cand = str(getattr(self.llm_adapter, "endpoint_url", "") or "").rstrip("/")
-            if ep_cand:
-                endpoint_base = ep_cand
-            modelo_ollama = str(getattr(self.llm_adapter, "modelo", modelo_ollama) or modelo_ollama)
-            timeout_http = max(0.3, min(5.0, float(getattr(self.llm_adapter, "timeout_segundos", 1.5))))
-        import urllib.parse as _uparse
-        parsed_ep = _uparse.urlparse(endpoint_base)
-        host_ep = (parsed_ep.hostname or "127.0.0.1").strip()
-        port_ep = int(parsed_ep.port or 11434)
-        try:
-            with _sock.create_connection((host_ep, port_ep), timeout=0.12):
-                payload_ollama = json.dumps({
-                    "model": modelo_ollama,
-                    "prompt": (
-                        f"Você é a MotherMind do projeto Hivemind UFU. "
-                        f"Estado real no SQLite: Castas={resumo_castas}, Anticorpos={lista_anticorpos}, "
-                        f"Patches AST={lista_patches}, Tiers CTF={tiers_dominados}. "
-                        f"Responda de forma técnica e concisa à pergunta do operador: {pergunta_operador}"
-                    ),
-                    "stream": False,
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    f"{endpoint_base}/api/generate",
-                    data=payload_ollama,
-                    headers={"Content-Type": "application/json"},
-                )
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with opener.open(req, timeout=timeout_http) as resp_http:
-                    dados_json = json.loads(resp_http.read().decode("utf-8"))
-                    resposta_llm_local = str(dados_json.get("response", "")).strip()
-                    if resposta_llm_local:
-                        modo_motor = f"LLM_LOCAL_OLLAMA_{port_ep}"
-        except Exception as exc:
-            if hasattr(exc, "close"):
-                try:
-                    exc.close()
-                except Exception as close_exc:
-                    logger.debug("Falha ao fechar resposta HTTP de erro: %s", close_exc)
-            logger.debug("Ollama local indisponível em 127.0.0.1:11434: %s", exc)
-
         cadeia_raciocinio = [
             f"[PASSO 1 - MEMÓRIA SQLITE] Inspecionei {len(castas_db)} castas sinápticas salvas com SHA-256: {resumo_castas}.",
             f"[PASSO 2 - IMUNIDADE EPIGENÉTICA] Verifiquei {len(lista_anticorpos)} anticorpos ativos contra Honeypots/EDR: {lista_anticorpos}.",
@@ -1889,19 +1844,55 @@ class MotherMind:
             f"[PASSO 4 - ESCALADOR DE CURRÍCULO] Níveis de CTF dominados autonomamente: {tiers_dominados or [1]}.",
         ]
 
-        if not resposta_llm_local:
-            melhor_casta = max(resumo_castas, key=resumo_castas.get) if resumo_castas else "nenhuma"
-            maior_tier = max(tiers_dominados) if tiers_dominados else 1
-            resposta_deliberativa = (
-                f"Operador, analisei sua consulta ('{pergunta_operador}') cruzando os registros reais do SQLite: "
-                f"temos {len(castas_db)} castas treinadas e persistidas (destaque para '{melhor_casta}' com "
-                f"recorde {resumo_castas.get(melhor_casta, 0.0):+.1f}), {len(lista_anticorpos)} assinaturas "
-                f"epigenéticas bloqueando armadilhas e domínio comprovado até o Tier {maior_tier} de CTF "
-                f"(incluindo decodificação Base64/Hex e assinatura dinâmica HMAC-SHA256). "
-                f"Diretriz: manter escalonamento progressivo de currículo e fortificação Blue Team ativa."
-            )
+        contexto_txt = (
+            f"Estado real no SQLite HIVEMIND: Castas={resumo_castas}, "
+            f"Anticorpos={lista_anticorpos}, Patches AST={lista_patches}, "
+            f"Tiers CTF={tiers_dominados}."
+        )
+        system_prompt = (
+            "Você é a MotherMind do projeto HIVEMIND (FACOM/UFU). "
+            "Responda de forma técnica, factual e concisa usando apenas os dados reais fornecidos. "
+            "Jamais invente métricas ausentes."
+        )
+
+        import urllib.parse as _uparse
+
+        endpoint_base = str(getattr(self.llm_adapter, "endpoint_url", "") or "").rstrip("/")
+        port_ep = 11434
+        if endpoint_base:
+            parsed_ep = _uparse.urlparse(endpoint_base)
+            port_ep = int(parsed_ep.port or (443 if parsed_ep.scheme == "https" else 80))
+
+        if hasattr(self.llm_adapter, "responder_consulta_natural"):
+            try:
+                resposta_deliberativa, _, _ = self.llm_adapter.responder_consulta_natural(
+                    system_prompt=system_prompt,
+                    pergunta=pergunta_operador,
+                    contexto_estado=contexto_txt,
+                )
+            except Exception as exc:
+                raise RuntimeError(f"[MOTHER-LLM-INDISPONIVEL] {exc}") from exc
+            modo_motor = f"LLM_LOCAL_OLLAMA_{port_ep}"
         else:
-            resposta_deliberativa = resposta_llm_local
+            resp_est = self.llm_adapter.sintetizar_estrategia(
+                {
+                    "objetivo": pergunta_operador,
+                    "surface_map": {
+                        "castas": resumo_castas,
+                        "anticorpos": lista_anticorpos,
+                        "patches_ast": lista_patches,
+                        "tiers_ctf": tiers_dominados,
+                    },
+                }
+            )
+            if getattr(resp_est, "erro_ou_fallback", True):
+                raise RuntimeError(
+                    f"[MOTHER-LLM-INDISPONIVEL] {getattr(resp_est, 'justificativa', 'Falha de inferência LLM')}"
+                )
+            resposta_deliberativa = str(
+                getattr(resp_est, "justificativa", "") or getattr(resp_est, "decisao", "")
+            ).strip()
+            modo_motor = f"LLM_{type(self.llm_adapter).__name__}"
 
         return {
             "modo_motor": modo_motor,
@@ -3091,11 +3082,14 @@ class MotherMind:
             return self._processador_soberano
 
     def processar_interacao_soberana(
-        self, texto: str, colonia: Optional[Any] = None
+        self,
+        texto: str,
+        colonia: Optional[Any] = None,
+        callback_progresso: Optional[Callable[[Any], None]] = None,
     ) -> Any:
         """Fachada soberana para processamento de comandos e linguagem natural na MotherMind."""
         proc = self._obter_processador_soberano(colonia=colonia)
-        return proc.processar_entrada(texto)
+        return proc.processar_entrada(texto, callback_progresso=callback_progresso)
 
     def resolver_deliberacao_pendente(
         self, escolha: Union[int, str], colonia: Optional[Any] = None

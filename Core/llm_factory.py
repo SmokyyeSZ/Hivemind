@@ -58,6 +58,7 @@ class ConfiguracaoLLM:
     janela_reset_cb_s: float = 30.0
     politica_epistemica: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None
     exigir_disponibilidade: bool = False
+    validar_tags_boot: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.modo, ModoBackendLLM):
@@ -133,11 +134,20 @@ class FabricaAdaptadorLLM:
                 limiar_falhas_cb=config.limiar_falhas_cb,
                 janela_reset_cb_s=config.janela_reset_cb_s,
             )
-            if config.exigir_disponibilidade and not adapter.verificar_ollama_disponivel():
-                adapter.fechar()
-                raise RuntimeError(
-                    f"Daemon Ollama indisponível em '{endpoint_valido}' (exigir_disponibilidade=True)."
-                )
+            if config.exigir_disponibilidade:
+                if config.validar_tags_boot:
+                    pront = adapter.verificar_prontidao_boot()
+                    if not pront.disponivel:
+                        adapter.fechar()
+                        raise RuntimeError(
+                            f"Motor LLM Ollama indisponível/sem modelo em '{endpoint_valido}': "
+                            f"{pront.mensagem_diagnostico}"
+                        )
+                elif not adapter.verificar_ollama_disponivel():
+                    adapter.fechar()
+                    raise RuntimeError(
+                        f"Daemon Ollama indisponível em '{endpoint_valido}' (exigir_disponibilidade=True)."
+                    )
             return adapter
 
         if modo == ModoBackendLLM.LLAMACPP:
