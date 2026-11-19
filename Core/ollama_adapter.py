@@ -32,7 +32,7 @@ import weakref
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Garante acesso à raiz do repositório para importação de llm_adapter
 RAIZ_REPOSITORIO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -99,6 +99,30 @@ class TelemetriaCircuitBreaker:
     restante_cooldown_s: float
 
 
+@dataclass(frozen=True)
+class ProntidaoBootOllama:
+    """Diagnóstico auditável do handshake real `GET /api/tags` no boot."""
+
+    disponivel: bool
+    endpoint_url: str
+    modelo_requisitado: str
+    modelo_ativo: str
+    modelos_instalados: Tuple[str, ...]
+    substituicao_automatica: bool
+    mensagem_diagnostico: str
+    latencia_ms: int
+
+
+_PREFERENCIA_MODELOS_BOOT: Tuple[str, ...] = (
+    "mothermind",
+    "qwen2.5-coder",
+    "qwen",
+    "llama",
+    "deepseek",
+    "mistral",
+)
+
+
 def _encerrar_gateway_finalizer(gw: Any) -> None:
     if gw is not None:
         try:
@@ -161,6 +185,7 @@ class OllamaAdapter(BaseLLMAdapter):
         self._cb_ultimo_erro = ""
         self._gateway_interno: Optional[Any] = None
         self._gateway_finalizer: Optional[weakref.finalize] = None
+        self.ultimo_diagnostico_boot: Optional[ProntidaoBootOllama] = None
 
     @staticmethod
     def _eh_loopback(url: str) -> bool:
@@ -275,6 +300,147 @@ class OllamaAdapter(BaseLLMAdapter):
                     return False
         except Exception:
             return False
+
+    @staticmethod
+    def _selecionar_modelo_instalado(
+        modelo_req: str, modelos: Sequence[str]
+    ) -> Tuple[str, bool, str]:
+        """Casa o modelo solicitado ou escolhe o melhor compatível segundo `_PREFERENCIA_MODELOS_BOOT`."""
+        req = str(modelo_req or "").strip()
+        req_low = req.lower()
+        req_base = req_low.split(":", 1)[0]
+
+        for nome in modelos:
+            n_low = nome.lower()
+            if n_low == req_low or n_low == f"{req_low}:latest":
+                return nome, False, f"Modelo '{nome}' ativo e verificado em /api/tags."
+
+        if ":" not in req_low:
+            for nome in modelos:
+                if nome.lower().split(":", 1)[0] == req_base:
+                    return nome, False, f"Modelo '{nome}' casado por base '{req}' em /api/tags."
+
+        for pref in _PREFERENCIA_MODELOS_BOOT:
+            for nome in modelos:
+                n_low = nome.lower()
+                if n_low == pref or n_low.startswith(f"{pref}:") or n_low.startswith(pref):
+                    return (
+                        nome,
+                        True,
+                        f"Modelo '{req}' ausente no Ollama; autoselecionado '{nome}' entre {len(modelos)} instalado(s).",
+                    )
+
+        escolhido = modelos[0]
+        return (
+            escolhido,
+            True,
+            f"Modelo '{req}' ausente no Ollama; autoselecionado '{escolhido}' (1º disponível em /api/tags).",
+        )
+
+    def verificar_prontidao_boot(self, timeout_s: float = 1.8) -> ProntidaoBootOllama:
+        """
+        Handshake real de boot em `GET {endpoint_url}/api/tags` (IPv4 sem proxy em loopback).
+        Exige lista `models` não-vazia e realiza autoseleção com aviso se modelo solicitado faltar.
+        """
+        url = f"{self.endpoint_url}/api/tags"
+        loopback = self._eh_loopback(url)
+        to = max(0.2, float(timeout_s))
+        t0 = time.perf_counter()
+        dados_json: Optional[Dict[str, Any]] = None
+        erro_txt = ""
+
+        try:
+            if TEM_REQUESTS and requests is not None and not self.usar_urllib:
+                with requests.Session() as sessao:
+                    if loopback:
+                        sessao.trust_env = False
+                    to_req: Any = (min(0.75, to), to) if loopback else to
+                    with sessao.get(url, timeout=to_req) as resp:
+                        if resp.status_code != 200:
+                            erro_txt = f"HTTP {resp.status_code} ao consultar {url}"
+                        else:
+                            dados_json = resp.json()
+            else:
+                req = urllib.request.Request(url, method="GET")
+                opener = (
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    if loopback
+                    else urllib.request.build_opener()
+                )
+                try:
+                    with opener.open(req, timeout=to) as resp:
+                        status = int(getattr(resp, "status", 200))
+                        corpo = resp.read().decode("utf-8", errors="replace")
+                        if status != 200:
+                            erro_txt = f"HTTP {status} ao consultar {url}"
+                        else:
+                            dados_json = json.loads(corpo) if corpo.strip() else None
+                except urllib.error.HTTPError as exc:
+                    erro_txt = f"HTTP {getattr(exc, 'code', 500)} ao consultar {url}"
+                    if hasattr(exc, "close"):
+                        exc.close()
+        except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
+            erro_txt = f"Falha de conexão/parse em {url}: {exc}"
+        except Exception as exc:
+            erro_txt = f"Erro inesperado ao sondar {url}: {exc}"
+
+        lat_ms = int((time.perf_counter() - t0) * 1000)
+        if erro_txt or not isinstance(dados_json, dict) or not isinstance(dados_json.get("models"), list):
+            msg = erro_txt or f"Resposta JSON inválida em {url} (campo 'models' ausente)."
+            diag = ProntidaoBootOllama(
+                disponivel=False,
+                endpoint_url=self.endpoint_url,
+                modelo_requisitado=self.modelo,
+                modelo_ativo="",
+                modelos_instalados=(),
+                substituicao_automatica=False,
+                mensagem_diagnostico=msg,
+                latencia_ms=lat_ms,
+            )
+            self.ultimo_diagnostico_boot = diag
+            return diag
+
+        modelos_nomes: List[str] = []
+        for item in dados_json.get("models", []):
+            if isinstance(item, dict):
+                nm = str(item.get("name") or item.get("model") or "").strip()
+                if nm and nm not in modelos_nomes:
+                    modelos_nomes.append(nm)
+
+        if not modelos_nomes:
+            diag_vazio = ProntidaoBootOllama(
+                disponivel=False,
+                endpoint_url=self.endpoint_url,
+                modelo_requisitado=self.modelo,
+                modelo_ativo="",
+                modelos_instalados=(),
+                substituicao_automatica=False,
+                mensagem_diagnostico=(
+                    f"Ollama respondeu em {self.endpoint_url}, mas nenhum modelo está instalado "
+                    "(models=[]). Execute 'ollama pull qwen2.5-coder:7b' ou 'ollama create mothermind -f mothermind.Modelfile'."
+                ),
+                latencia_ms=lat_ms,
+            )
+            self.ultimo_diagnostico_boot = diag_vazio
+            return diag_vazio
+
+        req_orig = self.modelo
+        escolhido, substituiu, msg_sel = self._selecionar_modelo_instalado(req_orig, modelos_nomes)
+        self.modelo = escolhido
+        if substituiu:
+            logger.warning("[OLLAMA-BOOT] %s", msg_sel)
+        diag_ok = ProntidaoBootOllama(
+            disponivel=True,
+            endpoint_url=self.endpoint_url,
+            modelo_requisitado=req_orig,
+            modelo_ativo=escolhido,
+            modelos_instalados=tuple(modelos_nomes),
+            substituicao_automatica=substituiu,
+            mensagem_diagnostico=msg_sel,
+            latencia_ms=lat_ms,
+        )
+        self.ultimo_diagnostico_boot = diag_ok
+        return diag_ok
 
     def _garantir_e_inserir_auditoria(
         self,
@@ -749,3 +915,147 @@ class OllamaAdapter(BaseLLMAdapter):
 
         texto = dados.get("message", {}).get("content", "").strip()
         return texto, tokens, latencia, None
+
+    @staticmethod
+    def _extrair_objeto_json(conteudo: str) -> Optional[Dict[str, Any]]:
+        txt = str(conteudo or "").strip()
+        if not txt:
+            return None
+        try:
+            obj = json.loads(txt)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        m = re.search(r"\{.*\}", txt, re.DOTALL)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                return None
+        return None
+
+    def planejar_passo_cognitivo(
+        self,
+        system_prompt: str,
+        mensagens: Sequence[Dict[str, str]],
+        timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Invoca `POST /api/chat` com `format='json'`, `stream=False`, `temperature=0.1` e
+        sobrescrita explícita de `messages[0]` (`role='system'`), superando o prompt de 4 chaves
+        do `mothermind.Modelfile`. Realiza no máximo 1 tentativa de reparo em JSON malformado;
+        falha explicitamente com `RuntimeError` em erro HTTP/CB/parse (zero fallback simbólico).
+        """
+        to = self.timeout_segundos if timeout_s is None else max(0.2, float(timeout_s))
+        msgs_norm: List[Dict[str, str]] = [{"role": "system", "content": str(system_prompt)}]
+        for m in mensagens:
+            role = str(m.get("role", "user")).strip() or "user"
+            content = str(m.get("content", ""))
+            msgs_norm.append({"role": role, "content": content})
+
+        ctx_hash = hashlib.sha256(
+            json.dumps(msgs_norm, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+        ultimo_raw = ""
+        for tentativa_parse in range(2):
+            msgs_envio = list(msgs_norm)
+            if tentativa_parse == 1:
+                msgs_envio.append(
+                    {
+                        "role": "assistant",
+                        "content": ultimo_raw[:800],
+                    }
+                )
+                msgs_envio.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Sua saída anterior não era um objeto JSON RFC 8259 válido. "
+                            "Responda EXCLUSIVAMENTE com um único objeto JSON válido aderente ao schema do sistema."
+                        ),
+                    }
+                )
+            payload = {
+                "model": self.modelo,
+                "messages": msgs_envio,
+                "format": "json",
+                "stream": False,
+                "options": {"temperature": 0.1},
+            }
+            dados, tokens, latencia, erro = self._executar_requisicao_threaded(payload, to)
+            if erro or not dados:
+                erro_str = str(erro or "Resposta HTTP vazia do Ollama")
+                self._auditar_em_sqlite("planejamento_cognitivo", ctx_hash, erro_str, -1.0, 0, latencia)
+                raise RuntimeError(f"Falha HTTP/CB em planejar_passo_cognitivo ({self.endpoint_url}): {erro_str}")
+
+            conteudo_raw = str(dados.get("message", {}).get("content", "") or "").strip()
+            ultimo_raw = conteudo_raw
+            parsed = self._extrair_objeto_json(conteudo_raw)
+            if parsed is not None:
+                self._auditar_em_sqlite(
+                    "planejamento_cognitivo", ctx_hash, conteudo_raw[:4096], 0.9, tokens, latencia
+                )
+                return parsed
+
+        self._auditar_em_sqlite("planejamento_cognitivo", ctx_hash, ultimo_raw[:4096], -1.0, 0, 0)
+        raise RuntimeError(
+            f"JSON cognitivo inválido retornado por '{self.modelo}' após 1 tentativa de reparo: {ultimo_raw[:200]!r}"
+        )
+
+    def responder_consulta_natural(
+        self,
+        system_prompt: str,
+        pergunta: str,
+        contexto_estado: str = "",
+        timeout_s: Optional[float] = None,
+    ) -> Tuple[str, int, int]:
+        """
+        Consulta natural ativa via `POST /api/chat` sobrescrevendo o `SYSTEM` do Modelfile.
+        Lança `RuntimeError` explícito em erro HTTP/CB/vazio (proibido fallback simbólico).
+        """
+        to = self.timeout_segundos if timeout_s is None else max(0.2, float(timeout_s))
+        corpo_user = (
+            f"{contexto_estado}\n\nPergunta do operador: {pergunta}".strip()
+            if contexto_estado.strip()
+            else str(pergunta)
+        )
+        payload = {
+            "model": self.modelo,
+            "messages": [
+                {"role": "system", "content": str(system_prompt)},
+                {"role": "user", "content": corpo_user},
+            ],
+            "stream": False,
+            "options": {"temperature": 0.2},
+        }
+        ctx_hash = hashlib.sha256(corpo_user.encode("utf-8")).hexdigest()
+        dados, tokens, latencia, erro = self._executar_requisicao_threaded(payload, to)
+        if erro or not dados:
+            erro_str = str(erro or "Resposta vazia do Ollama")
+            self._auditar_em_sqlite("consulta_natural", ctx_hash, erro_str, -1.0, 0, latencia)
+            raise RuntimeError(f"Falha HTTP/CB em responder_consulta_natural ({self.endpoint_url}): {erro_str}")
+
+        conteudo = str(dados.get("message", {}).get("content", "") or "").strip()
+        if not conteudo:
+            self._auditar_em_sqlite("consulta_natural", ctx_hash, "EMPTY_CONTENT", -1.0, tokens, latencia)
+            raise RuntimeError(f"Modelo '{self.modelo}' retornou conteúdo vazio em /api/chat.")
+
+        # Se um Modelfile ainda devolver JSON estruturado, extrai campo legível sem mascarar
+        parsed = self._extrair_objeto_json(conteudo)
+        if parsed is not None:
+            legivel = str(
+                parsed.get("resposta_final")
+                or parsed.get("response")
+                or parsed.get("justificativa")
+                or parsed.get("decisao")
+                or conteudo
+            ).strip()
+            if legivel:
+                conteudo = legivel
+
+        self._auditar_em_sqlite("consulta_natural", ctx_hash, conteudo[:4096], 0.9, tokens, latencia)
+        return conteudo, tokens, latencia

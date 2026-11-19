@@ -29,6 +29,7 @@ import logging
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import sqlite3
 import sys
@@ -151,6 +152,12 @@ def _verificar_pid_ativo(pid: int) -> bool:
 
 def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
     modo_str = str(getattr(args, "modo_llm", "legado")).strip().lower()
+    gguf_path = getattr(args, "gguf", None)
+    if gguf_path is not None and str(gguf_path).strip() and modo_str in (
+        ModoBackendLLM.OLLAMA.value,
+        ModoBackendLLM.LEGADO.value,
+    ):
+        modo_str = ModoBackendLLM.LLAMACPP.value
     if modo_str == ModoBackendLLM.LEGADO.value:
         return ConfiguracaoLLM(modo=ModoBackendLLM.LEGADO)
     if modo_str == ModoBackendLLM.OLLAMA.value:
@@ -159,11 +166,12 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
             endpoint_url=getattr(args, "endpoint", "http://127.0.0.1:11434"),
             modelo=getattr(args, "modelo", "mothermind"),
             exigir_disponibilidade=True,
+            validar_tags_boot=True,
         )
     if modo_str == ModoBackendLLM.LLAMACPP.value:
         return ConfiguracaoLLM(
             modo=ModoBackendLLM.LLAMACPP,
-            caminho_modelo_gguf=getattr(args, "gguf", None),
+            caminho_modelo_gguf=gguf_path,
             exigir_disponibilidade=True,
         )
     raise ValueError(f"Modo LLM CLI inválido: {modo_str!r}")
@@ -696,18 +704,53 @@ def _executar_tool_com_mother(mother: MotherMind, args: argparse.Namespace) -> i
             f"tool:{acao}", "TerminalToolHarness não inicializado.", usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
         )
     try:
-        if acao == "learn":
+        if acao in ("learn", "add"):
+            nome_flag = getattr(args, "nome", None)
+            nome_pos = getattr(args, "nome_posicional", None)
+            nome_tool = str(nome_flag or nome_pos or "").strip()
+            if not nome_tool:
+                return _emitir_erro_estruturado(
+                    f"tool:{acao}",
+                    f"Informe o nome da ferramenta (ex.: 'tool {acao} nmap' ou 'tool {acao} --nome <nome> --binario <bin>').",
+                    usar_json,
+                    CodigoSaidaCLI.ERRO_USO,
+                )
+
+            bin_flag = getattr(args, "binario", None)
+            binario_tool = str(bin_flag).strip() if (bin_flag and str(bin_flag).strip()) else (shutil.which(nome_tool) or nome_tool)
+
             args_brutos = _limpar_args_extra(args.args_extra)
+            if nome_flag and nome_pos:
+                args_brutos = [str(nome_pos), *args_brutos]
+
             prefixo_args, args_in = _resolver_prefixo_e_args_tool(
-                args.binario, args_brutos, getattr(args, "prefixo_args", None)
+                binario_tool, args_brutos, getattr(args, "prefixo_args", None)
             )
             ficha_reg = harness.registrar_ferramenta(
-                nome=args.nome,
-                binario=args.binario,
+                nome=nome_tool,
+                binario=binario_tool,
                 usar_help=True,
                 timeout_s=min(5.0, float(args.timeout)),
                 prefixo_args=prefixo_args,
             )
+            if not args_in:
+                encontrou_bin = bool(ficha_reg.caminho_resolvido)
+                payload_reg = {
+                    "ficha": asdict(ficha_reg),
+                    "resultado": None,
+                    "impasse": None,
+                }
+                if usar_json:
+                    _emitir_saida(payload_reg, usar_json=True)
+                else:
+                    _emitir_saida(
+                        f"[TOOL-LEARN:{ficha_reg.nome}] bin={ficha_reg.caminho_resolvido or ficha_reg.binario} "
+                        f"flags={len(ficha_reg.flags_descobertas)} alvo_posicional={ficha_reg.aceita_alvo_posicional}",
+                        usar_json=False,
+                        erro=not encontrou_bin,
+                    )
+                return int(CodigoSaidaCLI.SUCESSO if encontrou_bin else CodigoSaidaCLI.ERRO_OPERACIONAL)
+
             res, ficha_final, impasse = harness.aprender_e_executar(
                 nome_tool=ficha_reg.nome,
                 args_iniciais=args_in,
@@ -752,13 +795,14 @@ def _executar_tool_com_mother(mother: MotherMind, args: argparse.Namespace) -> i
                         "tool:run", "Informe --nome registrado ou --binario.", usar_json, CodigoSaidaCLI.ERRO_USO
                     )
                 binario = ficha.binario if ficha is not None else nome
-            if (
-                ficha is not None
-                and getattr(ficha, "prefixo_args", ())
-                and tuple(args_in[: len(ficha.prefixo_args)]) != ficha.prefixo_args
-            ):
-                args_in = [*ficha.prefixo_args, *args_in]
-            argv_cmd = [str(binario), *args_in]
+            argv_cmd = list(
+                ProcessadorSoberanoMotherMind._montar_argv_ferramenta(
+                    ficha=ficha,
+                    binario=str(binario),
+                    args_in=args_in,
+                    alvo_recurso=str(args.alvo),
+                )
+            )
             dom = DominioOperacional.REDE_SONDA if args.dominio == "rede" else DominioOperacional.CLI_TERMINAL
             pedir_sonda = (
                 (str(args.alvo), int(args.porta))
@@ -1294,18 +1338,19 @@ def _cmd_ui(args: argparse.Namespace) -> int:
                 "ui", str(exc), False, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
             )
 
-    telemetria = TelemetriaStream(mostrar_no_terminal=False, limite_historico=500)
-    telemetria.configurar_modo_tui(True, limite_historico=500)
-    telemetria.iniciar()
-
+    # Fail-fast obrigatório: valida motor LLM (GET /api/tags ou --gguf) ANTES de criar
+    # TelemetriaStream, OrquestradorColoniaViva, MotherMindConsoleWorker ou TerminalRawGuard.
     mother, cod_boot = _instanciar_mothermind_cli(args, "ui", silencioso=True)
     if mother is None:
-        telemetria.encerrar()
         return cod_boot
 
+    telemetria: Optional[TelemetriaStream] = None
     orq: Optional[OrquestradorColoniaViva] = None
     worker: Optional[MotherMindConsoleWorker] = None
     try:
+        telemetria = TelemetriaStream(mostrar_no_terminal=False, limite_historico=500)
+        telemetria.configurar_modo_tui(True, limite_historico=500)
+        telemetria.iniciar()
         mother.vincular_telemetria_stream(telemetria)
         if args.max_spores is not None and mother.policy_engine is not None:
             mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
@@ -1347,7 +1392,8 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         if orq is not None:
             orq.parar(aguardar_s=5.0)
         mother.vincular_telemetria_stream(None)
-        telemetria.encerrar()
+        if telemetria is not None:
+            telemetria.encerrar()
         mother.fechar()
 
 
@@ -1358,15 +1404,24 @@ def _adicionar_flags_comuns_subparser(p: argparse.ArgumentParser, usar_default_g
     p.add_argument("--json", action="store_true", default=dflt_json, help="Saída em JSON.")
 
 
-def _adicionar_flags_llm(p: argparse.ArgumentParser, usar_default_global: bool) -> None:
-    dflt_modo = "legado" if usar_default_global else argparse.SUPPRESS
+def _adicionar_flags_llm(
+    p: argparse.ArgumentParser,
+    usar_default_global: bool,
+    modo_padrao: str = "legado",
+) -> None:
+    dflt_modo = modo_padrao if usar_default_global else argparse.SUPPRESS
     dflt_mod = "mothermind" if usar_default_global else argparse.SUPPRESS
     dflt_end = "http://127.0.0.1:11434" if usar_default_global else argparse.SUPPRESS
     dflt_gguf = None if usar_default_global else argparse.SUPPRESS
-    p.add_argument("--modo-llm", default=dflt_modo, choices=("legado", "ollama", "llamacpp"), help="Backend LLM explícito.")
+    p.add_argument(
+        "--modo-llm",
+        default=dflt_modo,
+        choices=("legado", "ollama", "llamacpp"),
+        help=f"Backend LLM (padrão neste comando: {modo_padrao}).",
+    )
     p.add_argument("--modelo", default=dflt_mod, help="Nome do modelo Ollama.")
     p.add_argument("--endpoint", default=dflt_end, help="Endpoint HTTP do Ollama.")
-    p.add_argument("--gguf", default=dflt_gguf, help="Caminho para modelo GGUF local (llamacpp).")
+    p.add_argument("--gguf", default=dflt_gguf, help="Caminho para modelo GGUF local (seleciona llamacpp).")
 
 
 def _registrar_subparsers_policy(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
@@ -1439,17 +1494,22 @@ def _registrar_subparsers_tool(parser: argparse.ArgumentParser, usar_default_glo
         _adicionar_flags_llm(parser, True)
     sub = parser.add_subparsers(dest="acao_tool", required=True)
 
-    p_learn = sub.add_parser("learn", help="Registra e aprende flags via --help real e PEP anti-injection.")
+    p_learn = sub.add_parser(
+        "learn",
+        aliases=("add",),
+        help="Registra e aprende flags via --help real e PEP anti-injection (aceita nome posicional).",
+    )
     _adicionar_flags_comuns_subparser(p_learn, False)
     _adicionar_flags_llm(p_learn, False)
-    p_learn.add_argument("--nome", required=True)
-    p_learn.add_argument("--binario", required=True)
+    p_learn.add_argument("nome_posicional", nargs="?", default=None, help="Nome da ferramenta (ex.: nmap, curl, python).")
+    p_learn.add_argument("--nome", default=None)
+    p_learn.add_argument("--binario", default=None)
     p_learn.add_argument("--prefixo-args", default=None, help="Prefixo antes dos argumentos (ex: script.py).")
     p_learn.add_argument("--alvo", default="local")
     p_learn.add_argument("--timeout", type=float, default=10.0)
     p_learn.add_argument("--max-tentativas", type=int, default=3)
     p_learn.add_argument("--exigir-json", action="store_true")
-    p_learn.add_argument("args_extra", nargs=argparse.REMAINDER)
+    p_learn.add_argument("args_extra", nargs="*")
 
     p_run = sub.add_parser("run", help="Executa ferramenta sob governança PolicyEngine + Escudo + SporeChassis.")
     _adicionar_flags_comuns_subparser(p_run, False)
@@ -1573,7 +1633,7 @@ def construir_parser() -> argparse.ArgumentParser:
     p_shell = sub.add_parser("shell", help="Sessão interativa contínua Actor REPL para governo da colônia.")
     p_shell.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
     p_shell.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial.")
-    _adicionar_flags_llm(p_shell, True)
+    _adicionar_flags_llm(p_shell, True, modo_padrao="ollama")
     p_shell.add_argument("--json", action="store_true", help="Saída em JSON.")
 
     p_ui = sub.add_parser(
@@ -1594,7 +1654,7 @@ def construir_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--cols", type=int, default=None, help="Largura fixa em colunas para renderização.")
     p_ui.add_argument("--rows", type=int, default=None, help="Altura fixa em linhas para renderização.")
     p_ui.add_argument("--sem-mouse", action="store_true", help="Desativa captura de cliques SGR do mouse.")
-    _adicionar_flags_llm(p_ui, True)
+    _adicionar_flags_llm(p_ui, True, modo_padrao="ollama")
 
     return parser
 

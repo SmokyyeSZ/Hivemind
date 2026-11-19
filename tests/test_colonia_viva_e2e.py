@@ -356,46 +356,109 @@ class TestColoniaVivaE2E(unittest.TestCase):
     def test_e2e_05_main_shell_actor_repl_eof_e_comandos_reais(self) -> None:
         import json
 
-        with tempfile.TemporaryDirectory() as tmp:
-            db_path = os.path.join(tmp, "shell_actor.db")
-            proc = subprocess.Popen(
-                [sys.executable, os.path.join(RAIZ, "main.py"), "shell", "--db", db_path, "--max-spores", "5", "--json"],
-                cwd=RAIZ,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-            )
-            script_comandos = "\n".join(
-                [
-                    "help",
-                    "status",
-                    "policy create --nome regra_shell --efeito ALLOW --alvos 127.0.0.1",
-                    "swarm pause",
-                    "swarm scale 9",
-                    "swarm resume",
-                    "db checkpoint",
-                    "status",
-                ]
-            ) + "\n"
-            stdout_txt, stderr_txt = proc.communicate(input=script_comandos, timeout=25.0)
-            self.assertEqual(proc.returncode, 0, stderr_txt)
-            self.assertIn('"shell": "PRONTO"', stdout_txt)
-            self.assertIn('"max_spores": 9', stdout_txt)
-            self.assertIn('"nome": "regra_shell"', stdout_txt)
-            self.assertIn('"busy": 0', stdout_txt)
-            # Valida saída por JSON integrity pós-EOF confirmando ZERO corrupção no desligamento
-            r_int = subprocess.run(
-                [sys.executable, os.path.join(RAIZ, "main.py"), "db", "--db", db_path, "--json", "integrity"],
-                cwd=RAIZ,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=15.0,
-            )
-            self.assertEqual(r_int.returncode, 0, r_int.stderr)
-            self.assertEqual(json.loads(r_int.stdout)["integrity_check"], "ok")
+        class _HandlerTagsShell(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/tags"):
+                    corpo = json.dumps({"models": [{"name": "mothermind"}]}).encode("utf-8")
+                    ctype = "application/json; charset=utf-8"
+                else:
+                    corpo = b"Ollama is running"
+                    ctype = "text/plain; charset=utf-8"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(corpo)))
+                self.end_headers()
+                self.wfile.write(corpo)
+
+        srv_sh = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HandlerTagsShell)
+        porta_sh = srv_sh.server_address[1]
+        t_sh = threading.Thread(target=srv_sh.serve_forever, daemon=True)
+        t_sh.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = os.path.join(tmp, "shell_actor.db")
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        os.path.join(RAIZ, "main.py"),
+                        "shell",
+                        "--db",
+                        db_path,
+                        "--max-spores",
+                        "5",
+                        "--endpoint",
+                        f"http://127.0.0.1:{porta_sh}",
+                        "--json",
+                    ],
+                    cwd=RAIZ,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
+                script_comandos = "\n".join(
+                    [
+                        "help",
+                        "status",
+                        "policy create --nome regra_shell --efeito ALLOW --alvos 127.0.0.1",
+                        "swarm pause",
+                        "swarm scale 9",
+                        "swarm resume",
+                        "db checkpoint",
+                        "status",
+                    ]
+                ) + "\n"
+                stdout_txt, stderr_txt = proc.communicate(input=script_comandos, timeout=25.0)
+                self.assertEqual(proc.returncode, 0, stderr_txt)
+                self.assertIn('"shell": "PRONTO"', stdout_txt)
+                self.assertIn('"max_spores": 9', stdout_txt)
+                self.assertIn('"nome": "regra_shell"', stdout_txt)
+                self.assertIn('"busy": 0', stdout_txt)
+                # Valida saída por JSON integrity pós-EOF confirmando ZERO corrupção no desligamento
+                r_int = subprocess.run(
+                    [sys.executable, os.path.join(RAIZ, "main.py"), "db", "--db", db_path, "--json", "integrity"],
+                    cwd=RAIZ,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=15.0,
+                )
+                self.assertEqual(r_int.returncode, 0, r_int.stderr)
+                self.assertEqual(json.loads(r_int.stdout)["integrity_check"], "ok")
+
+                # Valida boot fail-fast (rc == 4) quando porta Ollama está fechada
+                s_closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    s_closed.bind(("127.0.0.1", 0))
+                    porta_off = s_closed.getsockname()[1]
+                finally:
+                    s_closed.close()
+                r_off = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(RAIZ, "main.py"),
+                        "shell",
+                        "--db",
+                        os.path.join(tmp, "shell_off.db"),
+                        "--endpoint",
+                        f"http://127.0.0.1:{porta_off}",
+                    ],
+                    cwd=RAIZ,
+                    input="",
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=15.0,
+                )
+                self.assertEqual(r_off.returncode, 4, r_off.stderr)
+        finally:
+            srv_sh.shutdown()
+            srv_sh.server_close()
+            t_sh.join(timeout=2.0)
 
     def test_e2e_06_adversariais_backpressure_injection_ro_db_busy_e_sinal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -617,9 +680,14 @@ class TestColoniaVivaE2E(unittest.TestCase):
                     return
 
                 def do_GET(self) -> None:
-                    corpo = b"Ollama is running"
+                    if self.path.startswith("/api/tags"):
+                        corpo = json.dumps({"models": [{"name": "mothermind"}]}).encode("utf-8")
+                        ctype = "application/json; charset=utf-8"
+                    else:
+                        corpo = b"Ollama is running"
+                        ctype = "text/plain; charset=utf-8"
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(corpo)))
                     self.end_headers()
                     self.wfile.write(corpo)
@@ -818,8 +886,14 @@ class TestColoniaVivaE2E(unittest.TestCase):
                 return
 
             def do_GET(self) -> None:
-                corpo = b"Ollama is running"
+                if self.path.startswith("/api/tags"):
+                    corpo = json.dumps({"models": [{"name": "mothermind"}]}).encode("utf-8")
+                    ctype = "application/json; charset=utf-8"
+                else:
+                    corpo = b"Ollama is running"
+                    ctype = "text/plain; charset=utf-8"
                 self.send_response(200)
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(corpo)))
                 self.end_headers()
                 self.wfile.write(corpo)

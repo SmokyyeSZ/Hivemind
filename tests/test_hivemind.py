@@ -751,13 +751,66 @@ class TestHivemindColonia(unittest.TestCase):
         self.assertIn("cacador_ctf", restaurados)
         self.assertEqual(restaurados["cacador_ctf"], 53.0)
 
-        # Verifica Córtex Deliberativo da MotherMind
-        delib = self.mother.deliberar_em_linguagem_natural(
-            "Status geral dos Tiers e sinapses?", yuki=yuki_fresca, nythral=nythral
+        # Verifica Córtex Deliberativo da MotherMind via servidor HTTP loopback IPv4 real (zero fallback simbólico)
+        import http.server
+        import json
+        import threading
+        from Core.ollama_adapter import OllamaAdapter
+
+        class _HandlerDelibLoopback(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+            def do_GET(self) -> None:
+                body = json.dumps({"models": [{"name": "mothermind"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                tam = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(tam)
+                body = json.dumps(
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Tiers 1, 2 e 3 conquistados com sinapses cacador_ctf íntegras.",
+                        },
+                        "eval_count": 18,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv_delib = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HandlerDelibLoopback)
+        t_delib = threading.Thread(target=srv_delib.serve_forever, daemon=True)
+        t_delib.start()
+        adapter_delib = OllamaAdapter(
+            endpoint_url=f"http://127.0.0.1:{srv_delib.server_address[1]}",
+            modelo="mothermind",
+            timeout_segundos=5.0,
         )
-        self.assertEqual(delib["tiers_ctf_dominados"], [1, 2, 3])
-        self.assertIn("cacador_ctf", delib["castas_persistidas"])
-        self.assertEqual(len(delib["cadeia_raciocinio"]), 4)
+        adapter_ant = self.mother.llm_adapter
+        self.mother.llm_adapter = adapter_delib
+        try:
+            delib = self.mother.deliberar_em_linguagem_natural(
+                "Status geral dos Tiers e sinapses?", yuki=yuki_fresca, nythral=nythral
+            )
+            self.assertEqual(delib["tiers_ctf_dominados"], [1, 2, 3])
+            self.assertIn("cacador_ctf", delib["castas_persistidas"])
+            self.assertEqual(len(delib["cadeia_raciocinio"]), 4)
+            self.assertTrue(str(delib["modo_motor"]).startswith("LLM_LOCAL_OLLAMA"))
+        finally:
+            self.mother.llm_adapter = adapter_ant
+            adapter_delib.fechar()
+            srv_delib.shutdown()
+            srv_delib.server_close()
+            t_delib.join(timeout=2.0)
 
 
 if __name__ == "__main__":

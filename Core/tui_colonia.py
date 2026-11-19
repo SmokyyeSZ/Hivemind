@@ -40,6 +40,8 @@ import shutil
 import signal
 import sqlite3
 import sys
+import textwrap
+import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 import unicodedata
@@ -138,6 +140,33 @@ def sanitizar_texto_tui(texto: str) -> str:
             continue
         saida.append(ch)
     return "".join(saida)
+
+
+def quebrar_texto_multilinha(texto: str, largura: int) -> List[str]:
+    """
+    Preserva quebras de linha reais (`\\n`) ANTES da sanitização VT e aplica word-wrap
+    estrito na largura em células (`max(1, largura)`), sem truncamento com reticências `…`.
+    """
+    larg_ef = max(1, int(largura))
+    linhas_raw = str(texto or "").splitlines()
+    if not linhas_raw:
+        return [""]
+    saida: List[str] = []
+    for lin_raw in linhas_raw:
+        lin = sanitizar_texto_tui(lin_raw)
+        if not lin:
+            saida.append("")
+            continue
+        wrapped = textwrap.wrap(
+            lin,
+            width=larg_ef,
+            replace_whitespace=False,
+            drop_whitespace=False,
+            break_long_words=True,
+            break_on_hyphens=False,
+        )
+        saida.extend(wrapped if wrapped else [""])
+    return saida
 
 
 def _rgb_para_ansi256(rgb: Tuple[int, int, int]) -> int:
@@ -487,6 +516,8 @@ class ParserEntradaVT:
         "O": "END",
         "S": "DELETE",
         ";": "F1",
+        "<": "F2",
+        "=": "F3",
     }
 
     _MAPA_CSI_FINAL: Dict[str, str] = {
@@ -505,6 +536,16 @@ class ParserEntradaVT:
         "5": "PAGEUP",
         "6": "PAGEDOWN",
         "11": "F1",
+        "12": "F2",
+        "13": "F3",
+    }
+
+    _MAPA_SS3: Dict[str, str] = {
+        "\x1bOP": "F1",
+        "\x1bOQ": "F2",
+        "\x1bOR": "F3",
+        "\x1bOH": "HOME",
+        "\x1bOF": "END",
     }
 
     _RE_SGR_MOUSE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
@@ -539,12 +580,9 @@ class ParserEntradaVT:
                 if self._buf.startswith("\x1bO"):
                     seq = self._buf
                     self._buf = ""
-                    if seq == "\x1bOP":
-                        eventos.append(EventoEntradaTUI("KEY", "F1"))
-                    elif seq == "\x1bOH":
-                        eventos.append(EventoEntradaTUI("KEY", "HOME"))
-                    elif seq == "\x1bOF":
-                        eventos.append(EventoEntradaTUI("KEY", "END"))
+                    nome_ss3 = self._MAPA_SS3.get(seq)
+                    if nome_ss3 is not None:
+                        eventos.append(EventoEntradaTUI("KEY", nome_ss3))
                     else:
                         eventos.append(EventoEntradaTUI("KEY", "ESC"))
                     continue
@@ -603,6 +641,10 @@ class ParserEntradaVT:
             botao = int(m_mouse.group(1))
             mx = int(m_mouse.group(2))
             my = int(m_mouse.group(3))
+            if botao == 64:
+                return EventoEntradaTUI("MOUSE", "WHEEL_UP", x=mx, y=my, botao=64)
+            if botao == 65:
+                return EventoEntradaTUI("MOUSE", "WHEEL_DOWN", x=mx, y=my, botao=65)
             acao = "PRESS" if m_mouse.group(4) == "M" else "RELEASE"
             return EventoEntradaTUI("MOUSE", acao, x=mx, y=my, botao=botao)
 
@@ -675,6 +717,14 @@ class TerminalRawGuard:
             self._sinal_resize = False
             return True
         return False
+
+    def definir_mouse(self, habilitar: bool) -> None:
+        """Ativa ou desativa captura de mouse SGR 1000/1006 em tempo real no TTY."""
+        self.habilitar_mouse = bool(habilitar)
+        if self._ativo:
+            self._escrever_saida(
+                "\033[?1000h\033[?1006h" if self.habilitar_mouse else "\033[?1006l\033[?1000l"
+            )
 
     def _escrever_saida(self, seq: str) -> None:
         if not seq:
@@ -1119,21 +1169,127 @@ class CockpitColoniaTUI:
         self._buffer_prompt: str = ""
         self._historico_comandos: List[str] = []
         self._idx_hist_cmd: int = -1
-        self._scroll_log: int = 0
+        self._scroll_q3: int = 0
+        self._scroll_q4: int = 0
         self._quadrante_foco: int = 4
+        self._q4_expandido: bool = False
         self._mostrar_ajuda: bool = False
         self._encerrar_solicitado: bool = False
+        self._vt_controles_pendentes: List[str] = []
+        self._guard_ativo: Optional[TerminalRawGuard] = None
+        self._descoberta_path_iniciada: bool = False
 
-        self._historico_mother: Deque[Tuple[str, str]] = deque(maxlen=80)
+        self._historico_mother: Deque[Tuple[str, str]] = deque(maxlen=400)
         self._deliberacao_ativa: Optional[Any] = None
         if self.somente_observador:
             self._historico_mother.append(
                 ("INFO", "Modo Observador ativo (?mode=ro): zero escrita em hivemind.db.")
             )
         else:
+            adapter_boot = getattr(self.mother, "llm_adapter", None) if self.mother is not None else None
+            diag_boot = getattr(adapter_boot, "ultimo_diagnostico_boot", None) if adapter_boot is not None else None
+            if diag_boot is not None and getattr(diag_boot, "substituicao_automatica", False):
+                self._historico_mother.append(
+                    ("ALERT", f"[OLLAMA-BOOT] {diag_boot.mensagem_diagnostico}")
+                )
             self._historico_mother.append(
-                ("MOTHER", "MotherMind pronta. Digite comando (help, status, policy, tool, swarm) ou pergunta.")
+                (
+                    "MOTHER",
+                    "MotherMind pronta (LLM ativo). Comandos: help, status, policy, tool learn <nome>, "
+                    "swarm, /expand (F2), /mouse (F3) ou linguagem natural.",
+                )
             )
+
+    @property
+    def _scroll_log(self) -> int:
+        return self._scroll_q3
+
+    @_scroll_log.setter
+    def _scroll_log(self, valor: int) -> None:
+        self._scroll_q3 = max(0, int(valor))
+
+    @staticmethod
+    def _geometria_quadrantes(
+        colunas: int, linhas: int, q4_expandido: bool = False
+    ) -> Dict[int, Tuple[int, int, int, int]]:
+        """Geometria pura única `(x, y, w, h)` para Q1..Q4 usada igualmente por render e hit-test."""
+        cols = max(20, int(colunas))
+        rows = max(10, int(linhas))
+        body_y = 1
+        body_h = max(4, rows - 2)
+        if q4_expandido:
+            return {4: (0, body_y, cols, body_h)}
+        h_top = max(2, (body_h * 45) // 100)
+        h_bot = max(2, body_h - h_top)
+        w_left = max(10, (cols * 48) // 100)
+        w_right = max(10, cols - w_left)
+        return {
+            1: (0, body_y, w_left, h_top),
+            2: (w_left, body_y, w_right, h_top),
+            3: (0, body_y + h_top, w_left, h_bot),
+            4: (w_left, body_y + h_top, w_right, h_bot),
+        }
+
+    def _alternar_expandir_q4(self) -> None:
+        self._q4_expandido = not self._q4_expandido
+        if self._q4_expandido:
+            self._quadrante_foco = 4
+        if self._grid is not None:
+            self._grid.invalidar_front()
+
+    def _alternar_mouse(self) -> str:
+        """Alterna captura de mouse VT SGR 1000/1006 sincronizada com `TerminalRawGuard`."""
+        self.habilitar_mouse = not self.habilitar_mouse
+        seq = "\033[?1000h\033[?1006h" if self.habilitar_mouse else "\033[?1006l\033[?1000l"
+        if self._guard_ativo is not None and self._guard_ativo._ativo:
+            self._guard_ativo.definir_mouse(self.habilitar_mouse)
+        else:
+            if self._guard_ativo is not None:
+                self._guard_ativo.habilitar_mouse = self.habilitar_mouse
+            self._vt_controles_pendentes.append(seq)
+        estado = (
+            "ATIVADA (clique/wheel TUI)"
+            if self.habilitar_mouse
+            else "DESATIVADA (selecao nativa de texto no terminal)"
+        )
+        self._historico_mother.append(("INFO", f"[TUI-MOUSE] Captura mouse VT {estado}."))
+        self._scroll_q4 = 0
+        return seq
+
+    def drenar_controles_vt(self) -> str:
+        """Retorna e limpa sequências VT pendentes (ex.: toggle de mouse F3 em modo headless)."""
+        if not self._vt_controles_pendentes:
+            return ""
+        saida = "".join(self._vt_controles_pendentes)
+        self._vt_controles_pendentes.clear()
+        return saida
+
+    def _iniciar_autodescoberta_path_async(self) -> None:
+        """Dispara descoberta idempotente de ferramentas no $PATH em thread daemon sem travar boot."""
+        if self.somente_observador or self.mother is None or self._descoberta_path_iniciada:
+            return
+        harness = getattr(self.mother, "terminal_harness", None)
+        if harness is None or not hasattr(harness, "autodescobrir_ferramentas_path"):
+            return
+        self._descoberta_path_iniciada = True
+        try:
+            if hasattr(harness, "verificar_catalogo_inicial_rapido"):
+                _ = harness.verificar_catalogo_inicial_rapido()
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            logger.debug("[TUI-DISCOVERY] Leitura rápida de catálogo falhou: %s", exc)
+
+        def _worker_discovery() -> None:
+            try:
+                harness.autodescobrir_ferramentas_path(aprender_help=True, timeout_help_s=1.5)
+            except (sqlite3.Error, OSError, RuntimeError) as exc:
+                logger.debug("[TUI-DISCOVERY] Autodescoberta $PATH interrompida: %s", exc)
+
+        t_disc = threading.Thread(
+            target=_worker_discovery,
+            name="HivemindPathDiscovery",
+            daemon=True,
+        )
+        t_disc.start()
 
     def _coletar_telemetria_atual(self) -> Tuple[Optional[Any], SnapshotBancoExterno, List[Any]]:
         tel_col = self.colonia.obter_telemetria() if self.colonia is not None else None
@@ -1174,16 +1330,20 @@ class CockpitColoniaTUI:
         return tel_col, snap_db, eventos_stream
 
     def _incorporar_resposta_mother(self, resp: Any) -> None:
+        eh_parcial = bool(getattr(resp, "eh_parcial", False))
         if getattr(resp, "encerrar_ui", False):
             self._encerrar_solicitado = True
         if getattr(resp, "requer_escolha_operador", False):
             self._deliberacao_ativa = getattr(resp, "deliberacao_pendente", None)
             self._historico_mother.append(("ALERT", str(getattr(resp, "resumo_texto", ""))))
         else:
-            self._deliberacao_ativa = None
-            self._historico_mother.append(("MOTHER", str(getattr(resp, "resumo_texto", ""))))
+            if not eh_parcial:
+                self._deliberacao_ativa = None
+            tag_msg = "INFO" if eh_parcial else "MOTHER"
+            self._historico_mother.append((tag_msg, str(getattr(resp, "resumo_texto", ""))))
         for linha in getattr(resp, "linhas_detalhe", ()) or ():
             self._historico_mother.append(("DETAIL", str(linha)))
+        self._scroll_q4 = 0
 
     def processar_evento_entrada(self, ev: EventoEntradaTUI) -> None:
         if ev.tipo == "EOF":
@@ -1200,6 +1360,10 @@ class CockpitColoniaTUI:
                     self._buffer_prompt = ""
             elif val == "F1":
                 self._mostrar_ajuda = not self._mostrar_ajuda
+            elif val == "F2":
+                self._alternar_expandir_q4()
+            elif val == "F3":
+                self._alternar_mouse()
             elif val == "BACKSPACE":
                 self._buffer_prompt = self._buffer_prompt[:-1]
             elif val == "CTRL_U":
@@ -1208,9 +1372,15 @@ class CockpitColoniaTUI:
                 if self._grid is not None:
                     self._grid.invalidar_front()
             elif val == "PAGEUP":
-                self._scroll_log = min(200, self._scroll_log + 5)
+                if self._q4_expandido or self._quadrante_foco == 4:
+                    self._scroll_q4 = min(4000, self._scroll_q4 + 5)
+                else:
+                    self._scroll_q3 = min(4000, self._scroll_q3 + 5)
             elif val == "PAGEDOWN":
-                self._scroll_log = max(0, self._scroll_log - 5)
+                if self._q4_expandido or self._quadrante_foco == 4:
+                    self._scroll_q4 = max(0, self._scroll_q4 - 5)
+                else:
+                    self._scroll_q3 = max(0, self._scroll_q3 - 5)
             elif val == "UP":
                 if self._historico_comandos:
                     if self._idx_hist_cmd < 0:
@@ -1229,19 +1399,36 @@ class CockpitColoniaTUI:
             elif val == "ENTER":
                 self._submeter_prompt_atual()
             elif val == "TAB":
-                self._quadrante_foco = (self._quadrante_foco % 4) + 1
+                if not self._q4_expandido:
+                    self._quadrante_foco = (self._quadrante_foco % 4) + 1
         elif ev.tipo == "CHAR":
             if ev.valor == "?" and not self._buffer_prompt:
                 self._mostrar_ajuda = not self._mostrar_ajuda
             else:
                 self._buffer_prompt += ev.valor
-        elif ev.tipo == "MOUSE" and ev.valor == "PRESS" and self._grid is not None:
-            mid_x = self._grid.colunas // 2
-            mid_y = self._grid.linhas // 2
-            if ev.y <= mid_y:
-                self._quadrante_foco = 1 if ev.x <= mid_x else 2
-            else:
-                self._quadrante_foco = 3 if ev.x <= mid_x else 4
+        elif ev.tipo == "MOUSE":
+            cols = self._grid.colunas if self._grid is not None else 120
+            rows = self._grid.linhas if self._grid is not None else 40
+            cx = int(ev.x) - 1
+            cy = int(ev.y) - 1
+            geoms = self._geometria_quadrantes(cols, rows, self._q4_expandido)
+            quad_alvo: Optional[int] = None
+            for q_id, (qx, qy, qw, qh) in geoms.items():
+                if qx <= cx < (qx + qw) and qy <= cy < (qy + qh):
+                    quad_alvo = q_id
+                    break
+            if ev.valor == "PRESS" and quad_alvo is not None:
+                self._quadrante_foco = quad_alvo
+            elif ev.valor == "WHEEL_UP":
+                if self._q4_expandido or quad_alvo == 4:
+                    self._scroll_q4 = min(4000, self._scroll_q4 + 3)
+                elif quad_alvo == 3:
+                    self._scroll_q3 = min(4000, self._scroll_q3 + 3)
+            elif ev.valor == "WHEEL_DOWN":
+                if self._q4_expandido or quad_alvo == 4:
+                    self._scroll_q4 = max(0, self._scroll_q4 - 3)
+                elif quad_alvo == 3:
+                    self._scroll_q3 = max(0, self._scroll_q3 - 3)
 
     def _submeter_prompt_atual(self) -> None:
         cmd = self._buffer_prompt.strip()
@@ -1251,16 +1438,28 @@ class CockpitColoniaTUI:
             return
         self._historico_comandos.append(cmd)
         self._historico_mother.append(("USER", f"> {cmd}"))
+        self._scroll_q4 = 0
 
         low = cmd.lstrip("/").lower()
         if low in ("exit", "quit", "sair"):
             self._encerrar_solicitado = True
             return
+        if low in ("expand", "expandir", "full"):
+            self._alternar_expandir_q4()
+            estado_exp = "EXPANDIDO (tela cheia)" if self._q4_expandido else "NORMAL (4 quadrantes)"
+            self._historico_mother.append(("INFO", f"[TUI-EXPAND] Quadrante 4 em modo {estado_exp}."))
+            return
+        if low in ("mouse", "selecao"):
+            self._alternar_mouse()
+            return
 
         if self.somente_observador or self.console_worker is None:
             if low in ("help", "?", "ajuda"):
                 self._historico_mother.append(
-                    ("INFO", "Modo Observador: comandos locais disponíveis: /help | /status | /spores | /quit")
+                    (
+                        "INFO",
+                        "Modo Observador: comandos locais: /help | /status | /spores | /expand (F2) | /mouse (F3) | /quit",
+                    )
                 )
             elif low in ("status", "spores", "slots"):
                 _, snap = self.observador_db.poll(forcar=True)
@@ -1467,8 +1666,13 @@ class CockpitColoniaTUI:
         snap_db: SnapshotBancoExterno,
     ) -> None:
         borda = PaletaTriade.YUKI_ACCENT if self._quadrante_foco == 3 else PaletaTriade.YUKI_BORDER
+        titulo_q3 = (
+            f"3:TELEMETRIA & AUDIT WAL [^{self._scroll_q3}]"
+            if self._scroll_q3 > 0
+            else "3:TELEMETRIA & AUDIT WAL"
+        )
         grid.desenhar_caixa(
-            x, y, w, h, "3:TELEMETRIA & AUDIT WAL", borda, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL
+            x, y, w, h, titulo_q3, borda, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL
         )
         iw = max(1, w - 2)
         ih = max(1, h - 2)
@@ -1488,20 +1692,28 @@ class CockpitColoniaTUI:
 
         for au in reversed(snap_db.ultimos_audits):
             acao = str(au.get("acao", "AUDIT"))
-            cor_au = PaletaTriade.MOTHER_BRIGHT if ("ABSTENTION" in acao or "DENY" in acao) else PaletaTriade.TEXT_MUTED
+            cor_au = PaletaTriade.MOTHER_BRIGHT if ("ABSTENTION" in acao or "DENY" in acao or "VETO" in acao) else PaletaTriade.TEXT_MUTED
             itens.append((cor_au, f"[DB#{au.get('id', 0)}] {acao}: {au.get('detalhe', '')}"))
 
         if not itens:
             itens.append((PaletaTriade.TEXT_MUTED, "Aguardando eventos da colônia ou mutações em hivemind.db..."))
 
-        fim = max(0, len(itens) - self._scroll_log)
+        linhas_exp: List[Tuple[Tuple[int, int, int], str]] = []
+        for cor, texto in itens:
+            for sub_ln in quebrar_texto_multilinha(texto, iw):
+                linhas_exp.append((cor, sub_ln))
+
+        max_scroll = max(0, len(linhas_exp) - ih)
+        if self._scroll_q3 > max_scroll:
+            self._scroll_q3 = max_scroll
+        fim = max(0, len(linhas_exp) - self._scroll_q3)
         ini = max(0, fim - ih)
-        visiveis = itens[ini:fim]
-        for idx, (cor, texto) in enumerate(visiveis):
+        visiveis = linhas_exp[ini:fim]
+        for idx, (cor, texto_ln) in enumerate(visiveis):
             if y + 1 + idx >= y + h - 1:
                 break
             grid.escrever_texto(
-                x + 1, y + 1 + idx, texto, fg=cor, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                x + 1, y + 1 + idx, texto_ln, fg=cor, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
             )
 
     def _desenhar_q4_mothermind(
@@ -1516,9 +1728,15 @@ class CockpitColoniaTUI:
         borda = (
             PaletaTriade.MOTHER_CRIMSON
             if tem_pend
-            else (PaletaTriade.YUKI_ACCENT if self._quadrante_foco == 4 else PaletaTriade.YUKI_BORDER)
+            else (PaletaTriade.YUKI_ACCENT if (self._quadrante_foco == 4 or self._q4_expandido) else PaletaTriade.YUKI_BORDER)
         )
-        titulo = "4:MOTHERMIND [DELIBERACAO PENDENTE]" if tem_pend else "4:MINI-TERMINAL SOBERANO"
+        base_tit = "4:MOTHERMIND [DELIBERACAO PENDENTE]" if tem_pend else "4:MINI-TERMINAL SOBERANO"
+        sufixos: List[str] = []
+        if self._q4_expandido:
+            sufixos.append("FULL")
+        if self._scroll_q4 > 0:
+            sufixos.append(f"^{self._scroll_q4}")
+        titulo = f"{base_tit} [{' '.join(sufixos)}]" if sufixos else base_tit
         cor_tit = PaletaTriade.MOTHER_BRIGHT if tem_pend else PaletaTriade.YUKI_TEXT
         grid.desenhar_caixa(x, y, w, h, titulo, borda, cor_tit, PaletaTriade.VANTABLACK_PANEL)
 
@@ -1545,13 +1763,10 @@ class CockpitColoniaTUI:
             negrito=True,
         )
 
-        # Histórico da conversa + opções de abstenção acima da linha de prompt
-        linhas_log_disp = ih - 1
-        hist = list(self._historico_mother)[-linhas_log_disp:]
-        for idx, (tag, txt) in enumerate(hist):
-            cy = y + 1 + idx
-            if cy >= y_prompt:
-                break
+        # Histórico da conversa com word-wrap multi-linha real (zero '…') + scroll independente _scroll_q4
+        linhas_log_disp = max(0, ih - 1)
+        linhas_exp: List[Tuple[Tuple[int, int, int], bool, str]] = []
+        for tag, txt in self._historico_mother:
             cor = PaletaTriade.YUKI_TEXT
             neg = False
             if tag == "ALERT":
@@ -1561,18 +1776,34 @@ class CockpitColoniaTUI:
                 cor = PaletaTriade.TEXT_BRIGHT
             elif tag == "DETAIL":
                 cor = PaletaTriade.MOTHER_BRIGHT if "(Recomendado)" in txt else PaletaTriade.TEXT_MUTED
+            elif tag == "INFO":
+                cor = PaletaTriade.YUKI_TEXT
+            for sub_ln in quebrar_texto_multilinha(txt, iw):
+                linhas_exp.append((cor, neg, sub_ln))
+
+        max_scroll = max(0, len(linhas_exp) - linhas_log_disp)
+        if self._scroll_q4 > max_scroll:
+            self._scroll_q4 = max_scroll
+        fim = max(0, len(linhas_exp) - self._scroll_q4)
+        ini = max(0, fim - linhas_log_disp)
+        visiveis = linhas_exp[ini:fim]
+        for idx, (cor, neg, texto_ln) in enumerate(visiveis):
+            cy = y + 1 + idx
+            if cy >= y_prompt:
+                break
             grid.escrever_texto(
-                x + 1, cy, txt, fg=cor, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw, negrito=neg
+                x + 1, cy, texto_ln, fg=cor, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw, negrito=neg
             )
 
     def _desenhar_footer(self, grid: CellGrid) -> None:
         r = grid.linhas - 1
         cols = grid.colunas
         grid.preencher_retangulo(0, r, cols, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.YUKI_TEXT)
+        mouse_tag = "ON" if self.habilitar_mouse else "OFF"
         dica = (
-            " AJUDA: Enter=Enviar | 1..4=Resolver Abstenção | PgUp/PgDn=Scroll | Esc=Limpar | F1=Fechar Ajuda | Ctrl+C=Sair"
+            f" AJUDA: Enter=Enviar | 1..4=Abstencao | PgUp/PgDn+Wheel=Scroll Q3/Q4 | F2=/expand | F3=/mouse({mouse_tag}) | Esc=Limpar | Ctrl+C=Sair"
             if self._mostrar_ajuda
-            else " Enter:Enviar | Tab:Foco | PgUp/PgDn:Log | Esc:Limpar | F1:Ajuda | Ctrl+C:Sair"
+            else f" Enter:Enviar | Tab:Foco | PgUp/PgDn:Scroll | F2:Expandir | F3:Mouse({mouse_tag}) | F1:Ajuda | Ctrl+C:Sair"
         )
         grid.escrever_texto(
             0, r, dica, fg=PaletaTriade.YUKI_TEXT, bg=PaletaTriade.YUKI_BAR, max_largura=max(1, cols - 1)
@@ -1593,20 +1824,25 @@ class CockpitColoniaTUI:
 
         self._desenhar_header(grid, tel_col, snap_db)
 
-        body_y = 1
-        body_h = max(4, rows - 2)
-        h_top = max(2, (body_h * 45) // 100)
-        h_bot = max(2, body_h - h_top)
-        w_left = max(10, (cols * 48) // 100)
-        w_right = max(10, cols - w_left)
-
-        self._desenhar_q1_braille(grid, 0, body_y, w_left, h_top, tel_col, snap_db)
-        self._desenhar_q2_slots(grid, w_left, body_y, w_right, h_top, tel_col, snap_db)
-        self._desenhar_q3_telemetria(grid, 0, body_y + h_top, w_left, h_bot, eventos_stream, snap_db)
-        self._desenhar_q4_mothermind(grid, w_left, body_y + h_top, w_right, h_bot)
+        geoms = self._geometria_quadrantes(cols, rows, self._q4_expandido)
+        if 1 in geoms:
+            x1, y1, w1, h1 = geoms[1]
+            self._desenhar_q1_braille(grid, x1, y1, w1, h1, tel_col, snap_db)
+        if 2 in geoms:
+            x2, y2, w2, h2 = geoms[2]
+            self._desenhar_q2_slots(grid, x2, y2, w2, h2, tel_col, snap_db)
+        if 3 in geoms:
+            x3, y3, w3, h3 = geoms[3]
+            self._desenhar_q3_telemetria(grid, x3, y3, w3, h3, eventos_stream, snap_db)
+        if 4 in geoms:
+            x4, y4, w4, h4 = geoms[4]
+            self._desenhar_q4_mothermind(grid, x4, y4, w4, h4)
         self._desenhar_footer(grid)
 
         delta = grid.commit_diff()
+        controles_vt = self.drenar_controles_vt()
+        if controles_vt:
+            delta = controles_vt + delta
         return grid, delta
 
     @staticmethod
@@ -1698,32 +1934,38 @@ class CockpitColoniaTUI:
             return 0
 
         periodo = 1.0 / self.fps
+        if not self.somente_observador:
+            self._iniciar_autodescoberta_path_async()
         with TerminalRawGuard(
             habilitar_mouse=self.habilitar_mouse,
             ativar_alt_screen=True,
         ) as guard:
-            cols_ant, rows_ant = self._obter_geometria_terminal(colunas_fixas, linhas_fixas)
-            while not self._encerrar_solicitado and not guard.sinal_interrupcao_recebido():
-                t0 = time.monotonic()
+            self._guard_ativo = guard
+            try:
+                cols_ant, rows_ant = self._obter_geometria_terminal(colunas_fixas, linhas_fixas)
+                while not self._encerrar_solicitado and not guard.sinal_interrupcao_recebido():
+                    t0 = time.monotonic()
 
-                cols_now, rows_now = self._obter_geometria_terminal(colunas_fixas, linhas_fixas)
-                if guard.consumir_sinal_resize() or (cols_now, rows_now) != (cols_ant, rows_ant):
-                    cols_ant, rows_ant = cols_now, rows_now
-                    if self._grid is not None:
-                        self._grid.redimensionar(cols_now, rows_now)
+                    cols_now, rows_now = self._obter_geometria_terminal(colunas_fixas, linhas_fixas)
+                    if guard.consumir_sinal_resize() or (cols_now, rows_now) != (cols_ant, rows_ant):
+                        cols_ant, rows_ant = cols_now, rows_now
+                        if self._grid is not None:
+                            self._grid.redimensionar(cols_now, rows_now)
 
-                _, delta = self.renderizar_frame_em_buffer(cols_now, rows_now)
-                if delta:
-                    sys.stdout.write(delta)
-                    sys.stdout.flush()
+                    _, delta = self.renderizar_frame_em_buffer(cols_now, rows_now)
+                    if delta:
+                        sys.stdout.write(delta)
+                        sys.stdout.flush()
 
-                restante = periodo - (time.monotonic() - t0)
-                evs = self._ler_entrada_nao_bloqueante(max(0.005, restante))
-                for ev in evs:
-                    self.processar_evento_entrada(ev)
+                    restante = periodo - (time.monotonic() - t0)
+                    evs = self._ler_entrada_nao_bloqueante(max(0.005, restante))
+                    for ev in evs:
+                        self.processar_evento_entrada(ev)
 
-                sobra = periodo - (time.monotonic() - t0)
-                if sobra > 0.002 and not self._encerrar_solicitado:
-                    time.sleep(min(0.02, sobra))
+                    sobra = periodo - (time.monotonic() - t0)
+                    if sobra > 0.002 and not self._encerrar_solicitado:
+                        time.sleep(min(0.02, sobra))
+            finally:
+                self._guard_ativo = None
 
         return 0

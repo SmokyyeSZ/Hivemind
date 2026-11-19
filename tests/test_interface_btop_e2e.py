@@ -69,16 +69,66 @@ from mother import MotherMind
 
 
 class _ServidorOllamaLentoHandler(http.server.BaseHTTPRequestHandler):
-    """Handler HTTP real em loopback 127.0.0.1 para validar assincronia e fallback."""
+    """Handler HTTP real em loopback 127.0.0.1 (/api/tags e /api/chat) para validar assincronia e ReAct."""
 
     atraso_s: float = 0.40
     resposta_texto: str = "DELIBERACAO_LOOPBACK_REAL_OK"
 
+    def do_GET(self) -> None:
+        corpo = json.dumps({"models": [{"name": "mothermind"}]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
     def do_POST(self) -> None:
         tam = int(self.headers.get("Content-Length", "0"))
-        _ = self.rfile.read(tam)
-        time.sleep(self.atraso_s)
-        corpo = json.dumps({"response": self.resposta_texto}).encode("utf-8")
+        bruto = self.rfile.read(tam).decode("utf-8", errors="replace")
+        try:
+            req_json = json.loads(bruto) if bruto.strip() else {}
+        except json.JSONDecodeError:
+            req_json = {}
+        msgs = req_json.get("messages", [])
+        ultima_user = ""
+        for m in reversed(msgs):
+            if isinstance(m, dict) and m.get("role") == "user":
+                ultima_user = str(m.get("content", "")).lower()
+                break
+
+        if "escanear o alvo" in ultima_user:
+            obj_resp = {
+                "modo": "PEDIR_ESCOLHA_OPERADOR",
+                "ferramenta": "",
+                "args": [],
+                "alvo_recurso": "",
+                "porta": None,
+                "dominio": "cli",
+                "justificativa": "Alvo e ferramenta ambíguos na solicitação do operador.",
+                "resposta_final": "",
+                "deseja_mais_passos": False,
+            }
+        else:
+            time.sleep(self.atraso_s)
+            obj_resp = {
+                "modo": "RESPOSTA_DIRETA",
+                "ferramenta": "",
+                "args": [],
+                "alvo_recurso": "local",
+                "porta": None,
+                "dominio": "cli",
+                "justificativa": "Consulta informativa atendida via loopback.",
+                "resposta_final": self.resposta_texto,
+                "deseja_mais_passos": False,
+            }
+
+        corpo = json.dumps(
+            {
+                "response": self.resposta_texto,
+                "message": {"role": "assistant", "content": json.dumps(obj_resp, ensure_ascii=False)},
+                "eval_count": 16,
+            }
+        ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(corpo)))
@@ -651,7 +701,7 @@ class TestInterfaceBtopE2E(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-        # 7. Fallback offline determinístico contra porta loopback fechada
+        # 7. Fail-closed explícito (LLM_INDISPONIVEL) contra porta loopback fechada — zero fallback simbólico
         sock_tmp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock_tmp.bind(("127.0.0.1", 0))
@@ -669,8 +719,9 @@ class TestInterfaceBtopE2E(unittest.TestCase):
         try:
             resp_off = m_off.processar_interacao_soberana("quantas castas temos no banco?")
             self.assertEqual(resp_off.rota, TipoRotaInteracao.CONSULTA_READONLY)
-            self.assertEqual(resp_off.modo_motor, "CORTEX_SIMBOLICO_CAUSAL_NATIVO")
-            self.assertTrue(bool(resp_off.resumo_texto))
+            self.assertEqual(resp_off.modo_motor, "LLM_INDISPONIVEL")
+            self.assertFalse(resp_off.executado_autonomamente)
+            self.assertIn("[LLM-INDISPONIVEL]", resp_off.resumo_texto)
         finally:
             m_off.fechar()
 
@@ -680,30 +731,68 @@ class TestInterfaceBtopE2E(unittest.TestCase):
     def test_inv5_cli_subprocesses_ui_monitor_e_zero_ghost_db(self) -> None:
         main_py = os.path.join(RAIZ_REPOSITORIO, "main.py")
         db_ui = os.path.join(self._tmp_dir, "cli_ui.db")
+        db_ff = os.path.join(self._tmp_dir, "cli_ui_failfast.db")
         db_missing = os.path.join(self._tmp_dir, "nao_criar_fantasma.db")
 
-        res_ui = subprocess.run(
+        srv_ui = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ServidorOllamaLentoHandler)
+        porta_ui = srv_ui.server_address[1]
+        t_ui = threading.Thread(target=srv_ui.serve_forever, daemon=True)
+        t_ui.start()
+        try:
+            res_ui = subprocess.run(
+                [
+                    sys.executable,
+                    main_py,
+                    "ui",
+                    "--headless-frames",
+                    "2",
+                    "--cols",
+                    "120",
+                    "--rows",
+                    "40",
+                    "--db",
+                    db_ui,
+                    "--endpoint",
+                    f"http://127.0.0.1:{porta_ui}",
+                ],
+                cwd=RAIZ_REPOSITORIO,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(res_ui.returncode, 0, res_ui.stderr.decode("utf-8", errors="replace"))
+            out_ui = res_ui.stdout.decode("utf-8")
+            self.assertIn("\033[?2026h", out_ui)
+            self.assertNotIn("\033[2J\033[H", out_ui)
+        finally:
+            srv_ui.shutdown()
+            srv_ui.server_close()
+            t_ui.join(timeout=2.0)
+
+        # Boot fail-fast (rc == 4) quando porta Ollama está fechada
+        s_closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s_closed.bind(("127.0.0.1", 0))
+            porta_fechada = s_closed.getsockname()[1]
+        finally:
+            s_closed.close()
+
+        res_ff = subprocess.run(
             [
                 sys.executable,
                 main_py,
                 "ui",
                 "--headless-frames",
-                "2",
-                "--cols",
-                "120",
-                "--rows",
-                "40",
+                "1",
                 "--db",
-                db_ui,
+                db_ff,
+                "--endpoint",
+                f"http://127.0.0.1:{porta_fechada}",
             ],
             cwd=RAIZ_REPOSITORIO,
             capture_output=True,
-            timeout=30,
+            timeout=15,
         )
-        self.assertEqual(res_ui.returncode, 0, res_ui.stderr.decode("utf-8", errors="replace"))
-        out_ui = res_ui.stdout.decode("utf-8")
-        self.assertIn("\033[?2026h", out_ui)
-        self.assertNotIn("\033[2J\033[H", out_ui)
+        self.assertEqual(res_ff.returncode, 4, res_ff.stderr.decode("utf-8", errors="replace"))
 
         res_mon = subprocess.run(
             [
