@@ -668,17 +668,32 @@ class TestMenteAtivaE2E(unittest.TestCase):
                 TerminalToolHarness.validar_argumentos_anti_injection(["-Pn", mal], ficha_nmap)
             )
 
-        # 3b. Anti-ReDoS < 2.0 ms em entrada adversarial de 50 KB (mínimo de 3 amostras contra jitter de scheduler)
+        # 3b. Anti-ReDoS O(n): escala linear empirica 10 KB vs 50 KB apos warmup (imune a CPU governor / VM jitter)
+        _RE_SUFIXO_CURTO_NUMERICO.fullmatch("1,2,3x")
+        payload_10kb = ("1," * 5000) + "x"
         payload_50kb = ("1," * 25000) + "x"
-        amostras_ms: List[float] = []
-        m_adv = None
+        amostras_10: List[float] = []
+        amostras_50: List[float] = []
+        m_10 = None
+        m_50 = None
         for _ in range(3):
             t0 = time.perf_counter()
-            m_adv = _RE_SUFIXO_CURTO_NUMERICO.fullmatch(payload_50kb)
-            amostras_ms.append((time.perf_counter() - t0) * 1000.0)
-        dur_ms = min(amostras_ms)
-        self.assertIsNone(m_adv)
-        self.assertLess(dur_ms, 2.0, f"Regex levou {dur_ms:.3f}ms (> 2.0ms)")
+            m_10 = _RE_SUFIXO_CURTO_NUMERICO.fullmatch(payload_10kb)
+            amostras_10.append((time.perf_counter() - t0) * 1000.0)
+            t1 = time.perf_counter()
+            m_50 = _RE_SUFIXO_CURTO_NUMERICO.fullmatch(payload_50kb)
+            amostras_50.append((time.perf_counter() - t1) * 1000.0)
+        dur_10_ms = min(amostras_10)
+        dur_50_ms = min(amostras_50)
+        ratio = dur_50_ms / max(dur_10_ms, 0.05)
+        self.assertIsNone(m_10)
+        self.assertIsNone(m_50)
+        self.assertLess(dur_50_ms, 10.0, f"Regex levou {dur_50_ms:.3f}ms (> 10.0ms)")
+        self.assertLessEqual(
+            ratio,
+            8.0,
+            f"Escala nao-linear (50KB/10KB={ratio:.2f}x; 10KB={dur_10_ms:.3f}ms, 50KB={dur_50_ms:.3f}ms)",
+        )
 
         # 3c. Posicionalidade: ss/ip/ps/uname nunca recebem IP posicional
         for util in ("ss", "ip", "ps", "uname"):

@@ -35,6 +35,10 @@ class PaginaMemoriaMMU:
     TAMANHO_PAGINA = 4096
 
     def __init__(self) -> None:
+        self.endereco: Optional[int] = None
+        self._k32 = None
+        self.permissao_atual: str = "NAO_ALOCADA"
+        self.tamanho_codigo: int = 0
         if sys.platform != "win32":
             raise NotImplementedError("Este driver MMU usa a API nativa Win32 (VirtualAlloc/VirtualProtect).")
 
@@ -102,7 +106,7 @@ class PaginaMemoriaMMU:
 
     def liberar(self) -> None:
         """Devolve a página de 4 KB ao Kernel do Sistema Operacional."""
-        if self.endereco:
+        if getattr(self, "endereco", None) and getattr(self, "_k32", None) is not None:
             self._k32.VirtualFree(ctypes.c_void_p(self.endereco), 0, MEM_RELEASE)
             self.endereco = None
             self.permissao_atual = "LIBERADA"

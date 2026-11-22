@@ -526,8 +526,13 @@ class TestColoniaVivaE2E(unittest.TestCase):
                 self.assertIn("Metacaractere", str(motivo_inj))
 
                 # Processo encerrando com sinal/código de crash (PROCESS_CRASH_SIGNAL)
+                cmd_crash = (
+                    [sys.executable, "-c", "import os; os._exit(-1073741819)"]
+                    if sys.platform == "win32"
+                    else [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
+                )
                 res_crash = mother.terminal_harness.executar_comando(  # type: ignore[union-attr]
-                    [sys.executable, "-c", "import os; os._exit(-1073741819)"], timeout_s=3.0
+                    cmd_crash, timeout_s=3.0
                 )
                 self.assertEqual(res_crash.causa, CausaErroTerminal.PROCESS_CRASH_SIGNAL)
                 self.assertEqual(res_crash.classe_epigenetica, ClassificacaoCausaEpigenetica.HARD_KERNEL_DEFENSE)

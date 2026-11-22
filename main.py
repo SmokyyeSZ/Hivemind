@@ -169,10 +169,14 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
     if modo_str == ModoBackendLLM.LEGADO.value:
         return ConfiguracaoLLM(modo=ModoBackendLLM.LEGADO)
     if modo_str == ModoBackendLLM.OLLAMA.value:
+        timeout_llm = float(getattr(args, "timeout_llm", 120.0))
+        if timeout_llm <= 0.0:
+            raise ValueError(f"--timeout-llm deve ser maior que zero (recebido: {timeout_llm}).")
         return ConfiguracaoLLM(
             modo=ModoBackendLLM.OLLAMA,
             endpoint_url=getattr(args, "endpoint", "http://127.0.0.1:11434"),
             modelo=getattr(args, "modelo", "mothermind"),
+            timeout_segundos=timeout_llm,
             exigir_disponibilidade=True,
             validar_tags_boot=True,
         )
@@ -1813,6 +1817,7 @@ def _adicionar_flags_llm(
     dflt_modo = modo_padrao if usar_default_global else argparse.SUPPRESS
     dflt_mod = "mothermind" if usar_default_global else argparse.SUPPRESS
     dflt_end = "http://127.0.0.1:11434" if usar_default_global else argparse.SUPPRESS
+    dflt_timeout = 120.0 if usar_default_global else argparse.SUPPRESS
     dflt_gguf = None if usar_default_global else argparse.SUPPRESS
     p.add_argument(
         "--modo-llm",
@@ -1822,6 +1827,12 @@ def _adicionar_flags_llm(
     )
     p.add_argument("--modelo", default=dflt_mod, help="Nome do modelo Ollama.")
     p.add_argument("--endpoint", default=dflt_end, help="Endpoint HTTP do Ollama.")
+    p.add_argument(
+        "--timeout-llm",
+        type=float,
+        default=dflt_timeout,
+        help="Timeout HTTP (s) por tentativa do motor Ollama (padrão: 120.0).",
+    )
     p.add_argument("--gguf", default=dflt_gguf, help="Caminho para modelo GGUF local (seleciona llamacpp).")
 
 

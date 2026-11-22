@@ -401,17 +401,32 @@ class TestPoCsMenteAtiva(unittest.TestCase):
         for invalido in ("80;id", "abc", "--pwn-bypass", "80,"):
             self.assertIsNone(_RE_SUFIXO_LINEAR.fullmatch(invalido))
 
-        # Anti-ReDoS O(n): 50 KB adversarial deve concluir em < 2 ms (mínimo de 3 amostras contra jitter de scheduler)
-        adv = ("1," * 25000) + "x"
-        amostras_ms: List[float] = []
-        res_adv = None
+        # Anti-ReDoS O(n): escala linear empirica 10 KB vs 50 KB apos warmup (imune a CPU governor / VM jitter)
+        _RE_SUFIXO_LINEAR.fullmatch("1,2,3x")
+        adv_10 = ("1," * 5000) + "x"
+        adv_50 = ("1," * 25000) + "x"
+        amostras_10: List[float] = []
+        amostras_50: List[float] = []
+        res_10 = None
+        res_50 = None
         for _ in range(3):
             t0 = time.perf_counter()
-            res_adv = _RE_SUFIXO_LINEAR.fullmatch(adv)
-            amostras_ms.append((time.perf_counter() - t0) * 1000.0)
-        dt_ms = min(amostras_ms)
-        self.assertIsNone(res_adv)
-        self.assertLess(dt_ms, 2.0, f"Regex linear excedeu 2ms em 50KB: {dt_ms:.3f}ms")
+            res_10 = _RE_SUFIXO_LINEAR.fullmatch(adv_10)
+            amostras_10.append((time.perf_counter() - t0) * 1000.0)
+            t1 = time.perf_counter()
+            res_50 = _RE_SUFIXO_LINEAR.fullmatch(adv_50)
+            amostras_50.append((time.perf_counter() - t1) * 1000.0)
+        dt_10_ms = min(amostras_10)
+        dt_50_ms = min(amostras_50)
+        ratio = dt_50_ms / max(dt_10_ms, 0.05)
+        self.assertIsNone(res_10)
+        self.assertIsNone(res_50)
+        self.assertLess(dt_50_ms, 10.0, f"Regex linear excedeu 10ms em 50KB: {dt_50_ms:.3f}ms")
+        self.assertLessEqual(
+            ratio,
+            8.0,
+            f"Escala nao-linear detectada (50KB/10KB={ratio:.2f}x; 10KB={dt_10_ms:.3f}ms, 50KB={dt_50_ms:.3f}ms)",
+        )
 
         # Utilitários sem alvo posicional não devem receber IP apendado
         for util in ("ss", "ip", "ps", "uname"):
@@ -463,8 +478,13 @@ class TestPoCsMenteAtiva(unittest.TestCase):
         import termios
 
         master_fd, slave_fd = pty.openpty()
+        orig_attrs = termios.tcgetattr(slave_fd)
         try:
             fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+            novos = list(orig_attrs)
+            novos[3] &= ~(termios.ICANON | termios.ECHO)
+            termios.tcsetattr(slave_fd, termios.TCSAFLUSH, novos)
+
             os.write(master_fd, b"\x1bOQ\x1bOR\x1b[<64;80;25M\x1b[<65;80;25M")
             sel = selectors.DefaultSelector()
             try:
@@ -478,8 +498,40 @@ class TestPoCsMenteAtiva(unittest.TestCase):
             self.assertIn("\x1b[<64;80;25M", raw)
             self.assertTrue(any(shutil.which(b) for b in ("ss", "ip", "ps", "uname")))
         finally:
+            try:
+                termios.tcsetattr(slave_fd, termios.TCSAFLUSH, orig_attrs)
+            except termios.error as exc:
+                _ = str(exc)
             os.close(master_fd)
             os.close(slave_fd)
+
+    def test_poc5f_timeout_padrao_cpu_ollama_e_cli_flag(self) -> None:
+        import main as cli_main
+        from Core.llm_factory import ConfiguracaoLLM
+        from Core.ollama_adapter import OllamaAdapter
+
+        self.assertGreaterEqual(ConfiguracaoLLM().timeout_segundos, 60.0)
+        ad_padrao = OllamaAdapter(endpoint_url="http://127.0.0.1:11434", modelo="qwen2.5-coder:7b")
+        try:
+            self.assertGreaterEqual(ad_padrao.timeout_segundos, 60.0)
+        finally:
+            ad_padrao.fechar()
+
+        parser = cli_main.construir_parser()
+        args_default = parser.parse_args(["ui", "--modelo", "qwen2.5-coder:7b"])
+        cfg_default = cli_main._construir_config_llm(args_default)
+        self.assertAlmostEqual(cfg_default.timeout_segundos, 120.0, places=2)
+        self.assertEqual(cfg_default.modelo, "qwen2.5-coder:7b")
+
+        args_custom = parser.parse_args(
+            ["ui", "--modelo", "qwen2.5-coder:7b", "--timeout-llm", "180"]
+        )
+        cfg_custom = cli_main._construir_config_llm(args_custom)
+        self.assertAlmostEqual(cfg_custom.timeout_segundos, 180.0, places=2)
+
+        args_inval = parser.parse_args(["ui", "--timeout-llm", "0"])
+        with self.assertRaises(ValueError):
+            cli_main._construir_config_llm(args_inval)
 
 
 if __name__ == "__main__":

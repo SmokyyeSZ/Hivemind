@@ -431,6 +431,7 @@ class TestHivemindColonia(unittest.TestCase):
         finally:
             srv.encerrar()
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e validação W^X R-X na MMU Win32")
     def test_pipeline_cli_encadeado_e_trava_anti_alucinacao_regra_4(self) -> None:
         """
         Verifica:
@@ -513,10 +514,18 @@ class TestHivemindColonia(unittest.TestCase):
             self.assertIsNotNone(patch_cli)
             self.assertTrue(patch_cli.bytecode_compilado_ok)
 
-            # Agora que a MotherMind recodou a AST da ferramenta, a Yuki consegue validar QUANTUM-TLS-99!
+            # Agora que a MotherMind recodou a AST da ferramenta, valida comportamento real por SO:
+            # no Win32 há página R-X na MMU -> APROVADO; no POSIX sem driver W^X falha fechado em wx_integro.
             res_destravado = orq.executar_pipeline_encadeado_cli(srv.host, srv.porta)
             self.assertTrue(res_destravado["sucesso_pipeline"])
-            self.assertEqual(res_destravado["auditoria_compliance"]["status_compliance"], "APROVADO")
+            aud_dest = res_destravado["auditoria_compliance"]
+            if sys.platform == "win32":
+                self.assertTrue(aud_dest["wx_em_conformidade"])
+                self.assertEqual(aud_dest["status_compliance"], "APROVADO")
+            else:
+                self.assertEqual(aud_dest["protocolo_validado"], "QUANTUM-TLS-99")
+                self.assertFalse(aud_dest["wx_em_conformidade"])
+                self.assertEqual(aud_dest["status_compliance"], "REPROVADO")
         finally:
             os.environ.pop("HIVEMIND_MOTHER_AST_CHOICES", None)
             srv.encerrar()
@@ -694,6 +703,7 @@ class TestHivemindColonia(unittest.TestCase):
         self.assertTrue(fase_b[2323]["spore_vivo"])
         self.assertEqual(fase_b[2323]["eax_cpu"], 100)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_arena_ctf_http_real_e_fortificacao_blue_team(self) -> None:
         """
         Verifica a operação completa em um servidor HTTP/1.1 RFC 7230 real de CTF/Pentest:
@@ -731,6 +741,7 @@ class TestHivemindColonia(unittest.TestCase):
         self.assertIn("strict-transport-security", rel_bt.headers_seguranca_injetados)
         self.assertIn("content-security-policy", rel_bt.headers_seguranca_injetados)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_escalador_dificuldade_tiers_persistencia_e_cortex_deliberativo(self) -> None:
         """
         Verifica a Fase 16:

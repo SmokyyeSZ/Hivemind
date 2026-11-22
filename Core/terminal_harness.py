@@ -433,9 +433,15 @@ class TerminalToolHarness:
             or returncode == 126
             or "sudo: a password is required" in err_low
             or "password is required" in err_low
+            or "sudo: uma senha é necessária" in err_low
+            or "uma senha é necessária" in err_low
+            or "sudo: a terminal is required" in err_low
+            or "no tty present" in err_low
             or "permission denied (publickey" in err_low
             or "permission denied" in err_low
+            or "permissão negada" in err_low
             or "operation not permitted" in err_low
+            or "operação não permitida" in err_low
         ):
             return (
                 CausaErroTerminal.PERMISSION_DENIED,
@@ -806,6 +812,12 @@ class TerminalToolHarness:
         env_map = dict(os.environ)
         env_map.setdefault("SUDO_ASKPASS", "/bin/false")
         env_map.setdefault("GIT_TERMINAL_PROMPT", "0")
+        lc_all_atual = env_map.get("LC_ALL", "")
+        if lc_all_atual and lc_all_atual not in ("C", "POSIX", "C.UTF-8", "C.utf8"):
+            env_map.setdefault("LANG", lc_all_atual)
+            env_map.pop("LC_ALL", None)
+        env_map["LC_MESSAGES"] = "C"
+        env_map["LANGUAGE"] = "C"
         if env_extra:
             env_map.update({str(k): str(v) for k, v in env_extra.items()})
 
@@ -1349,7 +1361,10 @@ class TerminalToolHarness:
                 elif tok not in flags_permitidas:
                     if len(tok) > 2 and tok[:2] in flags_permitidas:
                         sufixo = tok[2:]
-                        if _RE_SUFIXO_CURTO_NUMERICO.fullmatch(sufixo) is None:
+                        if (
+                            sufixo.strip("0123456789TU,:-") != ""
+                            or _RE_SUFIXO_CURTO_NUMERICO.fullmatch(sufixo) is None
+                        ):
                             return (
                                 f"Flag combinada inválida/não permitida no --help: "
                                 f"{tok!r} (ferramenta '{ficha.nome}')"

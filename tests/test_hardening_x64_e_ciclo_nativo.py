@@ -24,7 +24,6 @@ if _RAIZ_PROJETO not in sys.path:
     sys.path.insert(0, _RAIZ_PROJETO)
 
 from Core.ciclo_operacional import CicloOperacional
-from Core.hivemind_resolver import HivemindResolver
 from Core.intelligence_gatherer import IntelligenceGatherer
 from Core.payload_builder import (
     InstructionLengthDecoder,
@@ -33,6 +32,7 @@ from Core.payload_builder import (
 )
 
 if sys.platform == "win32":
+    from Core.hivemind_resolver import HivemindResolver
     from Core.native_resolver_win32 import NativeResolverWin32
     from Skills.assimilador_nativo import AssimiladorNativo
     from Skills.driver_mmu_win32 import (

@@ -53,7 +53,7 @@ class ConfiguracaoLLM:
     endpoint_url: str = "http://127.0.0.1:11434"
     modelo: str = "mothermind"
     caminho_modelo_gguf: Optional[str] = None
-    timeout_segundos: float = 15.0
+    timeout_segundos: float = 120.0
     limiar_falhas_cb: int = 3
     janela_reset_cb_s: float = 30.0
     politica_epistemica: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None

@@ -149,7 +149,7 @@ class OllamaAdapter(BaseLLMAdapter):
         self,
         endpoint_url: str = "http://127.0.0.1:11434",
         modelo: str = "mothermind",  # HIVEMIND-MOTHER-PATCH-v1: Modelo soberano padrão mothermind
-        timeout_segundos: float = 15.0,
+        timeout_segundos: float = 120.0,
         db_path: Optional[str] = None,
         context_builder: Optional[ContextBuilder] = None,  # HIVEMIND-MOTHER-PATCH-v2: Injeção de ContextBuilder
         training_pipeline: Optional[TrainingPipeline] = None,  # HIVEMIND-MOTHER-PATCH-v2: Injeção de TrainingPipeline

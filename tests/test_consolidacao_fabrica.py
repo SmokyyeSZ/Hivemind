@@ -841,7 +841,24 @@ class TestConsolidacaoFabrica(unittest.TestCase):
                     )
                     duracao_s = time.perf_counter() - t0
                     self.assertFalse(res_to.sucesso)
-                    self.assertIn("MODO_CONTINGENCIA_HAC", res_to.erro_final)
+                    if sys.platform == "win32":
+                        self.assertIn("MODO_CONTINGENCIA_HAC", res_to.erro_final)
+                    else:
+                        self.assertIn("CAPACIDADE_INDISPONIVEL:3B_python", res_to.erro_final)
+                        from Core.escudo_simplex import DominioOperacional
+
+                        mother_to.yuki = yuki_to
+                        t_cli0 = time.perf_counter()
+                        res_cli = mother_to.orquestrar_missao_ferramenta(
+                            argv=[sys.executable, "-c", "print('ok')"],
+                            alvo_recurso="127.0.0.1",
+                            ferramenta="python3",
+                            dominio=DominioOperacional.CLI_TERMINAL,
+                            perfil="assimilador",
+                        )
+                        duracao_cli_s = time.perf_counter() - t_cli0
+                        self.assertIn("MODO_CONTINGENCIA_HAC", res_cli.stderr)
+                        self.assertLess(duracao_cli_s, 1.5)
                     self.assertGreaterEqual(hits_lentos["post"], 1)
                     # Timeout curto (0.18s * 2 tentativas) deve concluir bem abaixo do antigo hardcoded de 5.0s
                     self.assertLess(duracao_s, 1.5)
