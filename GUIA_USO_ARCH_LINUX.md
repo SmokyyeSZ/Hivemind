@@ -1,28 +1,38 @@
 # HIVEMIND (FACOM / UFU) — Guia Completo de Uso, Migração e Requisitos para Arch Linux Hardened + Hyprland
 
 > **Guia técnico de referência para o Operador Humano e para o Antigravity no Arch Linux.**
-> Estado verificado do repositório: **`work/ufu-development`** (**Ciclo 006** — Análise Completa de Servidor Externa + Interna via OpenSSH nativo, Correlação Disjunta e Persistência de Dossiês WAL).
+> Estado verificado do repositório: **`work/ufu-development`** (`137460f` / tag `milestone/2026-11-19_analise_completa_servidor_externa_interna_ssh` — **Ciclo 006**, Regras v2.0, Cofres Obsidian e Portabilidade `unittest discover` Linux).
 
 ---
 
-## 1. Onde Fica o Que no Projeto (Resumo Rápido para Operador & Antigravity)
+## 1. Estrutura do Workspace & Onde Fica o Que (Para Operador & Antigravity no Arch)
 
-Se você abriu este projeto no **Arch Linux**, leia esta seção para entender rapidamente a arquitetura real em disco (sem suposições):
+Se você abriu este projeto no **Arch Linux**, leia esta seção primeiro para entender a árvore completa em disco (sem suposições):
+
+| Item / Pasta | Caminho Relativo à Raiz `Estudos/` | Função Real Atual |
+| :--- | :--- | :--- |
+| **Diretrizes do Workspace** | `AGENTS.md` | Regras globais de IA ativa (fail-fast sem mocks), fontes homologadas, Air-Gap Git, perfil Linux Hardened e integração Obsidian. |
+| **Skills Locais** | `.agents/skills/` | Biblioteca local de skills para o Antigravity (carregar apenas 1–3 por ciclo sob demanda). |
+| **Cérebro dos Agentes (Obsidian)** | `Hivemind/Vault_Agentes/` | Memória viva entre chats e máquinas (`00_MOC_Cerebro.md`, `Estado_Atual.md`, `Diario_Bancada_Arch.md`, `Regras_e_Fluxo.md`, `Mapa_ADRs.md`). **Ler no início de toda sessão!** |
+| **Visor de Dossiês (Obsidian)** | `Hivemind/Vault_HIVEMIND/` | Projeção semântica **somente leitura** dos servidores auditados (`00_INDEX_CORTEX.md`, `Dossies_Servidores.base`, `Servidores/`, `Hardening_Playbooks/`). Alimentada via `dossie export-md` / `/dossie export`. |
+| **Repositório Git HIVEMIND** | `Hivemind/Hivemind/` | Núcleo do projeto, CLI, TUI, bancos WAL, testes e documentação formal. |
+
+Dentro de **`Hivemind/Hivemind/`**:
 
 | Componente | Caminho | Função Real Atual |
 | :--- | :--- | :--- |
-| **CLI & Cockpit** | `main.py` | Ponto de entrada único: `recon`, `operar`, `status`, `meta`, `demo`, `policy`, `tool`, `swarm`, `db`, `dossie` (`list`/`show`/`run`), `shell`, `ui` (`monitor`). |
+| **CLI & Cockpit** | `main.py` | Ponto de entrada único: `recon`, `operar`, `status`, `meta`, `demo`, `policy`, `tool`, `swarm`, `db`, `dossie` (`list`/`show`/`run`/`export-md`), `shell`, `ui` (`monitor`). |
 | **Córtex Central** | `mother.py` | Classe `MotherMind`: orquestra Tríade, `EscudoSimplexRTA`, `PolicyEngine`, `TerminalToolHarness`, `OllamaAdapter`, aprendizado SQLite WAL e persistência `dossie_servidores_alvo`. |
-| **Analisador Externo+Interno** | `Core/analisador_servidor.py` | Núcleo 100% stdlib com `_SONDAS_INTERNAS_ALLOWLIST`, `ConectorInternoServidor` (`LOCAL_OS` / OpenSSH `BatchMode` + `ControlMaster` em `$XDG_RUNTIME_DIR` / `tempfile` `0700` `< 100 B`), parsers `nmap`/`curl`/`tcp_sonda`/`ss -tulpn`/`netstat -ano`/`tasklist`, e `CorrelatorExternoInterno` (`expostos`, `loopback_ocultos`, `filtrados`, `nat_ou_efemeros`). |
+| **Analisador Externo+Interno** | `Core/analisador_servidor.py` | Núcleo 100% stdlib com `_SONDAS_INTERNAS_ALLOWLIST` (13 sondas), `ConectorInternoServidor` (`LOCAL_OS` / OpenSSH `BatchMode` + `ControlMaster` em `$XDG_RUNTIME_DIR`/`tempfile` `0700` `< 100 B`), parsers `nmap`/`curl`/`tcp_sonda`/`ss -tulpn`/`netstat -ano`/`tasklist`, `CorrelatorExternoInterno` e exportador Obsidian (`exportar_dossie_obsidian_md`). |
 | **Hemisférios** | `yuki_e_nythral.py` | `HemisferioYuki` (homeostase/entropia) e `HemisferioNythral` (castas/skills). |
 | **Cockpit TUI `btop++`** | `Core/tui_colonia.py` | Motor TUI 100% stdlib: `CellGrid` diferencial (`?2026h`/`?2026l`), `quebrar_texto_multilinha()` (word-wrap sem `…`), scroll independente Q3/Q4 (`PageUp`/`PageDown` + SGR `64`/`65`), `F2`/`/expand`, `F3`/`/mouse`, `RasterizadorBraille`, `ParserEntradaVT`, `TerminalRawGuard`, `ObservadorSQLiteHibrido` (`?mode=ro` incluindo contagem/risco de `dossie_servidores_alvo`). |
-| **MotherMind Soberana** | `Core/console_soberano.py` | `ProcessadorSoberanoMotherMind` + `MotherMindConsoleWorker`: agente cognitivo multi-passo ReAct ($K_{\max}=4$, `10`/teto `12` em auditoria completa) dirigido por LLM com streaming `[FASE EXTERNA]`/`[FASE INTERNA]`/`[CORRELACAO EXTERNA x INTERNA]`, *Target Scope Pinning*, `[PEP-SSH-VETO]` contra `ssh` livre, `<OBSERVACAO_STDOUT_NAO_CONFIAVEL>`, comandos `/analisar` e `/dossie`. |
+| **MotherMind Soberana** | `Core/console_soberano.py` | `ProcessadorSoberanoMotherMind` + `MotherMindConsoleWorker`: agente cognitivo multi-passo ReAct ($K_{\max}=4$, `10`/teto `12` em auditoria completa) dirigido por LLM com streaming `[FASE EXTERNA]`/`[FASE INTERNA]`/`[CORRELACAO EXTERNA x INTERNA]`, *Target Scope Pinning*, `[PEP-SSH-VETO]` contra `ssh` livre, `<OBSERVACAO_STDOUT_NAO_CONFIAVEL>`, comandos `/analisar` e `/dossie [export]`. |
 | **Colônia Viva** | `Core/colonia_viva.py` | `OrquestradorColoniaViva`: pool contínuo SEDA/Actor limitado por `max_spores`, slots em RAM (`SlotSporeEstado`), `CircuitBreaker` por `(alvo, ferramenta)`. |
 | **Governança CRUD** | `Core/policy_engine.py` | Motor PAP/PDP em SQLite WAL sem travas hardcoded (`0` regras ativas = modo aberto). |
 | **Executor CLI** | `Core/terminal_harness.py` | Gramática `--help` L1–L4 (grupos `/`, faixas `-T<0-5>`, flags curtas/longas), regex linear anti-ReDoS, `aceita_alvo_posicional`, autodescoberta `$PATH` idempotente, PEP anti-injection, `EpollSelector` + `start_new_session`/`killpg` + `sudo -n` em Linux; `JobObject` no Windows. |
 | **Banco & Portabilidade** | `Core/sqlite_gateway.py` | `GerenciadorSQLiteWAL`, `checkpoint_truncar(estrito=True)` e `gerar_snapshot_portatil` (`VACUUM INTO`). |
 | **LLM Local (Ollama / GGUF)** | `Core/ollama_adapter.py`, `Core/llm_factory.py`, `mothermind.Modelfile` | Handshake fail-fast `GET /api/tags` IPv4 (`127.0.0.1:11434`) com autoseleção de modelo instalado, `planejar_passo_cognitivo()` (`/api/chat` JSON estrito), *Circuit Breaker* e suporte a `--gguf` (`llamacpp`). |
-| **Suíte de Testes** | `tests/` | Testes reais **zero mocks** cobrindo Win32/Multi-Bancada e `[LINUX-BANCADA]` (Arch Linux + Hyprland). |
+| **Suíte de Testes** | `tests/` | Testes reais **zero mocks** cobrindo Win32/Multi-Bancada e `[LINUX-BANCADA]` (Arch Linux + Hyprland). Imports Win32 legados e `PyQt6` isolados para `unittest discover` rodar nativamente no Linux. |
 
 ### Onde Fica Salvo o Aprendizado do HIVEMIND?
 **O Ollama é apenas o motor de inferência LLM (`127.0.0.1:11434`), NÃO é o banco de memória.**
@@ -32,77 +42,117 @@ Todo o aprendizado da colônia permanece portátil em **`hivemind.db`** (SQLite 
 - `policy_rules` e `colony_runtime_config` (`max_spores`, fila, timeouts, rate-limit, CB)
 - `policy_audit_log`, `dataset_treinamento`, `historico_llm_inferencia`, `historico_autorecodificacao`, `dossie_servidores_alvo`
 
-### Fronteiras de Escopo (Roadmap Atual)
-- **Implementado até o Ciclo 006:** Mente Ativa LLM obrigatória por padrão em `ui`/`monitor`/`shell`/`dossie run` (fail-fast `rc=4`), agente cognitivo multi-passo ReAct com orçamento dinâmico até `10`/teto `12`, análise completa Externa + Interna (`/analisar`, `/dossie`, `main.py dossie <list|show|run>`) usando `ConectorInternoServidor` (`LOCAL_OS` e OpenSSH `BatchMode` nativo com `ControlMaster` privado `$XDG_RUNTIME_DIR`/`tempfile` `0700` `< 100 B`), `[PEP-SSH-VETO]` contra `ssh` livre, `CorrelatorExternoInterno` disjunto + alertas CIS/ATT&CK e persistência WAL em `dossie_servidores_alvo`.
-- **Limitações honestas sem privilégios `root` / `sudo -n`:** No Arch Linux como usuário comum sem regra `NOPASSWD` no `sudoers`, `sudo -n -l` retorna falha não-fatal (`sudo_nopasswd=False`) e `ss -tulpn` omite a coluna `users:(("proc",pid=...))`; o parser dual-stack preserva todos os sockets passivos (`LISTEN`/`UNCONN`) cruzando opcionalmente com `ps -eo pid,ppid,user,comm` quando aplicável, mantendo `status_coleta="PARCIAL"` sem travar nem falsificar sucesso. Requisitos Arch via `pacman`: `openssh`, `iproute2` (`ss`, `ip`), `nmap`, `curl`.
+### Fronteiras de Escopo (Estado Atual & Limitações Honestas)
+- **O que roda nativamente no Arch Linux:** `main.py ui`/`monitor`/`shell`/`dossie`/`swarm`/`tool`/`policy`/`db`, análise completa Externa + Interna (`/analisar`, `/dossie`), `ConectorInternoServidor` (`LOCAL_OS` e OpenSSH `BatchMode` + `ControlMaster`), `CorrelatorExternoInterno`, `OrquestradorColoniaViva`, exportação Obsidian (`Vault_HIVEMIND/`) e toda a suíte `tests/` (pulando apenas testes de MMU Win32/x64 e `PyQt6`).
+- **O que é exclusivo de Windows x64 (não executa no Linux):** subsistema Win32 MMU/ntdll (`Skills/driver_mmu_win32.py`, `Skills/assimilador_*`, `Core/pattern_scanner_win32.py`, `Core/native_resolver_win32.py`, `Spores/motor_dsu_binario.py`) e Desktop Pet (`PyQt6`).
+- **Atenção sobre Paralelismo dos Esporos vs `/analisar`:** Hoje, `swarm run` dispara múltiplos Spores simultâneos nos slots de Q2 (ex.: `tcp_sonda`/`nmap`/`curl` em lote), enquanto `/analisar` executa o loop ReAct da MotherMind despachando 1 `TarefaColonia` por passo e grava em `dossie_servidores_alvo`.
+- **Limitações honestas sem privilégios `root` / `sudo -n`:** No Arch Linux como usuário comum sem regra `NOPASSWD` no `sudoers`, `sudo -n -l` retorna falha não-fatal (`sudo_nopasswd=False`) e `ss -tulpn` omite a coluna `users:(("proc",pid=...))`; o parser dual-stack preserva todos os sockets passivos (`LISTEN`/`UNCONN`) mantendo `status_coleta="PARCIAL"`. Já no `nmap` sem `root`, prefira **`-sT`** (`TCP connect()`), pois `-sS` exige `CAP_NET_RAW`/`root`.
 
 ### Regras Inegociáveis para Agentes (Antigravity no Arch)
 1. **Air-Gap Git Absoluto (`AGENTS.md`):** Repositório exclusivamente local. **Nunca** executar `git push`, `git remote add`, `gh` ou qualquer upload externo.
-2. **Proibição Absoluta de Mocks (`Regra 1` + Adendo):** Zero `unittest.mock`, zero stubs falsos, zero `except ...: pass` em `mother.py`. Erros reais devem aparecer crus para o operador humano.
+2. **Proibição Absoluta de Mocks (`Regra 1` + Adendo + 9 Travas AST):** Zero `unittest.mock`, zero stubs falsos, zero `except ...: pass` nos módulos centrais, zero `/tmp` fixo, zero `# TODO`/`# FIXME` em produção. Erros reais devem aparecer crus para o operador humano.
 3. **Sem Travas Hardcoded (`Regra 14`):** Nenhuma trava moral ou fixa de alvo/ferramenta no código — controle operacional fica no `PolicyEngine` (CRUD).
-4. **Skills Locais:** Se copiou `.agents/skills/` junto no workspace, consulte `SKILL.md` apenas das 1–3 skills pertinentes antes de grandes mudanças, mantendo precedência de `AGENTS.md` e `.ufu_project_rules.md`.
+4. **Protocolo Enxuto + Comandos `/`:** Siga o fluxo de 3 estágios de `docs/pipeline/PROTOCOLO.md` (v2.0). **Antes de iniciar qualquer novo ciclo**, informe explicitamente ao operador quais *slash commands* `/` usar (`/grill-me`, `/plan`, `/teamwork`, `/boost`, `/learn`, `/compact`, etc.) e por quê.
+5. **Memória Obsidian (`AGENTS.md`):** Ao abrir sessão, leia `../Vault_Agentes/00_MOC_Cerebro.md`, `Estado_Atual.md` e `Diario_Bancada_Arch.md`; ao finalizar testes na bancada, registre os resultados reais lá.
 
 ---
 
-## 2. Pré-Requisitos no Arch Linux Hardened (+ Hyprland)
+## 2. Pré-Requisitos e Instalação no Arch Linux Hardened (+ Hyprland)
 
-### A. Software Base Necessário
-1. **Python 3.10+ (`python` no Arch):**
-   - **Importante (`PEP 668`):** O Cockpit TUI (`Core/tui_colonia.py`), `Core/console_soberano.py` e toda a CLI `main.py` usam **exclusivamente a biblioteca padrão (stdlib) do Python** — não é necessário instalar `textual`, `rich`, `blessed`, `curses` nem `PyQt6`.
-   - Mesmo `requests` (em `Core/ollama_adapter.py`) tem fallback automático para `urllib`, e a rota read-only do Mini-Terminal já usa `urllib.request` diretamente.
-   - *(O módulo gráfico desktop opcional `Pet/pet_desktop.py` é legado de desktop com `PyQt6`/`Pillow` e não é utilizado pela CLI nem pela TUI).*
-2. **Terminal Wayland/X11 compatível com Truecolor 24-bit e UTF-8 Braille:**
-   - Recomendados no **Hyprland**: `kitty`, `alacritty` ou `foot`.
-   - Verifique no terminal:
-     - `echo $COLORTERM` deve retornar `truecolor` ou `24bit` (sem ele, o sistema ainda funciona com degradação 256 cores, mas Truecolor garante a paleta exata `#050508` / `#4c1d95`–`#d8b4fe` / `#dc2626`–`#f87171`).
-     - Locale UTF-8 ativo (`LANG=en_US.UTF-8` ou `pt_BR.UTF-8`).
-     - Fonte monospace com cobertura do bloco **Unicode Braille (`U+2800..U+28FF`)** (ex.: `JetBrainsMono Nerd Font`, `FiraCode Nerd Font` ou `DejaVu Sans Mono`).
-3. **Ollama Local (`127.0.0.1:11434`) ou Modelo `--gguf` [Obrigatório para operação ativa em `ui`, `monitor` e `shell`]:**
-   - Mantenha o serviço escutando estritamente em IPv4 loopback:
-     ```text
-     OLLAMA_HOST=127.0.0.1:11434
-     ```
-   - Baixe o modelo base citado em `mothermind.Modelfile` e crie o modelo `mothermind`:
+### A. Instalação de Pacotes via `pacman`
+Instale de uma vez as ferramentas de rede, OpenSSH, Python e utilitários usados pelos Esporos e pelo Conector Interno:
+
+```bash
+sudo pacman -S --needed python openssh iproute2 nmap curl bind whois tcpdump git
+```
+
+*(Opcional para visualização dos dois cofres e gráficos Canvas/Bases no Arch: instale o `obsidian` e uma fonte Nerd/Braille, por exemplo `ttf-jetbrains-mono-nerd` ou `ttf-fira-code`, além de usar terminal `kitty`, `alacritty` ou `foot` no Hyprland).*
+
+### B. Python, Terminal Truecolor & Glifos Braille (`U+2800..U+28FF`)
+1. **Python 3.10+ e `PEP 668`:**
+   - **Importante:** O Cockpit TUI (`Core/tui_colonia.py`), `Core/console_soberano.py` e toda a CLI `main.py` usam **exclusivamente a biblioteca padrão (stdlib) do Python** — **não** use `pip install` global nem precisa instalar `textual`, `rich`, `curses` ou `PyQt6`.
+   - Mesmo `requests` em `Core/ollama_adapter.py` possui fallback automático para `urllib.request`. Se precisar instalar libs extras no futuro, crie `.venv` isolado (`python3 -m venv .venv && source .venv/bin/activate`).
+2. **Conferência rápida no terminal do Hyprland (`kitty` / `alacritty` / `foot`):**
+   ```bash
+   python3 --version
+   echo "COLORTERM=$COLORTERM | LANG=$LANG"
+   python3 -c "print('Braille OK:', '\u28ff\u28f7\u28e4')"
+   ```
+   - `$COLORTERM` idealmente retorna `truecolor` ou `24bit` (sem ele degrada para 256 cores, mas Truecolor entrega `#050508` / `#4c1d95`–`#d8b4fe` / `#dc2626`–`#f87171`).
+   - `$LANG` em UTF-8 (`en_US.UTF-8` ou `pt_BR.UTF-8`).
+   - O print de Braille deve desenhar os pontos (`⠿⣷⣤`), nunca quadrados vazios (`□`).
+
+### C. Ollama Local (`127.0.0.1:11434`) ou Modelo `--gguf` **[Obrigatório]**
+`main.py ui`, `monitor`, `shell` e `dossie run` usam `--modo-llm ollama` por padrão e fazem boot **fail-fast** (`codigo 4` se estiver offline ou sem modelo instalado).
+
+1. **Instale o Ollama no Arch** (escolha conforme seu hardware):
+   - CPU apenas: `sudo pacman -S --needed ollama`
+   - GPU NVIDIA: `sudo pacman -S --needed ollama-cuda`
+   - GPU AMD: `sudo pacman -S --needed ollama-rocm`
+2. **Suba estritamente em IPv4 loopback (`127.0.0.1:11434`):**
+   - **Modo rápido em outro terminal:**
      ```bash
-     ollama pull qwen2.5-coder:7b
-     ollama create mothermind -f mothermind.Modelfile
+     OLLAMA_HOST=127.0.0.1:11434 ollama serve
      ```
-   - **Boot *Fail-Fast* (zero fallback simbólico):** `main.py ui`, `main.py monitor` e `main.py shell` usam `--modo-llm ollama` por padrão e validam `GET /api/tags` em IPv4 sem proxy antes de iniciar threads ou modo raw do terminal. Se o Ollama estiver desligado ou sem modelos instalados (`models: []`), encerram imediatamente com código `4` (`FALHA_INFRA_EXTERNA`). Caso `mothermind` não exista mas outro modelo compatível (ex.: `qwen2.5-coder:7b`) esteja instalado, o HIVEMIND seleciona automaticamente o modelo disponível e exibe aviso explícito no Q4. Para operar com arquivo local sem daemon Ollama, passe `--gguf /caminho/modelo.gguf` (promove automaticamente para `llamacpp`). Para monitoramento passivo sem LLM, use `--somente-observador`.
-4. **Ferramentas CLI Alvo no `$PATH`:**
-   - Instale normalmente pelo `pacman` as ferramentas de reconhecimento/sistema (ex.: `nmap`, `curl`, `iproute2`/`ss`, `openssh`, `bind`/`dig`, `whois`, `tcpdump`, etc.).
-   - Ao abrir o Cockpit TUI em modo ativo, a autodescoberta `$PATH` roda em background sem travar o boot, aprendendo flags via `--help`/`-h` (camadas L1–L4) e marcando `aceita_alvo_posicional=False` para utilitários locais (`ss`, `ip`, `ps`, `uname`). Você também pode ensinar manualmente qualquer ferramenta com `tool learn <nome>` ou `tool add <nome>`.
+   - **Ou via `systemd` fixo (`systemctl edit ollama.service`):** adicione no override:
+     ```ini
+     [Service]
+     Environment="OLLAMA_HOST=127.0.0.1:11434"
+     ```
+     Depois recarregue e inicie:
+     ```bash
+     sudo systemctl daemon-reload
+     sudo systemctl enable --now ollama.service
+     ```
+3. **Baixe o modelo base e construa o `mothermind`:**
+   ```bash
+   cd ~/Desktop/Estudos/Hivemind/Hivemind   # ou o caminho onde copiou
+   ollama pull qwen2.5-coder:7b
+   ollama create mothermind -f mothermind.Modelfile
+   ollama list
+   curl -s http://127.0.0.1:11434/api/tags
+   ```
+   *(Obs.: se você usar outro modelo compatível em `ollama list`, o boot autoseleciona e avisa no Q4. Para rodar sem daemon Ollama, passe `--gguf /caminho/modelo.gguf`.)*
 
-### B. Aderência às Políticas Hardened do seu Kernel / Firewall
-- **`PEP 668`:** Nunca use `pip install` global no Arch. Como o núcleo é 100% stdlib, roda direto com `python3`, ou crie um venv isolado se quiser instalar utilitários no futuro:
-  ```bash
-  python3 -m venv .venv
-  source .venv/bin/activate
-  ```
+### D. Aderência às Políticas Hardened do Kernel / Firewall & Preparo do Lab UFU
 - **`io_uring_disabled = 2`:** O runtime POSIX usa `selectors.DefaultSelector` (`EpollSelector`), compatível sem `io_uring`.
-- **`fs.protected_regular = 2` e `fs.protected_fifos = 2` (`/tmp`):** Não utiliza caminhos fixos em `/tmp`. Arquivos/sockets `AF_UNIX` de testes usam `tempfile.mkdtemp()` privado (`0700`) respeitando `umask 0077`.
-- **IPv6 desabilitado + `nftables` bloqueando portas `53/853` cruas:** Todas as conexões locais padrão usam `127.0.0.1` (`AF_INET`) e resolução via `socket.getaddrinfo()` do sistema (`dnscrypt-proxy`). Para receber callbacks ou abrir listeners fora de `127.0.0.1`/`tun0`, lembre de liberar a porta no firewall (`fw_mode.sh listen <PORTA>`).
-- **`yama.ptrace_scope = 1`:** Recursos exclusivos de MMU/ntdll do Windows desativam-se automaticamente em POSIX no `diagnostico_boot`, mantendo CLI, TUI, `Swarm`, `PolicyEngine` e `TerminalToolHarness` 100% operacionais.
-- **`sudoers timestamp_timeout=0` + `use_pty`:** O harness executa `sudo` de forma não-interativa (`-n`, `stdin=DEVNULL`) para nunca congelar workers esperando senha.
+- **`fs.protected_regular = 2` e `fs.protected_fifos = 2` (`/tmp`):** Zero caminhos fixos em `/tmp`. `ControlMaster` SSH e sockets `AF_UNIX` usam `$XDG_RUNTIME_DIR` ou `tempfile.mkdtemp()` privado (`0700`, `<= 107 B`) respeitando `umask 0077`.
+- **IPv6 desabilitado + `nftables` bloqueando `53/853` cru:** Conexões locais padrão usam IPv4 literal `127.0.0.1` (`AF_INET`) e resolução via `socket.getaddrinfo()`. Se precisar abrir listener externo ou receber callback de rede do lab, libere no seu firewall antes (`fw_mode.sh`).
+- **`sudoers timestamp_timeout=0` + `use_pty`:** O harness invoca `sudo -n` com `stdin=DEVNULL` — nunca congela esperando senha.
+- **Pré-requisito para analisar o Servidor Lab UFU por dentro (SSH `BatchMode`):**
+  - `ConectorInternoServidor` usa **`-o BatchMode=yes`** (nunca pede senha interativa no terminal!).
+  - Antes da apresentação, configure acesso por chave SSH sem passphrase (ou carregada no `ssh-agent`) e valide exatamente este comando:
+    ```bash
+    ssh -o BatchMode=yes -o ConnectTimeout=5 -i ~/.ssh/sua_chave usuario@<IP_LAB_UFU> "uname -a"
+    ```
+    Se esse comando responder `rc=0`, a fase interna por SSH do HIVEMIND funcionará limpa.
 
 ---
 
-## 3. Como Transferir via Pendrive (Windows ↔ Arch) Sem Problemas
+## 3. Como Transferir Windows ↔ Arch via Pendrive Sem Perder Nada
 
-1. **Antes de copiar no Windows (ou antes de voltar do Arch pro Windows):**
-   - Faça flush do WAL SQLite para dentro do `.db` principal para não perder transações ou copiar `.db-wal` órfão:
+1. **Estrutura recomendada para copiar no pendrive:**
+   Não copie só o miolo interno — copie a árvore completa de `Estudos/` mantendo os caminhos relativos intactos:
+   ```text
+   Estudos/
+   ├── AGENTS.md                   <- Diretrizes carregadas por qualquer Antigravity
+   ├── .agents/                    <- Skills locais (.agents/skills/)
+   └── Hivemind/
+       ├── Hivemind/               <- Repositório Git + código + tests + hivemind.db
+       ├── Vault_Agentes/          <- Cofre Obsidian dos agentes
+       └── Vault_HIVEMIND/         <- Cofre Obsidian dos dossiês
+   ```
+   *(Se o banco tiver sido alterado antes de copiar, sempre rode `python main.py db checkpoint --db hivemind.db --json` antes de retirar o pendrive para não deixar `.db-wal` órfão.)*
+
+2. **Ao copiar do pendrive no Arch Linux:**
+   - **Copie para disco Linux nativo (`ext4`/`btrfs` dentro de `$HOME`), ex.: `~/Desktop/Estudos/` (ou `~/Estudos/`).** Nunca rode direto de pendrive FAT32/exFAT.
+   - Pendrives FAT32/exFAT marcam todos os arquivos com bit executável (`0755`), causando ruído no `git status`. Ajuste dentro de `Hivemind/Hivemind/`:
      ```bash
-     python main.py db checkpoint --db hivemind.db --json
-     ```
-   - Copie a pasta inteira `Hivemind/` (contendo `.git/`, código, `tests/`, `docs/`, `mothermind.Modelfile` e `hivemind.db`). Se quiser levar as skills do workspace para o Antigravity do Arch, leve também `.agents/skills/`.
-2. **Ao plugar e copiar no Arch Linux:**
-   - **Copie do pendrive para um sistema de arquivos nativo Linux (`ext4` / `btrfs` dentro de `$HOME`), por exemplo `~/Estudos/Hivemind/`.** Nunca rode o projeto direto de pendrive FAT32/exFAT (`umask`/`noexec`/permissões).
-   - Pendrives FAT32/exFAT costumam marcar arquivos como executáveis (`0755`), fazendo o `git status` acusar modificações falsas. Se acontecer, ajuste localmente no repo:
-     ```bash
-     cd ~/Estudos/Hivemind/Hivemind
+     cd ~/Desktop/Estudos/Hivemind/Hivemind
      git config core.filemode false
      git status -sb
      ```
-   - Valide a integridade dos bancos copiados:
+   - Valide a integridade do banco e do repositório copiado:
      ```bash
      python3 main.py db integrity --db hivemind.db --json
      python3 main.py status --db hivemind.db --json
@@ -110,22 +160,37 @@ Todo o aprendizado da colônia permanece portátil em **`hivemind.db`** (SQLite 
 
 ---
 
-## 4. Primeira Validação na Bancada Arch Linux
+## 4. Primeira Validação na Bancada Arch Linux (Passo a Passo)
 
-Rode a suíte integral sem mocks (com detecção rígida de vazamento de descritores via `ResourceWarning`) para validar no hardware/kernel real os 4 testes `[LINUX-BANCADA]` que ficavam em skip no Windows:
+Execute nesta ordem assim que chegar no Arch:
 
 ```bash
-cd ~/Estudos/Hivemind/Hivemind
+cd ~/Desktop/Estudos/Hivemind/Hivemind
 
-# 1. Suíte focada Linux Hardened (PTY, termios TCSAFLUSH, TIOCGWINSZ, SIGWINCH, killpg, Epoll, sudo -n, AF_INET)
-python3 -X faulthandler -W error::ResourceWarning -u -m unittest tests.test_pocs_colonia_viva tests.test_colonia_viva_e2e tests.test_pocs_interface_btop tests.test_interface_btop_e2e -v
+# 1. Suíte focada Linux Hardened (PTY, termios TCSAFLUSH, TIOCGWINSZ, SIGWINCH, killpg, Epoll, sudo -n, ss -tulpn, ControlMaster SSH)
+python3 -X faulthandler -W error::ResourceWarning -u -m unittest tests.test_pocs_colonia_viva tests.test_colonia_viva_e2e tests.test_pocs_interface_btop tests.test_interface_btop_e2e tests.test_pocs_mente_ativa tests.test_mente_ativa_e2e tests.test_pocs_analise_servidor tests.test_analise_servidor_e2e -v
 
-# 2. Suíte completa de regressão do repositório
+# 2. Auditoria forense AST global (9/9 travas anti-mock/simbolismo/TODO/except:pass/tmp)
+python3 -X faulthandler -W error::ResourceWarning -u -m unittest tests.test_auditoria_forense_zero_mocks_global -v
+
+# 3. Suíte completa de regressão do repositório (pula apenas módulos exclusivos Win32/PyQt6)
 python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s tests -p "test_*.py" -v
 
-# 3. Smoke test de renderização headless da TUI (1 frame sem entrar em raw mode)
+# 4. Smoke test headless da TUI (1 frame sem raw mode)
 python3 main.py ui --once --somente-observador --cols 120 --rows 35 --db hivemind.db
 ```
+
+### Validação Ao Vivo com Ollama + Servidor Local (`127.0.0.1`)
+Com `ollama serve` respondendo em `http://127.0.0.1:11434`:
+```bash
+# 5. Abre o Cockpit TUI ativo (deixe alguns segundos para autodescoberta $PATH registrar nmap/curl/ss/ip/ssh)
+python3 main.py ui --db hivemind.db --max-spores 10 --fps 20
+```
+Dentro do prompt `mother> _`:
+1. `/tools` — confira se `nmap`, `curl`, `ss`, `ip` e `ssh` entraram em `tool_registry`.
+2. `quais portas e serviços locais estão escutando em 127.0.0.1?` — valida raciocínio ReAct real no modelo `mothermind`.
+3. `/analisar 127.0.0.1 --passos 10` — valida `FASE_EXTERNA` + `FASE_INTERNA (LOCAL_OS)` + `CORRELACAO E x I` + gravação em `dossie_servidores_alvo`.
+4. `/dossie export all` — gera a nota Markdown em `../Vault_HIVEMIND/Servidores/` para você abrir no Obsidian.
 
 ---
 
@@ -307,3 +372,30 @@ python3 main.py dossie export-md --all --db hivemind.db --json
 | `2` | `ERRO_USO` | Argumento/flag inválido (`argparse`) ou `--pid <= 0`. |
 | `3` | `ALVO_REJEITADO_SEGURANCA` | Veto fail-closed (`ACG`, `HAC`, política `DENY`, anti-injection, etc.). |
 | `4` | `FALHA_INFRA_EXTERNA` | Ollama ou GGUF explicitamente exigido indisponível, ou Circuit Breaker aberto. |
+
+---
+
+## 7. Guia para o Antigravity no Arch Linux (Colar na Primeira Sessão)
+
+Quando abrir a pasta `Estudos/` no **Antigravity dentro do Arch Linux**, cole o prompt abaixo para ele carregar exatamente a memória certa (`Vault_Agentes`), verificar os pré-requisitos do seu sistema e conduzir os testes reais com você:
+
+```text
+Leia nesta ordem antes de responder:
+1. AGENTS.md
+2. Hivemind/Vault_Agentes/00_MOC_Cerebro.md
+3. Hivemind/Vault_Agentes/Estado_Atual.md
+4. Hivemind/Vault_Agentes/Diario_Bancada_Arch.md
+5. Hivemind/Hivemind/GUIA_USO_ARCH_LINUX.md
+
+Estou no Arch Linux Hardened + Hyprland para rodar a bateria inicial da bancada e preparar a demonstração do HIVEMIND contra o servidor do laboratório da UFU.
+Siga estritamente todas as regras de AGENTS.md (zero mocks, fail-fast LLM, Air-Gap Git local, recomendação prévia dos comandos `/` antes de qualquer ciclo).
+
+Me guie passo a passo verificando neste ambiente:
+1. Pacotes instalados (python3, nmap, curl, ss, ip, ssh) e terminal Truecolor/Braille;
+2. Ollama rodando estritamente em 127.0.0.1:11434 e modelo `mothermind` (ou `qwen2.5-coder:7b`) ativo;
+3. Suíte `[LINUX-BANCADA]` + `unittest discover -s tests` com `-W error::ResourceWarning` + `test_auditoria_forense_zero_mocks_global`;
+4. Smoke test ao vivo da TUI (`main.py ui`), análise Externa+Interna (`/analisar 127.0.0.1`) e exportação para `Vault_HIVEMIND/` (`/dossie export all`);
+5. Registro dos resultados reais em `Hivemind/Vault_Agentes/Diario_Bancada_Arch.md` e diagnóstico caso precisemos abrir um Ciclo 007 (ex.: fan-out paralelo de Spores no `/analisar` ou ajuste de prompt do Ollama) — lembrando de me dizer antes quais `/` devo disparar.
+```
+
+> **Lembrete de Cofres Obsidian no Arch Linux:** abra `Hivemind/Vault_Agentes` (memória técnica da engenharia) e `Hivemind/Vault_HIVEMIND` (visor de dossiês exportados via `/dossie export`) diretamente como vaults no Obsidian; `.obsidian/` já está no `.gitignore`.
