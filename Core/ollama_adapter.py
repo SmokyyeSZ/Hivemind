@@ -127,8 +127,8 @@ def _encerrar_gateway_finalizer(gw: Any) -> None:
     if gw is not None:
         try:
             gw.fechar()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Finalizer do gateway SQLite ignorou erro no fechamento: %s", exc)
 
 
 class OllamaAdapter(BaseLLMAdapter):
@@ -925,8 +925,8 @@ class OllamaAdapter(BaseLLMAdapter):
             obj = json.loads(txt)
             if isinstance(obj, dict):
                 return obj
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            logger.debug("Parse JSON direto falhou, tentando extrair bloco regex: %s", exc)
         m = re.search(r"\{.*\}", txt, re.DOTALL)
         if m:
             try:

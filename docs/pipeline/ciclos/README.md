@@ -1,24 +1,13 @@
 # Ciclos de Pesquisa & Engenharia — HIVEMIND
 
-Cada nova tarefa, hipótese ou nó do DAG ganha uma pasta própria aqui:
+Cada nova frente, hipótese ou melhoria ganha uma pasta própria aqui:
 
 `docs/pipeline/ciclos/<YYYY-MM-DD>_<slug-curto>/`
 
-## Fluxo Operacional (Zero Ctrl+C / Ctrl+V)
+## Fluxo Operacional Padrão (3 Estágios Enxutos)
 
-1. **Chat 1 (Co-PI):** Planejamos juntos e o Co-PI cria `docs/pipeline/ciclos/<id>/00_briefing.md`.
-2. **Chat 2 (Pesquisador Científico):** Envie apenas:
-   > `Execute o ciclo docs/pipeline/ciclos/<id>/`
-3. **Chat 3 (Filtro Cético):** Após `01_pesquisa.md` ficar `READY_FOR_FILTER`, envie apenas:
-   > `Execute o ciclo docs/pipeline/ciclos/<id>/`
-4. **Chat 4 (Arquiteto de Rota & Spec):** Após `02_filtro.md` ficar `VIABLE` ou `PARTIAL`, envie apenas:
-   > `Execute o ciclo docs/pipeline/ciclos/<id>/`
-5. **Chat 7 (Guardião Git Local — Pré-Execução):** Após `03_spec_dag.md` ficar `SPEC_FROZEN`, crie o checkpoint e o branch local de segurança enviando:
-   > `Execute o ciclo docs/pipeline/ciclos/<id>/`
-6. **Chat 5 (Programador Cirúrgico):** Após o snapshot pré-ciclo do Chat 7, envie apenas:
-   > `Execute o ciclo docs/pipeline/ciclos/<id>/`
-   *(Se o Programador bater em bloqueio real e marcar `BLOCKED_DIAGNOSTICO` em `04_implementacao.md`, volte para o **Chat 1** dizendo: `Diagnóstico de guerra no ciclo docs/pipeline/ciclos/<id>/`.)*
-7. **Chat 6 (Auditor Adversarial & Escriba):** Após `04_implementacao.md` ficar `READY_FOR_AUDIT`, envie apenas:
-   > `Execute o ciclo docs/pipeline/ciclos/<id>/`
-   *(Se retornar `CHANGES_REQUIRED`, volte ao **Chat 5** com o mesmo comando curto; se retornar `SPEC_FLAW`, volte ao **Chat 1** ou **Chat 4**.)*
-8. **Chat 7 (Guardião Git Local — Selagem Pós-Auditoria ou Rollback):** Após `05_auditoria.md` ficar `APPROVED`, envie o mesmo comando no **Chat 7** para revisar higiene e consolidar o commit/tag local em `work/ufu-development` (**nunca** há push online). Caso queira abortar um ciclo problemático, peça ao Chat 7: `Rollback ciclo docs/pipeline/ciclos/<id>/`.
+1. **Estágio 1 — Alinhamento & Contrato (`Chat 1 / Co-PI`):** Definimos o escopo (com `/grill-me` quando houver decisões abertas), inspecionamos o código real e gravamos o contrato em `docs/pipeline/ciclos/<id>/00_briefing.md` (e `03_spec_dag.md` quando houver DAG multi-camada).
+2. **Estágio 2 — Implementação + Testes Reais + Revisão Adversarial (Executor único / `/teamwork`):** Faz checkpoint Git local antes de editar, implementa 100% integral (`Regra 11`), roda suíte completa (`-W error::ResourceWarning`) + `tests.test_auditoria_forense_zero_mocks_global` (**`9/9`** travas) e faz revisão crítica do próprio `git diff`. *(Se bater em barreira técnica real, para com `BLOCKED_DIAGNOSTICO` sem inventar mock).*
+3. **Estágio 3 — Selagem Git Local & Bancada:** Registra ADR em `docs/pipeline/ADR_LOG.md`, consolida commit/tag local em `work/ufu-development` (**zero** `git push`/`remote`/`gh`) e executa smoke test real com Ollama ativo antes de ir para a bancada Arch Linux.
+
+*(Compatibilidade retroativa: os ciclos históricos gerados no fluxo estendido `00_briefing.md` → `05_auditoria.md` seguem íntegros e validados pelo scanner YAML automático).*

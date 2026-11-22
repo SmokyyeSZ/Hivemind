@@ -44,20 +44,22 @@ from Core.escudo_simplex import (
     ModoOperacaoSpore,
 )
 from Core.intelligence_gatherer import DiagnosticoStub, IntelligenceGatherer, IntelReport
-from Core.python_process_detector import PythonProcessDetector
 from Core.python_shellcode_builder import PythonShellcodeBuilder
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.vetor_selector import VetorSelector
 from llm_adapter import LlamaCppAdapter
-from Skills.assimilador_nativo import AssimiladorNativo
-from Skills.assimilador_python import AssimiladorPython
-from Skills.driver_mmu_win32 import (
-    DriverMMUWin32,
-    MEMORY_BASIC_INFORMATION,
-    MEM_FREE,
-    kernel32,
-)
 from yuki_e_nythral import HemisferioNythral, HemisferioYuki
+
+if sys.platform == "win32":
+    from Core.python_process_detector import PythonProcessDetector
+    from Skills.assimilador_nativo import AssimiladorNativo
+    from Skills.assimilador_python import AssimiladorPython
+    from Skills.driver_mmu_win32 import (
+        DriverMMUWin32,
+        MEMORY_BASIC_INFORMATION,
+        MEM_FREE,
+        kernel32,
+    )
 
 
 @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")

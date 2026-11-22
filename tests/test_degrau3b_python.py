@@ -16,7 +16,9 @@ diretorio_raiz = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if diretorio_raiz not in sys.path:
     sys.path.insert(0, diretorio_raiz)
 
-from Core.python_process_detector import PythonProcessDetector, PythonProcessInfo
+if sys.platform == "win32":
+    from Core.python_process_detector import PythonProcessDetector, PythonProcessInfo
+
 from Core.python_shellcode_builder import PythonShellcodeBuilder, PythonInjectionPayload
 from Core.python_code_patcher import PythonCodePatcher
 
@@ -29,7 +31,7 @@ class TestDegrau3BPython(unittest.TestCase):
     def setUp(self):
         self.builder = PythonShellcodeBuilder()
         self.patcher = PythonCodePatcher()
-        self.detector = PythonProcessDetector()
+        self.detector = PythonProcessDetector() if sys.platform == "win32" else None
 
     def test_shellcode_bytes_corretos(self):
         """
@@ -139,6 +141,7 @@ class TestDegrau3BPython(unittest.TestCase):
         bytes_ensure = b"\x48\xb8" + addr_ensure.to_bytes(8, "little")
         self.assertIn(bytes_ensure, payload.shadow_page_bytes[:81])
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e PE Export Table Win32")
     def test_python_process_detector_proprio_processo(self):
         """
         Teste 5: Executa PythonProcessDetector.detectar(os.getpid()) no processo atual do teste,

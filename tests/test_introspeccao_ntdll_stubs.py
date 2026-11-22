@@ -25,11 +25,13 @@ from Core.intelligence_gatherer import (
     DiagnosticoStub,
     IntelligenceGatherer,
 )
-from Skills.driver_mmu_win32 import (
-    DriverMMUWin32,
-    PAGE_EXECUTE_READ,
-    kernel32,
-)
+
+if sys.platform == "win32":
+    from Skills.driver_mmu_win32 import (
+        DriverMMUWin32,
+        PAGE_EXECUTE_READ,
+        kernel32,
+    )
 
 
 @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")

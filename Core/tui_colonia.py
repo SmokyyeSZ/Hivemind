@@ -900,6 +900,9 @@ class SnapshotBancoExterno:
     soma_risco_epigenetica: float = 0.0
     ultimos_audits: Tuple[Dict[str, Any], ...] = ()
     marca_dagua: Tuple[Any, ...] = ()
+    total_dossies: int = 0
+    ultimo_dossie_alvo: str = ""
+    ultimo_dossie_risco: float = 0.0
 
 
 class ObservadorSQLiteHibrido:
@@ -1039,6 +1042,26 @@ class ObservadorSQLiteHibrido:
                             }
                         )
 
+            total_dossies = 0
+            max_id_dossie = 0
+            ultimo_dossie_alvo = ""
+            ultimo_dossie_risco = 0.0
+            if "dossie_servidores_alvo" in tabs:
+                row_dc = conn.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM dossie_servidores_alvo"
+                ).fetchone()
+                if row_dc:
+                    total_dossies = int(row_dc[0] or 0)
+                    max_id_dossie = int(row_dc[1] or 0)
+                if max_id_dossie > 0:
+                    row_du = conn.execute(
+                        "SELECT alvo_canonico, risco_score "
+                        "FROM dossie_servidores_alvo ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    if row_du:
+                        ultimo_dossie_alvo = str(row_du[0] or "")
+                        ultimo_dossie_risco = round(float(row_du[1] or 0.0), 4)
+
             marca_dagua = (
                 versao_pol,
                 regras_ativas,
@@ -1051,6 +1074,8 @@ class ObservadorSQLiteHibrido:
                 total_epi,
                 soma_risco_epi,
                 max_id_audit,
+                total_dossies,
+                max_id_dossie,
             )
             return SnapshotBancoExterno(
                 estado_banco="OK",
@@ -1062,6 +1087,9 @@ class ObservadorSQLiteHibrido:
                 soma_risco_epigenetica=soma_risco_epi,
                 ultimos_audits=tuple(audits),
                 marca_dagua=marca_dagua,
+                total_dossies=total_dossies,
+                ultimo_dossie_alvo=ultimo_dossie_alvo,
+                ultimo_dossie_risco=ultimo_dossie_risco,
             )
         except (sqlite3.Error, OSError) as exc:
             logger.debug("[OBS-SQLITE] Erro transitório em leitura ?mode=ro: %s", exc)
@@ -1646,6 +1674,11 @@ class CockpitColoniaTUI:
                 f"Regras Policy ativas: {snap_db.total_regras_ativas} (v{snap_db.versao_politica})",
                 f"Ferramentas ToolRegistry: {snap_db.total_ferramentas}",
                 f"Anticorpos Epigenética: {snap_db.total_epigenetica} (risco={snap_db.soma_risco_epigenetica:.2f})",
+                (
+                    f"Dossiês salvos: {snap_db.total_dossies} (ultimo: {snap_db.ultimo_dossie_alvo} risco={snap_db.ultimo_dossie_risco:.2f})"
+                    if snap_db.ultimo_dossie_alvo
+                    else f"Dossiês salvos: {snap_db.total_dossies}"
+                ),
             ]
             for ln in linhas_obs:
                 if cy >= y_lim:

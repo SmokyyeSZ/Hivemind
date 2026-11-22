@@ -14,6 +14,7 @@ Subcomandos canônicos:
   - tool   : Registro, aprendizado (`--help`/PEP) e execução de ferramentas CLI.
   - swarm  : Orquestração contínua em lote limitada por `max_spores`.
   - db     : Portabilidade SQLite WAL (`checkpoint`, `snapshot`, `integrity`).
+  - dossie : Auditoria completa Externa+Interna (`list`, `show`, `run`).
   - shell  : REPL Actor interativo contínuo para governo da Colônia Viva.
   - ui     : Cockpit TUI estilo btop++ (alias `monitor`) + Mini-Terminal Soberano.
 ========================================================================================
@@ -40,6 +41,12 @@ RAIZ_REPOSITORIO = os.path.dirname(os.path.abspath(__file__))
 if RAIZ_REPOSITORIO not in sys.path:
     sys.path.insert(0, RAIZ_REPOSITORIO)
 
+from Core.analisador_servidor import (
+    ConfigConexaoSSH,
+    exportar_dossie_obsidian_md,
+    resolver_diretorio_vault_hivemind,
+    validar_spec_conexao_ssh,
+)
 from Core.colonia_viva import OrquestradorColoniaViva, TarefaColonia
 from Core.console_soberano import MotherMindConsoleWorker, ProcessadorSoberanoMotherMind
 from Core.escudo_simplex import DominioOperacional, ModoOperacaoSpore
@@ -67,6 +74,7 @@ _TABELAS_STATUS_CANONICAS = (
     "historico_autorecodificacao",
     "policy_rules",
     "tool_registry",
+    "dossie_servidores_alvo",
 )
 
 _TERMOS_VETO_SEGURANCA = (
@@ -1129,6 +1137,385 @@ def _executar_db_acao(db_path: str, args: argparse.Namespace, gw_aberto: Optiona
             gw.fechar()
 
 
+def _parsear_ssh_cli(
+    ssh_raw: Optional[str],
+    porta_ssh: int,
+    chave: Optional[str],
+) -> Optional[ConfigConexaoSSH]:
+    if not ssh_raw or not str(ssh_raw).strip():
+        return None
+    bruto = str(ssh_raw).strip()
+    if "@" in bruto:
+        usr_s, host_s = bruto.split("@", 1)
+    else:
+        usr_s, host_s = "", bruto
+    porta_eff = int(porta_ssh)
+    if not host_s.startswith("[") and host_s.count(":") == 1 and host_s.split(":", 1)[1].isdigit():
+        host_s, p_inline = host_s.split(":", 1)
+        porta_eff = int(p_inline)
+    return validar_spec_conexao_ssh(
+        ConfigConexaoSSH(
+            host=host_s,
+            usuario=usr_s,
+            porta=porta_eff,
+            chave_privada=chave,
+        )
+    )
+
+
+def _emitir_exportacao_obsidian(
+    dossies: Sequence[Any],
+    vault_dest: Optional[str],
+    db_path: str,
+    usar_json: bool,
+    modo_ro: bool,
+) -> int:
+    """Exporta dossiês para notas `.md` do Vault Obsidian e emite resposta estruturada."""
+    arquivos_gerados = [
+        str(exportar_dossie_obsidian_md(d, pasta_vault=vault_dest))
+        for d in dossies
+    ]
+    vault_resolvido = str(resolver_diretorio_vault_hivemind(vault_dest))
+    db_str = os.path.abspath(db_path) if db_path != ":memory:" else ":memory:"
+    payload: Dict[str, Any] = {
+        "db_path": db_str,
+        "vault_dir": vault_resolvido,
+        "total_exportados": len(arquivos_gerados),
+        "arquivos": arquivos_gerados,
+    }
+    if modo_ro:
+        payload["modo_leitura"] = "ro"
+    if usar_json:
+        _emitir_saida(payload, usar_json=True)
+    else:
+        tag = "[DOSSIE-EXPORT-MD RO]" if modo_ro else "[DOSSIE-EXPORT-MD]"
+        _emitir_saida(
+            f"{tag} {len(arquivos_gerados)} nota(s) em '{vault_resolvido}':\n"
+            + "\n".join(f"  - {p}" for p in arquivos_gerados),
+            usar_json=False,
+        )
+    return int(CodigoSaidaCLI.SUCESSO)
+
+
+def _executar_dossie_acao(
+    db_path: str,
+    args: argparse.Namespace,
+    mother_aberto: Optional[MotherMind] = None,
+) -> int:
+    acao = str(args.acao_dossie)
+    usar_json = bool(getattr(args, "json", False))
+
+    if acao in ("list", "show", "export-md"):
+        if mother_aberto is not None:
+            if acao == "list":
+                lim = max(1, min(500, int(getattr(args, "limit", 20))))
+                alvo_f = getattr(args, "alvo", None)
+                dossies = mother_aberto.listar_dossies_servidor(limite=lim, alvo_filtro=alvo_f)
+                payload = {
+                    "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
+                    "total": len(dossies),
+                    "dossies": [d.to_dict() for d in dossies],
+                }
+                if usar_json:
+                    _emitir_saida(payload, usar_json=True)
+                else:
+                    linhas = [
+                        f"#{d.id} alvo={d.alvo_canonico} modo={d.modo_interno} risco={d.risco_score:.2f} ({d.criado_em})"
+                        for d in dossies
+                    ]
+                    _emitir_saida(
+                        f"[DOSSIE-LIST] Total={len(dossies)}\n" + ("\n".join(linhas) if linhas else "(vazio)"),
+                        usar_json=False,
+                    )
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            if acao == "export-md":
+                vault_dest = getattr(args, "vault", None)
+                ident_raw = str(getattr(args, "identificador", "") or "").strip()
+                exportar_todos = bool(getattr(args, "all", False)) or ident_raw.lower() == "all"
+                lim = max(1, min(500, int(getattr(args, "limit", 100))))
+                if exportar_todos:
+                    alvos_dos = mother_aberto.listar_dossies_servidor(limite=lim)
+                elif ident_raw:
+                    dos_unico = mother_aberto.obter_dossie_servidor(ident_raw)
+                    alvos_dos = [dos_unico] if dos_unico is not None else []
+                else:
+                    alvos_dos = mother_aberto.listar_dossies_servidor(limite=1)
+
+                if not alvos_dos:
+                    return _emitir_erro_estruturado(
+                        "dossie:export-md",
+                        f"Nenhum dossiê encontrado para exportação ({ident_raw or 'vazio'}).",
+                        usar_json,
+                        CodigoSaidaCLI.ERRO_OPERACIONAL,
+                        db_path=db_path,
+                    )
+                return _emitir_exportacao_obsidian(
+                    alvos_dos, vault_dest, db_path, usar_json, modo_ro=False
+                )
+
+            ident = str(args.identificador).strip()
+            dos = mother_aberto.obter_dossie_servidor(ident)
+            if dos is None:
+                return _emitir_erro_estruturado(
+                    "dossie:show",
+                    f"Dossiê '{ident}' não encontrado.",
+                    usar_json,
+                    CodigoSaidaCLI.ERRO_OPERACIONAL,
+                    db_path=db_path,
+                )
+            if usar_json:
+                _emitir_saida(dos.to_dict(), usar_json=True)
+            else:
+                linhas_q4 = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(dos)
+                _emitir_saida("\n".join(linhas_q4), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if not os.path.isfile(db_path):
+            return _emitir_erro_estruturado(
+                f"dossie:{acao}",
+                f"Banco de dados SQLite não encontrado em '{db_path}' (leitura fail-closed).",
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+
+        uri_ro = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
+            tabs = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            cols = (
+                "id, alvo_canonico, modo_interno, host_ssh, status_externo, status_interno, "
+                "superficie_externa_json, postura_interna_json, correlacao_json, "
+                "sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados, criado_em"
+            )
+            if acao == "list":
+                lim = max(1, min(500, int(getattr(args, "limit", 20))))
+                alvo_f = str(getattr(args, "alvo", "") or "").strip()
+                dossies_ro = []
+                if "dossie_servidores_alvo" in tabs:
+                    if alvo_f:
+                        rows = conn.execute(
+                            f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT ?",
+                            (alvo_f, lim),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT ?",
+                            (lim,),
+                        ).fetchall()
+                    dossies_ro = [MotherMind._row_para_dossie_servidor(r) for r in rows]
+                payload = {
+                    "db_path": os.path.abspath(db_path),
+                    "modo_leitura": "ro",
+                    "total": len(dossies_ro),
+                    "dossies": [d.to_dict() for d in dossies_ro],
+                }
+                if usar_json:
+                    _emitir_saida(payload, usar_json=True)
+                else:
+                    linhas = [
+                        f"#{d.id} alvo={d.alvo_canonico} modo={d.modo_interno} risco={d.risco_score:.2f} ({d.criado_em})"
+                        for d in dossies_ro
+                    ]
+                    _emitir_saida(
+                        f"[DOSSIE-LIST RO] {payload['db_path']} | Total={len(dossies_ro)}"
+                        + ("\n" + "\n".join(linhas) if linhas else ""),
+                        usar_json=False,
+                    )
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            if acao == "export-md":
+                if "dossie_servidores_alvo" not in tabs:
+                    return _emitir_erro_estruturado(
+                        "dossie:export-md",
+                        f"Tabela 'dossie_servidores_alvo' ausente em '{db_path}'.",
+                        usar_json,
+                        CodigoSaidaCLI.ERRO_OPERACIONAL,
+                        db_path=db_path,
+                    )
+                vault_dest = getattr(args, "vault", None)
+                ident_raw = str(getattr(args, "identificador", "") or "").strip()
+                exportar_todos = bool(getattr(args, "all", False)) or ident_raw.lower() == "all"
+                lim = max(1, min(500, int(getattr(args, "limit", 100))))
+                rows_exp: List[Tuple[Any, ...]] = []
+                if exportar_todos:
+                    rows_exp = conn.execute(
+                        f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT ?",
+                        (lim,),
+                    ).fetchall()
+                elif ident_raw:
+                    row_exp = None
+                    if ident_raw.isdigit():
+                        row_exp = conn.execute(
+                            f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
+                            (int(ident_raw),),
+                        ).fetchone()
+                    if row_exp is None:
+                        row_exp = conn.execute(
+                            f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT 1",
+                            (ident_raw,),
+                        ).fetchone()
+                    if row_exp is not None:
+                        rows_exp = [row_exp]
+                else:
+                    rows_exp = conn.execute(
+                        f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT 1"
+                    ).fetchall()
+
+                if not rows_exp:
+                    return _emitir_erro_estruturado(
+                        "dossie:export-md",
+                        f"Nenhum dossiê encontrado em '{db_path}' para exportação.",
+                        usar_json,
+                        CodigoSaidaCLI.ERRO_OPERACIONAL,
+                        db_path=db_path,
+                    )
+                dossies_ro = [MotherMind._row_para_dossie_servidor(r) for r in rows_exp]
+                return _emitir_exportacao_obsidian(
+                    dossies_ro, vault_dest, db_path, usar_json, modo_ro=True
+                )
+
+            ident = str(args.identificador).strip()
+            if "dossie_servidores_alvo" not in tabs:
+                return _emitir_erro_estruturado(
+                    "dossie:show",
+                    f"Tabela 'dossie_servidores_alvo' ausente em '{db_path}'.",
+                    usar_json,
+                    CodigoSaidaCLI.ERRO_OPERACIONAL,
+                    db_path=db_path,
+                )
+            row = None
+            if ident.isdigit():
+                row = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
+                    (int(ident),),
+                ).fetchone()
+            if row is None and ident:
+                row = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT 1",
+                    (ident,),
+                ).fetchone()
+            if row is None:
+                return _emitir_erro_estruturado(
+                    "dossie:show",
+                    f"Dossiê '{ident}' não encontrado em '{db_path}'.",
+                    usar_json,
+                    CodigoSaidaCLI.ERRO_OPERACIONAL,
+                    db_path=db_path,
+                )
+            dos_ro = MotherMind._row_para_dossie_servidor(row)
+            if usar_json:
+                _emitir_saida(dos_ro.to_dict(), usar_json=True)
+            else:
+                _emitir_saida(
+                    "\n".join(ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(dos_ro)),
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            return _emitir_erro_estruturado(
+                f"dossie:{acao}",
+                str(exc),
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+
+    if acao == "run":
+        alvo = str(getattr(args, "alvo_flag", None) or getattr(args, "alvo_pos", None) or "").strip()
+        if not alvo:
+            return _emitir_erro_estruturado(
+                "dossie:run",
+                "Informe o alvo posicional ou via --alvo.",
+                usar_json,
+                CodigoSaidaCLI.ERRO_USO,
+            )
+        try:
+            ssh_cfg = _parsear_ssh_cli(
+                getattr(args, "ssh", None),
+                int(getattr(args, "porta_ssh", 22)),
+                getattr(args, "chave", None),
+            )
+        except ValueError as exc:
+            return _emitir_erro_estruturado(
+                "dossie:run", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO
+            )
+
+        fechar_final = False
+        if mother_aberto is not None:
+            mother_run: Optional[MotherMind] = mother_aberto
+        else:
+            mother_run, cod_boot = _instanciar_mothermind_cli(
+                args, "dossie:run", silencioso=usar_json
+            )
+            if mother_run is None:
+                return cod_boot
+            fechar_final = True
+
+        try:
+            resp = mother_run.executar_analise_completa_servidor(
+                alvo=alvo,
+                ssh_config=ssh_cfg,
+                k_max=int(getattr(args, "passos", 10)),
+            )
+            if resp.modo_motor in ("SCOPE_VETO", "PEP_SSH_VETO"):
+                return _emitir_erro_estruturado(
+                    "dossie:run",
+                    resp.resumo_texto,
+                    usar_json,
+                    CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
+                )
+            if resp.modo_motor == "LLM_INDISPONIVEL" and not resp.executado_autonomamente:
+                # Se nenhuma fase salvou dossiê ou LLM offline antes do plano, retorna rc=4
+                if "[CORRELACAO EXTERNA x INTERNA]" not in resp.resumo_texto:
+                    return _emitir_erro_estruturado(
+                        "dossie:run",
+                        resp.resumo_texto,
+                        usar_json,
+                        CodigoSaidaCLI.FALHA_INFRA_EXTERNA,
+                    )
+
+            alvo_lookup = ProcessadorSoberanoMotherMind._normalizar_token_escopo(alvo) or alvo
+            ultimo_dos = mother_run.obter_dossie_servidor(alvo_lookup, somente_leitura=False)
+            payload = {
+                "resumo": resp.resumo_texto,
+                "modo_motor": resp.modo_motor,
+                "executado_autonomamente": resp.executado_autonomamente,
+                "dossie": ultimo_dos.to_dict() if ultimo_dos is not None else None,
+                "linhas_detalhe": list(resp.linhas_detalhe),
+            }
+            if usar_json:
+                _emitir_saida(payload, usar_json=True)
+            else:
+                _emitir_saida(
+                    resp.resumo_texto + "\n" + "\n".join(resp.linhas_detalhe),
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
+            return _emitir_erro_estruturado("dossie:run", str(exc), usar_json, cod, db_path=db_path)
+        finally:
+            if fechar_final and mother_run is not None:
+                mother_run.fechar()
+
+    return _emitir_erro_estruturado(
+        "dossie", f"Ação dossie desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+    )
+
+
+def _cmd_dossie(args: argparse.Namespace) -> int:
+    return _executar_dossie_acao(str(args.db), args, mother_aberto=None)
+
+
 def _cmd_db(args: argparse.Namespace) -> int:
     return _executar_db_acao(str(args.db), args, gw_aberto=None)
 
@@ -1153,6 +1540,10 @@ def _cmd_shell(args: argparse.Namespace) -> int:
     p_db_shell = argparse.ArgumentParser(prog="db", add_help=True)
     _adicionar_flags_comuns_subparser(p_db_shell, False)
     _registrar_subparsers_db(p_db_shell, usar_default_global=False)
+
+    p_dossie_shell = argparse.ArgumentParser(prog="dossie", add_help=True)
+    _adicionar_flags_comuns_subparser(p_dossie_shell, False)
+    _registrar_subparsers_dossie(p_dossie_shell, usar_default_global=False)
 
     mother, cod_boot = _instanciar_mothermind_cli(args, "shell", silencioso=True)
     if mother is None:
@@ -1197,7 +1588,8 @@ def _cmd_shell(args: argparse.Namespace) -> int:
             if head == "help":
                 ajuda = (
                     "Comandos: help | status | recon <pid> | policy <...> | tool <...> | "
-                    "swarm <start|pause|resume|stop|scale <N>|status|run ...> | db <checkpoint|snapshot|integrity> | exit"
+                    "swarm <start|pause|resume|stop|scale <N>|status|run ...> | "
+                    "db <checkpoint|snapshot|integrity> | dossie <list|show|run> | exit"
                 )
                 _emitir_saida({"comandos": ajuda} if usar_json else ajuda, usar_json=usar_json)
                 continue
@@ -1242,6 +1634,15 @@ def _cmd_shell(args: argparse.Namespace) -> int:
                 if not hasattr(sub_args, "json"):
                     sub_args.json = usar_json
                 _executar_db_acao(db_path, sub_args, gw_aberto=mother.db_gateway)
+                continue
+            if head == "dossie":
+                try:
+                    sub_args = p_dossie_shell.parse_args(rest)
+                except SystemExit:
+                    continue
+                if not hasattr(sub_args, "json"):
+                    sub_args.json = usar_json
+                _executar_dossie_acao(db_path, sub_args, mother_aberto=mother)
                 continue
             if head == "swarm":
                 sub_sw = rest[0].lower() if rest else "status"
@@ -1574,6 +1975,46 @@ def _registrar_subparsers_db(parser: argparse.ArgumentParser, usar_default_globa
     _adicionar_flags_comuns_subparser(p_int, False)
 
 
+def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
+    if usar_default_global:
+        parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+        parser.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+        _adicionar_flags_llm(parser, True, modo_padrao="ollama")
+    sub = parser.add_subparsers(dest="acao_dossie", required=True)
+
+    p_dlist = sub.add_parser("list", help="Lista dossiês persistidos em modo somente leitura (?mode=ro).")
+    _adicionar_flags_comuns_subparser(p_dlist, False)
+    _adicionar_flags_llm(p_dlist, False, modo_padrao="ollama")
+    p_dlist.add_argument("--limit", type=int, default=20, help="Limite máximo de dossiês listados.")
+    p_dlist.add_argument("--alvo", default=None, help="Filtra por alvo_canonico exato.")
+
+    p_dshow = sub.add_parser("show", help="Exibe dossiê por ID ou último alvo em modo somente leitura (?mode=ro).")
+    p_dshow.add_argument("identificador", help="ID numérico ou alvo_canonico.")
+    _adicionar_flags_comuns_subparser(p_dshow, False)
+    _adicionar_flags_llm(p_dshow, False, modo_padrao="ollama")
+
+    p_drun = sub.add_parser("run", help="Executa análise completa Externa + Interna e salva dossiê WAL.")
+    p_drun.add_argument("alvo_pos", nargs="?", default=None, help="Alvo IP/host (opcional se informar --alvo).")
+    p_drun.add_argument("--alvo", dest="alvo_flag", default=None, help="Alvo IP/host explícito.")
+    p_drun.add_argument("--ssh", default=None, help="[usuario@]host para coleta interna SSH BatchMode.")
+    p_drun.add_argument("--porta-ssh", type=int, default=22, help="Porta SSH (1..65535).")
+    p_drun.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
+    p_drun.add_argument("--passos", type=int, default=10, help="Limite de passos ReAct (<= 12).")
+    _adicionar_flags_comuns_subparser(p_drun, False)
+    _adicionar_flags_llm(p_drun, False, modo_padrao="ollama")
+
+    p_dexp = sub.add_parser(
+        "export-md",
+        help="Exporta dossiês para Obsidian Markdown (`Vault_HIVEMIND/Servidores/`) em modo ?mode=ro.",
+    )
+    p_dexp.add_argument("identificador", nargs="?", default=None, help="ID numérico, alvo_canonico ou 'all'.")
+    p_dexp.add_argument("--all", action="store_true", help="Exporta todos os dossiês recentes (até --limit).")
+    p_dexp.add_argument("--limit", type=int, default=100, help="Limite máximo ao usar --all.")
+    p_dexp.add_argument("--vault", default=None, help="Diretório alvo do Vault Obsidian (padrão: ../Vault_HIVEMIND).")
+    _adicionar_flags_comuns_subparser(p_dexp, False)
+    _adicionar_flags_llm(p_dexp, False, modo_padrao="ollama")
+
+
 def construir_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI oficial do HIVEMIND ACM v1.1."""
     parser = argparse.ArgumentParser(
@@ -1630,6 +2071,12 @@ def construir_parser() -> argparse.ArgumentParser:
     p_db = sub.add_parser("db", help="Manutenção e portabilidade WAL (`checkpoint`, `snapshot`, `integrity`).")
     _registrar_subparsers_db(p_db, usar_default_global=True)
 
+    p_dossie = sub.add_parser(
+        "dossie",
+        help="Análise completa Externa + Interna e consulta a dossiês (`list`, `show`, `run`).",
+    )
+    _registrar_subparsers_dossie(p_dossie, usar_default_global=True)
+
     p_shell = sub.add_parser("shell", help="Sessão interativa contínua Actor REPL para governo da colônia.")
     p_shell.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
     p_shell.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial.")
@@ -1680,6 +2127,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "tool": _cmd_tool,
         "swarm": _cmd_swarm,
         "db": _cmd_db,
+        "dossie": _cmd_dossie,
         "shell": _cmd_shell,
         "ui": _cmd_ui,
         "monitor": _cmd_ui,

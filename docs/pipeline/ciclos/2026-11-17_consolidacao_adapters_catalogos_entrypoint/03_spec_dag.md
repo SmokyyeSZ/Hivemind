@@ -1,11 +1,15 @@
 ---
+cycle_id: "2026-11-17_consolidacao_adapters_catalogos_entrypoint"
 ciclo_id: "002_consolidacao_adapters_catalogos_entrypoint"
+stage: "03_spec_dag"
+author_role: "Chat 4 - Arquiteto de Especificação & DAG"
 status: "SPEC_FROZEN"
 date: "2026-11-18"
 based_on:
   - "docs/pipeline/ciclos/2026-11-17_consolidacao_adapters_catalogos_entrypoint/00_briefing.md"
   - "docs/pipeline/ciclos/2026-11-17_consolidacao_adapters_catalogos_entrypoint/01_pesquisa.md"
   - "docs/pipeline/ciclos/2026-11-17_consolidacao_adapters_catalogos_entrypoint/02_filtro.md"
+updated_at: "2026-11-18T00:00:00-03:00"
 ---
 
 # Especificação Formal e DAG de Execução — Consolidação de Perfis, Adapters, Catálogos e Entrypoint CLI

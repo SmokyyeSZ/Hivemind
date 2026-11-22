@@ -29,17 +29,19 @@ if _RAIZ_PROJETO not in sys.path:
 
 from Core.ciclo_operacional import CicloOperacional
 from Core.intelligence_gatherer import IntelligenceGatherer
-from Skills.assimilador_nativo import AssimiladorNativo
-from Skills.driver_mmu_win32 import (
-    CFG_CALL_TARGET_INFO,
-    CFGRegistrationError,
-    DriverMMUWin32,
-    MEMORY_BASIC_INFORMATION,
-    MEM_FREE,
-    PAGE_EXECUTE_READ,
-    kernel32,
-    kernelbase,
-)
+
+if sys.platform == "win32":
+    from Skills.assimilador_nativo import AssimiladorNativo
+    from Skills.driver_mmu_win32 import (
+        CFG_CALL_TARGET_INFO,
+        CFGRegistrationError,
+        DriverMMUWin32,
+        MEMORY_BASIC_INFORMATION,
+        MEM_FREE,
+        PAGE_EXECUTE_READ,
+        kernel32,
+        kernelbase,
+    )
 
 
 @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")

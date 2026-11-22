@@ -401,6 +401,29 @@ class MotherMind:
                     hash_contexto   TEXT    NOT NULL
                 )
             """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS dossie_servidores_alvo (
+                    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alvo_canonico           TEXT    NOT NULL,
+                    modo_interno            TEXT    NOT NULL,
+                    host_ssh                TEXT    NOT NULL DEFAULT '',
+                    status_externo          TEXT    NOT NULL,
+                    status_interno          TEXT    NOT NULL,
+                    superficie_externa_json TEXT    NOT NULL CHECK(json_valid(superficie_externa_json)),
+                    postura_interna_json    TEXT    NOT NULL CHECK(json_valid(postura_interna_json)),
+                    correlacao_json         TEXT    NOT NULL CHECK(json_valid(correlacao_json)),
+                    sintese_llm             TEXT    NOT NULL,
+                    modelo_llm              TEXT    NOT NULL,
+                    risco_score             REAL    NOT NULL DEFAULT 0.0,
+                    paranoia_media          REAL    NOT NULL DEFAULT 0.0,
+                    passos_executados       INTEGER NOT NULL DEFAULT 0,
+                    criado_em               TEXT    NOT NULL
+                )
+            """)
+            self.cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_dossie_alvo_ts
+                ON dossie_servidores_alvo(alvo_canonico, id DESC)
+            """)
         self.epigenetica_updater.garantir_schema(self.conexao, db_lock=self._db_lock)
 
     def migrar_esquema(self) -> None:
@@ -3097,6 +3120,165 @@ class MotherMind:
         """Fachada soberana para resolução da DeliberacaoPendente ativa."""
         proc = self._obter_processador_soberano(colonia=colonia)
         return proc.resolver_deliberacao(escolha)
+
+    @staticmethod
+    def _row_para_dossie_servidor(row: Tuple[Any, ...]) -> Any:
+        from Core.analisador_servidor import (
+            DossieServidorAlvo,
+            EndpointExterno,
+            PosturaInternaSnapshot,
+            ResultadoCorrelacao,
+        )
+
+        ext_raw = json.loads(str(row[6]))
+        post_raw = json.loads(str(row[7]))
+        corr_raw = json.loads(str(row[8]))
+        return DossieServidorAlvo(
+            id=int(row[0]),
+            alvo_canonico=str(row[1]),
+            modo_interno=str(row[2]),
+            host_ssh=str(row[3] or ""),
+            status_externo=str(row[4]),
+            status_interno=str(row[5]),
+            superficie_externa=tuple(EndpointExterno.from_dict(e) for e in ext_raw),
+            postura_interna=PosturaInternaSnapshot.from_dict(post_raw),
+            correlacao=ResultadoCorrelacao.from_dict(corr_raw),
+            sintese_llm=str(row[9]),
+            modelo_llm=str(row[10]),
+            risco_score=float(row[11]),
+            paranoia_media=float(row[12]),
+            passos_executados=int(row[13]),
+            criado_em=str(row[14]),
+        )
+
+    def salvar_dossie_servidor(self, dossie: Any) -> int:
+        """Persiste `DossieServidorAlvo` de forma transacional sob WAL com validação JSON CHECK."""
+        criado_em = str(getattr(dossie, "criado_em", "") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        ext_json = json.dumps(
+            [e.to_dict() for e in dossie.superficie_externa],
+            ensure_ascii=False,
+        )
+        post_json = json.dumps(dossie.postura_interna.to_dict(), ensure_ascii=False)
+        corr_json = json.dumps(dossie.correlacao.to_dict(), ensure_ascii=False)
+
+        with self.db_gateway.transacao_escrita() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO dossie_servidores_alvo (
+                    alvo_canonico, modo_interno, host_ssh, status_externo, status_interno,
+                    superficie_externa_json, postura_interna_json, correlacao_json,
+                    sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados,
+                    criado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(dossie.alvo_canonico),
+                    str(dossie.modo_interno),
+                    str(dossie.host_ssh or ""),
+                    str(dossie.status_externo),
+                    str(dossie.status_interno),
+                    ext_json,
+                    post_json,
+                    corr_json,
+                    str(dossie.sintese_llm),
+                    str(dossie.modelo_llm),
+                    float(dossie.risco_score),
+                    float(dossie.paranoia_media),
+                    int(dossie.passos_executados),
+                    criado_em,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def obter_dossie_servidor(
+        self,
+        identificador: Union[int, str],
+        somente_leitura: bool = True,
+    ) -> Optional[Any]:
+        """Recupera `DossieServidorAlvo` por ID inteiro ou último registro do `alvo_canonico`."""
+        cols = (
+            "id, alvo_canonico, modo_interno, host_ssh, status_externo, status_interno, "
+            "superficie_externa_json, postura_interna_json, correlacao_json, "
+            "sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados, criado_em"
+        )
+
+        def _ler(conn: sqlite3.Connection) -> Optional[Any]:
+            row = None
+            if isinstance(identificador, int):
+                row = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
+                    (int(identificador),),
+                ).fetchone()
+            else:
+                ident_s = str(identificador or "").strip()
+                if ident_s.isdigit():
+                    row = conn.execute(
+                        f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
+                        (int(ident_s),),
+                    ).fetchone()
+                if row is None and ident_s:
+                    row = conn.execute(
+                        f"SELECT {cols} FROM dossie_servidores_alvo "
+                        "WHERE alvo_canonico = ? ORDER BY id DESC LIMIT 1",
+                        (ident_s,),
+                    ).fetchone()
+            return self._row_para_dossie_servidor(row) if row is not None else None
+
+        if somente_leitura:
+            return self.db_gateway.executar_leitura(_ler)
+        with self.db_gateway.lock:
+            return _ler(self.db_gateway.conexao)
+
+    def listar_dossies_servidor(
+        self,
+        limite: int = 20,
+        alvo_filtro: Optional[str] = None,
+        somente_leitura: bool = True,
+    ) -> List[Any]:
+        """Lista os dossiês persistidos em ordem decrescente de criação."""
+        lim = max(1, min(500, int(limite)))
+        cols = (
+            "id, alvo_canonico, modo_interno, host_ssh, status_externo, status_interno, "
+            "superficie_externa_json, postura_interna_json, correlacao_json, "
+            "sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados, criado_em"
+        )
+
+        def _ler(conn: sqlite3.Connection) -> List[Any]:
+            alvo_s = str(alvo_filtro or "").strip()
+            if alvo_s:
+                rows = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo "
+                    "WHERE alvo_canonico = ? ORDER BY id DESC LIMIT ?",
+                    (alvo_s, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            return [self._row_para_dossie_servidor(r) for r in rows]
+
+        if somente_leitura:
+            return self.db_gateway.executar_leitura(_ler)
+        with self.db_gateway.lock:
+            return _ler(self.db_gateway.conexao)
+
+    def executar_analise_completa_servidor(
+        self,
+        alvo: str,
+        ssh_config: Optional[Any] = None,
+        k_max: int = 10,
+        colonia: Optional[Any] = None,
+        callback_progresso: Optional[Callable[[Any], None]] = None,
+    ) -> Any:
+        """Fachada soberana para orquestração da análise completa Externa + Interna de servidor."""
+        proc = self._obter_processador_soberano(colonia=colonia)
+        return proc.executar_analise_completa_servidor(
+            alvo=alvo,
+            ssh_config=ssh_config,
+            k_max=k_max,
+            callback_progresso=callback_progresso,
+        )
 
     def fechar(self) -> None:
         """Encerra deterministicamente colônia ativa, subprocessos, LLM e SQLite WAL."""

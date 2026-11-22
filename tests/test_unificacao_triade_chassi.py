@@ -44,24 +44,25 @@ from Core.telemetria_stream import TelemetriaStream
 from Core.vetor_selector import VetorSelector
 from llm_adapter import LlamaCppAdapter
 from mother import MotherMind
-from Skills.assimilador_python import AssimiladorPython
-from Skills.driver_mmu_win32 import DriverMMUWin32
 from Spores import NoVirtual, OSINTSpore
 from Spores.spore_chassis import SporeChassis
 from Spores.spore_moldes import CategoriaIntel, PacotesSpore
 from yuki_e_nythral import HemisferioNythral, HemisferioYuki
 
+if sys.platform == "win32":
+    from Skills.assimilador_python import AssimiladorPython
+    from Skills.driver_mmu_win32 import DriverMMUWin32
 
-class AuditorAssimiladorPython(AssimiladorPython):
-    """Subclasse real de AssimiladorPython que contabiliza chamadas efetivas de execução."""
+    class AuditorAssimiladorPython(AssimiladorPython):
+        """Subclasse real de AssimiladorPython que contabiliza chamadas efetivas de execução."""
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.chamadas: int = 0
+        def __init__(self) -> None:
+            super().__init__()
+            self.chamadas: int = 0
 
-    def assimilar_python(self, *args, **kwargs):  # type: ignore[override]
-        self.chamadas += 1
-        return super().assimilar_python(*args, **kwargs)
+        def assimilar_python(self, *args, **kwargs):  # type: ignore[override]
+            self.chamadas += 1
+            return super().assimilar_python(*args, **kwargs)
 
 
 def _iniciar_subprocesso_python_espera() -> subprocess.Popen:

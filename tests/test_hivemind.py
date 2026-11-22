@@ -1,4 +1,5 @@
 import random
+import sys
 import unittest
 
 from mother import MotherMind
@@ -12,9 +13,11 @@ from Spores import (
 from Spores.cerebro_neural import MicroCerebroSpore
 from Spores.cortex_ia_local import AnalisadorASTCodigoFonte, RedeNeuralSintetizadoraX86
 from Spores.motor_aprendizado_cli import OrquestradorAprendizadoCLI
-from Spores.motor_dsu_binario import ControladorHotSwapDSU
 from Spores.rede_micelial_tcp import ClienteSporeTCP, NoServidorTCP
 from yuki_e_nythral import HemisferioNythral, HemisferioYuki
+
+if sys.platform == "win32":
+    from Spores.motor_dsu_binario import ControladorHotSwapDSU
 
 
 class TestHivemindColonia(unittest.TestCase):
@@ -164,6 +167,7 @@ class TestHivemindColonia(unittest.TestCase):
         self.assertIn("assimilador", yuki.cerebros_mestre)
         self.assertGreater(len(yuki.telemetria_skills), 0)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_motor_dsu_binario_mmu_wx_e_rollback_segfault(self) -> None:
         """
         Verifica na MMU real:
@@ -199,6 +203,7 @@ class TestHivemindColonia(unittest.TestCase):
         finally:
             dsu.encerrar()
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_no_servidor_tcp_e_hotswap_remoto(self) -> None:
         """
         Verifica transporte real de Kernel (TCP/NamedPipe) + Hot-Swap MMU remoto:
@@ -238,6 +243,7 @@ class TestHivemindColonia(unittest.TestCase):
         finally:
             servidor.encerrar()
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_cortex_ia_local_ast_e_sintese_x86_64(self) -> None:
         """
         Verifica o Córtex de IA 100% Offline:
@@ -257,6 +263,7 @@ class TestHivemindColonia(unittest.TestCase):
         self.assertEqual(resultado.retorno_cpu_final, 1400)
         self.assertEqual(resultado.opcodes_sintetizados, b"\xb8\x39\x05\x00\x00\x83\xc0\x1e\x83\xc0\x21\xc3")
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_persistencia_sqlite_sha256_e_relay_multihop(self) -> None:
         """
         Verifica:
@@ -357,6 +364,7 @@ class TestHivemindColonia(unittest.TestCase):
         self.assertEqual(res_2["baixas_killswitch"], 0)
         self.assertTrue(res_2["crossover_sinaptico"])
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_mutacao_metamorfica_x86_64_contra_ids_sha256(self) -> None:
         """
         Verifica que quando um SIEM/IDS compartilha hashes SHA-256 bloqueados entre nós,
@@ -529,6 +537,7 @@ class TestHivemindColonia(unittest.TestCase):
         self.assertEqual(rel_rede["Colonia_Beta"]["sobreviventes"], 6)
         self.assertGreaterEqual(len(self.mother.listar_autorecodificacoes()), 2)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_ginasio_intensivo_triade_ucb1_entropia_e_coevolucao_ast(self) -> None:
         """
         Verifica a evolução conjunta da Tríade (MotherMind + Yuki + Nythral):
@@ -595,6 +604,7 @@ class TestHivemindColonia(unittest.TestCase):
         finally:
             fw_dpi.encerrar()
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_operador_stateful_dpi_alvo_cego_3_etapas_reais(self) -> None:
         """
         Verifica que o Spore aprende a sequência causal de 3 etapas contra um Firewall Stateful DPI
@@ -620,6 +630,7 @@ class TestHivemindColonia(unittest.TestCase):
             ["sondar_passivo", "mimetizar_protocolo", "assimilar_no"],
         )
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU (ControladorHotSwapDSU)")
     def test_ambiente_multiporta_ssh_web_autodescoberta_skills(self) -> None:
         """
         Verifica o ciclo completo de aprendizado multi-porta (:443, :2222, :8080, :2323):

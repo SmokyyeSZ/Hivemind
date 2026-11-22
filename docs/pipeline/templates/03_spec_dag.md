@@ -7,6 +7,9 @@ based_on:
   - "00_briefing.md"
   - "01_pesquisa.md"
   - "02_filtro.md"
+  - ".ufu_project_rules.md"
+  - "AGENTS.md"
+  - "../.agents/skills/<skill_consultada>/SKILL.md"
   - "<caminhos reais do repositório inspecionados>"
 updated_at: "<YYYY-MM-DDTHH:MM:SS>"
 ---

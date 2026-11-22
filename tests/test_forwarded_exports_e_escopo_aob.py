@@ -19,52 +19,54 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from Core.native_resolver_win32 import (
-    APISET_HOST_CANDIDATES,
-    MAX_FORWARD_DEPTH,
-    NativeResolverWin32,
-)
-from Core.pattern_scanner_win32 import (
-    AmbiguousPatternError,
-    PatternScannerWin32,
-)
 from Core.symbol_resolver_base import (
     SimboloResolvido,
     SymbolNotFoundError,
 )
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+if sys.platform == "win32":
+    from Core.native_resolver_win32 import (
+        APISET_HOST_CANDIDATES,
+        MAX_FORWARD_DEPTH,
+        NativeResolverWin32,
+    )
+    from Core.pattern_scanner_win32 import (
+        AmbiguousPatternError,
+        PatternScannerWin32,
+    )
 
-# Tipagem estrita de GetProcAddress e GetModuleHandleA
-kernel32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
-kernel32.GetModuleHandleA.restype = wintypes.HMODULE
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-kernel32.GetProcAddress.argtypes = [wintypes.HMODULE, ctypes.c_char_p]
-kernel32.GetProcAddress.restype = ctypes.c_void_p
+    # Tipagem estrita de GetProcAddress e GetModuleHandleA
+    kernel32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
+    kernel32.GetModuleHandleA.restype = wintypes.HMODULE
 
-# Tipagem de VirtualAlloc, VirtualProtect, VirtualFree para injeção controlada de duplicatas
-kernel32.VirtualAlloc.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    wintypes.DWORD,
-    wintypes.DWORD,
-]
-kernel32.VirtualAlloc.restype = ctypes.c_void_p
+    kernel32.GetProcAddress.argtypes = [wintypes.HMODULE, ctypes.c_char_p]
+    kernel32.GetProcAddress.restype = ctypes.c_void_p
 
-kernel32.VirtualProtect.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-]
-kernel32.VirtualProtect.restype = wintypes.BOOL
+    # Tipagem de VirtualAlloc, VirtualProtect, VirtualFree para injeção controlada de duplicatas
+    kernel32.VirtualAlloc.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    kernel32.VirtualAlloc.restype = ctypes.c_void_p
 
-kernel32.VirtualFree.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    wintypes.DWORD,
-]
-kernel32.VirtualFree.restype = wintypes.BOOL
+    kernel32.VirtualProtect.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.VirtualProtect.restype = wintypes.BOOL
+
+    kernel32.VirtualFree.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        wintypes.DWORD,
+    ]
+    kernel32.VirtualFree.restype = wintypes.BOOL
 
 MEM_COMMIT = 0x1000
 MEM_RESERVE = 0x2000
@@ -74,6 +76,7 @@ PAGE_EXECUTE_READ = 0x20
 
 
 # HIVEMIND-PE-FORWARDER-AOB-SCOPE
+@unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 PE32+ e Win32 MMU")
 class TestForwardedExportsEEscopoAOB(unittest.TestCase):
     """
     Suíte de validação de baixo nível para resolução de Forwarded Exports PE32+

@@ -229,3 +229,6 @@ dataset_mothermind_*.jsonl
 *.gguf
 *.pem
 *.key
+
+# Obsidian Vault local metadata
+.obsidian/

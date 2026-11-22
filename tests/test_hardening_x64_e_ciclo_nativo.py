@@ -26,23 +26,25 @@ if _RAIZ_PROJETO not in sys.path:
 from Core.ciclo_operacional import CicloOperacional
 from Core.hivemind_resolver import HivemindResolver
 from Core.intelligence_gatherer import IntelligenceGatherer
-from Core.native_resolver_win32 import NativeResolverWin32
 from Core.payload_builder import (
     InstructionLengthDecoder,
     RIPRelativeRelocator,
     TrampolineBuilder,
 )
-from Skills.assimilador_nativo import AssimiladorNativo
-from Skills.driver_mmu_win32 import (
-    ALLOCATION_GRANULARITY,
-    DriverMMUWin32,
-    MAX_REL32_DISTANCE,
-    MEM_COMMIT,
-    MEM_RELEASE,
-    MEM_RESERVE,
-    PAGE_READWRITE,
-    kernel32,
-)
+
+if sys.platform == "win32":
+    from Core.native_resolver_win32 import NativeResolverWin32
+    from Skills.assimilador_nativo import AssimiladorNativo
+    from Skills.driver_mmu_win32 import (
+        ALLOCATION_GRANULARITY,
+        DriverMMUWin32,
+        MAX_REL32_DISTANCE,
+        MEM_COMMIT,
+        MEM_RELEASE,
+        MEM_RESERVE,
+        PAGE_READWRITE,
+        kernel32,
+    )
 
 
 @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")

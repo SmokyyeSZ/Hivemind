@@ -22,8 +22,10 @@ from Core.payload_builder import (
     PROLOGO_PADRAO_GCC_X64,
     TrampolineBuilder,
 )
-from Skills import assimilador_nativo
-from Skills.assimilador_nativo import AssimiladorNativo
+
+if sys.platform == "win32":
+    from Skills import assimilador_nativo
+    from Skills.assimilador_nativo import AssimiladorNativo
 
 
 class TestDegrau3ATrampoline(unittest.TestCase):
@@ -74,6 +76,7 @@ class TestDegrau3ATrampoline(unittest.TestCase):
         self.assertEqual(len(bytes_salvos), 8)
         self.assertEqual(bytes_salvos, prologo_gcc)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")
     def test_wx_janela_patch_documentada(self) -> None:
         """
         Teste 4: Comprova a conformidade da janela atômica de patch:
@@ -107,6 +110,7 @@ class TestDegrau3ATrampoline(unittest.TestCase):
                 os.remove(pid_file_tmp)
             k32.VirtualFree(addr_dummy, 0, 0x8000)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")
     def test_processo_sobrevive_apos_patch(self) -> None:
         """
         Teste 5: Executa o hot-swap completo no próprio processo local (PID atual)

@@ -62,11 +62,11 @@ else:
 
 _FERRAMENTAS_SEM_ALVO_POSICIONAL: frozenset[str] = frozenset({
     "ss", "ip", "ps", "df", "free", "uname", "id", "whoami",
-    "hostname", "netstat", "lsof", "uptime", "date", "env", "lsblk", "mount",
+    "hostname", "netstat", "lsof", "uptime", "date", "env", "lsblk", "mount", "ssh",
 })
 
 _CATALOGO_CANDIDATOS_PATH: Tuple[str, ...] = (
-    "nmap", "curl", "ss", "ip", "nc", "ncat", "dig", "whois", "ping",
+    "nmap", "curl", "ss", "ip", "netstat", "nc", "ncat", "dig", "whois", "ping",
     "tracepath", "traceroute", "tcpdump", "openssl", "ssh",
     "ps", "uname", "id", "df", "python3", "python",
 )
@@ -378,8 +378,8 @@ class TerminalToolHarness:
                     try:
                         os.killpg(pgid, signal.SIGKILL)
                         encerrados += 1
-                    except ProcessLookupError:
-                        pass
+                    except ProcessLookupError as exc:
+                        logger.debug("Processo do grupo %s já encerrado: %s", pgid, exc)
                     except OSError as exc:
                         logger.debug("Falha ao encerrar pgid %s: %s", pgid, exc)
         return encerrados
@@ -433,6 +433,7 @@ class TerminalToolHarness:
             or returncode == 126
             or "sudo: a password is required" in err_low
             or "password is required" in err_low
+            or "permission denied (publickey" in err_low
             or "permission denied" in err_low
             or "operation not permitted" in err_low
         ):
@@ -442,10 +443,21 @@ class TerminalToolHarness:
                 flags_bad,
             )
 
-        if timed_out:
+        if timed_out or any(
+            termo in combinado
+            for termo in (
+                "connection timed out",
+                "operation timed out",
+                "timed out before",
+            )
+        ):
             return (
                 CausaErroTerminal.TIMEOUT_OR_STALL,
-                ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                (
+                    ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL
+                    if timed_out
+                    else ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE
+                ),
                 flags_bad,
             )
 
@@ -454,17 +466,6 @@ class TerminalToolHarness:
                 CausaErroTerminal.SUCESSO,
                 ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
                 tuple(),
-            )
-
-        if returncode is not None and (
-            returncode < 0
-            or (sys.platform != "win32" and returncode >= 128 and returncode not in (126, 127))
-            or returncode in (0xC0000005, -1073741819, 0xC0000409, -1073740791)
-        ):
-            return (
-                CausaErroTerminal.PROCESS_CRASH_SIGNAL,
-                ClassificacaoCausaEpigenetica.HARD_KERNEL_DEFENSE,
-                flags_bad,
             )
 
         if any(
@@ -476,11 +477,27 @@ class TerminalToolHarness:
                 "network is unreachable",
                 "no route to host",
                 "connection dropped",
+                "host key verification failed",
+                "could not resolve hostname",
+                "name or service not known",
+                "connection closed by",
+                "kex_exchange_identification",
             )
         ):
             return (
                 CausaErroTerminal.NET_REFUSED_OR_DROP,
                 ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE,
+                flags_bad,
+            )
+
+        if returncode is not None and (
+            returncode < 0
+            or (sys.platform != "win32" and 129 <= returncode <= 192)
+            or returncode in (0xC0000005, -1073741819, 0xC0000409, -1073740791)
+        ):
+            return (
+                CausaErroTerminal.PROCESS_CRASH_SIGNAL,
+                ClassificacaoCausaEpigenetica.HARD_KERNEL_DEFENSE,
                 flags_bad,
             )
 
@@ -852,8 +869,8 @@ class TerminalToolHarness:
             if timed_out:
                 try:
                     os.killpg(pgid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                except ProcessLookupError as exc:
+                    logger.debug("PGID %s já encerrado antes de SIGTERM: %s", pgid, exc)
                 except OSError:
                     arvore_limpa = False
                 t_grace = time.monotonic() + 0.25
@@ -862,8 +879,8 @@ class TerminalToolHarness:
                 if proc.poll() is None:
                     try:
                         os.killpg(pgid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    except ProcessLookupError as exc:
+                        logger.debug("PGID %s já encerrado antes de SIGKILL: %s", pgid, exc)
                     except OSError:
                         arvore_limpa = False
                 try:
@@ -1059,6 +1076,20 @@ class TerminalToolHarness:
             texto,
         ):
             _adicionar(m_short.group(1))
+
+        # L5: agrupamento estilo getopt exclusivamente em blocos "usage:" (ex.: ssh [-46Aa...])
+        em_bloco_usage = False
+        for linha in texto.splitlines():
+            if re.match(r"^\s*usage\s*:", linha, re.IGNORECASE):
+                em_bloco_usage = True
+            elif em_bloco_usage:
+                if not linha.strip() or not re.match(r"^\s+", linha):
+                    em_bloco_usage = False
+            if not em_bloco_usage:
+                continue
+            for m_opt in re.finditer(r"\[(-([0-9A-Za-z]{4,}))\]", linha):
+                for ch in m_opt.group(2):
+                    _adicionar(f"-{ch}")
 
         return tuple(flags), escolhas
 

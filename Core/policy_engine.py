@@ -664,10 +664,14 @@ class PolicyEngine:
             parsed = urllib.parse.urlparse(txt)
             if parsed.hostname:
                 return parsed.hostname
+        if "@" in txt:
+            txt = txt.rsplit("@", 1)[1].strip()
+        if txt.startswith("[") and "]" in txt:
+            return txt[1 : txt.index("]")].strip()
         if ":" in txt and txt.count(":") == 1:
             host_p, porta_p = txt.split(":", 1)
             if porta_p.isdigit():
-                return host_p
+                return host_p.strip()
         return txt
 
     @classmethod

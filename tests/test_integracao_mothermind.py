@@ -31,8 +31,10 @@ from Core.telemetria_stream import TelemetriaStream, NivelTelemetria
 from Core.ciclo_operacional import CicloOperacional, ResultadoMissao
 from Core.epigenetica_updater import EpigeneticaUpdater
 from Core.driver_mmu_base import ResultadoHotSwap
-from Skills.assimilador_python import AssimiladorPython
 from mother import MotherMind
+
+if sys.platform == "win32":
+    from Skills.assimilador_python import AssimiladorPython
 
 
 class TestIntegracaoMothermind(unittest.TestCase):
@@ -149,6 +151,7 @@ class TestIntegracaoMothermind(unittest.TestCase):
         self.assertLess(duracao_ms, 150.0)
         self.assertEqual(len(stream.obter_historico()), 1000)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e AssimiladorPython Win32")
     def test_ciclo_operacional_proprio_processo_python(self) -> None:
         """Teste 6: CicloOperacional reconhece processo Python real em execução e assimila via 3B."""
         raiz_repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

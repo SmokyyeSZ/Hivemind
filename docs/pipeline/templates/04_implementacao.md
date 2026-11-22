@@ -6,6 +6,10 @@ status: "READY_FOR_AUDIT" # READY_FOR_AUDIT | BLOCKED_DIAGNOSTICO
 based_on:
   - "03_spec_dag.md"
   - "<05_auditoria.md (se for rodada de correção)>"
+  - ".ufu_project_rules.md"
+  - "AGENTS.md"
+  - "docs/pipeline/PROTOCOLO.md"
+  - "../.agents/skills/<skill_consultada>/SKILL.md"
 updated_at: "<YYYY-MM-DDTHH:MM:SS>"
 ---
 

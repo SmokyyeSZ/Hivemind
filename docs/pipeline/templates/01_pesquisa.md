@@ -7,6 +7,9 @@ based_on:
   - "00_briefing.md"
   - "docs/pipeline/PROTOCOLO.md"
   - "docs/pipeline/ADR_LOG.md"
+  - ".ufu_project_rules.md"
+  - "AGENTS.md"
+  - "../.agents/skills/<skill_consultada>/SKILL.md"
 updated_at: "<YYYY-MM-DDTHH:MM:SS>"
 ---
 

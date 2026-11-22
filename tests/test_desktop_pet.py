@@ -11,11 +11,20 @@ import unittest
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from PyQt6.QtWidgets import QApplication
-from Pet.sprite_engine import SpriteEngine
-from Pet.movement_engine import MovementEngine, PetState
+try:
+    from PyQt6.QtWidgets import QApplication
+    from Pet.sprite_engine import SpriteEngine
+    from Pet.movement_engine import MovementEngine, PetState
+    _TEM_PYQT6 = True
+except ImportError:
+    QApplication = None  # type: ignore[assignment]
+    SpriteEngine = None  # type: ignore[assignment]
+    MovementEngine = None  # type: ignore[assignment]
+    PetState = None  # type: ignore[assignment]
+    _TEM_PYQT6 = False
 
 
+@unittest.skipUnless(_TEM_PYQT6, "PyQt6 ausente neste ambiente (módulo desktop opcional)")
 class TesteDesktopPet(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

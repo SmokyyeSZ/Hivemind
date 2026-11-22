@@ -38,12 +38,12 @@ from Core.intelligence_gatherer import IntelligenceGatherer
 from Core.ollama_adapter import EstadoCircuitBreaker, OllamaAdapter
 from Core.skill_registry import SkillRegistry
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
-from Skills.assimilador_externo import AssimiladorExterno
 from Skills.skill_base import PapelSemanticoSkill
 from mother import MotherMind
 from yuki_e_nythral import HemisferioNythral, HemisferioYuki, PERFIS_CASTA_CANONICOS
 
 if sys.platform == "win32":
+    from Skills.assimilador_externo import AssimiladorExterno
     from Skills.driver_mmu_win32 import (
         DriverMMUWin32,
         MEMORY_BASIC_INFORMATION,

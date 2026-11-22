@@ -8,6 +8,10 @@ based_on:
   - "02_filtro.md"
   - "03_spec_dag.md"
   - "04_implementacao.md"
+  - ".ufu_project_rules.md"
+  - "AGENTS.md"
+  - "tests/test_auditoria_forense_zero_mocks_global.py"
+  - "../.agents/skills/<skill_consultada>/SKILL.md"
   - "<arquivos reais inspecionados e executados>"
 updated_at: "<YYYY-MM-DDTHH:MM:SS>"
 ---

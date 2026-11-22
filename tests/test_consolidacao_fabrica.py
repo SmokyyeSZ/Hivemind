@@ -38,13 +38,13 @@ from Core.llm_factory import ConfiguracaoLLM, FabricaAdaptadorLLM, ModoBackendLL
 from Core.ollama_adapter import OllamaAdapter
 from Core.skill_registry_assimilacao import SKILLS_ASSIMILACAO
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
-from Skills.assimilador_externo import AssimiladorExterno
 from Skills.catalogo_skills import SkillInjetarDesalinhado, SkillInjetarSemWX, SkillSondar
 from llm_adapter import EpistemicPolicyAdapter, LlamaCppAdapter
 from mother import MotherMind
 from yuki_e_nythral import HemisferioNythral, HemisferioYuki
 
 if sys.platform == "win32":
+    from Skills.assimilador_externo import AssimiladorExterno
     from Skills.driver_mmu_win32 import (
         DriverMMUWin32,
         FUNCOES_WIN32,

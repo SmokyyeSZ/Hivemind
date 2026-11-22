@@ -10,7 +10,10 @@ Rastreabilidade: # HIVEMIND-ZERO-MOCK-PURGE
 from __future__ import annotations
 
 import ast
+import io
 import os
+import re
+import tokenize
 import unittest
 from typing import List, Tuple
 
@@ -200,6 +203,164 @@ class TestAuditoriaForenseZeroMocksGlobal(unittest.TestCase):
             violacoes,
             [],
             f"Violações da Regra 9 (testes sem asserções ou vazios): {violacoes}",
+        )
+
+    def test_zero_motores_simbolicos_ou_tabelas_verbos_fingindo_ia(self) -> None:
+        """Verifica que nenhum módulo de produção contém CORTEX_SIMBOLICO_CAUSAL_NATIVO ou _VERBOS_ACAO_ATIVA."""
+        arquivos = [
+            p
+            for p in _coletar_arquivos_python(RAIZ_PROJETO)
+            if not os.path.relpath(p, RAIZ_PROJETO).startswith("tests")
+        ]
+        self.assertGreater(len(arquivos), 0)
+
+        termos_proibidos = (
+            "CORTEX_SIMBOLICO_" + "CAUSAL_NATIVO",
+            "_VERBOS_" + "ACAO_ATIVA",
+        )
+        violacoes: List[str] = []
+        for caminho in arquivos:
+            rel = os.path.relpath(caminho, RAIZ_PROJETO)
+            with open(caminho, "r", encoding="utf-8") as f:
+                conteudo = f.read()
+            for termo in termos_proibidos:
+                if termo in conteudo:
+                    violacoes.append(f"{rel} -> contém símbolo proibido '{termo}'")
+
+        self.assertEqual(
+            violacoes,
+            [],
+            f"Violações da Regra 9 (IA simbólica / if-else de verbos detectado): {violacoes}",
+        )
+
+    def test_zero_supressao_silenciosa_except_pass_nos_modulos_centrais(self) -> None:
+        """Verifica que os módulos centrais de governança, CLI, TUI e LLM possuem zero blocos 'except ...: pass'."""
+        modulos_centrais = (
+            "mother.py",
+            "main.py",
+            os.path.join("Core", "analisador_servidor.py"),
+            os.path.join("Core", "console_soberano.py"),
+            os.path.join("Core", "tui_colonia.py"),
+            os.path.join("Core", "colonia_viva.py"),
+            os.path.join("Core", "policy_engine.py"),
+            os.path.join("Core", "escudo_simplex.py"),
+            os.path.join("Core", "terminal_harness.py"),
+            os.path.join("Core", "llm_factory.py"),
+            os.path.join("Core", "ollama_adapter.py"),
+        )
+        violacoes: List[str] = []
+        for rel in modulos_centrais:
+            caminho = os.path.join(RAIZ_PROJETO, rel)
+            self.assertTrue(os.path.isfile(caminho), f"Módulo central ausente: {rel}")
+            with open(caminho, "r", encoding="utf-8") as f:
+                arvore = ast.parse(f.read(), filename=rel)
+            for node in ast.walk(arvore):
+                if (
+                    isinstance(node, ast.ExceptHandler)
+                    and len(node.body) == 1
+                    and isinstance(node.body[0], ast.Pass)
+                ):
+                    violacoes.append(f"{rel}:{node.lineno} -> except ...: pass proibido")
+
+        self.assertEqual(
+            violacoes,
+            [],
+            f"Violações da Regra 7/9 (supressão silenciosa except: pass): {violacoes}",
+        )
+
+    def test_artefatos_pipeline_possuem_frontmatter_yaml_obrigatorio(self) -> None:
+        """Verifica que todo artefato de estágio (00_..05_*.md) em docs/pipeline/ciclos/* inicia com frontmatter YAML válido."""
+        pasta_ciclos = os.path.join(RAIZ_PROJETO, "docs", "pipeline", "ciclos")
+        if not os.path.isdir(pasta_ciclos):
+            return
+        prefixos_estagio = ("00_", "01_", "02_", "03_", "04_", "05_")
+        chaves_obrigatorias = ("cycle_id:", "stage:", "author_role:", "status:", "based_on:", "updated_at:")
+        violacoes: List[str] = []
+        total_artefatos = 0
+        for root, _, files in os.walk(pasta_ciclos):
+            if os.path.abspath(root) == os.path.abspath(pasta_ciclos):
+                continue
+            for nome in sorted(files):
+                if not (nome.endswith(".md") and nome.startswith(prefixos_estagio)):
+                    continue
+                total_artefatos += 1
+                caminho = os.path.join(root, nome)
+                rel = os.path.relpath(caminho, RAIZ_PROJETO)
+                with open(caminho, "r", encoding="utf-8") as f:
+                    conteudo = f.read(4096)
+                if not conteudo.startswith("---\n"):
+                    violacoes.append(f"{rel} -> não inicia com frontmatter YAML '---'")
+                    continue
+                fim_yaml = conteudo.find("\n---", 4)
+                cabecalho = conteudo[: fim_yaml + 4] if fim_yaml != -1 else conteudo
+                for chave in chaves_obrigatorias:
+                    if chave not in cabecalho:
+                        violacoes.append(f"{rel} -> chave YAML obrigatória ausente: {chave}")
+
+        self.assertGreater(total_artefatos, 0)
+        self.assertEqual(
+            violacoes,
+            [],
+            f"Violações do PROTOCOLO.md (artefatos de ciclo fora do contrato YAML): {violacoes}",
+        )
+
+    def test_zero_caminhos_fixos_tmp_nos_modulos_centrais(self) -> None:
+        """Verifica mecanicamente AGENTS.md: zero `dir='/tmp'` ou literais `'/tmp/...'` nos módulos centrais."""
+        modulos_centrais = (
+            "mother.py",
+            "main.py",
+            os.path.join("Core", "analisador_servidor.py"),
+            os.path.join("Core", "console_soberano.py"),
+            os.path.join("Core", "tui_colonia.py"),
+            os.path.join("Core", "colonia_viva.py"),
+            os.path.join("Core", "policy_engine.py"),
+            os.path.join("Core", "escudo_simplex.py"),
+            os.path.join("Core", "terminal_harness.py"),
+            os.path.join("Core", "llm_factory.py"),
+            os.path.join("Core", "ollama_adapter.py"),
+        )
+        violacoes: List[str] = []
+        for rel in modulos_centrais:
+            caminho = os.path.join(RAIZ_PROJETO, rel)
+            with open(caminho, "r", encoding="utf-8") as f:
+                arvore = ast.parse(f.read(), filename=rel)
+            for node in ast.walk(arvore):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if node.value == "/tmp" or node.value.startswith("/tmp/"):
+                        violacoes.append(f"{rel}:{node.lineno} -> literal '/tmp' fixo proibido ({node.value!r})")
+
+        self.assertEqual(
+            violacoes,
+            [],
+            f"Violações de AGENTS.md (caminho fixo em /tmp nos módulos centrais): {violacoes}",
+        )
+
+    def test_zero_comentarios_todo_ou_fixme_em_producao(self) -> None:
+        """Verifica mecanicamente via tokenize que código de produção não contém comentários # TODO ou # FIXME."""
+        arquivos = [
+            p
+            for p in _coletar_arquivos_python(RAIZ_PROJETO)
+            if not os.path.relpath(p, RAIZ_PROJETO).startswith("tests")
+        ]
+        self.assertGreater(len(arquivos), 0)
+
+        padrao_pendente = re.compile(r"\b(?:TODO|FIXME)\b", re.IGNORECASE)
+        violacoes: List[str] = []
+        for caminho in arquivos:
+            rel = os.path.relpath(caminho, RAIZ_PROJETO)
+            with open(caminho, "r", encoding="utf-8") as f:
+                conteudo = f.read()
+            try:
+                for tok in tokenize.generate_tokens(io.StringIO(conteudo).readline):
+                    if tok.type == tokenize.COMMENT and padrao_pendente.search(tok.string):
+                        violacoes.append(f"{rel}:{tok.start[0]} -> {tok.string.strip()}")
+            except tokenize.TokenError as exc:
+                violacoes.append(f"{rel}: erro de tokenização Python ({exc})")
+
+        self.assertEqual(
+            violacoes,
+            [],
+            f"Violações da Regra 9/11 (comentários TODO/FIXME em produção): {violacoes}",
         )
 
 

@@ -25,23 +25,25 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from Core.pattern_scanner_win32 import MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE
 from Core.payload_builder import (
     RIPRelocationOverflowError,
     RIPRelativeRelocator,
     TAMANHO_JMP_ABS64,
     TrampolineBuilder,
 )
-from Skills.assimilador_nativo import AssimiladorNativo
-from Skills.assimilador_python import AssimiladorPython
-from Skills.driver_mmu_win32 import (
-    DriverMMUWin32,
-    MEM_RELEASE,
-    MEM_RESERVE,
-    PAGE_EXECUTE_READ,
-    PAGE_READWRITE,
-    kernel32,
-)
+
+if sys.platform == "win32":
+    from Core.pattern_scanner_win32 import MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE
+    from Skills.assimilador_nativo import AssimiladorNativo
+    from Skills.assimilador_python import AssimiladorPython
+    from Skills.driver_mmu_win32 import (
+        DriverMMUWin32,
+        MEM_RELEASE,
+        MEM_RESERVE,
+        PAGE_EXECUTE_READ,
+        PAGE_READWRITE,
+        kernel32,
+    )
 
 
 class TestBugsCriticos(unittest.TestCase):
@@ -50,7 +52,7 @@ class TestBugsCriticos(unittest.TestCase):
     def setUp(self) -> None:
         self.relocator = RIPRelativeRelocator()
         self.builder = TrampolineBuilder()
-        self.driver = DriverMMUWin32()
+        self.driver = DriverMMUWin32() if sys.platform == "win32" else None
 
     def test_rip_relocation_formula_correta(self) -> None:
         """
@@ -136,6 +138,7 @@ class TestBugsCriticos(unittest.TestCase):
         self.assertEqual(len(coletado), 15)
         self.assertEqual(coletado, bytes_brutos[:15])
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")
     def test_patch_atomico_nao_deixa_0x40_permanente(self) -> None:
         """
         Teste 4: Chama aplicar_patch_atomico() no próprio processo sobre uma página
@@ -178,6 +181,7 @@ class TestBugsCriticos(unittest.TestCase):
                 self.driver.liberar_pagina_remota(handle, addr_pagina)
             self.driver.fechar_handle(handle)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")
     def test_demonstrar_degrau3a_sem_name_error(self) -> None:
         """
         Teste 5: Importa scripts.demonstrar_degrau3a como módulo sem executar main()
@@ -189,6 +193,7 @@ class TestBugsCriticos(unittest.TestCase):
         self.assertNotIn("diretorio_raiz", mod.main.__code__.co_names)
         self.assertIn("ROOT_DIR", mod.main.__code__.co_names)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")
     def test_memory_leak_em_falha(self) -> None:
         """
         Teste 6: Sem qualquer mock, força o caminho de falha:

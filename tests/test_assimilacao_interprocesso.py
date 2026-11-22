@@ -21,8 +21,10 @@ if LAB_DIR not in sys.path:
     sys.path.insert(0, LAB_DIR)
 
 from Core.driver_mmu_base import DriverMMUBase, ResultadoHotSwap
-from Skills.driver_mmu_win32 import FUNCOES_WIN32, DriverMMUWin32
-from Skills.assimilador_externo import AssimiladorExterno
+
+if sys.platform == "win32":
+    from Skills.driver_mmu_win32 import FUNCOES_WIN32, DriverMMUWin32
+    from Skills.assimilador_externo import AssimiladorExterno
 
 try:
     from laboratorio import vitima_laboratorio
@@ -36,8 +38,9 @@ class TestAssimilacaoInterprocesso(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.driver = DriverMMUWin32()
+        self.driver = DriverMMUWin32() if sys.platform == "win32" else None
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")
     def test_argtypes_declarados(self) -> None:
         """
         Teste 1: Garante que todas as chamadas Win32 do kernel32 possuem argtypes e restype
@@ -56,6 +59,7 @@ class TestAssimilacaoInterprocesso(unittest.TestCase):
             )
 
     # HIVEMIND-ZERO-MOCK-PURGE
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")
     def test_wx_proibe_execute_readwrite(self) -> None:
         """
         Teste 2: Garante que o driver rejeita terminantemente PAGE_EXECUTE_READWRITE (0x40)
@@ -83,6 +87,7 @@ class TestAssimilacaoInterprocesso(unittest.TestCase):
                 self.driver.liberar_pagina_remota(handle_real, endereco_real)
             self.driver.fechar_handle(handle_real)
 
+    @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e Win32 MMU")
     def test_hot_swap_completo_processo_proprio(self) -> None:
         """
         Teste 3: Executa o ciclo completo de DSU no próprio processo de teste (PID local).

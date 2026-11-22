@@ -12,14 +12,16 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from Core.pattern_scanner_win32 import (
-    IDAPatternParser,
-    MEMORY_BASIC_INFORMATION,
-    PatternMatcher,
-    PatternScannerWin32,
-)
+if sys.platform == "win32":
+    from Core.pattern_scanner_win32 import (
+        IDAPatternParser,
+        MEMORY_BASIC_INFORMATION,
+        PatternMatcher,
+        PatternScannerWin32,
+    )
 
 
+@unittest.skipUnless(sys.platform == "win32", "Requer Core.pattern_scanner_win32 e Win32 MMU")
 class TestDegrau3CScanner(unittest.TestCase):
     """Testes unitários e de fumaça em hardware para o PatternScannerWin32."""
 
