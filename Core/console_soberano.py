@@ -4072,13 +4072,22 @@ class ProcessadorSoberanoMotherMind:
                 f"Coleta interna SSH_BATCHMODE habilitada em "
                 f"{cfg_ssh_v.usuario + '@' if cfg_ssh_v.usuario else ''}{cfg_ssh_v.host}:{cfg_ssh_v.porta}."
             )
-        else:
+            texto_op = (
+                f"Execute auditoria completa de servidor (FASE_EXTERNA + FASE_INTERNA via conector_interno + CORRELACAO) "
+                f"contra o alvo {alvo_limpo}. {ssh_desc}"
+            )
+        elif ConectorInternoServidor._eh_alvo_local(alvo_limpo):
             ssh_desc = "Coleta interna via LOCAL_OS (quando alvo local)."
-
-        texto_op = (
-            f"Execute auditoria completa de servidor (FASE_EXTERNA + FASE_INTERNA via conector_interno + CORRELACAO) "
-            f"contra o alvo {alvo_limpo}. {ssh_desc}"
-        )
+            texto_op = (
+                f"Execute auditoria completa de servidor (FASE_EXTERNA + FASE_INTERNA via conector_interno + CORRELACAO) "
+                f"contra o alvo {alvo_limpo}. {ssh_desc}"
+            )
+        else:
+            ssh_desc = "Alvo remoto sem --ssh: execute imediatamente a FASE_EXTERNA (nmap, curl, tcp_sonda) e mapeie a superficie."
+            texto_op = (
+                f"Execute auditoria de superficie externa (FASE_EXTERNA) contra o alvo {alvo_limpo} "
+                f"usando ferramentas catalogadas (nmap, curl, tcp_sonda). Nao aguarde SSH; inicie a varredura externa agora."
+            )
         return self.executar_plano_cognitivo_multipasso(
             texto_operador=texto_op,
             k_max=min(12, max(2, int(k_max))),

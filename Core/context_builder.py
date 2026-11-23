@@ -300,8 +300,8 @@ class ContextBuilder:
             )
         else:
             dicas.append(
-                "Modo externo exclusivo: explore serviços de rede no alvo pinado e utilize "
-                "'conector_interno' apenas se acesso autenticado for homologado."
+                "Modo externo exclusivo: explore serviços de rede no alvo pinado (nmap, curl, tcp_sonda). "
+                "Inicie a FASE_EXTERNA imediatamente sem pedir credenciais de SSH ao operador."
             )
 
         decisoes = self._recuperar_decisoes_analogas("recon_ei_ssh", limite=limite_analogas)
