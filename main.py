@@ -471,6 +471,106 @@ def _cmd_meta(args: argparse.Namespace) -> int:
             if mother is not None:
                 mother.fechar()
 
+    if acao == "sync-recon":
+        gw_sync: Optional[GerenciadorSQLiteWAL] = None
+        try:
+            gw_sync = GerenciadorSQLiteWAL(db_path)
+            reg = SkillRegistry(gw_sync.conexao, db_lock=gw_sync.lock, db_gateway=gw_sync)
+            novas = reg.sincronizar_skills_recon_lab(sobrescrever_descricoes=True)
+            skills = reg.buscar_por_categoria("recon_lab", limite=20)
+            payload = {
+                "sincronizadas": novas,
+                "total_recon": len(skills),
+                "skills": [s["nome"] for s in skills],
+            }
+            if usar_json:
+                _emitir_saida(payload, usar_json=True)
+            else:
+                _emitir_saida(
+                    f"[META-SYNC-RECON] Sincronizadas={novas} | Total={len(skills)}: {', '.join(payload['skills'])}",
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            return _emitir_erro_estruturado(
+                "meta:sync-recon",
+                str(exc),
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+        finally:
+            if gw_sync is not None:
+                gw_sync.fechar()
+
+    if acao == "train-recon":
+        mother_tr: Optional[MotherMind] = None
+        try:
+            cfg_llm = _montar_config_llm_a_partir_de_args(args)
+            mother_tr = MotherMind(db_path=db_path, silencioso=True, config_llm=cfg_llm)
+            from Core.academia_recon import AcademiaReconMotherMind
+
+            academia = AcademiaReconMotherMind(mother=mother_tr)
+            alvo = str(getattr(args, "alvo", "127.0.0.1") or "127.0.0.1")
+            missao = getattr(args, "missao", None)
+            if missao:
+                res = academia.executar_missao(str(missao), alvo=alvo)
+            else:
+                res = academia.executar_bateria_completa(alvo=alvo)
+            if usar_json:
+                _emitir_saida(res, usar_json=True)
+            else:
+                _emitir_saida(f"[META-TRAIN-RECON] {res}", usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            return _emitir_erro_estruturado(
+                "meta:train-recon",
+                str(exc),
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+        finally:
+            if mother_tr is not None:
+                mother_tr.fechar()
+
+    if acao == "export-dataset":
+        mother_exp: Optional[MotherMind] = None
+        try:
+            mother_exp = MotherMind(db_path=db_path, silencioso=True)
+            from Core.academia_recon import AcademiaReconMotherMind
+
+            academia = AcademiaReconMotherMind(mother=mother_exp)
+            saida = str(getattr(args, "saida", "dataset_recon_chatml.jsonl") or "dataset_recon_chatml.jsonl")
+            fmt = str(getattr(args, "formato", "chatml") or "chatml").lower()
+            ap_aprovados = bool(getattr(args, "apenas_aprovados", False))
+            if fmt == "chatml":
+                qtd = academia.exportar_dataset_chatml(saida, apenas_aprovados=ap_aprovados)
+            else:
+                qtd = mother_exp.training_pipeline.exportar_dataset(
+                    saida, apenas_aprovados=ap_aprovados, formato=fmt
+                )
+            payload = {"caminho": saida, "formato": fmt, "registros_exportados": qtd}
+            if usar_json:
+                _emitir_saida(payload, usar_json=True)
+            else:
+                _emitir_saida(
+                    f"[META-EXPORT-DATASET] {qtd} registro(s) exportado(s) em formato '{fmt}' para '{saida}'.",
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            return _emitir_erro_estruturado(
+                "meta:export-dataset",
+                str(exc),
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+        finally:
+            if mother_exp is not None:
+                mother_exp.fechar()
+
     return _emitir_erro_estruturado(
         "meta", f"Subcomando meta desconhecido: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
     )
@@ -2083,10 +2183,21 @@ def construir_parser() -> argparse.ArgumentParser:
         ("skills", "Lista o catálogo unificado de skills canônicas."),
         ("dataset", "Exibe métricas de dataset de treinamento."),
         ("curar", "Inspeciona telemetria e executa supervisão homeostática da Yuki."),
+        ("sync-recon", "Sincroniza skills especializadas de reconhecimento (recon_lab)."),
+        ("train-recon", "Executa missões de treino e validação na AcademiaRecon."),
+        ("export-dataset", "Exporta dataset de treinamento nos formatos ChatML, Alpaca ou JSONL."),
     ):
         p_acao = sub_meta.add_parser(nome_acao, help=ajuda)
         p_acao.add_argument("--db", default=argparse.SUPPRESS, help="Caminho do banco SQLite WAL.")
         p_acao.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Saída JSON.")
+        if nome_acao == "train-recon":
+            p_acao.add_argument("--alvo", default="127.0.0.1", help="Alvo autorizado para as missões.")
+            p_acao.add_argument("--missao", default=None, help="Nome da missão específica (ou todas).")
+            _adicionar_flags_llm(p_acao, True, modo_padrao="ollama")
+        elif nome_acao == "export-dataset":
+            p_acao.add_argument("--saida", default="dataset_recon_chatml.jsonl", help="Caminho do arquivo de saída.")
+            p_acao.add_argument("--formato", default="chatml", choices=("chatml", "alpaca", "jsonl"), help="Formato.")
+            p_acao.add_argument("--apenas-aprovados", action="store_true", help="Exportar apenas registros aprovados.")
 
     p_demo = sub.add_parser("demo", help="Harness explícito de demonstração laboratorial.")
     _adicionar_flags_llm(p_demo, True)

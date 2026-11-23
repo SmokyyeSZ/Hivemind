@@ -238,6 +238,105 @@ _SONDAS_INTERNAS_ALLOWLIST: Dict[str, SondaInternaSpec] = {
         requer_root_opcional=False,
         tecnica_mitre="T1087",
     ),
+    "systemd_services": SondaInternaSpec(
+        probe_id="systemd_services",
+        argv=("systemctl", "list-units", "--type=service", "--state=running", "--no-pager", "--no-legend"),
+        plataforma="posix",
+        criticidade="BAIXA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1007",
+    ),
+    "systemd_timers": SondaInternaSpec(
+        probe_id="systemd_timers",
+        argv=("systemctl", "list-timers", "--all", "--no-pager", "--no-legend"),
+        plataforma="posix",
+        criticidade="BAIXA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1053.006",
+    ),
+    "cron_sys": SondaInternaSpec(
+        probe_id="cron_sys",
+        argv=("cat", "/etc/crontab"),
+        plataforma="posix",
+        criticidade="BAIXA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1053.003",
+    ),
+    "ip_neigh": SondaInternaSpec(
+        probe_id="ip_neigh",
+        argv=("ip", "-4", "neigh", "show"),
+        plataforma="posix",
+        criticidade="BAIXA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1016",
+    ),
+    "etc_hosts": SondaInternaSpec(
+        probe_id="etc_hosts",
+        argv=("cat", "/etc/hosts"),
+        plataforma="posix",
+        criticidade="BAIXA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1016",
+    ),
+    "firewall_nft": SondaInternaSpec(
+        probe_id="firewall_nft",
+        argv=("nft", "list", "ruleset"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=3.0,
+        requer_root_opcional=True,
+        tecnica_mitre="T1518.001",
+    ),
+    "firewall_iptables": SondaInternaSpec(
+        probe_id="firewall_iptables",
+        argv=("iptables", "-S"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=3.0,
+        requer_root_opcional=True,
+        tecnica_mitre="T1518.001",
+    ),
+    "firewall_ufw": SondaInternaSpec(
+        probe_id="firewall_ufw",
+        argv=("ufw", "status", "verbose"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=3.0,
+        requer_root_opcional=True,
+        tecnica_mitre="T1518.001",
+    ),
+    "containers_docker": SondaInternaSpec(
+        probe_id="containers_docker",
+        argv=("docker", "ps", "-a", "--no-trunc"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=3.0,
+        requer_root_opcional=True,
+        tecnica_mitre="T1613",
+    ),
+    "suid_bins": SondaInternaSpec(
+        probe_id="suid_bins",
+        argv=("find", "/usr/bin", "/bin", "/usr/sbin", "-xdev", "-perm", "-4000", "-type", "f"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=5.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1548.001",
+    ),
+    "caps_bins": SondaInternaSpec(
+        probe_id="caps_bins",
+        argv=("getcap", "-r", "/usr/bin", "/bin"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=4.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1548",
+    ),
 }
 
 _MAPA_COMANDO_REMOTO_PROBE: Dict[str, str] = {
@@ -255,6 +354,17 @@ _SONDAS_PADRAO_POSIX: Tuple[str, ...] = (
     "ip_route",
     "ps_procs",
     "df_disk",
+    "systemd_services",
+    "systemd_timers",
+    "cron_sys",
+    "ip_neigh",
+    "etc_hosts",
+    "firewall_nft",
+    "firewall_iptables",
+    "firewall_ufw",
+    "containers_docker",
+    "suid_bins",
+    "caps_bins",
 )
 
 _SONDAS_PADRAO_WIN32: Tuple[str, ...] = (
@@ -369,6 +479,13 @@ class PosturaInternaSnapshot:
     rotas_resumo: Tuple[str, ...]
     erros_nao_fatais: Tuple[str, ...]
     latencia_total_ms: float
+    servicos_systemd: Tuple[str, ...] = ()
+    cron_e_timers: Tuple[str, ...] = ()
+    vizinhos_rede: Tuple[str, ...] = ()
+    hosts_locais: Tuple[str, ...] = ()
+    firewall_resumo: Tuple[str, ...] = ()
+    containers_resumo: Tuple[str, ...] = ()
+    suid_e_caps: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -386,6 +503,13 @@ class PosturaInternaSnapshot:
             "rotas_resumo": list(self.rotas_resumo),
             "erros_nao_fatais": list(self.erros_nao_fatais),
             "latencia_total_ms": float(self.latencia_total_ms),
+            "servicos_systemd": list(self.servicos_systemd),
+            "cron_e_timers": list(self.cron_e_timers),
+            "vizinhos_rede": list(self.vizinhos_rede),
+            "hosts_locais": list(self.hosts_locais),
+            "firewall_resumo": list(self.firewall_resumo),
+            "containers_resumo": list(self.containers_resumo),
+            "suid_e_caps": list(self.suid_e_caps),
         }
 
     @classmethod
@@ -405,6 +529,13 @@ class PosturaInternaSnapshot:
             rotas_resumo=tuple(str(x) for x in raw.get("rotas_resumo", ())),
             erros_nao_fatais=tuple(str(x) for x in raw.get("erros_nao_fatais", ())),
             latencia_total_ms=float(raw.get("latencia_total_ms", 0.0)),
+            servicos_systemd=tuple(str(x) for x in raw.get("servicos_systemd", ())),
+            cron_e_timers=tuple(str(x) for x in raw.get("cron_e_timers", ())),
+            vizinhos_rede=tuple(str(x) for x in raw.get("vizinhos_rede", ())),
+            hosts_locais=tuple(str(x) for x in raw.get("hosts_locais", ())),
+            firewall_resumo=tuple(str(x) for x in raw.get("firewall_resumo", ())),
+            containers_resumo=tuple(str(x) for x in raw.get("containers_resumo", ())),
+            suid_e_caps=tuple(str(x) for x in raw.get("suid_e_caps", ())),
         )
 
 
@@ -1261,16 +1392,28 @@ class ConectorInternoServidor:
 
     @staticmethod
     def _eh_erro_transporte_ssh(probe_id: str, res: ResultadoExecucaoTerminal) -> bool:
-        if probe_id == "sudo_list" and res.causa == CausaErroTerminal.PERMISSION_DENIED:
+        # 1. Exit code 255 é o código de protocolo/autenticação/transporte exclusivo do cliente ssh
+        if res.returncode == 255:
+            return True
+        # 2. Timeout de conexão SSH ou recusa/queda de rede direta no cliente
+        if res.causa in (CausaErroTerminal.TIMEOUT_OR_STALL, CausaErroTerminal.NET_REFUSED_OR_DROP):
+            return True
+        # 3. Binário do cliente local ssh ausente no PATH
+        if res.causa == CausaErroTerminal.BINARY_NOT_FOUND:
             err_l = (res.stderr or "").lower()
-            if "publickey" not in err_l and "authentication" not in err_l:
-                return False
-        return res.returncode == 255 or res.causa in (
-            CausaErroTerminal.BINARY_NOT_FOUND,
-            CausaErroTerminal.NET_REFUSED_OR_DROP,
-            CausaErroTerminal.TIMEOUT_OR_STALL,
-            CausaErroTerminal.PERMISSION_DENIED,
-        )
+            return "não localizado no path" in err_l or ("not found" in err_l and "ssh" in err_l and len(res.comando) <= 1)
+        # 4. Falha de permissão de autenticação SSH (handshake de chaves/senhas falhou)
+        if res.causa == CausaErroTerminal.PERMISSION_DENIED:
+            err_l = (res.stderr or "").lower()
+            marcadores_ssh = (
+                "permission denied (publickey",
+                "permission denied (password",
+                "permission denied, please",
+                "host key verification",
+                "too many authentication",
+            )
+            return any(m in err_l for m in marcadores_ssh)
+        return False
 
     def coletar_postura_interna(
         self,
@@ -1376,6 +1519,14 @@ class ConectorInternoServidor:
                     and "ss_listen" in saidas
                     and saidas["ss_listen"].returncode == 0
                     and saidas["ss_listen"].stdout.strip()
+                ):
+                    continue
+                if (
+                    probe_ids is None
+                    and probe_id in ("firewall_iptables", "firewall_ufw")
+                    and "firewall_nft" in saidas
+                    and saidas["firewall_nft"].returncode == 0
+                    and saidas["firewall_nft"].stdout.strip()
                 ):
                     continue
                 spec = _SONDAS_INTERNAS_ALLOWLIST[probe_id]
@@ -1565,6 +1716,61 @@ class ConectorInternoServidor:
         elif "win_netstat" in saidas and saidas["win_netstat"].returncode == 0 and not saidas["win_netstat"].stdout.strip():
             erros_nao_fatais.append("[win_netstat] Saída vazia (AppContainer/ambiente restrito).")
 
+        servicos_systemd: List[str] = []
+        cron_e_timers: List[str] = []
+        vizinhos_rede: List[str] = []
+        hosts_locais: List[str] = []
+        firewall_resumo: List[str] = []
+        containers_resumo: List[str] = []
+        suid_e_caps: List[str] = []
+
+        if "systemd_services" in saidas and saidas["systemd_services"].returncode == 0:
+            for ln in saidas["systemd_services"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s:
+                    servicos_systemd.append(ln_s.split()[0] if ln_s.split() else ln_s)
+            servicos_systemd = servicos_systemd[:30]
+
+        if "systemd_timers" in saidas and saidas["systemd_timers"].returncode == 0:
+            for ln in saidas["systemd_timers"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s:
+                    cron_e_timers.append(f"[timer] {ln_s}")
+        if "cron_sys" in saidas and saidas["cron_sys"].returncode == 0:
+            for ln in saidas["cron_sys"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s and not ln_s.startswith("#"):
+                    cron_e_timers.append(f"[cron] {ln_s}")
+        cron_e_timers = cron_e_timers[:30]
+
+        if "ip_neigh" in saidas and saidas["ip_neigh"].returncode == 0:
+            vizinhos_rede = [ln.strip() for ln in saidas["ip_neigh"].stdout.splitlines() if ln.strip()][:25]
+
+        if "etc_hosts" in saidas and saidas["etc_hosts"].returncode == 0:
+            hosts_locais = [ln.strip() for ln in saidas["etc_hosts"].stdout.splitlines() if ln.strip() and not ln.strip().startswith("#")][:25]
+
+        if "firewall_nft" in saidas and saidas["firewall_nft"].returncode == 0 and saidas["firewall_nft"].stdout.strip():
+            firewall_resumo = [f"[nft] {ln.strip()}" for ln in saidas["firewall_nft"].stdout.splitlines() if ln.strip()][:25]
+        elif "firewall_iptables" in saidas and saidas["firewall_iptables"].returncode == 0 and saidas["firewall_iptables"].stdout.strip():
+            firewall_resumo = [f"[iptables] {ln.strip()}" for ln in saidas["firewall_iptables"].stdout.splitlines() if ln.strip()][:25]
+        elif "firewall_ufw" in saidas and saidas["firewall_ufw"].returncode == 0 and saidas["firewall_ufw"].stdout.strip():
+            firewall_resumo = [f"[ufw] {ln.strip()}" for ln in saidas["firewall_ufw"].stdout.splitlines() if ln.strip()][:25]
+
+        if "containers_docker" in saidas and saidas["containers_docker"].returncode == 0 and saidas["containers_docker"].stdout.strip():
+            containers_resumo = [ln.strip() for ln in saidas["containers_docker"].stdout.splitlines() if ln.strip()][:20]
+
+        if "suid_bins" in saidas and saidas["suid_bins"].returncode == 0:
+            for ln in saidas["suid_bins"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s:
+                    suid_e_caps.append(f"[suid] {ln_s}")
+        if "caps_bins" in saidas and saidas["caps_bins"].returncode == 0:
+            for ln in saidas["caps_bins"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s:
+                    suid_e_caps.append(f"[cap] {ln_s}")
+        suid_e_caps = suid_e_caps[:30]
+
         sockets_finais = _mesclar_sockets_com_enriquecimento(sockets_coletados, mapa_ps_posix)
 
         if status_curto is not None:
@@ -1591,6 +1797,13 @@ class ConectorInternoServidor:
             rotas_resumo=tuple(rotas),
             erros_nao_fatais=tuple(erros_nao_fatais),
             latencia_total_ms=lat_ms,
+            servicos_systemd=tuple(servicos_systemd),
+            cron_e_timers=tuple(cron_e_timers),
+            vizinhos_rede=tuple(vizinhos_rede),
+            hosts_locais=tuple(hosts_locais),
+            firewall_resumo=tuple(firewall_resumo),
+            containers_resumo=tuple(containers_resumo),
+            suid_e_caps=tuple(suid_e_caps),
         )
 
 
@@ -1818,6 +2031,29 @@ class CorrelatorExternoInterno:
                 )
             )
 
+        if postura.containers_resumo:
+            alerta_cnt = f"[ATT&CK T1613] {len(postura.containers_resumo)} container(s) Docker/OCI detectado(s) no hospedeiro."
+            alertas.append(alerta_cnt)
+            fatores.append(("containers_ativos", 0.10, alerta_cnt))
+
+        suid_incomuns = [
+            s for s in postura.suid_e_caps
+            if not any(padrao in s for padrao in (
+                "/su", "/sudo", "/passwd", "/mount", "/umount", "/chsh", "/chfn",
+                "/newgrp", "/pkexec", "/fusermount", "/gpasswd"
+            ))
+        ]
+        if suid_incomuns:
+            alerta_suid = f"[ATT&CK T1548.001] {len(suid_incomuns)} binário(s) SUID/cap incomum(ns) detectado(s) fora da lista mínima POSIX."
+            alertas.append(alerta_suid)
+            fatores.append(("suid_incomuns", 0.15, alerta_suid))
+
+        tem_wildcard = any(s.escopo_bind == "WILDCARD" for s in postura.sockets)
+        if tem_wildcard and not postura.firewall_resumo and postura.sistema_operacional.lower() == "linux":
+            alerta_fw = "[CIS/FIREWALL-INEXISTENTE] Listeners wildcard detectados sem regras de firewall (nft/iptables/ufw) ativas."
+            alertas.append(alerta_fw)
+            fatores.append(("firewall_ausente", 0.12, alerta_fw))
+
         if postura.status_coleta in ("PERMISSION_DENIED", "INDISPONIVEL", "SEM_CREDENCIAL_SSH"):
             alertas.append(
                 f"[POSTURA-INTERNA-{postura.status_coleta}] Análise interna indisponível/negada; "
@@ -1929,6 +2165,9 @@ def formatar_dossie_obsidian_md(
         "## 1. Postura Interna do Hospedeiro",
         f"- **SO / Kernel:** `{_sanitizar_celula_md(post.sistema_operacional or '?')}` — `{_sanitizar_celula_md(post.kernel or '?')}`",
         f"- **Usuário / Privilégios:** `{_sanitizar_celula_md(post.usuario_atual or '?')}` (`sudo_nopasswd={post.sudo_nopasswd}`)",
+        f"- **Serviços / Timers:** `{len(post.servicos_systemd)} serviços ativos`, `{len(post.cron_e_timers)} cron/timers`",
+        f"- **Firewall / Rede:** `{len(post.firewall_resumo)} regras`, `{len(post.vizinhos_rede)} vizinhos ARP`",
+        f"- **Containers / SUID:** `{len(post.containers_resumo)} containers`, `{len(post.suid_e_caps)} SUID/caps`",
         f"- **Latência Coleta Interna:** `{post.latencia_total_ms:.1f} ms`",
         "",
         "## 2. Correlação Externa × Interna (`E × I`)",

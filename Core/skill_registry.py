@@ -407,6 +407,59 @@ class SkillRegistry:
 
         return self._executar_escrita(_sync)
 
+    def sincronizar_skills_recon_lab(self, sobrescrever_descricoes: bool = False) -> int:
+        """
+        Sincroniza idempotentemente as skills especializadas de laboratório (categoria 'recon_lab')
+        no banco relacional `skill_registry`, preservando métricas de treino existentes.
+        Não altera o catálogo canônico de 12 skills de fábrica.
+        """
+        try:
+            from Core.skill_registry_recon import SKILLS_RECON_LAB
+        except ImportError:
+            from skill_registry_recon import SKILLS_RECON_LAB  # type: ignore
+
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def _sync(conn: sqlite3.Connection) -> int:
+            cur = conn.cursor()
+            cur.execute("SELECT nome FROM skill_registry")
+            existentes = {str(row[0]) for row in cur.fetchall()}
+            alteradas = 0
+
+            for skill in SKILLS_RECON_LAB:
+                nome = str(skill["nome"])
+                cat = str(skill["categoria"])
+                desc = str(skill["descricao"])
+                inp_json = json.dumps(skill["exemplo_input"], ensure_ascii=False)
+                out_json = json.dumps(skill["exemplo_output"], ensure_ascii=False)
+
+                if nome not in existentes:
+                    cur.execute(
+                        """
+                        INSERT INTO skill_registry
+                        (nome, categoria, descricao, exemplo_input, exemplo_output, confianca_media, usos, criado_em, atualizado_em)
+                        VALUES (?, ?, ?, ?, ?, 1.0, 1, ?, ?)
+                        """,
+                        (nome, cat, desc, inp_json, out_json, agora, agora),
+                    )
+                    alteradas += 1
+                elif sobrescrever_descricoes:
+                    cur.execute(
+                        """
+                        UPDATE skill_registry
+                        SET categoria = ?, descricao = ?, exemplo_input = ?, exemplo_output = ?, atualizado_em = ?
+                        WHERE nome = ?
+                        """,
+                        (cat, desc, inp_json, out_json, agora, nome),
+                    )
+                    alteradas += 1
+
+            return alteradas
+
+        num = self._executar_escrita(_sync)
+        logger.info(f"[SKILL-REGISTRY] {num} skill(s) de recon_lab sincronizada(s).")
+        return num
+
     def _verificar_e_aplicar_seed(self) -> None:
         """Sincroniza idempotentemente o catálogo canônico unificado preservando métricas existentes."""
         catalogo = self._catalogo_canonico()

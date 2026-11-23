@@ -121,6 +121,7 @@ _UTILITARIOS_SO_COMPACTOS = frozenset(
     {"df", "id", "uname", "whoami", "hostname", "uptime", "date", "free", "lsblk", "mount", "env"}
 )
 _FLAGS_RUIDO_CATALOGO = frozenset({"-h", "--help", "-V", "--version"})
+_FLAGS_ALTA_RELEVANCIA = frozenset({"-sV", "-sT", "-sS", "-Pn", "-p", "-F", "-T", "-A", "-O", "-sC"})
 
 
 class TipoRotaInteracao(str, Enum):
@@ -149,6 +150,7 @@ class PassoPlanoCognitivo:
     tipo_missao: str = "PADRAO"
     fase_missao: str = "GERAL"
     probes_internas: Tuple[str, ...] = ()
+    tarefas_paralelas: Tuple[Dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -394,6 +396,11 @@ class ProcessadorSoberanoMotherMind:
 
         # T2 — ToolRegistry + Binário + PEP Anti-Injection
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+        if harness is not None and not harness.listar_ferramentas():
+            try:
+                harness.verificar_catalogo_inicial_rapido()
+            except Exception as exc:
+                logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
         ficha: Optional[FichaFerramentaCLI] = None
         if harness is not None and ferr_nome:
             ficha = harness.obter_ferramenta(ferr_nome)
@@ -587,6 +594,11 @@ class ProcessadorSoberanoMotherMind:
         linhas: List[str] = []
         pe: Optional[PolicyEngine] = getattr(self.mother, "policy_engine", None)
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+        if harness is not None and not harness.listar_ferramentas():
+            try:
+                harness.verificar_catalogo_inicial_rapido()
+            except Exception as exc:
+                logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
 
         if self.colonia is not None:
             tel = self.colonia.obter_telemetria()
@@ -857,7 +869,10 @@ class ProcessadorSoberanoMotherMind:
 
     @staticmethod
     def _selecionar_flags_catalogo(flags: Sequence[str], limite: int = 8) -> Tuple[str, ...]:
-        """Prioriza flags curtas não-ruído, depois `--long` concisas (<=14), depois restantes e ajuda por último."""
+        """
+        Prioriza flags de alta relevância técnica, flags curtas não-ruído com diversidade de família,
+        depois `--long` concisas (<=14), depois restantes e ajuda por último.
+        """
         lim_n = max(0, int(limite))
         if lim_n == 0 or not flags:
             return ()
@@ -872,6 +887,7 @@ class ProcessadorSoberanoMotherMind:
             return ()
 
         flags_set = set(limpas)
+        tier_pref: List[str] = []
         tier0: List[str] = []
         tier1: List[str] = []
         tier2: List[str] = []
@@ -880,6 +896,8 @@ class ProcessadorSoberanoMotherMind:
         for fl in limpas:
             if fl in _FLAGS_RUIDO_CATALOGO:
                 tier3.append(fl)
+            elif fl in _FLAGS_ALTA_RELEVANCIA:
+                tier_pref.append(fl)
             elif fl.startswith("-") and not fl.startswith("--"):
                 base_num = fl.rstrip("0123456789")
                 eh_expansao_num = (
@@ -897,12 +915,30 @@ class ProcessadorSoberanoMotherMind:
             else:
                 tier2.append(fl)
 
-        ordenadas = tier0 + tier1 + tier2 + tier3
+        # Pass 1 de diversidade sobre tier0 (max 1 flag por família de prefixo para flags compostas)
+        pass1_t0: List[str] = []
+        pass2_t0: List[str] = []
+        fam_cnt: Dict[str, int] = {}
+        for fl in tier0:
+            fam = fl if len(fl) == 2 else fl[:2]
+            cnt = fam_cnt.get(fam, 0)
+            if cnt < 1:
+                fam_cnt[fam] = cnt + 1
+                pass1_t0.append(fl)
+            else:
+                pass2_t0.append(fl)
+
+        ordenadas = tier_pref + pass1_t0 + pass2_t0 + tier1 + tier2 + tier3
         return tuple(ordenadas[:lim_n])
 
     def _serializar_catalogo_compacto(self) -> str:
         """Serializa `tool_registry` em resumo compacto e estático (KV-cache friendly)."""
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+        if harness is not None and not harness.listar_ferramentas():
+            try:
+                harness.verificar_catalogo_inicial_rapido()
+            except Exception as exc:
+                logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
         if harness is None:
             return "(tool_registry indisponivel)"
         fichas = harness.listar_ferramentas()
@@ -932,7 +968,9 @@ class ProcessadorSoberanoMotherMind:
             )
         linhas.append(
             "- conector_interno [sem-pos, FASE_INTERNA]: probes_internas=[] (todas) | "
-            "POSIX=(uname,os_release,id,sudo_list,ss_listen,netstat_listen,ip_addr,ip_route,ps_procs,df_disk) | "
+            "POSIX=(uname,os_release,id,sudo_list,ss_listen,netstat_listen,ip_addr,ip_route,ps_procs,df_disk,"
+            "systemd_services,systemd_timers,cron_sys,ip_neigh,etc_hosts,firewall_nft,firewall_iptables,firewall_ufw,"
+            "containers_docker,suid_bins,caps_bins) | "
             "Win32=(win_whoami,win_tasklist,win_netstat)"
         )
         return "\n".join(linhas)
@@ -1513,6 +1551,11 @@ class ProcessadorSoberanoMotherMind:
         """
         head = tokens[0].lstrip("/").lower() if tokens else ""
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+        if harness is not None and not harness.listar_ferramentas():
+            try:
+                harness.verificar_catalogo_inicial_rapido()
+            except Exception as exc:
+                logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
 
         if head == "tool" and len(tokens) >= 2 and tokens[1].lower() == "run":
             p = _construir_subparser_silencioso("tool run")
@@ -2053,8 +2096,10 @@ class ProcessadorSoberanoMotherMind:
     def _normalizar_passo_cognitivo(passo_idx: int, obj: Dict[str, Any]) -> PassoPlanoCognitivo:
         """Normaliza o objeto JSON retornado pelo LLM em `PassoPlanoCognitivo` tipado."""
         modo_raw = str(obj.get("modo") or "").strip().upper()
-        if modo_raw not in ("RESPOSTA_DIRETA", "EXECUTAR_PASSO", "CONCLUIDO", "PEDIR_ESCOLHA_OPERADOR"):
-            if str(obj.get("ferramenta") or "").strip():
+        if modo_raw not in ("RESPOSTA_DIRETA", "EXECUTAR_PASSO", "EXECUTAR_ONDA", "CONCLUIDO", "PEDIR_ESCOLHA_OPERADOR"):
+            if obj.get("tarefas_paralelas") or obj.get("tarefas"):
+                modo_raw = "EXECUTAR_ONDA"
+            elif str(obj.get("ferramenta") or "").strip():
                 modo_raw = "EXECUTAR_PASSO"
             elif str(obj.get("resposta_final") or obj.get("response") or obj.get("justificativa") or "").strip():
                 modo_raw = "RESPOSTA_DIRETA"
@@ -2093,7 +2138,7 @@ class ProcessadorSoberanoMotherMind:
             or obj.get("response")
             or (justificativa if modo_raw in ("RESPOSTA_DIRETA", "CONCLUIDO") else "")
         ).strip()
-        deseja_mais = bool(obj.get("deseja_mais_passos", modo_raw == "EXECUTAR_PASSO"))
+        deseja_mais = bool(obj.get("deseja_mais_passos", modo_raw in ("EXECUTAR_PASSO", "EXECUTAR_ONDA")))
         tipo_raw = str(obj.get("tipo_missao") or "PADRAO").strip().upper()
         tipo_missao = (
             "AUDITORIA_COMPLETA_SERVIDOR"
@@ -2114,6 +2159,14 @@ class ProcessadorSoberanoMotherMind:
         else:
             probes_internas = ()
 
+        raw_tarefas = obj.get("tarefas_paralelas") or obj.get("tarefas") or ()
+        tarefas_lista: List[Dict[str, Any]] = []
+        if isinstance(raw_tarefas, (list, tuple)):
+            for item in raw_tarefas:
+                if isinstance(item, dict):
+                    tarefas_lista.append(dict(item))
+        tarefas_paralelas = tuple(tarefas_lista)
+
         return PassoPlanoCognitivo(
             passo_idx=int(passo_idx),
             modo=modo_raw,
@@ -2128,6 +2181,7 @@ class ProcessadorSoberanoMotherMind:
             tipo_missao=tipo_missao,
             fase_missao=fase_missao,
             probes_internas=probes_internas,
+            tarefas_paralelas=tarefas_paralelas,
         )
 
     @staticmethod
@@ -2311,6 +2365,7 @@ class ProcessadorSoberanoMotherMind:
         k_max: int = 4,
         auditoria_completa: bool = False,
         ssh_disponivel: bool = False,
+        dicas_contextuais: Sequence[str] = (),
     ) -> str:
         escopo_str = (
             ", ".join(sorted(escopo_pinado))
@@ -2320,6 +2375,9 @@ class ProcessadorSoberanoMotherMind:
         modo_int = "SSH_BATCHMODE (POSIX/Linux)" if ssh_disponivel else f"LOCAL_OS ({sys.platform})"
         aud_str = "sim (cubra FASE_EXTERNA e FASE_INTERNA)" if auditoria_completa else "nao"
         estado_str = "\n".join(linhas_estado) if linhas_estado else "(sem telemetria)"
+        dicas_str = ""
+        if dicas_contextuais:
+            dicas_str = "\nDIRETIVAS COGNITIVAS E DICAS DE RECON:\n" + "\n".join(f"- {d}" for d in dicas_contextuais)
         return (
             "CONTEXTO DO TURNO:\n"
             f"- K_max: {int(k_max)}\n"
@@ -2327,7 +2385,7 @@ class ProcessadorSoberanoMotherMind:
             f"- Modo interno: {modo_int}\n"
             f"- ESCOPO PINADO AUTORIZADO: {escopo_str}\n"
             "ESTADO REAL DA COLONIA:\n"
-            f"{estado_str}\n\n"
+            f"{estado_str}{dicas_str}\n\n"
             f"SOLICITACAO DO OPERADOR:\n{texto_operador}"
         )
 
@@ -2342,6 +2400,11 @@ class ProcessadorSoberanoMotherMind:
         callback_progresso: Optional[Callable[[RespostaSoberana], None]],
     ) -> Tuple[PosturaInternaSnapshot, Tuple[str, ...]]:
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+        if harness is not None and not harness.listar_ferramentas():
+            try:
+                harness.verificar_catalogo_inicial_rapido()
+            except Exception as exc:
+                logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
         if harness is None:
             snap_err = postura_indisponivel_padrao(
                 modo_coleta="SSH_BATCHMODE" if ssh_config is not None else "LOCAL_OS",
@@ -2421,6 +2484,174 @@ class ProcessadorSoberanoMotherMind:
                 )
             )
         return snap, tuple(linhas_int)
+
+    def _executar_onda_paralela_spores(
+        self,
+        passo: PassoPlanoCognitivo,
+        escopo_pinado: frozenset[str],
+        harness: Optional[TerminalToolHarness],
+        motor_tag: str,
+        callback_progresso: Optional[Callable[[RespostaSoberana], None]] = None,
+        timeout_onda_s: float = 45.0,
+    ) -> Tuple[List[ResultadoExecucaoTerminal], List[str], Dict[Tuple[str, int], EndpointExterno], Optional[str]]:
+        """
+        Executa uma onda paralela de sondas em lote através do OrquestradorColoniaViva (Q2).
+        Valida cada sub-tarefa contra Target Scope Pinning, PEP de SSH e Portão Soberano.
+        Retorna (resultados, linhas_evidencias, endpoints_descobertos, erro_veto_se_houver).
+        """
+        tarefas_raw: List[Dict[str, Any]] = []
+        if passo.tarefas_paralelas:
+            tarefas_raw.extend(passo.tarefas_paralelas)
+        else:
+            tarefas_raw.append({
+                "ferramenta": passo.ferramenta,
+                "args": list(passo.args),
+                "alvo": passo.alvo_recurso,
+                "porta": passo.porta,
+                "dominio": passo.dominio.value if hasattr(passo.dominio, "value") else str(passo.dominio),
+            })
+
+        tarefas_colonia: List[TarefaColonia] = []
+        mapa_endpoints: Dict[Tuple[str, int], EndpointExterno] = {}
+        linhas_onda: List[str] = [
+            f"[ONDA PARALELA SPORES] Iniciando despacho de {len(tarefas_raw)} sonda(s) concorrente(s)..."
+        ]
+
+        for idx, t_info in enumerate(tarefas_raw, start=1):
+            ferr_sub = str(t_info.get("ferramenta") or passo.ferramenta or "").strip()
+            alvo_sub = str(t_info.get("alvo") or t_info.get("alvo_recurso") or passo.alvo_recurso or "").strip()
+            args_sub = tuple(str(a) for a in (t_info.get("args") or ()))
+            porta_sub = int(t_info["porta"]) if t_info.get("porta") is not None else passo.porta
+
+            dom_raw = t_info.get("dominio")
+            if dom_raw in ("rede", "rede_sonda", "network") or passo.dominio == DominioOperacional.REDE_SONDA:
+                dom_sub = DominioOperacional.REDE_SONDA
+            else:
+                dom_sub = DominioOperacional.CLI_TERMINAL
+
+            veto = self._validar_escopo_passo(
+                alvo_proposto=alvo_sub,
+                escopo_pinado=escopo_pinado,
+                args_propostos=args_sub,
+                veio_apos_observacao=True,
+            )
+            if veto is not None:
+                self._auditar_soberania(
+                    "MOTHER_SCOPE_VETO",
+                    {
+                        "passo": passo.passo_idx,
+                        "sub_idx": idx,
+                        "ferramenta": ferr_sub,
+                        "alvo_proposto": alvo_sub,
+                        "motivo": veto,
+                    },
+                )
+                return [], [f"[ONDA-VETO] Tarefa {idx} ({ferr_sub}->{alvo_sub}): {veto}"], {}, veto
+
+            if self._eh_ferramenta_ssh_livre(ferr_sub):
+                msg_ssh = f"[PEP-SSH-VETO] Tarefa {idx}: Invocação livre de ssh proibida na onda."
+                self._auditar_soberania(
+                    "MOTHER_PEP_SSH_VETO",
+                    {"passo": passo.passo_idx, "sub_idx": idx, "ferramenta": ferr_sub},
+                )
+                return [], [msg_ssh], {}, msg_ssh
+
+            ficha_sub = harness.obter_ferramenta(ferr_sub) if (harness is not None and ferr_sub) else None
+            bin_sub = (ficha_sub.caminho_resolvido or ficha_sub.binario) if ficha_sub is not None else ferr_sub
+            if dom_sub == DominioOperacional.REDE_SONDA and not bin_sub:
+                bin_sub = "tcp_sonda"
+
+            alvo_sub_eff = alvo_sub
+            if not alvo_sub_eff:
+                aceita_pos = (
+                    bool(ficha_sub.aceita_alvo_posicional)
+                    if ficha_sub is not None
+                    else Path(str(bin_sub or "")).stem.lower() not in _FERRAMENTAS_SEM_ALVO_POSICIONAL
+                )
+                alvo_sub_eff = "local" if not aceita_pos else "alvo_indefinido"
+
+            argv_sub = self._montar_argv_ferramenta(
+                ficha=ficha_sub,
+                binario=str(bin_sub or ""),
+                args_in=args_sub,
+                alvo_recurso=alvo_sub_eff,
+            )
+
+            ambig = (not ferr_sub) or (alvo_sub_eff in ("", "alvo_indefinido"))
+            pre_sub = self.executar_pre_testes_passivos(
+                ferramenta=ferr_sub,
+                argv=argv_sub,
+                alvo_recurso=alvo_sub_eff,
+                porta=porta_sub,
+                dominio=dom_sub,
+                ambiguidade_alvo=ambig,
+            )
+            motivos = self._avaliar_motivos_retencao(pre_sub, ferr_sub)
+            if motivos:
+                msg_ret = f"[ONDA-ABSTENCAO] Tarefa {idx} ({ferr_sub}->{alvo_sub_eff}): {'; '.join(motivos)}"
+                linhas_onda.append(msg_ret)
+                continue
+
+            tarefas_colonia.append(
+                TarefaColonia(
+                    tarefa_id=f"onda_{passo.passo_idx}_{idx}",
+                    ferramenta=ferr_sub,
+                    argv=tuple(argv_sub),
+                    alvo_recurso=alvo_sub_eff,
+                    porta=porta_sub,
+                    dominio=dom_sub,
+                    timeout_s=30.0,
+                    aprender_flags=True,
+                    criado_monotonic_ns=time.monotonic_ns(),
+                )
+            )
+
+        if not tarefas_colonia:
+            return [], linhas_onda, {}, None
+
+        if callback_progresso is not None:
+            callback_progresso(
+                RespostaSoberana(
+                    rota=TipoRotaInteracao.ACAO_ATIVA,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor=motor_tag,
+                    resumo_texto=f"[ONDA PARALELA] Despachando lote com {len(tarefas_colonia)} spore(s)...",
+                    linhas_detalhe=tuple(linhas_onda),
+                    eh_parcial=True,
+                )
+            )
+
+        resultados: List[ResultadoExecucaoTerminal] = []
+        colonia_instanciada_aqui = False
+        colonia_exec: Optional[OrquestradorColoniaViva] = self.colonia
+        if colonia_exec is None:
+            colonia_exec = OrquestradorColoniaViva(
+                mother=self.mother,
+                harness=harness,
+                telemetria=getattr(self.mother, "telemetria", None),
+            )
+            colonia_exec.iniciar()
+            colonia_instanciada_aqui = True
+
+        try:
+            resultados = colonia_exec.executar_lote(tarefas_colonia, timeout_lote_s=timeout_onda_s)
+        finally:
+            if colonia_instanciada_aqui and colonia_exec is not None:
+                colonia_exec.parar(aguardar_s=2.0)
+
+        for res in resultados:
+            p_hint = self._inferir_porta_url_ou_args(res.comando, None)
+            self._acumular_endpoints_externos(mapa_endpoints, res.binario, res.stdout, p_hint)
+            linhas_onda.append(
+                f"[ONDA-RES] {res.binario} -> rc={res.returncode} | causa={res.causa.value} | {res.duracao_ms:.1f}ms | cmd={' '.join(res.comando)}"
+            )
+            if res.stdout.strip():
+                linhas_onda.append(f"  stdout: {res.stdout.strip()[:200]}")
+            if res.stderr.strip():
+                linhas_onda.append(f"  stderr: {res.stderr.strip()[:150]}")
+
+        return resultados, linhas_onda, mapa_endpoints, None
 
     def executar_plano_cognitivo_multipasso(
         self,
@@ -2506,6 +2737,17 @@ class ProcessadorSoberanoMotherMind:
             auditoria_completa=auditoria_ativa,
             ssh_disponivel=(ssh_config is not None),
         )
+        dicas_recon: Tuple[str, ...] = ()
+        cb = getattr(self.mother, "context_builder", None)
+        if cb is not None and hasattr(cb, "construir_dicas_turnos_recon"):
+            try:
+                dicas_recon = cb.construir_dicas_turnos_recon(
+                    alvo=alvo_missao,
+                    modo_ssh=(ssh_config is not None),
+                )
+            except Exception:
+                dicas_recon = ()
+
         msg_inicial = self._construir_mensagem_inicial_react(
             texto_operador=str(texto_operador),
             linhas_estado=linhas_ctx,
@@ -2513,6 +2755,7 @@ class ProcessadorSoberanoMotherMind:
             k_max=k_lim,
             auditoria_completa=auditoria_ativa,
             ssh_disponivel=(ssh_config is not None),
+            dicas_contextuais=dicas_recon,
         )
         mensagens: List[Dict[str, str]] = [{"role": "user", "content": msg_inicial}]
         aceita_cb_stream = (
@@ -2528,6 +2771,11 @@ class ProcessadorSoberanoMotherMind:
         ultimo_res: Optional[ResultadoExecucaoTerminal] = None
         ultimo_pre: Optional[ResultadoPreTestes] = None
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+        if harness is not None and not harness.listar_ferramentas():
+            try:
+                harness.verificar_catalogo_inicial_rapido()
+            except Exception as exc:
+                logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
 
         mapa_endpoints_ext: Dict[Tuple[str, int], EndpointExterno] = {}
         houve_sonda_externa = False
@@ -2798,6 +3046,54 @@ class ProcessadorSoberanoMotherMind:
                 passo_idx += 1
                 continue
 
+            if passo.modo == "EXECUTAR_ONDA" or len(passo.tarefas_paralelas) > 1:
+                res_onda, lin_onda, ep_onda, veto_onda = self._executar_onda_paralela_spores(
+                    passo=passo,
+                    escopo_pinado=escopo_pinado,
+                    harness=harness,
+                    motor_tag=motor_tag,
+                    callback_progresso=callback_progresso,
+                )
+                if veto_onda is not None:
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.ACAO_ATIVA,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="SCOPE_VETO",
+                        resumo_texto=veto_onda,
+                        linhas_detalhe=tuple(evidencias_linhas + lin_onda),
+                        pre_testes=ultimo_pre,
+                        resultado_execucao=ultimo_res,
+                    )
+                passos_executados += 1
+                houve_sonda_externa = True
+                if any(r.causa != CausaErroTerminal.SUCESSO for r in res_onda):
+                    houve_erro_externo = True
+                if res_onda:
+                    ultimo_res = res_onda[-1]
+                mapa_endpoints_ext.update(ep_onda)
+                evidencias_linhas.extend(lin_onda)
+
+                resumo_onda_obs = "\n".join(lin_onda)
+                mensagens.append(
+                    {"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:600]}
+                )
+                mensagens.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"RESULTADO DA ONDA PARALELA DE SPORES ({len(res_onda)} concluidas):\n"
+                            "<OBSERVACAO_STDOUT_NAO_CONFIAVEL>\n"
+                            f"{resumo_onda_obs[:1400]}\n"
+                            "</OBSERVACAO_STDOUT_NAO_CONFIAVEL>"
+                        ),
+                    }
+                )
+                if not passo.deseja_mais_passos and (not auditoria_ativa or postura_interna_coletada is not None):
+                    break
+                passo_idx += 1
+                continue
+
             ficha = (
                 harness.obter_ferramenta(passo.ferramenta)
                 if (harness is not None and passo.ferramenta)
@@ -3054,6 +3350,32 @@ class ProcessadorSoberanoMotherMind:
                     criado_em=dossie.criado_em,
                 )
 
+            tp = getattr(self.mother, "training_pipeline", None)
+            if tp is not None:
+                try:
+                    tp.registrar_interacao(
+                        tipo_chamada="recon_ei_ssh",
+                        contexto={
+                            "alvo": alvo_missao,
+                            "ssh": ssh_config.host if ssh_config else "",
+                            "prompt": texto_operador,
+                        },
+                        resposta={
+                            "sintese": sintese_llm,
+                            "risco": correlacao.risco_score,
+                            "expostos": len(correlacao.expostos),
+                            "loopback": len(correlacao.loopback_ocultos),
+                            "dossie_id": dossie_id,
+                        },
+                        confianca=0.95,
+                    )
+                except Exception as exc:
+                    self._emitir_telemetria(
+                        NivelTelemetria.AVISO,
+                        f"[DATASET] Falha ao registrar interacao de treino: {exc}",
+                        {"alvo": alvo_missao},
+                    )
+
             linhas_relatorio = self._formatar_relatorio_correlacao_q4(dossie)
             resumo_corr = (
                 f"[CORRELACAO EXTERNA x INTERNA] alvo={dossie.alvo_canonico} | "
@@ -3132,6 +3454,11 @@ class ProcessadorSoberanoMotherMind:
 
         cfg_ssh_v = validar_spec_conexao_ssh(ssh_config) if ssh_config is not None else None
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+        if harness is not None and not harness.listar_ferramentas():
+            try:
+                harness.verificar_catalogo_inicial_rapido()
+            except Exception as exc:
+                logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
         if harness is not None and harness.verificar_catalogo_inicial_rapido() == 0:
             harness.autodescobrir_ferramentas_path(aprender_help=True, timeout_help_s=1.5)
 
@@ -3157,6 +3484,86 @@ class ProcessadorSoberanoMotherMind:
             ssh_config=cfg_ssh_v,
             auditoria_completa_servidor=True,
         )
+
+    def _extrair_parametros_recon_natural(
+        self,
+        texto: str,
+    ) -> Tuple[Optional[ConfigConexaoSSH], bool, List[str], Optional[str]]:
+        """
+        Extrai credenciais SSH e intenção de reconhecimento completo a partir de linguagem natural livre.
+        Retorna (ssh_cfg, auditoria_completa, escopo_extra, erro_ou_msg).
+        """
+        txt = str(texto or "").strip()
+        low = txt.lower()
+
+        termos_recon = (
+            "reconhecimento",
+            "auditoria",
+            "auditar",
+            "por fora e por dentro",
+            "externo e interno",
+            "analisar servidor",
+            "analise completa",
+            "varredura completa",
+        )
+        tem_intencao_recon = any(tr in low for tr in termos_recon)
+        tem_ssh = "ssh" in low or "--ssh" in low or "via ssh" in low
+
+        if not tem_ssh and not tem_intencao_recon:
+            return None, False, [], None
+
+        m_ssh_flag = re.search(r"--ssh\s+([A-Za-z0-9._:@\[\]-]+)", txt)
+        m_ssh_nat = re.search(
+            r"(?:via\s+ssh\s+|ssh\s+)([A-Za-z0-9._-]+@[0-9A-Za-z._:-]+|[0-9A-Za-z._:-]+)",
+            txt,
+            re.IGNORECASE,
+        )
+        m_porta = re.search(r"(?:--porta-ssh|--porta|porta\s+ssh|porta)\s+[:=]?\s*(\d+)", txt, re.IGNORECASE)
+        m_chave = re.search(r"(?:--chave|chave)\s+[:=]?\s*([^\s,;]+)", txt, re.IGNORECASE)
+
+        alvo_ssh = m_ssh_flag.group(1) if m_ssh_flag else (m_ssh_nat.group(1) if m_ssh_nat else "")
+        if alvo_ssh.lower() in ("sem", "nao", "não", "em", "no", "na", "para", "com", "de", "do", "da"):
+            alvo_ssh = ""
+        porta_ssh = int(m_porta.group(1)) if m_porta else 22
+        chave_ssh = m_chave.group(1).strip() if m_chave else None
+
+        if tem_ssh and not alvo_ssh:
+            for cand in self._extrair_escopo_pinado(txt):
+                if cand not in ("local", "localhost", "127.0.0.1", "::1"):
+                    alvo_ssh = cand
+                    break
+
+        if tem_ssh and not alvo_ssh:
+            return None, False, [], (
+                "[ANALISAR-SSH-ERRO] Solicitação de acesso interno via SSH sem especificação de host/usuário. "
+                "Informe no formato: '... via ssh [usuario@]host [--porta-ssh 22] [--chave <caminho>]'."
+            )
+
+        ssh_cfg: Optional[ConfigConexaoSSH] = None
+        escopo_extra: List[str] = []
+        if alvo_ssh:
+            usr_s = ""
+            host_s = alvo_ssh
+            if "@" in alvo_ssh:
+                usr_s, host_s = alvo_ssh.split("@", 1)
+            if not host_s.startswith("[") and host_s.count(":") == 1 and host_s.split(":", 1)[1].isdigit():
+                host_s, p_in = host_s.split(":", 1)
+                porta_ssh = int(p_in)
+            escopo_extra.append(host_s)
+            try:
+                ssh_cfg = validar_spec_conexao_ssh(
+                    ConfigConexaoSSH(
+                        host=host_s,
+                        usuario=usr_s,
+                        porta=porta_ssh,
+                        chave_privada=chave_ssh,
+                    )
+                )
+            except ValueError as exc:
+                return None, False, [], f"[ANALISAR-SSH-ERRO] {exc}"
+
+        auditoria = tem_intencao_recon or (ssh_cfg is not None)
+        return ssh_cfg, auditoria, escopo_extra, None
 
     def _processar_analisar(
         self,
@@ -3748,10 +4155,25 @@ class ProcessadorSoberanoMotherMind:
             )
 
         # 4. Linguagem natural livre -> Planejador Cognitivo Multi-Passo ReAct (LLM ativo, zero simbolismo)
+        ssh_cfg_nat, aud_nat, esc_nat, err_nat = self._extrair_parametros_recon_natural(bruto)
+        if err_nat is not None:
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="ANALISAR_SSH_ERRO",
+                resumo_texto=err_nat,
+                linhas_detalhe=(),
+            )
+
+        k_max_nat = 10 if aud_nat else 4
         return self.executar_plano_cognitivo_multipasso(
             bruto,
-            k_max=4,
+            k_max=k_max_nat,
             callback_progresso=callback_progresso,
+            escopo_extra=esc_nat,
+            ssh_config=ssh_cfg_nat,
+            auditoria_completa_servidor=aud_nat,
         )
 
 

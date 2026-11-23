@@ -170,6 +170,8 @@ class TrainingPipeline:
         caminho_saida: str,
         apenas_aprovados: bool = True,
         formato: str = "jsonl",
+        system_prompt_custom: Optional[str] = None,
+        tipo_filtro: Optional[str] = None,
     ) -> int:
         """
         Exporta pares de treino acumulados em formato JSONL, Alpaca ou ChatML.
@@ -177,24 +179,27 @@ class TrainingPipeline:
         """
         def _ler_linhas(conn: sqlite3.Connection) -> List[Any]:
             cur = conn.cursor()
+            filtros: List[str] = []
+            params: List[Any] = []
             if apenas_aprovados:
-                cur.execute("""
-                    SELECT tipo_chamada, contexto_json, resposta_json, anotacao
-                    FROM dataset_treinamento
-                    WHERE aprovado = 1
-                    ORDER BY id ASC
-                """)
+                filtros.append("aprovado = 1")
             else:
-                cur.execute("""
-                    SELECT tipo_chamada, contexto_json, resposta_json, anotacao
-                    FROM dataset_treinamento
-                    WHERE aprovado >= 0
-                    ORDER BY id ASC
-                """)
+                filtros.append("aprovado >= 0")
+            if tipo_filtro:
+                filtros.append("tipo_chamada = ?")
+                params.append(str(tipo_filtro).strip())
+            clausula = " AND ".join(filtros)
+            cur.execute(f"""
+                SELECT tipo_chamada, contexto_json, resposta_json, anotacao
+                FROM dataset_treinamento
+                WHERE {clausula}
+                ORDER BY id ASC
+            """, tuple(params))
             return cur.fetchall()
 
         linhas = self._executar_leitura(_ler_linhas)
         registros_saida: List[Any] = []
+        sys_prompt_eff = system_prompt_custom or self.SYSTEM_PROMPT_MOTHERMIND
 
         for row in linhas:
             tipo_chamada, ctx_raw, resp_raw, nota = row[0], row[1], row[2], row[3]
@@ -208,7 +213,7 @@ class TrainingPipeline:
             elif formato == "chatml":
                 registros_saida.append({
                     "messages": [
-                        {"role": "system", "content": self.SYSTEM_PROMPT_MOTHERMIND},
+                        {"role": "system", "content": sys_prompt_eff},
                         {"role": "user", "content": ctx_raw},
                         {"role": "assistant", "content": resp_raw},
                     ]

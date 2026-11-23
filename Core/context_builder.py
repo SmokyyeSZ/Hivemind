@@ -276,3 +276,42 @@ class ContextBuilder:
             ),
             "schema_resposta_esperado": schema_esperado,
         }
+
+    def construir_dicas_turnos_recon(
+        self,
+        alvo: str,
+        modo_ssh: bool,
+        limite_analogas: int = 2,
+    ) -> Tuple[str, ...]:
+        """
+        Gera diretivas cognitivas dinâmicas e dicas contextuais de reconhecimento para
+        injeção em `mensagens[0]` (preservando o prefixo estático do system prompt para KV cache).
+        """
+        dicas: List[str] = []
+        skills_recon = self._recuperar_skills_relevantes("recon_lab", limite=4)
+        if skills_recon:
+            nomes_s = ", ".join(s["nome"] for s in skills_recon[:3])
+            dicas.append(f"Skills canônicas de reconhecimento ativas: {nomes_s}")
+
+        if modo_ssh:
+            dicas.append(
+                "Credencial SSH ativa: priorize FASE_EXTERNA (sondas de rede) e FASE_INTERNA "
+                "(ferramenta='conector_interno', probes_internas=[]) antes de finalizar com CORRELACAO."
+            )
+        else:
+            dicas.append(
+                "Modo externo exclusivo: explore serviços de rede no alvo pinado e utilize "
+                "'conector_interno' apenas se acesso autenticado for homologado."
+            )
+
+        decisoes = self._recuperar_decisoes_analogas("recon_ei_ssh", limite=limite_analogas)
+        if decisoes:
+            resumos = []
+            for d in decisoes:
+                dec_obj = d.get("decisao")
+                if isinstance(dec_obj, dict):
+                    resumos.append(f"{dec_obj.get('modo')}:{dec_obj.get('fase_missao', 'GERAL')}")
+            if resumos:
+                dicas.append(f"Padrões de episódios anteriores: {', '.join(resumos)}")
+
+        return tuple(dicas)

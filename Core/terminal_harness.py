@@ -1130,7 +1130,7 @@ class TerminalToolHarness:
         if usar_help and caminho_res:
             cmd_help = [bin_limpo] + list(prefixo_args) + list(flags_help)
             res_h = self.executar_comando(cmd_help, timeout_s=timeout_s, verificar_politica=False)
-            help_txt = res_h.stdout or res_h.stderr
+            help_txt = f"{res_h.stdout or ''}\n{res_h.stderr or ''}".strip()
             flags_desc, escolhas = self.parsear_help(help_txt)
             if (
                 not flags_desc
@@ -1139,7 +1139,7 @@ class TerminalToolHarness:
             ):
                 cmd_h2 = [bin_limpo] + list(prefixo_args) + ["-h"]
                 res_h2 = self.executar_comando(cmd_h2, timeout_s=timeout_s, verificar_politica=False)
-                help_txt_2 = res_h2.stdout or res_h2.stderr
+                help_txt_2 = f"{res_h2.stdout or ''}\n{res_h2.stderr or ''}".strip()
                 flags_2, esc_2 = self.parsear_help(help_txt_2)
                 if flags_2 and not (res_h2.returncode != 0 and flags_2 == ("-h",)):
                     help_txt = help_txt_2
