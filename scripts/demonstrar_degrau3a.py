@@ -21,6 +21,10 @@ from Core.native_resolver_win32 import NativeResolverWin32
 
 
 def main() -> None:
+    if sys.platform != "win32":
+        sys.stderr.write("[-] ERRO: demonstrar_degrau3a.py requer Windows x64 (Win32 MMU).\n")
+        sys.exit(1)
+
     print("=" * 80)
     print(" HIVEMIND — HOT-SWAP NATIVO COM TRAMPOLINE (DEGRAU 3A: REDIRECIONAMENTO)")
     print(" Laboratório de Sistemas Distribuídos e Segurança — FACOM/UFU")
@@ -51,8 +55,8 @@ def main() -> None:
         print("[HIVEMIND] Pressione Enter quando a vitima estiver em execucao...", end="")
         try:
             input()
-        except EOFError:
-            pass
+        except EOFError as exc_eof:
+            sys.stderr.write(f"[AVISO] Stdin fechado ({exc_eof}); prosseguindo.\n")
 
         if os.path.exists(pid_file):
             try:

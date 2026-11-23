@@ -12,8 +12,9 @@ import ctypes.wintypes as wintypes
 from dataclasses import dataclass
 import logging
 import os
+import sys
 import time
-from typing import Iterator, Optional, Tuple
+from typing import Any, Iterator, Optional, Tuple
 
 from Core.symbol_resolver_base import (
     SimboloResolvido,
@@ -76,8 +77,9 @@ def _verificar_layout_mbi() -> None:
         )
 
 
-_verificar_layout_mbi()
-assert ctypes.sizeof(MEMORY_BASIC_INFORMATION) == 48
+if sys.platform == "win32":
+    _verificar_layout_mbi()
+    assert ctypes.sizeof(MEMORY_BASIC_INFORMATION) == 48
 
 
 class SYSTEM_INFO(ctypes.Structure):
@@ -99,51 +101,55 @@ class SYSTEM_INFO(ctypes.Structure):
 
 
 # --- Declaração Explícita das APIs Win32 ---
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-psapi = ctypes.WinDLL("psapi", use_last_error=True)
+kernel32: Any = None
+psapi: Any = None
 
-kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-kernel32.OpenProcess.restype = wintypes.HANDLE
+if sys.platform == "win32":
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
 
-kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
 
-kernel32.ReadProcessMemory.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_ulonglong,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_size_t),
-]
-kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
 
-kernel32.VirtualQueryEx.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_ulonglong,
-    ctypes.POINTER(MEMORY_BASIC_INFORMATION),
-    ctypes.c_size_t,
-]
-kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_ulonglong,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
 
-kernel32.GetSystemInfo.argtypes = [ctypes.POINTER(SYSTEM_INFO)]
-kernel32.GetSystemInfo.restype = None
+    kernel32.VirtualQueryEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_ulonglong,
+        ctypes.POINTER(MEMORY_BASIC_INFORMATION),
+        ctypes.c_size_t,
+    ]
+    kernel32.VirtualQueryEx.restype = ctypes.c_size_t
 
-# HIVEMIND-PE-FORWARDER-AOB-SCOPE: Tipagem estrita 64-bit para EnumProcessModules e GetModuleFileNameExA
-psapi.EnumProcessModules.argtypes = [
-    wintypes.HANDLE,
-    ctypes.POINTER(wintypes.HMODULE),
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-]
-psapi.EnumProcessModules.restype = wintypes.BOOL
+    kernel32.GetSystemInfo.argtypes = [ctypes.POINTER(SYSTEM_INFO)]
+    kernel32.GetSystemInfo.restype = None
 
-psapi.GetModuleFileNameExA.argtypes = [
-    wintypes.HANDLE,
-    wintypes.HMODULE,
-    ctypes.c_char_p,
-    wintypes.DWORD,
-]
-psapi.GetModuleFileNameExA.restype = wintypes.DWORD
+    # HIVEMIND-PE-FORWARDER-AOB-SCOPE: Tipagem estrita 64-bit para EnumProcessModules e GetModuleFileNameExA
+    psapi.EnumProcessModules.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HMODULE),
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    psapi.EnumProcessModules.restype = wintypes.BOOL
+
+    psapi.GetModuleFileNameExA.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HMODULE,
+        ctypes.c_char_p,
+        wintypes.DWORD,
+    ]
+    psapi.GetModuleFileNameExA.restype = wintypes.DWORD
 
 
 class AmbiguousPatternError(Exception):
@@ -326,6 +332,8 @@ class PatternScannerWin32(SymbolResolverBase):
         parser: Optional[IDAPatternParser] = None,
         matcher: Optional[PatternMatcher] = None,
     ) -> None:
+        if sys.platform != "win32" or kernel32 is None or psapi is None:
+            raise RuntimeError("PatternScannerWin32 requer plataforma Windows x64 (win32).")
         self.parser = parser or IDAPatternParser()
         self.matcher = matcher or PatternMatcher()
         self.ultima_telemetria: Optional[TelemetriaScan] = None
@@ -333,6 +341,8 @@ class PatternScannerWin32(SymbolResolverBase):
     @contextmanager
     def _abrir_processo(self, pid: int) -> Iterator[int]:
         """Gerenciador RAII para handle Win32 com permissões mínimas de leitura/consulta."""
+        if sys.platform != "win32" or kernel32 is None:
+            raise RuntimeError("PatternScannerWin32 requer plataforma Windows x64 (win32).")
         h_proc = kernel32.OpenProcess(
             PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
             False,
@@ -429,6 +439,8 @@ class PatternScannerWin32(SymbolResolverBase):
         retorna lista de (BaseAddress, RegionSize) para regiões MEM_COMMIT executáveis.
         Se intervalo_modulo estiver presente, filtra regiões pertencentes a [mod_base, mod_base + mod_size).
         """
+        if sys.platform != "win32" or kernel32 is None:
+            raise RuntimeError("PatternScannerWin32 requer plataforma Windows x64 (win32).")
         _verificar_layout_mbi()
 
         sys_info = SYSTEM_INFO()

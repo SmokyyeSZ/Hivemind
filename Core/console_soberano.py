@@ -2765,8 +2765,13 @@ class ProcessadorSoberanoMotherMind:
                 achados_web_ep: List[str] = list(resumo_web_local.achados_web)
                 if not resumo_web_local.bloqueado_por_politica:
                     for ck_msg in resumo_web_local.cookies_inseguros:
+                        faltas_ck = (
+                            [f.strip() for f in ck_msg.rsplit(" sem ", 1)[1].split("/")]
+                            if " sem " in ck_msg
+                            else []
+                        )
                         for flag_ck in ("HttpOnly", "Secure", "SameSite"):
-                            if flag_ck in ck_msg:
+                            if flag_ck in faltas_ck:
                                 tag_ck = f"[HTTP-COOKIE-SEM-{flag_ck.upper()}]"
                                 if not any(tag_ck in a for a in ep_atual.achados_seguranca):
                                     achados_web_ep.append(f"{tag_ck} {ck_msg}")
@@ -4040,13 +4045,16 @@ class ProcessadorSoberanoMotherMind:
 
         cfg_ssh_v = validar_spec_conexao_ssh(ssh_config) if ssh_config is not None else None
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
-        if harness is not None and not harness.listar_ferramentas():
+        if harness is not None:
             try:
-                harness.verificar_catalogo_inicial_rapido()
+                qtd_cat = (
+                    len(harness.listar_ferramentas())
+                    or harness.verificar_catalogo_inicial_rapido()
+                )
+                if qtd_cat == 0:
+                    harness.autodescobrir_ferramentas_path(aprender_help=True, timeout_help_s=1.5)
             except Exception as exc:
                 logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
-        if harness is not None and harness.verificar_catalogo_inicial_rapido() == 0:
-            harness.autodescobrir_ferramentas_path(aprender_help=True, timeout_help_s=1.5)
 
         extras: List[str] = [alvo_limpo]
         if cfg_ssh_v is not None:
@@ -4373,11 +4381,46 @@ class ProcessadorSoberanoMotherMind:
             ident_exp: Optional[str] = None
             idx_e = 1
             while idx_e < len(sub):
-                tok_e = sub[idx_e]
-                if tok_e == "--vault" and idx_e + 1 < len(sub):
-                    vault_dir = sub[idx_e + 1]
+                tok_e = str(sub[idx_e]).strip()
+                if tok_e == "--vault":
+                    if idx_e + 1 >= len(sub) or not str(sub[idx_e + 1]).strip():
+                        return RespostaSoberana(
+                            rota=TipoRotaInteracao.CONSULTA_READONLY,
+                            executado_autonomamente=False,
+                            requer_escolha_operador=False,
+                            modo_motor="CONTROLE_LOCAL",
+                            resumo_texto="[DOSSIE-EXPORT-ERRO] Uso: /dossie export [id|alvo|all] [--vault <dir>].",
+                            linhas_detalhe=(),
+                        )
+                    vault_dir = str(sub[idx_e + 1]).strip()
                     idx_e += 2
                     continue
+                if tok_e.startswith("--vault="):
+                    vault_dir = tok_e.split("=", 1)[1].strip()
+                    if not vault_dir:
+                        return RespostaSoberana(
+                            rota=TipoRotaInteracao.CONSULTA_READONLY,
+                            executado_autonomamente=False,
+                            requer_escolha_operador=False,
+                            modo_motor="CONTROLE_LOCAL",
+                            resumo_texto="[DOSSIE-EXPORT-ERRO] Caminho vazio informado em --vault=.",
+                            linhas_detalhe=(),
+                        )
+                    idx_e += 1
+                    continue
+                if tok_e == "--all":
+                    ident_exp = "all"
+                    idx_e += 1
+                    continue
+                if tok_e.startswith("-"):
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.CONSULTA_READONLY,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="CONTROLE_LOCAL",
+                        resumo_texto=f"[DOSSIE-EXPORT-ERRO] Flag desconhecida: {tok_e}. Uso: /dossie export [id|alvo|all] [--vault <dir>].",
+                        linhas_detalhe=(),
+                    )
                 if ident_exp is None:
                     ident_exp = tok_e
                 idx_e += 1
@@ -4778,28 +4821,38 @@ class ProcessadorSoberanoMotherMind:
             stopwords_dossie = frozenset({"run", "salvo", "salva", "atual", "recente", "ultimo", "ultima", "o", "a"})
             if (
                 prim not in stopwords_dossie
+                and prim not in ("export", "export-md")
                 and not prim.startswith("-")
                 and not prim.endswith("?")
             ):
+                if len(rest) == 1 and (
+                    prim == "localhost"
+                    or "." in prim
+                    or ":" in prim
+                    or prim.isdigit()
+                ):
+                    return True
                 secoes_ok = ("web", "proto", "win", "forense", "defesa")
                 if len(rest) == 3 and str(rest[1]).strip() == "--secao":
                     return str(rest[2]).strip().lower() in secoes_ok
                 if len(rest) == 2 and str(rest[1]).strip().startswith("--secao="):
                     return str(rest[1]).strip().split("=", 1)[1].strip().lower() in secoes_ok
             if prim in ("export", "export-md"):
+                if any(str(t).strip().endswith("?") for t in rest[1:]):
+                    return False
                 idx_e = 1
                 pos_count = 0
                 while idx_e < len(rest):
                     tok_e = str(rest[idx_e]).strip()
                     if tok_e == "--vault":
                         if idx_e + 1 >= len(rest):
-                            return False
+                            return True
                         idx_e += 2
                         continue
-                    if tok_e.startswith("--vault="):
+                    if tok_e.startswith("--vault=") or tok_e == "--all":
                         idx_e += 1
                         continue
-                    if tok_e.startswith("-") or tok_e.endswith("?"):
+                    if tok_e.startswith("-"):
                         return False
                     pos_count += 1
                     if pos_count > 1:

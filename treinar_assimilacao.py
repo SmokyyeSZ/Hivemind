@@ -2,6 +2,7 @@
 HIVEMIND — ATALHO RAIZ: treinar_assimilacao.py
 """
 import os
+import runpy
 import sys
 
 DIR_ATUAL = os.path.abspath(os.path.dirname(__file__))
@@ -10,9 +11,7 @@ if DIR_ATUAL not in sys.path:
 
 script_oficial = os.path.join(DIR_ATUAL, "scripts", "treinar_assimilacao.py")
 if os.path.isfile(script_oficial):
-    with open(script_oficial, "r", encoding="utf-8") as f:
-        code = f.read()
-    exec(compile(code, script_oficial, "exec"))
+    runpy.run_path(script_oficial, run_name="__main__")
 else:
     print(f"[-] Erro: Script oficial não localizado em {script_oficial}")
     sys.exit(1)

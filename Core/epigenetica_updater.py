@@ -44,8 +44,8 @@ def anticorpo_casa_alvo(
     """
     alvo_low = str(alvo_recurso or "").lower().strip()
     rec_meta = str(anti.get("alvo_recurso", "") or "").lower().strip()
-    if alvo_low and rec_meta:
-        return rec_meta == alvo_low
+    if rec_meta:
+        return bool(alvo_low and rec_meta == alvo_low)
 
     assinatura = str(anti.get("padrao_assinatura", anti.get("assinatura", "")) or "")
     ass_low = assinatura.lower()
@@ -75,8 +75,8 @@ def anticorpo_casa_alvo(
             try:
                 if int(pid_meta) == int(pid):
                     return True
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                logger.debug("pid_alvo epigenético não numérico (%r): %s", pid_meta, exc)
         if re.search(rf"(?:^|[^a-z0-9])pid[_:\-\s]*{int(pid)}(?:$|[^0-9])", ass_low):
             return True
 
@@ -498,9 +498,14 @@ class EpigeneticaUpdater:
                 if "readonly" not in str(exc).lower():
                     raise
 
-        proc_low = alvo_efetivo.lower()
+        proc_real = str(nome_processo or "").strip()
+        proc_busca = alvo_efetivo
+        proc_low = proc_busca.lower()
         filtro_nome = f"%{proc_low}%"
         filtro_nome_san = f"%{proc_low.replace('.', '_')}%"
+        proc_real_low = proc_real.lower()
+        filtro_proc_real = f"%{proc_real_low}%"
+        filtro_proc_real_san = f"%{proc_real_low.replace('.', '_')}%"
         col_risco = (
             "risco_aprendido"
             if "risco_aprendido" in cols_atuais
@@ -543,22 +548,51 @@ class EpigeneticaUpdater:
                     ass = detalhes["padrao_assinatura"]
                     if ass in vistos:
                         continue
-                    if anticorpo_casa_alvo(detalhes, alvo_efetivo, pid):
+                    if anticorpo_casa_alvo(
+                        detalhes,
+                        proc_real or proc_busca,
+                        pid,
+                        alvo_recurso=alvo_recurso,
+                    ):
                         vistos.add(ass)
                         anticorpos.append(detalhes)
 
             if proc_low:
-                rows_nome = cur.execute(
-                    colunas_sql
-                    + f"""
-                    WHERE LOWER(padrao_assinatura) LIKE ?
-                       OR LOWER(padrao_assinatura) LIKE ?
-                       OR LOWER({col_obs}) LIKE ?
-                    {ordem_sql}
-                    LIMIT ?
-                    """,
-                    (filtro_nome, filtro_nome_san, filtro_nome, max(limite * 4, 64)),
-                ).fetchall()
+                if proc_real_low and proc_real_low != proc_low:
+                    rows_nome = cur.execute(
+                        colunas_sql
+                        + f"""
+                        WHERE LOWER(padrao_assinatura) LIKE ?
+                           OR LOWER(padrao_assinatura) LIKE ?
+                           OR LOWER({col_obs}) LIKE ?
+                           OR LOWER(padrao_assinatura) LIKE ?
+                           OR LOWER(padrao_assinatura) LIKE ?
+                           OR LOWER({col_obs}) LIKE ?
+                        {ordem_sql}
+                        LIMIT ?
+                        """,
+                        (
+                            filtro_nome,
+                            filtro_nome_san,
+                            filtro_nome,
+                            filtro_proc_real,
+                            filtro_proc_real_san,
+                            filtro_proc_real,
+                            max(limite * 4, 64),
+                        ),
+                    ).fetchall()
+                else:
+                    rows_nome = cur.execute(
+                        colunas_sql
+                        + f"""
+                        WHERE LOWER(padrao_assinatura) LIKE ?
+                           OR LOWER(padrao_assinatura) LIKE ?
+                           OR LOWER({col_obs}) LIKE ?
+                        {ordem_sql}
+                        LIMIT ?
+                        """,
+                        (filtro_nome, filtro_nome_san, filtro_nome, max(limite * 4, 64)),
+                    ).fetchall()
                 _coletar_se_casado(rows_nome)
 
             if pid > 0 and len(anticorpos) < limite:
@@ -575,6 +609,8 @@ class EpigeneticaUpdater:
                 _coletar_se_casado(rows_pid)
 
             if len(anticorpos) < limite:
+                alvo_iso_low = str(alvo_recurso or "").lower().strip()
+                proc_iso_low = (proc_real_low or proc_low).strip()
                 rows_globais = cur.execute(
                     colunas_sql
                     + f"""
@@ -588,6 +624,21 @@ class EpigeneticaUpdater:
                     if len(anticorpos) >= limite:
                         break
                     detalhes = self._decodificar_linha_epigenetica(row)
+                    rec_meta_glob = str(detalhes.get("alvo_recurso", "") or "").lower().strip()
+                    if rec_meta_glob and rec_meta_glob != alvo_iso_low:
+                        continue
+                    proc_meta_glob = str(detalhes.get("processo", "") or "").lower().strip()
+                    if proc_meta_glob and proc_meta_glob != proc_iso_low:
+                        if not (alvo_iso_low and rec_meta_glob == alvo_iso_low):
+                            continue
+                    pid_meta_glob = detalhes.get("pid_alvo")
+                    if pid_meta_glob is not None:
+                        try:
+                            pid_m_int = int(pid_meta_glob)
+                        except (TypeError, ValueError):
+                            pid_m_int = 0
+                        if pid_m_int > 0 and (pid <= 0 or pid_m_int != int(pid)):
+                            continue
                     ass = detalhes["padrao_assinatura"]
                     if ass not in vistos:
                         vistos.add(ass)

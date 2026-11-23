@@ -43,8 +43,8 @@ def main() -> None:
                                 pid_alvo = int(val)
                                 print(f"[*] PID detectado via '{pid_file}': {pid_alvo}")
                                 break
-                    except Exception:
-                        pass
+                    except Exception as exc_pid:
+                        sys.stderr.write(f"[AVISO] Falha ao ler PID '{pid_file}': {exc_pid}\n")
             if pid_alvo is not None:
                 break
 

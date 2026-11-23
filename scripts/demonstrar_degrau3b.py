@@ -58,8 +58,8 @@ def main() -> None:
                             pid_alvo = int(f.read().strip())
                         print(f"[*] PID localizado no arquivo '{caminho_pid}': {pid_alvo}")
                         break
-                    except Exception:
-                        pass
+                    except Exception as exc_pid:
+                        sys.stderr.write(f"[AVISO] Falha ao ler PID em '{caminho_pid}': {exc_pid}\n")
             if pid_alvo:
                 break
 
@@ -141,9 +141,23 @@ def main() -> None:
 
     except Exception as e:
         print(f"\n[-] Erro durante a demonstração: {e}")
-        if proc_vitima:
-            proc_vitima.terminate()
         sys.exit(1)
+    finally:
+        if proc_vitima is not None:
+            if proc_vitima.poll() is None:
+                proc_vitima.terminate()
+                try:
+                    proc_vitima.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc_vitima.kill()
+                    try:
+                        proc_vitima.wait(timeout=2)
+                    except subprocess.TimeoutExpired as exc_kill:
+                        print(f"[AVISO] Timeout ao matar vitima: {exc_kill}")
+            if proc_vitima.stdout is not None:
+                proc_vitima.stdout.close()
+            if proc_vitima.stderr is not None:
+                proc_vitima.stderr.close()
 
 
 if __name__ == "__main__":

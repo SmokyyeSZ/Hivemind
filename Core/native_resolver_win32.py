@@ -10,7 +10,8 @@ emulando a arquitetura interna do Frida (gum_module_find_export_by_name) sem inj
 import ctypes
 import ctypes.wintypes as wintypes
 import os
-from typing import Dict, List, Optional, Set, Tuple
+import sys
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 try:
     from Core.symbol_resolver_base import (
@@ -24,9 +25,6 @@ except ImportError:
         SymbolNotFoundError,
         SymbolResolverBase,
     )
-
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-psapi = ctypes.WinDLL("psapi", use_last_error=True)
 
 # HIVEMIND-PE-FORWARDER-AOB-SCOPE
 MAX_FORWARD_DEPTH = 8
@@ -43,57 +41,64 @@ PROCESS_VM_READ           = 0x0010
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_ALL_ACCESS        = 0x001F0FFF
 
-# ============================================================================
-# Declarações Obrigatórias de Assinaturas Win32 x64 (Tipagem Estrita)
-# ============================================================================
+kernel32: Any = None
+psapi: Any = None
 
-# --- OpenProcess ---
-kernel32.OpenProcess.argtypes = [
-    wintypes.DWORD,   # dwDesiredAccess
-    wintypes.BOOL,    # bInheritHandle
-    wintypes.DWORD,   # dwProcessId
-]
-kernel32.OpenProcess.restype = wintypes.HANDLE
+if sys.platform == "win32":
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
 
-# --- CloseHandle ---
-kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-kernel32.CloseHandle.restype = wintypes.BOOL
+    # ========================================================================
+    # Declarações Obrigatórias de Assinaturas Win32 x64 (Tipagem Estrita)
+    # ========================================================================
 
-# --- ReadProcessMemory ---
-kernel32.ReadProcessMemory.argtypes = [
-    wintypes.HANDLE,                  # hProcess
-    ctypes.c_void_p,                  # lpBaseAddress
-    ctypes.c_void_p,                  # lpBuffer
-    ctypes.c_size_t,                  # nSize
-    ctypes.POINTER(ctypes.c_size_t),  # lpNumberOfBytesRead
-]
-kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    # --- OpenProcess ---
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD,   # dwDesiredAccess
+        wintypes.BOOL,    # bInheritHandle
+        wintypes.DWORD,   # dwProcessId
+    ]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
 
-# --- FlushInstructionCache ---
-kernel32.FlushInstructionCache.argtypes = [
-    wintypes.HANDLE,  # hProcess
-    ctypes.c_void_p,  # lpBaseAddress
-    ctypes.c_size_t,  # dwSize
-]
-kernel32.FlushInstructionCache.restype = wintypes.BOOL
+    # --- CloseHandle ---
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
 
-# --- EnumProcessModules ---
-psapi.EnumProcessModules.argtypes = [
-    wintypes.HANDLE,                   # hProcess
-    ctypes.POINTER(wintypes.HMODULE),  # lphModule
-    wintypes.DWORD,                    # cb
-    ctypes.POINTER(wintypes.DWORD),    # lpcbNeeded
-]
-psapi.EnumProcessModules.restype = wintypes.BOOL
+    # --- ReadProcessMemory ---
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE,                  # hProcess
+        ctypes.c_void_p,                  # lpBaseAddress
+        ctypes.c_void_p,                  # lpBuffer
+        ctypes.c_size_t,                  # nSize
+        ctypes.POINTER(ctypes.c_size_t),  # lpNumberOfBytesRead
+    ]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
 
-# --- GetModuleFileNameExA ---
-psapi.GetModuleFileNameExA.argtypes = [
-    wintypes.HANDLE,   # hProcess
-    wintypes.HMODULE,  # hModule
-    ctypes.c_char_p,   # lpFilename
-    wintypes.DWORD,    # nSize
-]
-psapi.GetModuleFileNameExA.restype = wintypes.DWORD
+    # --- FlushInstructionCache ---
+    kernel32.FlushInstructionCache.argtypes = [
+        wintypes.HANDLE,  # hProcess
+        ctypes.c_void_p,  # lpBaseAddress
+        ctypes.c_size_t,  # dwSize
+    ]
+    kernel32.FlushInstructionCache.restype = wintypes.BOOL
+
+    # --- EnumProcessModules ---
+    psapi.EnumProcessModules.argtypes = [
+        wintypes.HANDLE,                   # hProcess
+        ctypes.POINTER(wintypes.HMODULE),  # lphModule
+        wintypes.DWORD,                    # cb
+        ctypes.POINTER(wintypes.DWORD),    # lpcbNeeded
+    ]
+    psapi.EnumProcessModules.restype = wintypes.BOOL
+
+    # --- GetModuleFileNameExA ---
+    psapi.GetModuleFileNameExA.argtypes = [
+        wintypes.HANDLE,   # hProcess
+        wintypes.HMODULE,  # hModule
+        ctypes.c_char_p,   # lpFilename
+        wintypes.DWORD,    # nSize
+    ]
+    psapi.GetModuleFileNameExA.restype = wintypes.DWORD
 
 
 class NativeResolverWin32(SymbolResolverBase):
@@ -101,6 +106,10 @@ class NativeResolverWin32(SymbolResolverBase):
     Resolvedor de símbolos para processos Windows x64.
     Suporta resolução direta via arquivo .pid de laboratório e parsing remoto da PE Export Table.
     """
+
+    def __init__(self) -> None:
+        if sys.platform != "win32" or kernel32 is None or psapi is None:
+            raise RuntimeError("NativeResolverWin32 requer plataforma Windows x64 (win32).")
 
     def resolver_por_arquivo_pid(
         self, caminho_pid_file: str = "vitima_nativa.pid"
@@ -148,6 +157,8 @@ class NativeResolverWin32(SymbolResolverBase):
         self, h_process: int, pid: int
     ) -> List[Tuple[int, str, str]]:
         """Enumera módulos do processo alvo retornando lista de (base, nome_base, caminho_completo)."""
+        if sys.platform != "win32" or kernel32 is None or psapi is None:
+            raise RuntimeError("NativeResolverWin32 requer plataforma Windows x64 (win32).")
         h_mods = (wintypes.HMODULE * 1024)()
         cb_needed = wintypes.DWORD()
         ok = psapi.EnumProcessModules(
@@ -279,14 +290,22 @@ class NativeResolverWin32(SymbolResolverBase):
         rva_names = int.from_bytes(exp_dir[32:36], "little")
         rva_ordinals = int.from_bytes(exp_dir[36:40], "little")
 
+        if num_functions <= 0 or num_functions > 1_000_000 or num_names > 1_000_000:
+            raise SymbolNotFoundError(
+                f"Tabela de exportação fora dos limites seguros em '{nome_modulo}' "
+                f"(functions={num_functions}, names={num_names})."
+            )
+
         funcs_raw = (ctypes.c_char * (num_functions * 4))()
-        kernel32.ReadProcessMemory(
+        ok = kernel32.ReadProcessMemory(
             h_process,
             ctypes.c_void_p(modulo_base + rva_functions),
             funcs_raw,
             num_functions * 4,
             ctypes.byref(lidos),
         )
+        if not ok:
+            raise SymbolNotFoundError(f"Falha ao ler AddressOfFunctions remoto em '{nome_modulo}'.")
 
         func_rva: Optional[int] = None
 
@@ -304,34 +323,44 @@ class NativeResolverWin32(SymbolResolverBase):
                 funcs_raw[ordinal_idx * 4 : (ordinal_idx + 1) * 4], "little"
             )
         else:
+            if num_names == 0:
+                raise SymbolNotFoundError(
+                    f"Módulo '{nome_modulo}' não possui nomes exportados (AddressOfNames vazio)."
+                )
             names_raw = (ctypes.c_char * (num_names * 4))()
-            kernel32.ReadProcessMemory(
+            ok = kernel32.ReadProcessMemory(
                 h_process,
                 ctypes.c_void_p(modulo_base + rva_names),
                 names_raw,
                 num_names * 4,
                 ctypes.byref(lidos),
             )
+            if not ok:
+                raise SymbolNotFoundError(f"Falha ao ler AddressOfNames remoto em '{nome_modulo}'.")
 
             ords_raw = (ctypes.c_char * (num_names * 2))()
-            kernel32.ReadProcessMemory(
+            ok = kernel32.ReadProcessMemory(
                 h_process,
                 ctypes.c_void_p(modulo_base + rva_ordinals),
                 ords_raw,
                 num_names * 2,
                 ctypes.byref(lidos),
             )
+            if not ok:
+                raise SymbolNotFoundError(f"Falha ao ler AddressOfNameOrdinals remoto em '{nome_modulo}'.")
 
             for idx in range(num_names):
                 name_rva = int.from_bytes(names_raw[idx * 4 : (idx + 1) * 4], "little")
                 s_buf = (ctypes.c_char * 128)()
-                kernel32.ReadProcessMemory(
+                ok_nome = kernel32.ReadProcessMemory(
                     h_process,
                     ctypes.c_void_p(modulo_base + name_rva),
                     s_buf,
                     128,
                     ctypes.byref(lidos),
                 )
+                if not ok_nome:
+                    continue
                 nome_lido = s_buf.value.split(b"\x00")[0].decode("latin1", errors="ignore")
 
                 if nome_lido == nome_funcao_atual:
@@ -354,13 +383,17 @@ class NativeResolverWin32(SymbolResolverBase):
         # export_rva <= func_rva < export_rva + export_size
         if export_rva <= func_rva < (export_rva + export_size):
             s_fwd = (ctypes.c_char * 128)()
-            kernel32.ReadProcessMemory(
+            ok_fwd = kernel32.ReadProcessMemory(
                 h_process,
                 ctypes.c_void_p(modulo_base + func_rva),
                 s_fwd,
                 128,
                 ctypes.byref(lidos),
             )
+            if not ok_fwd:
+                raise SymbolNotFoundError(
+                    f"Falha ao ler forwarded export em '{nome_modulo}!{nome_funcao}'."
+                )
             forward_str = s_fwd.value.split(b"\x00")[0].decode("latin1", errors="ignore").strip()
             if "." not in forward_str:
                 raise SymbolNotFoundError(
@@ -454,6 +487,8 @@ class NativeResolverWin32(SymbolResolverBase):
         idêntico à mecânica do Frida/GumInterceptor, com suporte recursivo a forwarded
         exports, ordinais e Windows ApiSet Schema.
         """
+        if sys.platform != "win32" or kernel32 is None or psapi is None:
+            raise RuntimeError("NativeResolverWin32 requer plataforma Windows x64 (win32).")
         h_process = kernel32.OpenProcess(
             PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid
         )
@@ -486,6 +521,8 @@ class NativeResolverWin32(SymbolResolverBase):
         Método diagnóstico público que rastreia e retorna a cadeia completa de resolução:
         [ "modulo_origem!simbolo", "forward_str_1", ..., "modulo_destino!simbolo_final" ].
         """
+        if sys.platform != "win32" or kernel32 is None or psapi is None:
+            raise RuntimeError("NativeResolverWin32 requer plataforma Windows x64 (win32).")
         h_process = kernel32.OpenProcess(
             PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid
         )

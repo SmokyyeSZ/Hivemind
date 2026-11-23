@@ -1,7 +1,7 @@
 # HIVEMIND (FACOM / UFU) — Guia Completo de Uso, Migração e Requisitos para Arch Linux Hardened + Hyprland
 
 > **Guia técnico de referência para o Operador Humano e para o Antigravity no Arch Linux.**
-> Estado verificado do repositório: **`work/ufu-development`** (`Ciclo 006.1` — Otimizações KV Cache/Ollama `mothermind`, 21 sondas POSIX, SSH BatchMode, ondas paralelas `EXECUTAR_ONDA` no Q2, Cofres Obsidian e Portabilidade Win32/Arch Linux).
+> Estado verificado do repositório: **`work/ufu-development`** (`Ciclo 008+` — KV Cache estático/Ollama `mothermind`, 39 sondas POSIX + 3 Win32, SSH BatchMode, superfície Web WAHH 2e em `Core/analise_web_superficie.py`, catálogo curricular de especialidades, ondas paralelas `EXECUTAR_ONDA` no Q2, Cofres Obsidian e Portabilidade Win32/POSIX).
 
 > [!IMPORTANT]
 > **Onde abrir o Antigravity no Arch Linux (Crítico para não perder as regras!):**
@@ -25,18 +25,19 @@ Dentro de **`Hivemind/Hivemind/`**:
 
 | Componente | Caminho | Função Real Atual |
 | :--- | :--- | :--- |
-| **CLI & Cockpit** | `main.py` | Ponto de entrada único: `recon`, `operar`, `status`, `meta`, `demo`, `policy`, `tool`, `swarm`, `db`, `dossie` (`list`/`show`/`run`/`export-md`), `shell`, `ui` (`monitor`). |
+| **CLI & Cockpit** | `main.py` | Ponto de entrada único: `recon`, `operar`, `status`, `meta` (`skills`/`dataset`/`curar`/`curriculo`/`sync-recon`/`train-recon`/`export-dataset`), `demo`, `policy`, `tool`, `swarm`, `db`, `dossie` (`list`/`show`/`run`/`export-md`), `shell`, `ui` (`monitor`). |
 | **Córtex Central** | `mother.py` | Classe `MotherMind`: orquestra Tríade, `EscudoSimplexRTA`, `PolicyEngine`, `TerminalToolHarness`, `OllamaAdapter`, aprendizado SQLite WAL e persistência `dossie_servidores_alvo`. |
-| **Analisador Externo+Interno** | `Core/analisador_servidor.py` | Núcleo 100% stdlib com `_SONDAS_INTERNAS_ALLOWLIST` (21 sondas POSIX + 3 Win32), `ConectorInternoServidor` (`LOCAL_OS` / OpenSSH `BatchMode` + `ControlMaster` em `$XDG_RUNTIME_DIR`/`tempfile` `0700` `< 100 B`, coleta SUID/caps parcial sob `rc in (0,1)`), parsers `nmap`/`curl`/`tcp_sonda`/`ss -tulpn`/`netstat -ano`/`tasklist`, `CorrelatorExternoInterno` e exportador Obsidian (`exportar_dossie_obsidian_md`). |
+| **Analisador Externo+Interno & Web** | `Core/analisador_servidor.py`, `Core/analise_web_superficie.py` | Núcleo 100% stdlib com `_SONDAS_INTERNAS_ALLOWLIST` (42 sondas: 39 POSIX + 3 Win32), `ConectorInternoServidor` (`LOCAL_OS` / OpenSSH `BatchMode` + `ControlMaster` em `$XDG_RUNTIME_DIR`/`tempfile` `0700` `< 100 B`, coleta SUID/caps parcial sob `rc in (0,1)`), superfície Web/TLS/HTTP (WAHH 2e), parsers `nmap`/`curl`/`tcp_sonda`/`ss -tulpn`/`netstat -ano`/`tasklist`, `CorrelatorExternoInterno` e exportador Obsidian (`exportar_dossie_obsidian_md`). |
+| **Currículo & Especialidades** | `Core/especialidades_catalogo.py`, `Core/skill_registry_especialidades.py`, `Core/academia_recon.py` | Mapa curricular de livros/especialidades (`/especialidades`, `meta curriculo`), sincronização de skills (`meta sync-recon`) e treino/exportação ChatML (`meta train-recon`, `meta export-dataset`). |
 | **Hemisférios** | `yuki_e_nythral.py` | `HemisferioYuki` (homeostase/entropia) e `HemisferioNythral` (castas/skills). |
 | **Cockpit TUI `btop++`** | `Core/tui_colonia.py` | Motor TUI 100% stdlib: `CellGrid` diferencial (`?2026h`/`?2026l`), `quebrar_texto_multilinha()` (word-wrap sem `…`), scroll independente Q3/Q4 (`PageUp`/`PageDown` + SGR `64`/`65`), `F2`/`/expand`, `F3`/`/mouse`, `RasterizadorBraille`, `ParserEntradaVT`, `TerminalRawGuard`, `ObservadorSQLiteHibrido` (`?mode=ro` incluindo contagem/risco de `dossie_servidores_alvo`). |
-| **MotherMind Soberana** | `Core/console_soberano.py` | `ProcessadorSoberanoMotherMind` + `MotherMindConsoleWorker`: agente cognitivo multi-passo ReAct ($K_{\max}=4$, `10`/teto `12` em auditoria completa) dirigido por LLM com streaming `[FASE EXTERNA]`/`[FASE INTERNA]`/`[CORRELACAO EXTERNA x INTERNA]`, *Target Scope Pinning*, `[PEP-SSH-VETO]` contra `ssh` livre, `<OBSERVACAO_STDOUT_NAO_CONFIAVEL>`, comandos `/analisar` e `/dossie [export]`. |
+| **MotherMind Soberana** | `Core/console_soberano.py` | `ProcessadorSoberanoMotherMind` + `MotherMindConsoleWorker`: agente cognitivo multi-passo ReAct ($K_{\max}=4$, `10`/teto `12` em auditoria completa) dirigido por LLM com prefixo `system` estático para KV cache, streaming `[FASE EXTERNA]`/`[FASE INTERNA]`/`[CORRELACAO EXTERNA x INTERNA]`, *Target Scope Pinning*, `[PEP-SSH-VETO]` contra `ssh` livre, `<OBSERVACAO_STDOUT_NAO_CONFIAVEL>`, comandos `/guia`, `/especialidades`, `/analisar` e `/dossie [export]`. |
 | **Colônia Viva** | `Core/colonia_viva.py` | `OrquestradorColoniaViva`: pool contínuo SEDA/Actor limitado por `max_spores`, slots em RAM (`SlotSporeEstado`), `CircuitBreaker` por `(alvo, ferramenta)`. |
 | **Governança CRUD** | `Core/policy_engine.py` | Motor PAP/PDP em SQLite WAL sem travas hardcoded (`0` regras ativas = modo aberto). |
 | **Executor CLI** | `Core/terminal_harness.py` | Gramática `--help` L1–L4 (grupos `/`, faixas `-T<0-5>`, flags curtas/longas), regex linear anti-ReDoS, `aceita_alvo_posicional`, autodescoberta `$PATH` idempotente, PEP anti-injection, `EpollSelector` + `start_new_session`/`killpg` + `sudo -n` em Linux; `JobObject` no Windows. |
 | **Banco & Portabilidade** | `Core/sqlite_gateway.py` | `GerenciadorSQLiteWAL`, `checkpoint_truncar(estrito=True)` e `gerar_snapshot_portatil` (`VACUUM INTO`). |
 | **LLM Local (Ollama / GGUF)** | `Core/ollama_adapter.py`, `Core/llm_factory.py`, `mothermind.Modelfile` | Handshake fail-fast `GET /api/tags` IPv4 (`127.0.0.1:11434`) com autoseleção de modelo instalado, `planejar_passo_cognitivo()` (`/api/chat` JSON estrito), *Circuit Breaker* e suporte a `--gguf` (`llamacpp`). |
-| **Suíte de Testes** | `tests/` | Testes reais **zero mocks** cobrindo Win32/Multi-Bancada e `[LINUX-BANCADA]` (Arch Linux + Hyprland). Imports Win32 legados e `PyQt6` isolados para `unittest discover` rodar nativamente no Linux. |
+| **Suíte de Testes** | `tests/` | Testes reais **zero mocks** cobrindo Win32/Multi-Bancada e `[LINUX-BANCADA]` (Arch Linux + Hyprland). Todos os módulos Win32 e `PyQt6` são seguros no `import` sob POSIX para `unittest discover` rodar nativamente no Linux. |
 
 ### Onde Fica Salvo o Aprendizado do HIVEMIND?
 **O Ollama é apenas o motor de inferência LLM (`127.0.0.1:11434`), NÃO é o banco de memória.**
@@ -47,8 +48,8 @@ Todo o aprendizado da colônia permanece portátil em **`hivemind.db`** (SQLite 
 - `policy_audit_log`, `dataset_treinamento`, `historico_llm_inferencia`, `historico_autorecodificacao`, `dossie_servidores_alvo`
 
 ### Fronteiras de Escopo (Estado Atual & Limitações Honestas)
-- **O que roda nativamente no Arch Linux:** `main.py ui`/`monitor`/`shell`/`dossie`/`swarm`/`tool`/`policy`/`db`, análise completa Externa + Interna (`/analisar`, `/dossie`), `ConectorInternoServidor` (`LOCAL_OS` e OpenSSH `BatchMode` + `ControlMaster`), `CorrelatorExternoInterno`, `OrquestradorColoniaViva`, exportação Obsidian (`Vault_HIVEMIND/`) e toda a suíte `tests/` (pulando apenas testes de MMU Win32/x64 e `PyQt6`).
-- **O que é exclusivo de Windows x64 (não executa no Linux):** subsistema Win32 MMU/ntdll (`Skills/driver_mmu_win32.py`, `Skills/assimilador_*`, `Core/pattern_scanner_win32.py`, `Core/native_resolver_win32.py`, `Spores/motor_dsu_binario.py`) e Desktop Pet (`PyQt6`).
+- **O que roda nativamente no Arch Linux:** `main.py ui`/`monitor`/`shell`/`dossie`/`meta`/`swarm`/`tool`/`policy`/`db`, análise completa Externa + Web WAHH 2e + Interna (`/analisar`, `/dossie`), `ConectorInternoServidor` (`LOCAL_OS` e OpenSSH `BatchMode` + `ControlMaster`), `CorrelatorExternoInterno`, `OrquestradorColoniaViva`, exportação Obsidian (`Vault_HIVEMIND/`) e toda a suíte `tests/` (pulando apenas testes exclusivos de MMU Win32/x64 e `PyQt6`).
+- **O que é exclusivo de Windows x64 (seguro no `import` em Linux, fail-closed em runtime):** subsistema Win32 MMU/ntdll (`Skills/driver_mmu_win32.py`, `Skills/assimilador_*`, `Core/pattern_scanner_win32.py`, `Core/native_resolver_win32.py`, `Core/python_process_detector.py`, `Spores/motor_dsu_binario.py`) e Desktop Pet (`PyQt6`). No Linux, importar esses módulos não carrega `WinDLL`, e instanciar drivers Win32 falha explicitamente com `RuntimeError`/`NotImplementedError`, preservando `TerminalToolHarness` e `REDE_SONDAR`.
 - **Paralelismo dos Esporos vs `/analisar`:** `swarm run` dispara múltiplos Spores em lote no Q2, e dentro de `/analisar` / ReAct a `MotherMind` já pode escolher **`modo="EXECUTAR_ONDA"`** (`tarefas_paralelas`) para disparar múltiplas sondas externas simultâneas nos Esporos do Q2 antes da fase interna (`conector_interno`).
 - **Limitações honestas sem privilégios `root` / `sudo -n`:** No Arch Linux como usuário comum sem regra `NOPASSWD` no `sudoers`, `sudo -n -l` retorna falha não-fatal (`sudo_nopasswd=False`), `nft`/`iptables`/`ufw` não listam regras privilegiadas (`firewall_resumo` vazio) e `ss -tulpn` omite a coluna `users:(("proc",pid=...))`; o parser dual-stack preserva todos os sockets passivos (`LISTEN`/`UNCONN`) e enriquece o PID via `ps`, mantendo `status_coleta="PARCIAL"`. Já `find`/`getcap` aproveitam binários SUID/caps legíveis mesmo quando algum subdiretório restrito gera `rc=1`. Para `nmap` sem `root`, prefira **`-sT`** (`TCP connect()`), pois `-sS` exige `CAP_NET_RAW`/`root`.
 - **Nota sobre `tcp_sonda` vs ferramentas externas:** `tcp_sonda` no Q2 usa o protocolo JSON micelial (`ClienteSporeTCP`), voltado a nós/serviços compatíveis ou JSON; para servidores gerais da UFU/Lab (SSH, HTTP/HTTPS, bancos, RPC), use **`nmap`**, **`curl`**, **`dig`**, **`whois`** ou **`openssl`** cadastrados no `tool_registry`.
@@ -277,8 +278,8 @@ Disposição na tela:
 
 Todos os comandos aceitam **com ou sem prefixo `/`** (comandos `/` desconhecidos retornam erro local sem vazar para o LLM):
 
-- **Inspeção, Ergonomia TUI & Ciclo de Vida:**
-  - `/help` (ou `/ajuda`, `/?`)
+- **Inspeção, Ergonomia TUI, Currículo & Ciclo de Vida:**
+  - `/help` (ou `/ajuda`, `/?`) | `/guia` (ou `/exemplos`) | `/especialidades` (mapa curricular do acervo)
   - `/expand` (`F2`: expande/recolhe o Q4 em tela cheia) | `/mouse` (`F3`: alterna captura mouse VT para copiar texto no terminal)
   - `/status`, `/spores`, `/slots`, `/escudo`, `/epigenetica`, `/audit`
   - `/recon <pid>` (reconhecimento passivo de processo local)
@@ -300,9 +301,9 @@ Todos os comandos aceitam **com ou sem prefixo `/`** (comandos `/` desconhecidos
   - `/tool info <nome>` | `/tool forget <nome>`
   - `/tool learn <nome> [-- args_teste]` ou `/tool add <nome>` (resolve automaticamente pelo `$PATH`; também aceita `--nome <nome> --binario <binario> [--prefixo-args "..."]`)
   - `/tool run --nome <nome> --alvo <alvo> [--dominio cli|rede] [--porta N] [-- args]`
-- **Análise Completa de Servidor (Externa + Interna SSH) & Dossiês:**
-  - `/analisar <alvo> [--ssh [usuario@]host] [--porta-ssh 22] [--chave <caminho>] [--passos 10]`
-  - `/dossie [list | <alvo_ou_id> | export [all|<id>] [--vault <dir>]]` (consulta ou exporta dossiês de `dossie_servidores_alvo` para o cofre Obsidian sem disparar ações ativas)
+- **Análise Completa de Servidor (Externa + Web WAHH 2e + Interna SSH) & Dossiês:**
+  - `/analisar <alvo> [--ssh [usuario@]host] [--porta-ssh 22] [--chave <caminho>] [--passos 10] [--web-rapido|--sem-web] [--web-wordlist <arquivo>]`
+  - `/dossie [list | <alvo_ou_id> [--secao web|proto|win|forense|defesa] | export [all|<id>] [--vault <dir>]]` (consulta ou exporta dossiês de `dossie_servidores_alvo` para o cofre Obsidian sem disparar ações ativas)
 - **Agente Cognitivo Multi-Passo ReAct ($K_{\max}=4$) & Linguagem Natural:**
   - **Qualquer frase livre** (ex.: `quais portas estão abertas em 127.0.0.1?`, `verifique os serviços locais e me dê o resumo`, `qual o status atual da colônia?`) é encaminhada diretamente ao planejador cognitivo LLM (`OllamaAdapter.planejar_passo_cognitivo` em JSON estrito — sem árvore de palavras-chave nem fallback simbólico).
   - Em consultas informativas, o LLM responde com `RESPOSTA_DIRETA`. Em tarefas investigativas, executa até **4 passos encadeados** fazendo streaming em tempo real no Q4 (`word-wrap` integral sem `…`), encapsulando `stdout`/`stderr` em `<OBSERVACAO_STDOUT_NAO_CONFIAVEL>`, aplicando *Target Scope Pinning* (`[SCOPE-VETO]`) e submetendo cada passo aos 4 pré-testes passivos ($T_1..T_4$) + **Portão Soberano Chow-Simplex** antes de tocar em qualquer processo ou rede.
@@ -361,11 +362,17 @@ python3 main.py db integrity --db hivemind.db --json
 python3 main.py db checkpoint --db hivemind.db --json
 python3 main.py db snapshot --db hivemind.db --out hivemind_portatil.db --json
 
-# Análise Completa Externa + Interna e Dossiês (`dossie_servidores_alvo`)
-python3 main.py dossie run 127.0.0.1 --db hivemind.db --endpoint http://127.0.0.1:11434 --json
+# Meta-Córtex e Currículo Técnico
+python3 main.py meta curriculo --db hivemind.db --json
+python3 main.py meta sync-recon --db hivemind.db --json
+python3 main.py meta train-recon --alvo 127.0.0.1 --db hivemind.db --json
+python3 main.py meta export-dataset --formato chatml --saida dataset_recon_chatml.jsonl --db hivemind.db --json
+
+# Análise Completa Externa + Web WAHH 2e + Interna e Dossiês (`dossie_servidores_alvo`)
+python3 main.py dossie run 127.0.0.1 --web-rapido --db hivemind.db --endpoint http://127.0.0.1:11434 --json
 python3 main.py dossie run 10.0.0.5 --ssh secops@10.0.0.5 --chave ~/.ssh/id_ed25519 --db hivemind.db --json
 python3 main.py dossie list --db hivemind.db --limit 20 --json
-python3 main.py dossie show 1 --db hivemind.db --json
+python3 main.py dossie show 1 --secao web --db hivemind.db --json
 python3 main.py dossie export-md --all --db hivemind.db --json
 ```
 
@@ -392,15 +399,15 @@ Leia nesta ordem antes de responder:
 4. Hivemind/Vault_Agentes/Diario_Bancada_Arch.md
 5. Hivemind/Hivemind/GUIA_USO_ARCH_LINUX.md
 
-Estou no Arch Linux Hardened + Hyprland para rodar a bateria inicial da bancada e preparar a demonstração do HIVEMIND contra o servidor do laboratório da UFU.
+Estou no Arch Linux Hardened + Hyprland para rodar a bateria da bancada e preparar a demonstração do HIVEMIND contra o servidor do laboratório da UFU.
 Siga estritamente todas as regras de AGENTS.md (zero mocks, fail-fast LLM, Air-Gap Git local, recomendação prévia dos comandos `/` antes de qualquer ciclo).
 
 Me guie passo a passo verificando neste ambiente:
 1. Pacotes instalados (python3, nmap, curl, ss, ip, ssh) e terminal Truecolor/Braille;
 2. Ollama rodando estritamente em 127.0.0.1:11434 e modelo `mothermind` (ou `qwen2.5-coder:7b`) ativo;
 3. Suíte `[LINUX-BANCADA]` + `unittest discover -s tests` com `-W error::ResourceWarning` + `test_auditoria_forense_zero_mocks_global`;
-4. Smoke test ao vivo da TUI (`main.py ui`), análise Externa+Interna (`/analisar 127.0.0.1`) e exportação para `Vault_HIVEMIND/` (`/dossie export all`);
-5. Registro dos resultados reais em `Hivemind/Vault_Agentes/Diario_Bancada_Arch.md` e diagnóstico caso precisemos abrir um Ciclo 007 (ex.: fan-out paralelo de Spores no `/analisar` ou ajuste de prompt do Ollama) — lembrando de me dizer antes quais `/` devo disparar.
+4. Smoke test ao vivo da TUI (`main.py ui`), análise Externa+Web+Interna (`/analisar 127.0.0.1`) e exportação para `Vault_HIVEMIND/` (`/dossie export all`);
+5. Registro dos resultados reais em `Hivemind/Vault_Agentes/Diario_Bancada_Arch.md` e diagnóstico de eventuais ajustes pós-bancada — lembrando de me dizer antes quais `/` devo disparar.
 ```
 
 > **Lembrete de Cofres Obsidian no Arch Linux:** abra `Hivemind/Vault_Agentes` (memória técnica da engenharia) e `Hivemind/Vault_HIVEMIND` (visor de dossiês exportados via `/dossie export`) diretamente como vaults no Obsidian; `.obsidian/` já está no `.gitignore`.

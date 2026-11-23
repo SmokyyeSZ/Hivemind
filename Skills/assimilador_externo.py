@@ -95,8 +95,8 @@ class AssimiladorExterno:
                         return int(proc.info["pid"])
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
-        except ImportError:
-            pass
+        except ImportError as exc_imp:
+            logger.debug("psutil indisponível; prosseguindo via PID file / Toolhelp32: %s", exc_imp)
 
         # 2. Estratégia vitima.pid (no diretório atual e na raiz do projeto)
         caminhos_pid = [
@@ -113,8 +113,8 @@ class AssimiladorExterno:
                             candidato_pid = int(conteudo)
                             if AssimiladorExterno._processo_esta_vivo(candidato_pid):
                                 return candidato_pid
-                except Exception:
-                    pass
+                except Exception as exc_pid:
+                    logger.debug("Falha ao consultar arquivo PID '%s': %s", pid_file, exc_pid)
 
         # 3. Estratégia nativa Win32 (Toolhelp32Snapshot)
         if sys.platform == "win32":

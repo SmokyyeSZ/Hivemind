@@ -933,12 +933,18 @@ class EscudoSimplexRTA:
                 continue
             bate_alvo = anticorpo_casa_alvo(anti, ferr_cmp or alvo_cmp, 0, alvo_recurso=alvo_recurso)
             if not bate_alvo:
-                ass_low = str(anti.get("padrao_assinatura", anti.get("assinatura", ""))).lower()
-                rec_a = str(anti.get("alvo_recurso", "")).lower()
-                bate_alvo = bool(
-                    (alvo_cmp and (alvo_cmp == rec_a or alvo_cmp in ass_low))
-                    or (ferr_cmp and ferr_cmp in ass_low)
-                )
+                ass_low = str(anti.get("padrao_assinatura", anti.get("assinatura", "")) or "").lower()
+                rec_a = str(anti.get("alvo_recurso", "") or "").lower().strip()
+                proc_a = str(anti.get("processo", "") or "").lower().strip()
+                if rec_a and (not alvo_cmp or rec_a != alvo_cmp):
+                    bate_alvo = False
+                elif proc_a and proc_a not in (ferr_cmp, alvo_cmp):
+                    bate_alvo = False
+                else:
+                    bate_alvo = bool(
+                        (alvo_cmp and (alvo_cmp == rec_a or alvo_cmp in ass_low))
+                        or (ferr_cmp and ferr_cmp in ass_low)
+                    )
             if bate_alvo:
                 if eh_est or risco_a >= 0.90:
                     estrutural_ativo = True

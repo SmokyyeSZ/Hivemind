@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import multiprocessing.connection as mc
 import os
 import socket
@@ -9,6 +10,8 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, Optional, Set, Tuple
+
+logger = logging.getLogger("Hivemind.RedeMicelialTCP")
 
 if sys.platform == "win32":
     from .motor_dsu_binario import ControladorHotSwapDSU
@@ -31,11 +34,10 @@ def _resolver_ipv4_estrito(host: str, porta: int) -> Tuple[str, int]:
 
 def _criar_diretorio_socket_af_unix() -> Tuple[str, str]:
     """
-    Cria diretório privado `0o700` em `/tmp` para socket `AF_UNIX`, validando o limite
-    POSIX estrito de `sun_path <= 107` bytes antes do `bind()`.
+    Cria diretório privado `0o700` no diretório temporário seguro do processo para socket `AF_UNIX`,
+    validando o limite POSIX estrito de `sun_path <= 107` bytes antes do `bind()`.
     """
-    base_tmp = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
-    dir_priv = tempfile.mkdtemp(prefix="hm_", dir=base_tmp)
+    dir_priv = tempfile.mkdtemp(prefix="hm_")
     try:
         os.chmod(dir_priv, 0o700)
         sock_path = os.path.join(dir_priv, "s.sock")
@@ -47,8 +49,8 @@ def _criar_diretorio_socket_af_unix() -> Tuple[str, str]:
     except Exception:
         try:
             os.rmdir(dir_priv)
-        except OSError:
-            pass
+        except OSError as exc_rmdir:
+            logger.debug("Falha ao remover diretório AF_UNIX após erro (%s): %s", dir_priv, exc_rmdir)
         raise
 
 
@@ -168,7 +170,10 @@ class NoServidorTCP:
                     conn.sendall(json.dumps(resposta).encode("utf-8"))
                 except Exception as exc:
                     erro_resp = {"status": "ERRO_PROTOCOLO", "detalhe": str(exc)}
-                    conn.sendall(json.dumps(erro_resp).encode("utf-8"))
+                    try:
+                        conn.sendall(json.dumps(erro_resp).encode("utf-8"))
+                    except OSError as exc_send:
+                        logger.debug("Cliente desconectado antes do envio de ERRO_PROTOCOLO: %s", exc_send)
 
     def _loop_pipe(self) -> None:
         while self._ativo.is_set():
@@ -187,8 +192,8 @@ class NoServidorTCP:
             except Exception as exc:
                 try:
                     conn.send(json.dumps({"status": "ERRO_PROTOCOLO", "detalhe": str(exc)}))
-                except Exception:
-                    pass
+                except Exception as exc_pipe:
+                    logger.debug("Falha ao enviar erro de protocolo em pipe: %s", exc_pipe)
             finally:
                 conn.close()
 
@@ -423,31 +428,31 @@ class NoServidorTCP:
         if self.familia in ("AF_INET_TCP", "AF_UNIX_SOCKET"):
             try:
                 self._sock_servidor.close()
-            except OSError:
-                pass
+            except OSError as exc_sock:
+                logger.debug("Erro ao fechar socket servidor TCP/UNIX: %s", exc_sock)
         else:
             try:
                 cli = mc.Client(self.host, family="AF_PIPE")
                 cli.send("__SHUTDOWN__")
                 cli.close()
-            except Exception:
-                pass
+            except Exception as exc_cli:
+                logger.debug("Erro ao sinalizar encerramento para pipe local: %s", exc_cli)
             try:
                 self._listener_pipe.close()
-            except Exception:
-                pass
+            except Exception as exc_lst:
+                logger.debug("Erro ao fechar listener AF_PIPE: %s", exc_lst)
         self._thread.join(timeout=1.0)
         if self._dir_unix:
             try:
                 if os.path.exists(self.host):
                     os.unlink(self.host)
-            except OSError:
-                pass
+            except OSError as exc_unl:
+                logger.debug("Erro ao remover socket AF_UNIX %s: %s", self.host, exc_unl)
             try:
                 if os.path.isdir(self._dir_unix):
                     os.rmdir(self._dir_unix)
-            except OSError:
-                pass
+            except OSError as exc_dir:
+                logger.debug("Erro ao remover diretório AF_UNIX %s: %s", self._dir_unix, exc_dir)
         if self.dsu is not None:
             self.dsu.encerrar()
 

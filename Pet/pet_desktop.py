@@ -32,7 +32,7 @@ def verificar_dependencias_desktop() -> None:
         faltantes.append("Pillow")
     if importlib.util.find_spec("PyQt6") is None:
         faltantes.append("PyQt6")
-    if importlib.util.find_spec("win32gui") is None:
+    if sys.platform == "win32" and importlib.util.find_spec("win32gui") is None:
         faltantes.append("pywin32")
 
     if faltantes:
@@ -51,6 +51,11 @@ def main() -> None:
     parser.add_argument("--foto", required=True, help="Caminho do arquivo de imagem pixel art (JPG/PNG)")
     parser.add_argument("--nome", required=True, help="Nome de batismo do Pet Sentinela")
     parser.add_argument("--modelo", default="llama3", help="Modelo de linguagem ativo no Ollama (default: llama3)")
+    parser.add_argument(
+        "--endpoint",
+        default="http://127.0.0.1:11434",
+        help="Endpoint REST local do daemon Ollama (default: http://127.0.0.1:11434)",
+    )
     parser.add_argument(
         "--velocidade",
         type=float,
@@ -73,6 +78,26 @@ def main() -> None:
     if not os.path.isfile(args.foto):
         sys.stderr.write(f"[-] ERRO: Imagem não encontrada em '{args.foto}'\n")
         sys.exit(1)
+
+    # 1b. Validação Fail-Fast de Conectividade do Motor IA Local (Ollama)
+    from Core.ollama_adapter import OllamaAdapter
+
+    probe_adapter = OllamaAdapter(
+        endpoint_url=args.endpoint,
+        modelo=args.modelo,
+        timeout_segundos=5.0,
+    )
+    try:
+        ollama_online = probe_adapter.verificar_ollama_disponivel()
+    finally:
+        probe_adapter.fechar()
+
+    if not ollama_online:
+        sys.stderr.write(
+            f"[-] ERRO CRÍTICO (Fail-Fast): Motor IA local (Ollama) indisponível em '{args.endpoint}'.\n"
+            "Inicie o serviço com 'ollama serve' antes de abrir o Pet Desktop.\n"
+        )
+        sys.exit(4)
 
     # 2. Inicialização do Qt Application
     from PyQt6.QtWidgets import QApplication
@@ -114,6 +139,7 @@ def main() -> None:
     chat_window = ChatWindow(
         nome_pet=args.nome,
         modelo=args.modelo,
+        endpoint_url=args.endpoint,
     )
 
     # 6. Janela Overlay do Pet

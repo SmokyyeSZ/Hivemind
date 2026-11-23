@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import logging
 import os
 import re
+import sys
 from typing import Optional
 
 try:
@@ -92,6 +93,8 @@ class PythonProcessDetector:
         PyGILState_Ensure, PyRun_SimpleString, PyGILState_Release e exports PEP 788
         opcionais via PE Export Table.
         """
+        if sys.platform != "win32" or kernel32 is None or psapi is None:
+            raise RuntimeError("PythonProcessDetector requer plataforma Windows x64 (win32).")
         h_process = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)  # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
         if not h_process:
             erro = ctypes.get_last_error()

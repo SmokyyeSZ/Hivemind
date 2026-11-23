@@ -1103,6 +1103,9 @@ class ObservadorSQLiteHibrido:
                 soma_risco_epigenetica=self._ultimo_snapshot.soma_risco_epigenetica,
                 ultimos_audits=self._ultimo_snapshot.ultimos_audits,
                 marca_dagua=self._ultimo_snapshot.marca_dagua,
+                total_dossies=self._ultimo_snapshot.total_dossies,
+                ultimo_dossie_alvo=self._ultimo_snapshot.ultimo_dossie_alvo,
+                ultimo_dossie_risco=self._ultimo_snapshot.ultimo_dossie_risco,
             )
         finally:
             if conn is not None:

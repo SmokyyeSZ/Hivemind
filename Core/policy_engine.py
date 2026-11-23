@@ -255,6 +255,23 @@ class PolicyEngine:
                 except ValueError as exc:
                     raise ValueError(f"Endereço IPv4 inválido em escopo_alvos: {item!r}") from exc
                 continue
+            if item.startswith("["):
+                if "]:" in item:
+                    host_v6, porta_v6 = item[1:].split("]:", 1)
+                    if not porta_v6.isdigit() or not (1 <= int(porta_v6) <= 65535):
+                        raise ValueError(f"Porta inválida em escopo IPv6: {item!r}")
+                    try:
+                        ipaddress.ip_address(host_v6)
+                    except ValueError as exc:
+                        raise ValueError(f"IPv6 inválido em escopo_alvos: {item!r}") from exc
+                    continue
+                if item.endswith("]"):
+                    try:
+                        ipaddress.ip_address(item[1:-1])
+                    except ValueError as exc:
+                        raise ValueError(f"IPv6 inválido em escopo_alvos: {item!r}") from exc
+                    continue
+                raise ValueError(f"IPv6 com colchetes malformado em escopo_alvos: {item!r}")
             if ":" in item and "*" not in item and not re.match(r"^[a-zA-Z0-9._-]+:\d+$", item):
                 try:
                     ipaddress.ip_address(item)
@@ -396,21 +413,25 @@ class PolicyEngine:
         self._invalidar_cache()
         return res
 
+    def _ler_regras_conn(
+        self, conn: sqlite3.Connection, apenas_ativas: bool = False
+    ) -> List[RegraPolitica]:
+        sql = """
+            SELECT id, nome, efeito, prioridade, escopo_alvos_json, portas_json,
+                   ferramentas_json, rate_limit_por_min, timeout_max_s,
+                   ativa, descricao, criado_em, atualizado_em
+            FROM policy_rules
+        """
+        if apenas_ativas:
+            sql += " WHERE ativa = 1"
+        sql += " ORDER BY prioridade DESC, id ASC"
+        return [self._row_para_regra(r) for r in conn.execute(sql).fetchall()]
+
     def listar_regras(self, apenas_ativas: bool = False) -> List[RegraPolitica]:
         """Lista regras persistidas ordenadas por prioridade decrescente e ID."""
-        def _ler(conn: sqlite3.Connection) -> List[RegraPolitica]:
-            sql = """
-                SELECT id, nome, efeito, prioridade, escopo_alvos_json, portas_json,
-                       ferramentas_json, rate_limit_por_min, timeout_max_s,
-                       ativa, descricao, criado_em, atualizado_em
-                FROM policy_rules
-            """
-            if apenas_ativas:
-                sql += " WHERE ativa = 1"
-            sql += " ORDER BY prioridade DESC, id ASC"
-            return [self._row_para_regra(r) for r in conn.execute(sql).fetchall()]
-
-        return self.db_gateway.executar_leitura(_ler)
+        return self.db_gateway.executar_leitura(
+            lambda conn: self._ler_regras_conn(conn, apenas_ativas=apenas_ativas)
+        )
 
     def _buscar_id_ou_nome_sql(self, identificador: Union[int, str]) -> Tuple[str, Any]:
         if isinstance(identificador, int) and not isinstance(identificador, bool):
@@ -562,26 +583,27 @@ class PolicyEngine:
         self._invalidar_cache()
         return removidas
 
+    @staticmethod
+    def _ler_config_colonia_conn(conn: sqlite3.Connection) -> ConfigColoniaViva:
+        rows = conn.execute("SELECT chave, valor FROM colony_runtime_config").fetchall()
+        mapa = dict(_DEFAULTS_CONFIG_COLONIA)
+        for k, v in rows:
+            mapa[str(k)] = str(v)
+        return ConfigColoniaViva(
+            max_spores=max(1, int(mapa["max_spores"])),
+            capacidade_fila=max(1, int(mapa["capacidade_fila"])),
+            default_timeout_s=float(mapa["default_timeout_s"]),
+            rate_limit_global_por_min=max(0, int(mapa["rate_limit_global_por_min"])),
+            cb_limiar_falhas=max(1, int(mapa["cb_limiar_falhas"])),
+            cb_janela_reset_s=float(mapa["cb_janela_reset_s"]),
+            versao_politica=max(1, int(mapa.get("versao_politica", mapa.get("versaopolitica", "1")))),
+            web_max_rotas_crawl=max(0, int(mapa.get("web_max_rotas_crawl", "0"))),
+            web_profundidade_crawl=max(0, int(mapa.get("web_profundidade_crawl", "0"))),
+        )
+
     def obter_config_colonia(self) -> ConfigColoniaViva:
         """Lê `ConfigColoniaViva` da tabela `colony_runtime_config`."""
-        def _ler(conn: sqlite3.Connection) -> ConfigColoniaViva:
-            rows = conn.execute("SELECT chave, valor FROM colony_runtime_config").fetchall()
-            mapa = dict(_DEFAULTS_CONFIG_COLONIA)
-            for k, v in rows:
-                mapa[str(k)] = str(v)
-            return ConfigColoniaViva(
-                max_spores=max(1, int(mapa["max_spores"])),
-                capacidade_fila=max(1, int(mapa["capacidade_fila"])),
-                default_timeout_s=float(mapa["default_timeout_s"]),
-                rate_limit_global_por_min=max(0, int(mapa["rate_limit_global_por_min"])),
-                cb_limiar_falhas=max(1, int(mapa["cb_limiar_falhas"])),
-                cb_janela_reset_s=float(mapa["cb_janela_reset_s"]),
-                versao_politica=max(1, int(mapa.get("versao_politica", mapa.get("versaopolitica", "1")))),
-                web_max_rotas_crawl=max(0, int(mapa.get("web_max_rotas_crawl", "0"))),
-                web_profundidade_crawl=max(0, int(mapa.get("web_profundidade_crawl", "0"))),
-            )
-
-        return self.db_gateway.executar_leitura(_ler)
+        return self.db_gateway.executar_leitura(self._ler_config_colonia_conn)
 
     def atualizar_config_colonia(self, **kwargs: Any) -> ConfigColoniaViva:
         """Atualiza parâmetros operacionais dinâmicos validando limites mínimos seguros."""
@@ -648,51 +670,74 @@ class PolicyEngine:
         return self.obter_config_colonia()
 
     def _carregar_estado_pdp(self) -> Tuple[ConfigColoniaViva, Tuple[RegraPolitica, ...]]:
-        """Sincroniza snapshot por versão (consistente inclusive entre múltiplos processos WAL)."""
-        def _ler_versao(conn: sqlite3.Connection) -> int:
+        """Sincroniza snapshot único por versão (consistente inclusive entre múltiplos processos WAL)."""
+        def _ler_snapshot(
+            conn: sqlite3.Connection,
+        ) -> Tuple[bool, int, ConfigColoniaViva, Tuple[RegraPolitica, ...]]:
             row = conn.execute(
                 "SELECT valor FROM colony_runtime_config WHERE chave = 'versao_politica'"
             ).fetchone()
-            return int(row[0]) if row and str(row[0]).isdigit() else 1
+            versao_db = int(row[0]) if row and str(row[0]).isdigit() else 1
+            with self._cache_lock:
+                if (
+                    self._cache_versao == versao_db
+                    and self._cache_config is not None
+                ):
+                    return True, versao_db, self._cache_config, self._cache_regras
+            cfg_lida = self._ler_config_colonia_conn(conn)
+            regras_lidas = tuple(self._ler_regras_conn(conn, apenas_ativas=True))
+            return False, cfg_lida.versao_politica, cfg_lida, regras_lidas
 
-        versao_db = self.db_gateway.executar_leitura(_ler_versao)
+        hit, versao_lida, cfg, regras = self.db_gateway.executar_leitura(_ler_snapshot)
+        if hit:
+            return cfg, regras
         with self._cache_lock:
-            if (
-                self._cache_versao == versao_db
-                and self._cache_config is not None
-            ):
-                return self._cache_config, self._cache_regras
-
-        cfg = self.obter_config_colonia()
-        regras = tuple(self.listar_regras(apenas_ativas=True))
-        with self._cache_lock:
-            self._cache_versao = cfg.versao_politica
+            self._cache_versao = versao_lida
             self._cache_config = cfg
             self._cache_regras = regras
         return cfg, regras
 
     @staticmethod
-    def _extrair_host_alvo(alvo_recurso: str) -> str:
+    def _extrair_host_e_porta_alvo(alvo_recurso: str) -> Tuple[str, Optional[int]]:
         txt = str(alvo_recurso or "").strip()
         if "://" in txt:
             parsed = urllib.parse.urlparse(txt)
             if parsed.hostname:
-                return parsed.hostname
+                try:
+                    return parsed.hostname, parsed.port
+                except ValueError:
+                    return parsed.hostname, None
         if "@" in txt:
             txt = txt.rsplit("@", 1)[1].strip()
         if txt.startswith("[") and "]" in txt:
-            return txt[1 : txt.index("]")].strip()
+            idx = txt.index("]")
+            host = txt[1:idx].strip()
+            resto = txt[idx + 1 :].strip()
+            if resto.startswith(":") and resto[1:].isdigit():
+                return host, int(resto[1:])
+            return host, None
         if ":" in txt and txt.count(":") == 1:
             host_p, porta_p = txt.split(":", 1)
             if porta_p.isdigit():
-                return host_p.strip()
-        return txt
+                return host_p.strip(), int(porta_p)
+        return txt, None
 
     @classmethod
-    def _alvo_casa(cls, escopo_alvos: Tuple[str, ...], alvo_recurso: str) -> bool:
+    def _extrair_host_alvo(cls, alvo_recurso: str) -> str:
+        return cls._extrair_host_e_porta_alvo(alvo_recurso)[0]
+
+    @classmethod
+    def _alvo_casa(
+        cls,
+        escopo_alvos: Tuple[str, ...],
+        alvo_recurso: str,
+        porta: Optional[int] = None,
+    ) -> bool:
         if "*" in escopo_alvos:
             return True
-        alvo_norm = cls._extrair_host_alvo(alvo_recurso).lower()
+        host_extr, alvo_porta = cls._extrair_host_e_porta_alvo(alvo_recurso)
+        porta_eff = alvo_porta if alvo_porta is not None else porta
+        alvo_norm = host_extr.lower()
         alvo_bruto_low = str(alvo_recurso or "").strip().lower()
         ip_obj: Optional[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]] = None
         try:
@@ -709,8 +754,36 @@ class PolicyEngine:
                             return True
                     except ValueError:
                         continue
-            elif fnmatch.fnmatchcase(alvo_norm, p_low) or fnmatch.fnmatchcase(alvo_bruto_low, p_low):
-                return True
+            elif p_low.startswith("[") and "]" in p_low:
+                idx_f = p_low.index("]")
+                p_host = p_low[1:idx_f].strip()
+                p_resto = p_low[idx_f + 1 :].strip()
+                p_porta: Optional[int] = None
+                if p_resto.startswith(":") and p_resto[1:].isdigit():
+                    p_porta = int(p_resto[1:])
+                try:
+                    p_ip = ipaddress.ip_address(p_host)
+                except ValueError:
+                    continue
+                if ip_obj is not None and ip_obj == p_ip:
+                    if p_porta is None or porta_eff == p_porta:
+                        return True
+            else:
+                if ip_obj is not None:
+                    try:
+                        p_ip_lit = ipaddress.ip_address(p_low)
+                    except ValueError:
+                        p_ip_lit = None
+                    if p_ip_lit is not None and ip_obj == p_ip_lit:
+                        return True
+                if "[" in p_low or "]" in p_low:
+                    if alvo_norm == p_low or alvo_bruto_low == p_low:
+                        return True
+                elif (
+                    fnmatch.fnmatchcase(alvo_norm, p_low)
+                    or fnmatch.fnmatchcase(alvo_bruto_low, p_low)
+                ):
+                    return True
         return False
 
     @staticmethod
@@ -835,7 +908,7 @@ class PolicyEngine:
 
         for r in regras_ativas:
             if (
-                self._alvo_casa(r.escopo_alvos, alvo_recurso)
+                self._alvo_casa(r.escopo_alvos, alvo_recurso, porta=porta)
                 and self._ferramenta_casa(r.ferramentas, ferramenta)
                 and self._porta_casa(r.portas, porta)
             ):

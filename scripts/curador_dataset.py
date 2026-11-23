@@ -26,6 +26,7 @@ else:
 if RAIZ_PROJETO not in sys.path:
     sys.path.insert(0, RAIZ_PROJETO)
 
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.training_pipeline import TrainingPipeline
 
 
@@ -84,89 +85,90 @@ def main() -> None:
     args = parser.parse_args()
 
     db_path = os.path.abspath(args.db)
-    if not os.path.isfile(db_path):
+    if args.db == "hivemind.db" and not os.path.isfile(db_path):
         candidato = os.path.join(RAIZ_PROJETO, "hivemind.db")
         if os.path.isfile(candidato):
             db_path = candidato
-        else:
-            print(f"[-] Banco SQLite não encontrado em: {db_path}")
-            sys.exit(1)
+    if not os.path.isfile(db_path):
+        print(f"[-] Banco SQLite não encontrado em: {db_path}")
+        sys.exit(1)
 
-    conn = sqlite3.connect(db_path)
-    pipeline = TrainingPipeline(conn)
+    gw = GerenciadorSQLiteWAL(db_path)
+    try:
+        conn = gw.conexao
+        pipeline = TrainingPipeline(conn, db_lock=gw.lock, db_gateway=gw)
 
-    print("=" * 68)
-    print("  HIVEMIND — CURADORIA DE DADOS DE TREINAMENTO DO META-CÓRTEX")
-    print(f"  Banco de Persistência: {os.path.basename(db_path)}")
-    print("=" * 68)
+        print("=" * 68)
+        print("  HIVEMIND — CURADORIA DE DADOS DE TREINAMENTO DO META-CÓRTEX")
+        print(f"  Banco de Persistência: {os.path.basename(db_path)}")
+        print("=" * 68)
 
-    exibir_estatisticas(pipeline)
+        exibir_estatisticas(pipeline)
 
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT id, timestamp, tipo_chamada, contexto_json, resposta_json, confianca
-        FROM dataset_treinamento
-        WHERE aprovado = 0
-        ORDER BY id ASC
-    """)
-    pendentes = cur.fetchall()
+        pendentes = gw.executar_leitura(
+            lambda c_ro: c_ro.execute(
+                """
+                SELECT id, timestamp, tipo_chamada, contexto_json, resposta_json, confianca
+                FROM dataset_treinamento
+                WHERE aprovado = 0
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        )
 
-    if not pendentes:
-        print("[*] Não há interações pendentes de avaliação humana no momento.")
-        resp = input("Deseja exportar o dataset aprovado existente? (s/N): ").strip().lower()
-        if resp == "s":
-            menu_exportacao(pipeline)
-        conn.close()
-        return
-
-    total_pendentes = len(pendentes)
-    print(f"[*] Carregadas {total_pendentes} interações pendentes para revisão humana.\n")
-
-    for i, item in enumerate(pendentes, 1):
-        id_reg, ts, tipo, ctx_raw, resp_raw, conf = item
-
-        print(f"\n[{i}/{total_pendentes}] REGISTRO ID: {id_reg} | TIPO: {tipo} | DATA: {ts} | CONFIANÇA: {conf:.2f}")
-        print("-" * 68)
-        print(">> CONTEXTO ENVIADO (INPUT):")
-        print(formatar_json_seguro(ctx_raw))
-        print("\n>> DELIBERAÇÃO DA MOTHERMIND (OUTPUT):")
-        print(formatar_json_seguro(resp_raw))
-        print("-" * 68)
-
-        while True:
-            op = input("Ação: [A]provar | [R]ejeitar | [P]ular | [E]xportar e Sair | [S]air: ").strip().lower()
-            if op == "a":
-                nota = input("Anotação opcional (Enter para pular): ").strip()
-                pipeline.aprovar_interacao(id_reg, anotacao=nota)
-                break
-            elif op == "r":
-                nota = input("Motivo da rejeição (opcional): ").strip()
-                pipeline.rejeitar_interacao(id_reg, anotacao=nota)
-                break
-            elif op == "p":
-                print("[*] Registro ignorado para avaliação posterior.")
-                break
-            elif op == "e":
+        if not pendentes:
+            print("[*] Não há interações pendentes de avaliação humana no momento.")
+            resp = input("Deseja exportar o dataset aprovado existente? (s/N): ").strip().lower()
+            if resp == "s":
                 menu_exportacao(pipeline)
-                exibir_estatisticas(pipeline)
-                conn.close()
-                return
-            elif op == "s":
-                print("[*] Encerrando sessão de curadoria.")
-                exibir_estatisticas(pipeline)
-                conn.close()
-                return
-            else:
-                print("Opção inválida. Digite A, R, P, E ou S.")
+            return
 
-    print("\n[*] Todos os registros da fila atual foram processados!")
-    exibir_estatisticas(pipeline)
+        total_pendentes = len(pendentes)
+        print(f"[*] Carregadas {total_pendentes} interações pendentes para revisão humana.\n")
 
-    resp = input("Deseja exportar o dataset aprovado agora? (S/n): ").strip().lower()
-    if resp != "n":
-        menu_exportacao(pipeline)
+        for i, item in enumerate(pendentes, 1):
+            id_reg, ts, tipo, ctx_raw, resp_raw, conf = item
 
-    conn.close()
+            print(f"\n[{i}/{total_pendentes}] REGISTRO ID: {id_reg} | TIPO: {tipo} | DATA: {ts} | CONFIANÇA: {conf:.2f}")
+            print("-" * 68)
+            print(">> CONTEXTO ENVIADO (INPUT):")
+            print(formatar_json_seguro(ctx_raw))
+            print("\n>> DELIBERAÇÃO DA MOTHERMIND (OUTPUT):")
+            print(formatar_json_seguro(resp_raw))
+            print("-" * 68)
+
+            while True:
+                op = input("Ação: [A]provar | [R]ejeitar | [P]ular | [E]xportar e Sair | [S]air: ").strip().lower()
+                if op == "a":
+                    nota = input("Anotação opcional (Enter para pular): ").strip()
+                    pipeline.aprovar_interacao(id_reg, anotacao=nota)
+                    break
+                elif op == "r":
+                    nota = input("Motivo da rejeição (opcional): ").strip()
+                    pipeline.rejeitar_interacao(id_reg, anotacao=nota)
+                    break
+                elif op == "p":
+                    print("[*] Registro ignorado para avaliação posterior.")
+                    break
+                elif op == "e":
+                    menu_exportacao(pipeline)
+                    exibir_estatisticas(pipeline)
+                    return
+                elif op == "s":
+                    print("[*] Encerrando sessão de curadoria.")
+                    exibir_estatisticas(pipeline)
+                    return
+                else:
+                    print("Opção inválida. Digite A, R, P, E ou S.")
+
+        print("\n[*] Todos os registros da fila atual foram processados!")
+        exibir_estatisticas(pipeline)
+
+        resp = input("Deseja exportar o dataset aprovado agora? (S/n): ").strip().lower()
+        if resp != "n":
+            menu_exportacao(pipeline)
+    finally:
+        gw.fechar()
 
 
 if __name__ == "__main__":

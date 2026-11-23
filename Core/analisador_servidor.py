@@ -3202,7 +3202,31 @@ class CorrelatorExternoInterno:
                 for item in ext.detalhes_tls:
                     if item not in tls_merged:
                         tls_merged.append(item)
-                pref = ext if len(ext.versao) > len(ant.versao) else ant
+                rotas_merged = list(ant.rotas_web_descobertas)
+                for item in ext.rotas_web_descobertas:
+                    if item not in rotas_merged:
+                        rotas_merged.append(item)
+                stacks_merged = list(ant.stack_web)
+                for item in ext.stack_web:
+                    if item not in stacks_merged:
+                        stacks_merged.append(item)
+                sw_merged = (
+                    dict(ext.superficie_web_resumo)
+                    if isinstance(ext.superficie_web_resumo, Mapping)
+                    else (
+                        dict(ant.superficie_web_resumo)
+                        if isinstance(ant.superficie_web_resumo, Mapping)
+                        else None
+                    )
+                )
+                pref = (
+                    ext
+                    if (
+                        len(ext.versao) > len(ant.versao)
+                        or (len(ext.versao) == len(ant.versao) and len(ext.banner) > len(ant.banner))
+                    )
+                    else ant
+                )
                 alt = ant if pref is ext else ext
                 mapa_ext[chave] = EndpointExterno(
                     proto=pref.proto,
@@ -3213,6 +3237,9 @@ class CorrelatorExternoInterno:
                     origem_ferramenta=pref.origem_ferramenta or alt.origem_ferramenta,
                     achados_seguranca=tuple(ach_merged),
                     detalhes_tls=tuple(tls_merged),
+                    rotas_web_descobertas=tuple(rotas_merged),
+                    stack_web=tuple(stacks_merged),
+                    superficie_web_resumo=sw_merged,
                 )
 
         mapa_int_por_porta: Dict[Tuple[str, int], List[SocketInterno]] = {}
@@ -3760,7 +3787,7 @@ def formatar_dossie_obsidian_md(
     data_iso = (
         str(dossie.criado_em).split()[0]
         if str(dossie.criado_em or "").strip()
-        else "2026-11-22"
+        else datetime.now().strftime("%Y-%m-%d")
     )
     tags: List[str] = [
         "hivemind/dossie",

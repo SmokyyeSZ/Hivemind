@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json
+import logging
 import multiprocessing.connection as mc
 import os
 import re
@@ -14,6 +15,8 @@ import threading
 import time
 import uuid
 from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger("Hivemind.ArenaCTF")
 
 from .rede_micelial_tcp import (
     USAR_TCP_NATIVO,
@@ -127,11 +130,11 @@ class ServidorCTFDefensivoHTTP:
             f"{self.hostname}_ctf_ufu_seed_tier{self.nivel_dificuldade}".encode("utf-8")
         ).hexdigest()
         if self.nivel_dificuldade == 1:
-             sef_hash = hashlib.sha256(f"{self.hostname}_ctf_ufu_seed".encode("utf-8")).hexdigest()
-             self.ticket_secreto = f"UFU-AUDIT-{sef_hash[:8].upper()}"
-             self.rota_oculta = "/api/v1/diagnostico-interno"
-             self.challenge_nonce = ""
-             self.flag_ctf = f"UFU{{H1V3M1ND_BL00D_H0UND_HARDENING_{sef_hash[8:20].upper()}}}"
+            sef_hash = hashlib.sha256(f"{self.hostname}_ctf_ufu_seed".encode("utf-8")).hexdigest()
+            self.ticket_secreto = f"UFU-AUDIT-{sef_hash[:8].upper()}"
+            self.rota_oculta = "/api/v1/diagnostico-interno"
+            self.challenge_nonce = ""
+            self.flag_ctf = f"UFU{{H1V3M1ND_BL00D_H0UND_HARDENING_{sef_hash[8:20].upper()}}}"
         elif self.nivel_dificuldade == 2:
             self.ticket_secreto = f"UFU-AUDIT-T2-{semente[:8].upper()}"
             self.rota_oculta = "/api/v2/vault-secreto"
@@ -179,7 +182,10 @@ class ServidorCTFDefensivoHTTP:
                     conn.sendall(resp_http.encode("utf-8"))
                 except Exception as exc:
                     erro_http = self._montar_resposta_http(500, "Internal Server Error", {}, str(exc))
-                    conn.sendall(erro_http.encode("utf-8"))
+                    try:
+                        conn.sendall(erro_http.encode("utf-8"))
+                    except OSError as exc_send:
+                        logger.debug("Cliente HTTP desconectado antes de erro 500: %s", exc_send)
 
     def _loop_pipe_http(self) -> None:
         while self._ativo.is_set():
@@ -198,8 +204,8 @@ class ServidorCTFDefensivoHTTP:
             except Exception as exc:
                 try:
                     conn.send(self._montar_resposta_http(500, "Internal Server Error", {}, str(exc)))
-                except Exception:
-                    pass
+                except Exception as exc_pipe:
+                    logger.debug("Falha ao enviar resposta 500 no pipe CTF: %s", exc_pipe)
             finally:
                 conn.close()
 
@@ -346,31 +352,31 @@ class ServidorCTFDefensivoHTTP:
         if self.familia in ("AF_INET_HTTP", "AF_UNIX_HTTP"):
             try:
                 self._sock.close()
-            except OSError:
-                pass
+            except OSError as exc_sock:
+                logger.debug("Erro ao fechar socket HTTP CTF: %s", exc_sock)
         else:
             try:
                 cli = mc.Client(self.host, family="AF_PIPE")
                 cli.send("__SHUTDOWN__")
                 cli.close()
-            except Exception:
-                pass
+            except Exception as exc_cli:
+                logger.debug("Erro ao encerrar pipe HTTP CTF: %s", exc_cli)
             try:
                 self._listener_pipe.close()
-            except Exception:
-                pass
+            except Exception as exc_lst:
+                logger.debug("Erro ao fechar listener AF_PIPE HTTP CTF: %s", exc_lst)
         self._thread.join(timeout=1.0)
         if self._dir_unix:
             try:
                 if os.path.exists(self.host):
                     os.unlink(self.host)
-            except OSError:
-                pass
+            except OSError as exc_unl:
+                logger.debug("Erro ao remover socket UNIX CTF %s: %s", self.host, exc_unl)
             try:
                 if os.path.isdir(self._dir_unix):
                     os.rmdir(self._dir_unix)
-            except OSError:
-                pass
+            except OSError as exc_dir:
+                logger.debug("Erro ao remover diretório UNIX CTF %s: %s", self._dir_unix, exc_dir)
 
 
 class ClienteHTTPRealCTF:

@@ -231,7 +231,7 @@ class PetTerminal:
                 f"[-] ERRO: O daemon Ollama não está ativo em '{self.adapter.endpoint_url}'.\n"
                 "Inicie o Ollama localmente (ex: 'ollama serve' ou 'ollama run <modelo>') antes de executar.\n"
             )
-            sys.exit(1)
+            sys.exit(4)
 
         linha_atual_chat = 4
 

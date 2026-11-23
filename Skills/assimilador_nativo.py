@@ -19,7 +19,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 try:
     from Core.driver_mmu_base import DriverMMUBase, ResultadoHotSwap
@@ -50,8 +50,6 @@ except ImportError:
 
 logger = logging.getLogger("Hivemind.AssimiladorNativo")
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
 # Constantes de proteção e alocação de memória (winnt.h)
 MEM_COMMIT             = 0x1000
 MEM_RESERVE            = 0x2000
@@ -60,58 +58,62 @@ PAGE_READWRITE         = 0x04
 PAGE_EXECUTE_READ      = 0x20
 PAGE_EXECUTE_READWRITE = 0x40  # Usado exclusivamente na janela atômica de patch
 
-# ============================================================================
-# Declarações Win32 x64 Obrigatórias
-# ============================================================================
+kernel32: Any = None
+if sys.platform == "win32":
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-kernel32.VirtualAllocEx.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    wintypes.DWORD,
-    wintypes.DWORD,
-]
-kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+    # ========================================================================
+    # Declarações Win32 x64 Obrigatórias
+    # ========================================================================
 
-kernel32.WriteProcessMemory.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_size_t),
-]
-kernel32.WriteProcessMemory.restype = wintypes.BOOL
+    kernel32.VirtualAllocEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    kernel32.VirtualAllocEx.restype = ctypes.c_void_p
 
-kernel32.ReadProcessMemory.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_size_t),
-]
-kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    kernel32.WriteProcessMemory.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.WriteProcessMemory.restype = wintypes.BOOL
 
-kernel32.VirtualProtectEx.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-]
-kernel32.VirtualProtectEx.restype = wintypes.BOOL
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
 
-kernel32.FlushInstructionCache.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-]
-kernel32.FlushInstructionCache.restype = wintypes.BOOL
+    kernel32.VirtualProtectEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.VirtualProtectEx.restype = wintypes.BOOL
 
-kernel32.GetExitCodeProcess.argtypes = [
-    wintypes.HANDLE,
-    ctypes.POINTER(wintypes.DWORD),
-]
-kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.FlushInstructionCache.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    kernel32.FlushInstructionCache.restype = wintypes.BOOL
+
+    kernel32.GetExitCodeProcess.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
 
 
 # HIVEMIND-DSU-ROLLBACK: Estruturas imutáveis para rastreamento e reversão atômica de inline hooks
@@ -182,6 +184,9 @@ class AssimiladorNativo:
         sucesso_local: bool = False  # HIVEMIND-BUG5-FIX
 
         try:
+            if sys.platform != "win32" or kernel32 is None:
+                raise RuntimeError("AssimiladorNativo requer plataforma Windows x64 (win32).")
+
             # 1. Resolução do endereço virtual da função alvo
             simbolo: Optional[SimboloResolvido] = None
             if usar_pid_file and os.path.exists(caminho_pid_file):
@@ -358,8 +363,8 @@ class AssimiladorNativo:
             if handle_proc:
                 try:
                     self.driver.fechar_handle(handle_proc)
-                except Exception:
-                    pass
+                except Exception as exc_fh:
+                    logger.debug("Falha ao fechar handle na assimilação nativa: %s", exc_fh)
 
     def obter_hook_ativo(
         self, pid: int, nome_funcao: str = "decisao_firewall"
@@ -402,6 +407,9 @@ class AssimiladorNativo:
         paginas_liberadas: int = 0
 
         try:
+            if sys.platform != "win32" or kernel32 is None:
+                raise RuntimeError("AssimiladorNativo requer plataforma Windows x64 (win32).")
+
             if sys.platform == "win32" and hasattr(self.driver, "obter_creation_time_processo"):
                 ct_atual = int(self.driver.obter_creation_time_processo(pid))
                 if registro.processo_creation_time_100ns > 0 and ct_atual != registro.processo_creation_time_100ns:
@@ -501,5 +509,5 @@ class AssimiladorNativo:
             if handle_proc:
                 try:
                     self.driver.fechar_handle(handle_proc)
-                except Exception:
-                    pass
+                except Exception as exc_fh:
+                    logger.debug("Falha ao fechar handle na desassimilação nativa: %s", exc_fh)

@@ -35,6 +35,11 @@ def main() -> None:
     parser.add_argument("--foto", required=True, help="Caminho do arquivo de imagem do pet (JPG/PNG)")
     parser.add_argument("--nome", required=True, help="Nome de batismo do Pet Simbionte")
     parser.add_argument("--modelo", default="llama3", help="Nome do modelo local no Ollama (default: llama3)")
+    parser.add_argument(
+        "--endpoint",
+        default="http://127.0.0.1:11434",
+        help="Endpoint REST local do Ollama (default: http://127.0.0.1:11434)",
+    )
     parser.add_argument("--largura", type=int, default=52, help="Largura da renderização em caracteres (default: 52)")
     parser.add_argument("--altura", type=int, default=26, help="Altura da renderização em linhas (default: 26)")
     parser.add_argument(
@@ -85,43 +90,45 @@ def main() -> None:
         else:
             caminho_db = args.db
     adapter = OllamaAdapter(
-        endpoint_url="http://localhost:11434",
+        endpoint_url=args.endpoint,
         modelo=args.modelo,
         timeout_segundos=60.0,
         db_path=caminho_db,
     )
-
-    # 4. Verificação de Conectividade do Daemon Local
-    if not adapter.verificar_ollama_disponivel():
-        sys.stderr.write(
-            "[-] ERRO: Daemon Ollama não respondeu em 'http://localhost:11434/'.\n"
-            "Certifique-se de que o Ollama está em execução no host.\n"
-            "Comandos de validação:\n"
-            "  ollama list\n"
-            f"  ollama run {args.modelo}\n"
-        )
-        sys.exit(1)
-
-    # 5. Pipeline de Renderização Pixel Art
     try:
-        renderizador = RenderizadorPixelArt(
-            caminho_imagem=args.foto,
-            largura=args.largura,
-            altura=args.altura,
-            threshold_fundo=args.threshold_fundo,
+        # 4. Verificação de Conectividade do Daemon Local
+        if not adapter.verificar_ollama_disponivel():
+            sys.stderr.write(
+                f"[-] ERRO: Daemon Ollama não respondeu em '{args.endpoint}/'.\n"
+                "Certifique-se de que o Ollama está em execução no host.\n"
+                "Comandos de validação:\n"
+                "  ollama list\n"
+                f"  ollama run {args.modelo}\n"
+            )
+            sys.exit(4)
+
+        # 5. Pipeline de Renderização Pixel Art
+        try:
+            renderizador = RenderizadorPixelArt(
+                caminho_imagem=args.foto,
+                largura=args.largura,
+                altura=args.altura,
+                threshold_fundo=args.threshold_fundo,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[-] ERRO ao processar imagem pixel art: {exc}\n")
+            sys.exit(1)
+
+        # 6. Inicialização do Terminal Interativo
+        pet = PetTerminal(
+            renderizador=renderizador,
+            adapter_ollama=adapter,
+            nome_pet=args.nome,
         )
-    except Exception as exc:
-        sys.stderr.write(f"[-] ERRO ao processar imagem pixel art: {exc}\n")
-        sys.exit(1)
 
-    # 6. Inicialização do Terminal Interativo
-    pet = PetTerminal(
-        renderizador=renderizador,
-        adapter_ollama=adapter,
-        nome_pet=args.nome,
-    )
-
-    pet.iniciar()
+        pet.iniciar()
+    finally:
+        adapter.fechar()
 
 
 if __name__ == "__main__":

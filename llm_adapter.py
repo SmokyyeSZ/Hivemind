@@ -222,6 +222,15 @@ class LlamaCppAdapter(BaseLLMAdapter):
                     return stdout.strip(), len(stdout.split()), latencia
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    try:
+                        proc.communicate(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired) as exc_comm:
+                        logger.debug("Limpeza pós-kill de processo GGUF: %s", exc_comm)
+                    finally:
+                        if proc.stdout is not None:
+                            proc.stdout.close()
+                        if proc.stderr is not None:
+                            proc.stderr.close()
                     raise TimeoutError(f"Inferência local ultrapassou o limite de {timeout}s")
             else:
                 raise RuntimeError("Nenhum backend de inferência GGUF (binding ou CLI) funcional no ambiente.")

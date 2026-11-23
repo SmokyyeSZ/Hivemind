@@ -431,8 +431,8 @@ def _conectar_tcp_ipv4_explicito(host: str, porta: int, timeout_s: float) -> soc
     try:
         ip_obj = ipaddress.ip_address(alvo)
         usar_v6_literal = isinstance(ip_obj, ipaddress.IPv6Address)
-    except ValueError:
-        pass
+    except ValueError as exc:
+        logger.debug("[ANALISE-WEB] Alvo não é IP literal (%s): %s", alvo, exc)
 
     familias = (socket.AF_INET6, socket.AF_INET) if usar_v6_literal else (socket.AF_INET, socket.AF_UNSPEC)
     ultimo_erro: Optional[BaseException] = None
@@ -528,8 +528,8 @@ def _analisar_metadados_cabecalho_bruto(cab_raw: bytes) -> Tuple[int, Optional[i
         elif kl == "content-length":
             try:
                 content_length = max(0, int(vl))
-            except ValueError:
-                pass
+            except ValueError as exc:
+                logger.debug("[ANALISE-WEB] Content-Length inválido no cabeçalho (%r): %s", vl, exc)
     return status_code, content_length, eh_chunked
 
 
@@ -675,8 +675,8 @@ def _requisicao_http_bruta(
         elif kl == "content-length":
             try:
                 content_length = max(0, int(v_s))
-            except ValueError:
-                pass
+            except ValueError as exc:
+                logger.debug("[ANALISE-WEB] Content-Length inválido na resposta (%r): %s", v_s, exc)
 
     if eh_chunked:
         corpo = _decodificar_chunked(corpo)
@@ -1031,8 +1031,8 @@ def _avaliar_politica_web(
             consumir_cota=consumir_cota,
         )
     except Exception as exc:
-        logger.warning(f"[ANALISE-WEB] Erro ao avaliar PolicyEngine: {exc}")
-        return True, "", 0.0, 0
+        logger.warning(f"[ANALISE-WEB] Erro ao avaliar PolicyEngine (fail-closed): {exc}")
+        return False, f"Falha ao avaliar PolicyEngine (fail-closed): {exc}", 0.0, 0
 
     efeito_raw = getattr(decisao, "efeito_aplicado", getattr(decisao, "efeito", None))
     efeito = str(getattr(efeito_raw, "value", efeito_raw or "ALLOW")).upper()

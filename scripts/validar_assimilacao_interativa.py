@@ -31,6 +31,7 @@ if RAIZ_PROJETO not in sys.path:
 from Core.context_builder import ContextBuilder
 from Core.ollama_adapter import OllamaAdapter
 from Core.skill_registry import SkillRegistry
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.training_pipeline import TrainingPipeline
 
 # ======================================================================================
@@ -236,103 +237,134 @@ def avaliar_resposta_cenario(
     return score_total, breakdown, msg_erro
 
 
-def executar_validacao_interativa(db_path: str = "hivemind.db") -> None:
+def executar_validacao_interativa(
+    db_path: str = "hivemind.db",
+    endpoint_url: str = "http://127.0.0.1:11434",
+) -> None:
     print("=" * 75)
     print("  HIVEMIND — VALIDAÇÃO QUALITATIVA DO META-CÓRTEX (ASSIMILAÇÃO CORDYCEPS)")
     print("  Avaliação de Precisão Arquitetural em 10 Cenários Desafiadores de Borda")
     print("=" * 75)
 
-    conn = sqlite3.connect(db_path)
-    skill_registry = SkillRegistry(conn)
-    training_pipeline = TrainingPipeline(conn)
-    context_builder = ContextBuilder(conn, skill_registry)
-
-    adapter = OllamaAdapter(
-        endpoint_url="http://localhost:11434",
+    probe_adapter = OllamaAdapter(
+        endpoint_url=endpoint_url,
         modelo="mothermind",
-        timeout_segundos=30.0,
-        db_path=db_path,
-        context_builder=context_builder,
-        training_pipeline=training_pipeline,
-        skill_registry=skill_registry,
+        timeout_segundos=10.0,
     )
+    try:
+        ollama_online = probe_adapter.verificar_ollama_disponivel()
+    finally:
+        probe_adapter.fechar()
 
-    scores_totais: List[int] = []
-
-    print("\nExecutando testes nos 10 cenários de borda contra o modelo 'mothermind'...\n")
-
-    for cenario in CENARIOS_VALIDACAO:
-        cid = cenario["id"]
-        titulo = cenario["titulo"]
-        ctx_cenario = cenario["contexto"]
-
-        # Monta contexto via builder
-        ctx_payload = context_builder.construir_contexto_bayesiano(
-            hipotese=titulo,
-            evidencias_brutas=[{"sinal": s} for s in ctx_cenario.get("evidencias", [])],
+    if not ollama_online:
+        sys.stderr.write(
+            f"[-] ERRO CRÍTICO (Fail-Fast): Daemon Ollama indisponível em {endpoint_url}.\n"
         )
-        ctx_payload.update(ctx_cenario)
+        sys.exit(4)
 
-        # Dispara inferência
-        resp_obj = adapter.inferir_impasse(ctx_payload, timeout_segundos=15.0)
+    gw = GerenciadorSQLiteWAL(db_path)
+    adapter: OllamaAdapter | None = None
+    try:
+        conn = gw.conexao
+        skill_registry = SkillRegistry(conn, db_lock=gw.lock, db_gateway=gw)
+        training_pipeline = TrainingPipeline(conn, db_lock=gw.lock, db_gateway=gw)
+        context_builder = ContextBuilder(conn, skill_registry, db_lock=gw.lock, db_gateway=gw)
 
-        try:
-            resp_dict = json.loads(resp_obj.resposta_raw)
-        except Exception:
-            resp_dict = {
-                "decisao": resp_obj.decisao,
-                "justificativa": resp_obj.justificativa,
-                "confianca_estimada": resp_obj.confianca_estimada,
-                "acoes_recomendadas": resp_obj.acoes_recomendadas,
-            }
-
-        score, breakdown, feedback = avaliar_resposta_cenario(cenario, resp_dict)
-        scores_totais.append(score)
-
-        # Registro no pipeline de curadoria
-        reg_id = training_pipeline.registrar_interacao(
-            tipo_chamada="validacao_assimilacao",
-            contexto=ctx_payload,
-            resposta=resp_dict,
-            confianca=float(resp_dict.get("confianca_estimada", 0.0)),
+        adapter = OllamaAdapter(
+            endpoint_url=endpoint_url,
+            modelo="mothermind",
+            timeout_segundos=30.0,
+            db_path=db_path,
+            db_gateway=gw,
+            context_builder=context_builder,
+            training_pipeline=training_pipeline,
+            skill_registry=skill_registry,
         )
 
-        status_tag = "[APROVADO]" if score >= 70 else "[REPROVADO]"
-        if score >= 70:
-            training_pipeline.aprovar_interacao(reg_id, anotacao=f"Validação {cid}: Score {score}/100")
+        scores_totais: List[int] = []
+
+        print("\nExecutando testes nos 10 cenários de borda contra o modelo 'mothermind'...\n")
+
+        for cenario in CENARIOS_VALIDACAO:
+            cid = cenario["id"]
+            titulo = cenario["titulo"]
+            ctx_cenario = cenario["contexto"]
+
+            # Monta contexto via builder
+            ctx_payload = context_builder.construir_contexto_bayesiano(
+                hipotese=titulo,
+                evidencias_brutas=[{"sinal": s} for s in ctx_cenario.get("evidencias", [])],
+            )
+            ctx_payload.update(ctx_cenario)
+
+            # Dispara inferência
+            resp_obj = adapter.inferir_impasse(ctx_payload, timeout_segundos=15.0)
+
+            try:
+                resp_dict = json.loads(resp_obj.resposta_raw)
+            except Exception:
+                resp_dict = {
+                    "decisao": resp_obj.decisao,
+                    "justificativa": resp_obj.justificativa,
+                    "confianca_estimada": resp_obj.confianca_estimada,
+                    "acoes_recomendadas": resp_obj.acoes_recomendadas,
+                }
+
+            score, breakdown, feedback = avaliar_resposta_cenario(cenario, resp_dict)
+            scores_totais.append(score)
+
+            # Registro no pipeline de curadoria
+            reg_id = training_pipeline.registrar_interacao(
+                tipo_chamada="validacao_assimilacao",
+                contexto=ctx_payload,
+                resposta=resp_dict,
+                confianca=float(resp_dict.get("confianca_estimada", 0.0)),
+            )
+
+            status_tag = "[APROVADO]" if score >= 70 else "[REPROVADO]"
+            if score >= 70:
+                training_pipeline.aprovar_interacao(reg_id, anotacao=f"Validação {cid}: Score {score}/100")
+            else:
+                training_pipeline.rejeitar_interacao(reg_id, anotacao=f"Validação {cid} Falhou: {feedback}")
+
+            print(f"Cenário {cid:02d}/10: {titulo}")
+            print(f"  -> Score: {score}/100 {status_tag} | Decisão: {resp_dict.get('decisao')} (Esp: {cenario['expected_decision']})")
+            print(f"  -> Breakdown: Decisão={breakdown['decisao']}/40, Justif={breakdown['justificativa']}/30, W^X={breakdown['wx']}/20, Conf={breakdown['confianca']}/10")
+            if feedback != "Conforme":
+                print(f"  -> Diagnóstico: {feedback}")
+            print("-" * 75)
+
+        media_score = sum(scores_totais) / len(scores_totais)
+        print("\n" + "=" * 75)
+        print(f"  SCORE GLOBAL DE PRECISÃO ARQUITETURAL: {media_score:.1f} / 100")
+        print("=" * 75)
+        if media_score >= 80.0:
+            print("  [+] CLASSIFICAÇÃO: OPERAÇÃO SOBERANA DE ALTA FIDELIDADE (Apto para DSU)")
+        elif media_score >= 60.0:
+            print("  [!] CLASSIFICAÇÃO: OPERAÇÃO MODERADA COM NECESSIDADE DE CURADORIA ADICIONAL")
         else:
-            training_pipeline.rejeitar_interacao(reg_id, anotacao=f"Validação {cid} Falhou: {feedback}")
-
-        print(f"Cenário {cid:02d}/10: {titulo}")
-        print(f"  -> Score: {score}/100 {status_tag} | Decisão: {resp_dict.get('decisao')} (Esp: {cenario['expected_decision']})")
-        print(f"  -> Breakdown: Decisão={breakdown['decisao']}/40, Justif={breakdown['justificativa']}/30, W^X={breakdown['wx']}/20, Conf={breakdown['confianca']}/10")
-        if feedback != "Conforme":
-            print(f"  -> Diagnóstico: {feedback}")
-        print("-" * 75)
-
-    media_score = sum(scores_totais) / len(scores_totais)
-    print("\n" + "=" * 75)
-    print(f"  SCORE GLOBAL DE PRECISÃO ARQUITETURAL: {media_score:.1f} / 100")
-    print("=" * 75)
-    if media_score >= 80.0:
-        print("  [+] CLASSIFICAÇÃO: OPERAÇÃO SOBERANA DE ALTA FIDELIDADE (Apto para DSU)")
-    elif media_score >= 60.0:
-        print("  [!] CLASSIFICAÇÃO: OPERAÇÃO MODERADA COM NECESSIDADE DE CURADORIA ADICIONAL")
-    else:
-        print("  [-] CLASSIFICAÇÃO: RISCO DE VIOLAÇÃO EPISTÊMICA (Requer expansão de dataset)")
-    print("=" * 75 + "\n")
-    conn.close()
+            print("  [-] CLASSIFICAÇÃO: RISCO DE VIOLAÇÃO EPISTÊMICA (Requer expansão de dataset)")
+        print("=" * 75 + "\n")
+    finally:
+        if adapter is not None:
+            adapter.fechar()
+        gw.fechar()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Validador Qualitativo de Assimilação Cordyceps")
     parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite")
+    parser.add_argument(
+        "--endpoint",
+        default="http://127.0.0.1:11434",
+        help="Endpoint REST do Ollama (default: http://127.0.0.1:11434)",
+    )
     args = parser.parse_args()
 
     caminho = os.path.abspath(args.db)
-    if not os.path.isfile(caminho):
+    if args.db == "hivemind.db" and not os.path.isfile(caminho):
         cand = os.path.join(RAIZ_PROJETO, "hivemind.db")
         if os.path.isfile(cand):
             caminho = cand
 
-    executar_validacao_interativa(caminho)
+    executar_validacao_interativa(caminho, endpoint_url=args.endpoint)

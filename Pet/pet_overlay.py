@@ -22,7 +22,7 @@ import logging
 from typing import Optional
 
 from PyQt6.QtCore import QPoint, Qt, QTimer
-from PyQt6.QtGui import QAction, QContextMenuEvent, QMouseEvent, QPainter
+from PyQt6.QtGui import QAction, QCloseEvent, QContextMenuEvent, QMouseEvent, QPainter
 from PyQt6.QtWidgets import QApplication, QMenu, QWidget
 
 from Pet.chat_window import ChatWindow
@@ -56,8 +56,8 @@ class PetOverlay(QWidget):
         try:
             self.movement_engine.registrar_hwnd_protegido(int(self.winId()))
             self.movement_engine.registrar_hwnd_protegido(int(self.chat_window.winId()))
-        except Exception:
-            pass
+        except Exception as exc_hwnd:
+            logger.debug("Falha ao registrar HWNDs protegidos no MovementEngine: %s", exc_hwnd)
 
     def _configurar_janela(self) -> None:
         # Configura flags de transparência e sobreposição no desktop
@@ -186,7 +186,7 @@ class PetOverlay(QWidget):
         acao_pausa.triggered.connect(self._alternar_pausa)
 
         acao_sair = QAction("❌ Encerrar Pet", self)
-        acao_sair.triggered.connect(QApplication.quit)
+        acao_sair.triggered.connect(self._encerrar_pet)
 
         menu.addAction(acao_chat)
         menu.addAction(acao_pausa)
@@ -194,6 +194,22 @@ class PetOverlay(QWidget):
         menu.addAction(acao_sair)
 
         menu.exec(pos_global)
+
+    def _encerrar_pet(self) -> None:
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if hasattr(self, "timer_animacao") and self.timer_animacao is not None:
+            self.timer_animacao.stop()
+        if hasattr(self, "timer_movimento") and self.timer_movimento is not None:
+            self.timer_movimento.stop()
+        if hasattr(self, "chat_window") and self.chat_window is not None:
+            self.chat_window.encerrar()
+            self.chat_window.close()
+        super().closeEvent(event)
 
     def _alternar_pausa(self) -> None:
         self.movement_engine.state.pausado = not self.movement_engine.state.pausado

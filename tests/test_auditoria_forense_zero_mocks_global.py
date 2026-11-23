@@ -234,24 +234,17 @@ class TestAuditoriaForenseZeroMocksGlobal(unittest.TestCase):
         )
 
     def test_zero_supressao_silenciosa_except_pass_nos_modulos_centrais(self) -> None:
-        """Verifica que os módulos centrais de governança, CLI, TUI e LLM possuem zero blocos 'except ...: pass'."""
-        modulos_centrais = (
-            "mother.py",
-            "main.py",
-            os.path.join("Core", "analisador_servidor.py"),
-            os.path.join("Core", "console_soberano.py"),
-            os.path.join("Core", "tui_colonia.py"),
-            os.path.join("Core", "colonia_viva.py"),
-            os.path.join("Core", "policy_engine.py"),
-            os.path.join("Core", "escudo_simplex.py"),
-            os.path.join("Core", "terminal_harness.py"),
-            os.path.join("Core", "llm_factory.py"),
-            os.path.join("Core", "ollama_adapter.py"),
-        )
+        """Verifica que todos os módulos de produção possuem zero blocos 'except ...: pass'."""
+        arquivos = [
+            p
+            for p in _coletar_arquivos_python(RAIZ_PROJETO)
+            if not os.path.relpath(p, RAIZ_PROJETO).startswith("tests")
+        ]
+        self.assertGreater(len(arquivos), 0)
+
         violacoes: List[str] = []
-        for rel in modulos_centrais:
-            caminho = os.path.join(RAIZ_PROJETO, rel)
-            self.assertTrue(os.path.isfile(caminho), f"Módulo central ausente: {rel}")
+        for caminho in arquivos:
+            rel = os.path.relpath(caminho, RAIZ_PROJETO)
             with open(caminho, "r", encoding="utf-8") as f:
                 arvore = ast.parse(f.read(), filename=rel)
             for node in ast.walk(arvore):
@@ -305,23 +298,17 @@ class TestAuditoriaForenseZeroMocksGlobal(unittest.TestCase):
         )
 
     def test_zero_caminhos_fixos_tmp_nos_modulos_centrais(self) -> None:
-        """Verifica mecanicamente AGENTS.md: zero `dir='/tmp'` ou literais `'/tmp/...'` nos módulos centrais."""
-        modulos_centrais = (
-            "mother.py",
-            "main.py",
-            os.path.join("Core", "analisador_servidor.py"),
-            os.path.join("Core", "console_soberano.py"),
-            os.path.join("Core", "tui_colonia.py"),
-            os.path.join("Core", "colonia_viva.py"),
-            os.path.join("Core", "policy_engine.py"),
-            os.path.join("Core", "escudo_simplex.py"),
-            os.path.join("Core", "terminal_harness.py"),
-            os.path.join("Core", "llm_factory.py"),
-            os.path.join("Core", "ollama_adapter.py"),
-        )
+        """Verifica mecanicamente AGENTS.md: zero `dir='/tmp'` ou literais `'/tmp/...'` em produção."""
+        arquivos = [
+            p
+            for p in _coletar_arquivos_python(RAIZ_PROJETO)
+            if not os.path.relpath(p, RAIZ_PROJETO).startswith("tests")
+        ]
+        self.assertGreater(len(arquivos), 0)
+
         violacoes: List[str] = []
-        for rel in modulos_centrais:
-            caminho = os.path.join(RAIZ_PROJETO, rel)
+        for caminho in arquivos:
+            rel = os.path.relpath(caminho, RAIZ_PROJETO)
             with open(caminho, "r", encoding="utf-8") as f:
                 arvore = ast.parse(f.read(), filename=rel)
             for node in ast.walk(arvore):
@@ -332,7 +319,7 @@ class TestAuditoriaForenseZeroMocksGlobal(unittest.TestCase):
         self.assertEqual(
             violacoes,
             [],
-            f"Violações de AGENTS.md (caminho fixo em /tmp nos módulos centrais): {violacoes}",
+            f"Violações de AGENTS.md (caminho fixo em /tmp em produção): {violacoes}",
         )
 
     def test_zero_comentarios_todo_ou_fixme_em_producao(self) -> None:

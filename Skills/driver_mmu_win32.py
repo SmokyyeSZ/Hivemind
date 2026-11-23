@@ -18,16 +18,20 @@ import ctypes
 import ctypes.wintypes as wintypes
 from dataclasses import dataclass
 import os
+import sys
 import time
-from typing import Iterator, List, Tuple
+from typing import Any, Iterator, List, Tuple
 
 try:
     from Core.driver_mmu_base import DriverMMUBase
 except ImportError:
     from driver_mmu_base import DriverMMUBase
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernelbase = ctypes.WinDLL("kernelbase", use_last_error=True)
+kernel32: Any = None
+kernelbase: Any = None
+if sys.platform == "win32":
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernelbase = ctypes.WinDLL("kernelbase", use_last_error=True)
 
 # Constante oficial winnt.h para Control Flow Guard
 # HIVEMIND-CFG-SUPPORT: Bitmap de alvos válidos para SetProcessValidCallTargets
@@ -55,7 +59,8 @@ class CFG_CALL_TARGET_INFO(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(CFG_CALL_TARGET_INFO) == 16, "CFG_CALL_TARGET_INFO deve ter exatamente 16 bytes em x64"
+if sys.platform == "win32":
+    assert ctypes.sizeof(CFG_CALL_TARGET_INFO) == 16, "CFG_CALL_TARGET_INFO deve ter exatamente 16 bytes em x64"
 
 # PROCESS_ALL_ACCESS para Windows x64 (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFF)
 PROCESS_ALL_ACCESS = 0x001F0FFF
@@ -85,7 +90,8 @@ class FILETIME(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(FILETIME) == 8, "FILETIME deve ter exatamente 8 bytes"
+if sys.platform == "win32":
+    assert ctypes.sizeof(FILETIME) == 8, "FILETIME deve ter exatamente 8 bytes"
 
 
 class THREADENTRY32(ctypes.Structure):
@@ -101,7 +107,8 @@ class THREADENTRY32(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(THREADENTRY32) == 28, "THREADENTRY32 deve ter exatamente 28 bytes"
+if sys.platform == "win32":
+    assert ctypes.sizeof(THREADENTRY32) == 28, "THREADENTRY32 deve ter exatamente 28 bytes"
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -121,7 +128,8 @@ class PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(PROCESSENTRY32W) == 568, "PROCESSENTRY32W deve ter exatamente 568 bytes em x64"
+if sys.platform == "win32":
+    assert ctypes.sizeof(PROCESSENTRY32W) == 568, "PROCESSENTRY32W deve ter exatamente 568 bytes em x64"
 
 
 @dataclass(frozen=True)
@@ -168,7 +176,8 @@ class MEMORY_BASIC_INFORMATION(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(MEMORY_BASIC_INFORMATION) == 48, "MEMORY_BASIC_INFORMATION deve ter 48 bytes em x64"
+if sys.platform == "win32":
+    assert ctypes.sizeof(MEMORY_BASIC_INFORMATION) == 48, "MEMORY_BASIC_INFORMATION deve ter 48 bytes em x64"
 
 # Constantes de sincronização
 WAIT_OBJECT_0 = 0x00000000
@@ -176,84 +185,6 @@ WAIT_OBJECT_0 = 0x00000000
 # ============================================================================
 # Declaração Obrigatória de Assinaturas Win32 x64 (Prevenção de Truncamento)
 # ============================================================================
-
-# --- OpenProcess ---
-kernel32.OpenProcess.argtypes = [
-    wintypes.DWORD,   # dwDesiredAccess
-    wintypes.BOOL,    # bInheritHandle
-    wintypes.DWORD,   # dwProcessId
-]
-kernel32.OpenProcess.restype = wintypes.HANDLE
-
-# --- VirtualAllocEx ---
-kernel32.VirtualAllocEx.argtypes = [
-    wintypes.HANDLE,  # hProcess
-    ctypes.c_void_p,  # lpAddress (NULL = sistema escolhe endereço)
-    ctypes.c_size_t,  # dwSize
-    wintypes.DWORD,   # flAllocationType
-    wintypes.DWORD,   # flProtect
-]
-kernel32.VirtualAllocEx.restype = ctypes.c_void_p  # Ponteiro nativo de 64 bits
-
-# --- WriteProcessMemory ---
-kernel32.WriteProcessMemory.argtypes = [
-    wintypes.HANDLE,                  # hProcess
-    ctypes.c_void_p,                  # lpBaseAddress
-    ctypes.c_void_p,                  # lpBuffer
-    ctypes.c_size_t,                  # nSize
-    ctypes.POINTER(ctypes.c_size_t),  # lpNumberOfBytesWritten
-]
-kernel32.WriteProcessMemory.restype = wintypes.BOOL
-
-# --- VirtualProtectEx ---
-kernel32.VirtualProtectEx.argtypes = [
-    wintypes.HANDLE,                 # hProcess
-    ctypes.c_void_p,                 # lpAddress
-    ctypes.c_size_t,                 # dwSize
-    wintypes.DWORD,                  # flNewProtect
-    ctypes.POINTER(wintypes.DWORD),  # lpflOldProtect
-]
-kernel32.VirtualProtectEx.restype = wintypes.BOOL
-
-# --- CreateRemoteThread ---
-kernel32.CreateRemoteThread.argtypes = [
-    wintypes.HANDLE,                 # hProcess
-    ctypes.c_void_p,                 # lpThreadAttributes (NULL)
-    ctypes.c_size_t,                 # dwStackSize (0 = padrão do executável)
-    ctypes.c_void_p,                 # lpStartAddress (endereço na shadow page)
-    ctypes.c_void_p,                 # lpParameter (argumento da thread)
-    wintypes.DWORD,                  # dwCreationFlags (0 = executa imediatamente)
-    ctypes.POINTER(wintypes.DWORD),  # lpThreadId (ponteiro de retorno do ID)
-]
-kernel32.CreateRemoteThread.restype = wintypes.HANDLE
-
-# --- WaitForSingleObject ---
-kernel32.WaitForSingleObject.argtypes = [
-    wintypes.HANDLE,  # hHandle
-    wintypes.DWORD,   # dwMilliseconds (INFINITE = 0xFFFFFFFF)
-]
-kernel32.WaitForSingleObject.restype = wintypes.DWORD
-
-# --- VirtualFreeEx ---
-kernel32.VirtualFreeEx.argtypes = [
-    wintypes.HANDLE,  # hProcess
-    ctypes.c_void_p,  # lpAddress
-    ctypes.c_size_t,  # dwSize (0 para MEM_RELEASE)
-    wintypes.DWORD,   # dwFreeType
-]
-kernel32.VirtualFreeEx.restype = wintypes.BOOL
-
-# --- CloseHandle ---
-kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-kernel32.CloseHandle.restype  = wintypes.BOOL
-
-# --- FlushInstructionCache ---
-kernel32.FlushInstructionCache.argtypes = [
-    wintypes.HANDLE,  # hProcess
-    ctypes.c_void_p,  # lpBaseAddress
-    ctypes.c_size_t,  # dwSize
-]
-kernel32.FlushInstructionCache.restype = wintypes.BOOL
 
 class _VoidPtrCompat(ctypes.c_void_p):
     """Aceita int, c_void_p e c_ulonglong em chamadas Win32 de 64 bits."""
@@ -267,114 +198,195 @@ class _VoidPtrCompat(ctypes.c_void_p):
         return super().from_param(obj)
 
 
-# --- VirtualQueryEx ---
-kernel32.VirtualQueryEx.argtypes = [
-    wintypes.HANDLE,     # hProcess
-    _VoidPtrCompat,      # lpAddress
-    ctypes.c_void_p,     # lpBuffer (PMEMORY_BASIC_INFORMATION)
-    ctypes.c_size_t,     # dwLength
-]
-kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+if sys.platform == "win32" and kernel32 is not None and kernelbase is not None:
+    # --- OpenProcess ---
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD,   # dwDesiredAccess
+        wintypes.BOOL,    # bInheritHandle
+        wintypes.DWORD,   # dwProcessId
+    ]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
 
-# --- SetProcessValidCallTargets (kernelbase.dll) ---
-kernelbase.SetProcessValidCallTargets.argtypes = [
-    wintypes.HANDLE,                       # hProcess
-    _VoidPtrCompat,                        # VirtualAddress (base da região)
-    ctypes.c_size_t,                       # RegionSize
-    wintypes.ULONG,                        # NumberOfOffsets
-    ctypes.POINTER(CFG_CALL_TARGET_INFO),  # OffsetInformation
-]
-kernelbase.SetProcessValidCallTargets.restype = wintypes.BOOL
+    # --- VirtualAllocEx ---
+    kernel32.VirtualAllocEx.argtypes = [
+        wintypes.HANDLE,  # hProcess
+        ctypes.c_void_p,  # lpAddress (NULL = sistema escolhe endereço)
+        ctypes.c_size_t,  # dwSize
+        wintypes.DWORD,   # flAllocationType
+        wintypes.DWORD,   # flProtect
+    ]
+    kernel32.VirtualAllocEx.restype = ctypes.c_void_p  # Ponteiro nativo de 64 bits
 
-# --- GetProcessTimes ---
-kernel32.GetProcessTimes.argtypes = [
-    wintypes.HANDLE,              # hProcess
-    ctypes.POINTER(FILETIME),     # lpCreationTime
-    ctypes.POINTER(FILETIME),     # lpExitTime
-    ctypes.POINTER(FILETIME),     # lpKernelTime
-    ctypes.POINTER(FILETIME),     # lpUserTime
-]
-kernel32.GetProcessTimes.restype = wintypes.BOOL
+    # --- WriteProcessMemory ---
+    kernel32.WriteProcessMemory.argtypes = [
+        wintypes.HANDLE,                  # hProcess
+        ctypes.c_void_p,                  # lpBaseAddress
+        ctypes.c_void_p,                  # lpBuffer
+        ctypes.c_size_t,                  # nSize
+        ctypes.POINTER(ctypes.c_size_t),  # lpNumberOfBytesWritten
+    ]
+    kernel32.WriteProcessMemory.restype = wintypes.BOOL
 
-# --- CreateToolhelp32Snapshot / Thread32First / Thread32Next ---
-kernel32.CreateToolhelp32Snapshot.argtypes = [
-    wintypes.DWORD,  # dwFlags
-    wintypes.DWORD,  # th32ProcessID
-]
-kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    # --- VirtualProtectEx ---
+    kernel32.VirtualProtectEx.argtypes = [
+        wintypes.HANDLE,                 # hProcess
+        ctypes.c_void_p,                 # lpAddress
+        ctypes.c_size_t,                 # dwSize
+        wintypes.DWORD,                  # flNewProtect
+        ctypes.POINTER(wintypes.DWORD),  # lpflOldProtect
+    ]
+    kernel32.VirtualProtectEx.restype = wintypes.BOOL
 
-kernel32.Thread32First.argtypes = [
-    wintypes.HANDLE,                  # hSnapshot
-    ctypes.POINTER(THREADENTRY32),    # lpte
-]
-kernel32.Thread32First.restype = wintypes.BOOL
+    # --- CreateRemoteThread ---
+    kernel32.CreateRemoteThread.argtypes = [
+        wintypes.HANDLE,                 # hProcess
+        ctypes.c_void_p,                 # lpThreadAttributes (NULL)
+        ctypes.c_size_t,                 # dwStackSize (0 = padrão do executável)
+        ctypes.c_void_p,                 # lpStartAddress (endereço na shadow page)
+        ctypes.c_void_p,                 # lpParameter (argumento da thread)
+        wintypes.DWORD,                  # dwCreationFlags (0 = executa imediatamente)
+        ctypes.POINTER(wintypes.DWORD),  # lpThreadId (ponteiro de retorno do ID)
+    ]
+    kernel32.CreateRemoteThread.restype = wintypes.HANDLE
 
-kernel32.Thread32Next.argtypes = [
-    wintypes.HANDLE,                  # hSnapshot
-    ctypes.POINTER(THREADENTRY32),    # lpte
-]
-kernel32.Thread32Next.restype = wintypes.BOOL
+    # --- WaitForSingleObject ---
+    kernel32.WaitForSingleObject.argtypes = [
+        wintypes.HANDLE,  # hHandle
+        wintypes.DWORD,   # dwMilliseconds (INFINITE = 0xFFFFFFFF)
+    ]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
-kernel32.Process32FirstW.argtypes = [
-    wintypes.HANDLE,                   # hSnapshot
-    ctypes.POINTER(PROCESSENTRY32W),   # lppe
-]
-kernel32.Process32FirstW.restype = wintypes.BOOL
+    # --- VirtualFreeEx ---
+    kernel32.VirtualFreeEx.argtypes = [
+        wintypes.HANDLE,  # hProcess
+        ctypes.c_void_p,  # lpAddress
+        ctypes.c_size_t,  # dwSize (0 para MEM_RELEASE)
+        wintypes.DWORD,   # dwFreeType
+    ]
+    kernel32.VirtualFreeEx.restype = wintypes.BOOL
 
-kernel32.Process32NextW.argtypes = [
-    wintypes.HANDLE,                   # hSnapshot
-    ctypes.POINTER(PROCESSENTRY32W),   # lppe
-]
-kernel32.Process32NextW.restype = wintypes.BOOL
+    # --- CloseHandle ---
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype  = wintypes.BOOL
 
-# --- OpenThread / SuspendThread / ResumeThread / GetThreadContext / GetCurrentThreadId ---
-kernel32.OpenThread.argtypes = [
-    wintypes.DWORD,  # dwDesiredAccess
-    wintypes.BOOL,   # bInheritHandle
-    wintypes.DWORD,  # dwThreadId
-]
-kernel32.OpenThread.restype = wintypes.HANDLE
+    # --- FlushInstructionCache ---
+    kernel32.FlushInstructionCache.argtypes = [
+        wintypes.HANDLE,  # hProcess
+        ctypes.c_void_p,  # lpBaseAddress
+        ctypes.c_size_t,  # dwSize
+    ]
+    kernel32.FlushInstructionCache.restype = wintypes.BOOL
 
-kernel32.SuspendThread.argtypes = [wintypes.HANDLE]
-kernel32.SuspendThread.restype = wintypes.DWORD
+    # --- VirtualQueryEx ---
+    kernel32.VirtualQueryEx.argtypes = [
+        wintypes.HANDLE,     # hProcess
+        _VoidPtrCompat,      # lpAddress
+        ctypes.c_void_p,     # lpBuffer (PMEMORY_BASIC_INFORMATION)
+        ctypes.c_size_t,     # dwLength
+    ]
+    kernel32.VirtualQueryEx.restype = ctypes.c_size_t
 
-kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
-kernel32.ResumeThread.restype = wintypes.DWORD
+    # --- SetProcessValidCallTargets (kernelbase.dll) ---
+    kernelbase.SetProcessValidCallTargets.argtypes = [
+        wintypes.HANDLE,                       # hProcess
+        _VoidPtrCompat,                        # VirtualAddress (base da região)
+        ctypes.c_size_t,                       # RegionSize
+        wintypes.ULONG,                        # NumberOfOffsets
+        ctypes.POINTER(CFG_CALL_TARGET_INFO),  # OffsetInformation
+    ]
+    kernelbase.SetProcessValidCallTargets.restype = wintypes.BOOL
 
-kernel32.GetThreadContext.argtypes = [
-    wintypes.HANDLE,  # hThread
-    ctypes.c_void_p,  # lpContext (alinhado a 16 bytes em x64)
-]
-kernel32.GetThreadContext.restype = wintypes.BOOL
+    # --- GetProcessTimes ---
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,              # hProcess
+        ctypes.POINTER(FILETIME),     # lpCreationTime
+        ctypes.POINTER(FILETIME),     # lpExitTime
+        ctypes.POINTER(FILETIME),     # lpKernelTime
+        ctypes.POINTER(FILETIME),     # lpUserTime
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
 
-kernel32.GetCurrentThreadId.argtypes = []
-kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    # --- CreateToolhelp32Snapshot / Thread32First / Thread32Next ---
+    kernel32.CreateToolhelp32Snapshot.argtypes = [
+        wintypes.DWORD,  # dwFlags
+        wintypes.DWORD,  # th32ProcessID
+    ]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
 
-# Lista canônica de funções exportadas para inspeção forense e testes de conformidade
-FUNCOES_WIN32: List[object] = [
-    kernel32.OpenProcess,
-    kernel32.VirtualAllocEx,
-    kernel32.WriteProcessMemory,
-    kernel32.VirtualProtectEx,
-    kernel32.CreateRemoteThread,
-    kernel32.WaitForSingleObject,
-    kernel32.VirtualFreeEx,
-    kernel32.CloseHandle,
-    kernel32.FlushInstructionCache,
-    kernel32.VirtualQueryEx,
-    kernelbase.SetProcessValidCallTargets,
-    kernel32.GetProcessTimes,
-    kernel32.CreateToolhelp32Snapshot,
-    kernel32.Thread32First,
-    kernel32.Thread32Next,
-    kernel32.Process32FirstW,
-    kernel32.Process32NextW,
-    kernel32.OpenThread,
-    kernel32.SuspendThread,
-    kernel32.ResumeThread,
-    kernel32.GetThreadContext,
-    kernel32.GetCurrentThreadId,
-]
+    kernel32.Thread32First.argtypes = [
+        wintypes.HANDLE,                  # hSnapshot
+        ctypes.POINTER(THREADENTRY32),    # lpte
+    ]
+    kernel32.Thread32First.restype = wintypes.BOOL
+
+    kernel32.Thread32Next.argtypes = [
+        wintypes.HANDLE,                  # hSnapshot
+        ctypes.POINTER(THREADENTRY32),    # lpte
+    ]
+    kernel32.Thread32Next.restype = wintypes.BOOL
+
+    kernel32.Process32FirstW.argtypes = [
+        wintypes.HANDLE,                   # hSnapshot
+        ctypes.POINTER(PROCESSENTRY32W),   # lppe
+    ]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+
+    kernel32.Process32NextW.argtypes = [
+        wintypes.HANDLE,                   # hSnapshot
+        ctypes.POINTER(PROCESSENTRY32W),   # lppe
+    ]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+
+    # --- OpenThread / SuspendThread / ResumeThread / GetThreadContext / GetCurrentThreadId ---
+    kernel32.OpenThread.argtypes = [
+        wintypes.DWORD,  # dwDesiredAccess
+        wintypes.BOOL,   # bInheritHandle
+        wintypes.DWORD,  # dwThreadId
+    ]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+
+    kernel32.SuspendThread.argtypes = [wintypes.HANDLE]
+    kernel32.SuspendThread.restype = wintypes.DWORD
+
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+
+    kernel32.GetThreadContext.argtypes = [
+        wintypes.HANDLE,  # hThread
+        ctypes.c_void_p,  # lpContext (alinhado a 16 bytes em x64)
+    ]
+    kernel32.GetThreadContext.restype = wintypes.BOOL
+
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    # Lista canônica de funções exportadas para inspeção forense e testes de conformidade
+    FUNCOES_WIN32: List[object] = [
+        kernel32.OpenProcess,
+        kernel32.VirtualAllocEx,
+        kernel32.WriteProcessMemory,
+        kernel32.VirtualProtectEx,
+        kernel32.CreateRemoteThread,
+        kernel32.WaitForSingleObject,
+        kernel32.VirtualFreeEx,
+        kernel32.CloseHandle,
+        kernel32.FlushInstructionCache,
+        kernel32.VirtualQueryEx,
+        kernelbase.SetProcessValidCallTargets,
+        kernel32.GetProcessTimes,
+        kernel32.CreateToolhelp32Snapshot,
+        kernel32.Thread32First,
+        kernel32.Thread32Next,
+        kernel32.Process32FirstW,
+        kernel32.Process32NextW,
+        kernel32.OpenThread,
+        kernel32.SuspendThread,
+        kernel32.ResumeThread,
+        kernel32.GetThreadContext,
+        kernel32.GetCurrentThreadId,
+    ]
+else:
+    FUNCOES_WIN32 = []
 
 
 class DriverMMUWin32(DriverMMUBase):
@@ -382,6 +394,10 @@ class DriverMMUWin32(DriverMMUBase):
     Implementação concreta do Driver de Memória Virtual para o Kernel Windows NT x64.
     Executa injeção segura inter-processo garantindo transições de página W^X estritas.
     """
+
+    def __init__(self) -> None:
+        if sys.platform != "win32" or kernel32 is None or kernelbase is None:
+            raise RuntimeError("DriverMMUWin32 requer plataforma Windows x64 (win32).")
 
     def obter_handle_processo(self, pid: int) -> int:
         """

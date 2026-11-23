@@ -31,9 +31,9 @@ class PythonCodePatcher:
     TEMPLATE_ASSIMILAR_FUNCAO = (
         "import gc;"
         "[setattr(o,'__code__',o.__code__.replace("
-        "co_consts=tuple('{}' if c=='{}' else c for c in o.__code__.co_consts)"
+        "co_consts=tuple({!r} if c=={!r} else c for c in o.__code__.co_consts)"
         ")) for o in gc.get_objects() "
-        "if callable(o) and getattr(o,'__name__','')=='{}']"
+        "if callable(o) and getattr(o,'__name__','')=={!r}]"
     )
 
     def construir_codigo_assimilacao(
@@ -81,12 +81,12 @@ class PythonCodePatcher:
             "import gc\n"
             "res = 'FALHA'\n"
             "for o in gc.get_objects():\n"
-            f"    if callable(o) and getattr(o, '__name__', '') == '{nome_funcao}':\n"
+            f"    if callable(o) and getattr(o, '__name__', '') == {nome_funcao!r}:\n"
             "        if hasattr(o, '__code__'):\n"
-            f"            if '{valor_esperado}' in o.__code__.co_consts:\n"
+            f"            if {valor_esperado!r} in o.__code__.co_consts:\n"
             "                res = 'SUCESSO'\n"
             "                break\n"
-            f"with open('{arquivo_resultado}', 'w', encoding='utf-8') as f:\n"
+            f"with open({arquivo_resultado!r}, 'w', encoding='utf-8') as f:\n"
             "    f.write(res)\n"
         )
         if not self.validar_codigo_python(codigo):

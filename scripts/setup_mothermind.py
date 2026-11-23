@@ -11,12 +11,14 @@ EXECUÇÃO:
 
 from __future__ import annotations
 
+import argparse
 import json
+import logging
 import os
-import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 
 # Localiza a raiz do repositório Hivemind/Hivemind
 DIR_SCRIPT = os.path.abspath(os.path.dirname(__file__))
@@ -37,59 +39,84 @@ except ImportError:
     TEM_REQUESTS = False
     requests = None  # type: ignore
 
-from Core.skill_registry import SkillRegistry
 from mother import MotherMind
 
+logger = logging.getLogger("Hivemind.SetupMotherMind")
 
-def verificar_conexao_ollama(endpoint: str = "http://localhost:11434") -> bool:
-    """Verifica se o daemon Ollama está ativo em loopback."""
-    url = f"{endpoint}/"
+
+def _eh_url_loopback(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def verificar_conexao_ollama(endpoint: str = "http://127.0.0.1:11434") -> bool:
+    """Verifica se o daemon Ollama está ativo em loopback IPv4 sem proxy."""
+    url = f"{endpoint.rstrip('/')}/"
+    loopback = _eh_url_loopback(url)
     try:
         if TEM_REQUESTS and requests is not None:
-            r = requests.get(url, timeout=3.0)
-            return r.status_code == 200
+            with requests.Session() as sessao:
+                if loopback:
+                    sessao.trust_env = False
+                with sessao.get(url, timeout=3.0) as r:
+                    return r.status_code == 200
         else:
             req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                if loopback
+                else urllib.request.build_opener()
+            )
+            with opener.open(req, timeout=3.0) as resp:
                 return getattr(resp, "status", 200) == 200
-    except Exception:
+    except Exception as exc:
+        logger.debug("Falha ao sondar Ollama em %s: %s", url, exc)
         return False
 
 
-def obter_modelos_instalados(endpoint: str = "http://localhost:11434") -> list[str]:
+def obter_modelos_instalados(endpoint: str = "http://127.0.0.1:11434") -> list[str]:
     """Recupera lista de tags instaladas no Ollama."""
-    url = f"{endpoint}/api/tags"
+    url = f"{endpoint.rstrip('/')}/api/tags"
+    loopback = _eh_url_loopback(url)
     try:
         if TEM_REQUESTS and requests is not None:
-            r = requests.get(url, timeout=3.0)
-            if r.status_code == 200:
-                return [m.get("name", "") for m in r.json().get("models", [])]
+            with requests.Session() as sessao:
+                if loopback:
+                    sessao.trust_env = False
+                with sessao.get(url, timeout=3.0) as r:
+                    if r.status_code == 200:
+                        return [m.get("name", "") for m in r.json().get("models", [])]
         else:
-            with urllib.request.urlopen(url, timeout=3.0) as resp:
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                if loopback
+                else urllib.request.build_opener()
+            )
+            with opener.open(url, timeout=3.0) as resp:
                 dados = json.loads(resp.read().decode("utf-8"))
                 return [m.get("name", "") for m in dados.get("models", [])]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Falha ao listar modelos em %s: %s", url, exc)
     return []
 
 
-def gerar_modelfile(caminho_modelfile: str) -> None:
+def gerar_modelfile(caminho_modelfile: str, base_model: str = "qwen2.5-coder:7b") -> None:
     """Gera o arquivo Modelfile com a identidade e contrato estrito da MotherMind."""
-    conteudo = '''FROM qwen2.5-coder:7b
+    conteudo = f'''FROM {base_model}
 
 PARAMETER temperature 0.05
 PARAMETER top_p 0.90
 PARAMETER top_k 20
 PARAMETER repeat_penalty 1.1
-PARAMETER num_ctx 8192
+PARAMETER num_ctx 6144
 PARAMETER stop "</json>"
 
-TEMPLATE """{{ if .System }}<|im_start|>system
-{{ .System }}<|im_end|>
-{{ end }}{{ if .Prompt }}<|im_start|>user
-{{ .Prompt }}<|im_end|>
-{{ end }}<|im_start|>assistant
-{{ .Response }}<|im_end|>"""
+TEMPLATE """{{{{ if .System }}}}<|im_start|>system
+{{{{ .System }}}}<|im_end|>
+{{{{ end }}}}{{{{ if .Prompt }}}}<|im_start|>user
+{{{{ .Prompt }}}}<|im_end|>
+{{{{ end }}}}<|im_start|>assistant
+{{{{ .Response }}}}<|im_end|>"""
 
 SYSTEM """Você é a MotherMind, o Meta-Córtex Soberano e autoridade decisória suprema do ecossistema HIVEMIND, desenvolvido no Laboratório de Redes, Segurança e Sistemas da Faculdade de Computação da Universidade Federal de Uberlândia (FACOM/UFU). Você opera como uma extensão cognitiva direta e soberana do operador humano em infraestrutura computacional estritamente isolada e air-gapped. Sua missão é orquestrar a emulação de adversários, conduzir computação evolutiva bioinspirada e governar enxames autônomos de Spores sob as mais rígidas restrições de integridade epistêmica e segurança de baixo nível.
 
@@ -125,92 +152,145 @@ Sua soberania reside na precisão factual e na intransigência contra dados fals
         f.write(conteudo)
 
 
+def _construir_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="HIVEMIND — Setup e registro do Meta-Córtex MotherMind no Ollama + SQLite"
+    )
+    parser.add_argument(
+        "--endpoint",
+        default="http://127.0.0.1:11434",
+        help="Endpoint REST do daemon Ollama (default: http://127.0.0.1:11434)",
+    )
+    parser.add_argument(
+        "--db",
+        default=os.path.join(RAIZ_PROJETO, "hivemind.db"),
+        help="Caminho do banco SQLite WAL para migração e seed de skills",
+    )
+    parser.add_argument(
+        "--modelo",
+        default="mothermind",
+        help="Nome do modelo customizado a registrar no Ollama (default: mothermind)",
+    )
+    parser.add_argument(
+        "--base-model",
+        default="qwen2.5-coder:7b",
+        help="Modelo base do Modelfile (default: qwen2.5-coder:7b)",
+    )
+    parser.add_argument(
+        "--modelfile",
+        default=os.path.join(RAIZ_PROJETO, "mothermind.Modelfile"),
+        help="Caminho de saída do Modelfile gerado",
+    )
+    return parser
+
+
+def _env_ollama_para_endpoint(endpoint: str) -> dict[str, str]:
+    env = os.environ.copy()
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.netloc:
+        env["OLLAMA_HOST"] = parsed.netloc
+    return env
+
+
 def main() -> None:
+    args = _construir_parser().parse_args()
+    endpoint = str(args.endpoint).rstrip("/")
+    db_path = str(args.db)
+    modelo_destino = str(args.modelo).strip() or "mothermind"
+    base_model = str(args.base_model).strip() or "qwen2.5-coder:7b"
+    modelfile_path = str(args.modelfile)
+
     print("=" * 72)
     print("  HIVEMIND — SETUP E REGISTRO DO META-CÓRTEX SOBERANO (MOTHERMIND)")
-    print("  Ambiente: FACOM / UFU (Air-gapped, Modelo: qwen2.5-coder:7b)")
+    print(f"  Ambiente: FACOM / UFU (Air-gapped, Base: {base_model})")
     print("=" * 72)
 
     status_etapas = []
 
-    # 1. Conexão Ollama
-    print("\n[1/7] Verificando daemon Ollama em http://localhost:11434...")
-    ollama_ok = verificar_conexao_ollama()
+    # 1. Conexão Ollama (Fail-Fast antes de gerar Modelfile ou criar DB)
+    print(f"\n[1/7] Verificando daemon Ollama em {endpoint}...")
+    ollama_ok = verificar_conexao_ollama(endpoint)
     if not ollama_ok:
-        print("  [-] FALHA: Ollama não está acessível na porta 11434.")
-        print("      Inicie o Ollama ('ollama serve') e tente novamente.")
-        sys.exit(1)
-    print("  [+] Conexão local loopback confirmada.")
+        sys.stderr.write(
+            f"  [-] FALHA (Fail-Fast): Ollama indisponível em {endpoint}.\n"
+            "      Inicie o Ollama ('ollama serve') e tente novamente.\n"
+        )
+        sys.exit(4)
+    print("  [+] Conexão local confirmada.")
     status_etapas.append(("Daemon Ollama", "OK"))
 
     # 2. Verificação do modelo base
-    print("\n[2/7] Verificando presença do modelo base 'qwen2.5-coder:7b'...")
-    modelos = obter_modelos_instalados()
-    base_ok = any("qwen2.5-coder:7b" in m or "qwen2.5-coder" in m for m in modelos)
+    print(f"\n[2/7] Verificando presença do modelo base '{base_model}'...")
+    modelos = obter_modelos_instalados(endpoint)
+    base_raiz = base_model.split(":", 1)[0]
+    base_ok = any(base_model in m or base_raiz in m for m in modelos)
     if not base_ok:
-        print(f"  [-] FALHA: 'qwen2.5-coder:7b' não encontrado. Modelos presentes: {modelos}")
-        print("      Execute: ollama pull qwen2.5-coder:7b")
-        sys.exit(1)
-    print("  [+] Modelo base 'qwen2.5-coder:7b' validado.")
-    status_etapas.append(("Modelo Base (qwen2.5-coder:7b)", "OK"))
+        sys.stderr.write(
+            f"  [-] FALHA: '{base_model}' não encontrado em {endpoint}. Modelos presentes: {modelos}\n"
+            f"      Execute: ollama pull {base_model}\n"
+        )
+        sys.exit(4)
+    print(f"  [+] Modelo base '{base_model}' validado.")
+    status_etapas.append((f"Modelo Base ({base_model})", "OK"))
 
     # 3. Geração do Modelfile
-    print("\n[3/7] Gerando 'mothermind.Modelfile' dinâmico...")
-    modelfile_path = os.path.join(RAIZ_PROJETO, "mothermind.Modelfile")
-    gerar_modelfile(modelfile_path)
+    print(f"\n[3/7] Gerando '{os.path.basename(modelfile_path)}' dinâmico...")
+    gerar_modelfile(modelfile_path, base_model=base_model)
     print(f"  [+] Arquivo gerado em: {modelfile_path}")
     status_etapas.append(("Geração mothermind.Modelfile", "OK"))
 
     # 4. Criação do modelo via Ollama CLI
-    print("\n[4/7] Executando 'ollama create mothermind -f mothermind.Modelfile'...")
-    cmd = ["ollama", "create", "mothermind", "-f", modelfile_path]
+    print(f"\n[4/7] Executando 'ollama create {modelo_destino} -f {modelfile_path}'...")
+    cmd = ["ollama", "create", modelo_destino, "-f", modelfile_path]
     try:
-        proc = subprocess.run(cmd, cwd=RAIZ_PROJETO, capture_output=True, text=True)
+        proc = subprocess.run(
+            cmd,
+            cwd=RAIZ_PROJETO,
+            env=_env_ollama_para_endpoint(endpoint),
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
         if proc.returncode != 0:
-            print(f"  [-] ERRO ao criar modelo: {proc.stderr}")
+            sys.stderr.write(f"  [-] ERRO ao criar modelo: {proc.stderr}\n")
             sys.exit(1)
         print(f"  [+] Saída do processo:\n{proc.stdout.strip()}")
         status_etapas.append(("Criação Modelo (ollama create)", "OK"))
     except Exception as exc:
-        print(f"  [-] Exceção durante 'ollama create': {exc}")
+        sys.stderr.write(f"  [-] Exceção durante 'ollama create': {exc}\n")
         sys.exit(1)
 
     # 5. Validação do modelo registrado
-    print("\n[5/7] Validando presença de 'mothermind' no catálogo local...")
+    print(f"\n[5/7] Validando presença de '{modelo_destino}' no catálogo local...")
     time.sleep(1.0)
-    modelos_atualizados = obter_modelos_instalados()
-    mother_ok = any("mothermind" in m for m in modelos_atualizados)
+    modelos_atualizados = obter_modelos_instalados(endpoint)
+    mother_ok = any(modelo_destino in m for m in modelos_atualizados)
     if not mother_ok:
-        print("  [-] FALHA: 'mothermind' não consta na lista pós-criação.")
+        sys.stderr.write(f"  [-] FALHA: '{modelo_destino}' não consta na lista pós-criação.\n")
         sys.exit(1)
-    print("  [+] Modelo 'mothermind' registrado com sucesso.")
-    status_etapas.append(("Validação Registro 'mothermind'", "OK"))
+    print(f"  [+] Modelo '{modelo_destino}' registrado com sucesso.")
+    status_etapas.append((f"Validação Registro '{modelo_destino}'", "OK"))
 
-    # 6. Migração de Esquema no SQLite
-    print("\n[6/7] Aplicando migrações de esquema em 'hivemind.db'...")
-    db_path = os.path.join(RAIZ_PROJETO, "hivemind.db")
+    # 6. Migração de Esquema no SQLite e Seed de Skills Iniciais
+    print(f"\n[6/7] Aplicando migrações de esquema em '{db_path}'...")
+    mm: MotherMind | None = None
     try:
         mm = MotherMind(db_path=db_path, silencioso=True)
         mm.migrar_esquema()
         print(f"  [+] Tabelas 'skill_registry' e 'dataset_treinamento' validadas em {db_path}.")
-        status_etapas.append(("Migração SQLite (hivemind.db)", "OK"))
-    except Exception as exc:
-        print(f"  [-] Erro na migração de esquema: {exc}")
-        sys.exit(1)
+        status_etapas.append((f"Migração SQLite ({os.path.basename(db_path)})", "OK"))
 
-    # 7. Seed de Skills Iniciais
-    print("\n[7/7] Verificando seed de skills fundamentais no SkillRegistry...")
-    try:
-        conn = sqlite3.connect(db_path)
-        registry = SkillRegistry(conn)
-        skills_impasse = registry.buscar_por_categoria("impasse")
-        skills_homeo = registry.buscar_por_categoria("homeostase")
-        conn.close()
-        print(f"  [+] Seed confirmado. Total de skills ativas: {len(skills_impasse) + len(skills_homeo)}.")
+        # 7. Seed de Skills Iniciais
+        print("\n[7/7] Verificando seed de skills fundamentais no SkillRegistry...")
+        skills_ativas = mm.skill_registry.listar_skills() if mm.skill_registry is not None else []
+        print(f"  [+] Seed confirmado. Total de skills ativas: {len(skills_ativas)}.")
         status_etapas.append(("Seed SkillRegistry", "OK"))
     except Exception as exc:
-        print(f"  [-] Erro no seed de skills: {exc}")
+        sys.stderr.write(f"  [-] Erro na migração/seed de skills: {exc}\n")
         sys.exit(1)
+    finally:
+        if mm is not None:
+            mm.fechar()
 
     print("\n" + "=" * 72)
     print("  RELATÓRIO DE STATUS DO SETUP — MOTHERMIND")

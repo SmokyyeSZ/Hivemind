@@ -74,5 +74,3 @@ class MicroCerebroSpore:
             for i in range(self.num_sensores):
                 self.pesos[s][i] = 0.0
                 self.velocidade[s][i] = 0.0
-
-                self.velocidade[s][i] = 0.0

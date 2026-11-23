@@ -198,8 +198,8 @@ class TelemetriaStream:
                 try:
                     with open(self.arquivo_log, "a", encoding="utf-8") as f:
                         f.write(linha_formatada + "\n")
-                except Exception:
-                    pass
+                except Exception as exc_log:
+                    logger.debug("Falha ao gravar arquivo de telemetria %s: %s", self.arquivo_log, exc_log)
 
             self._fila_eventos.task_done()
 

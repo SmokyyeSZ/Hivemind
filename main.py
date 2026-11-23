@@ -523,10 +523,12 @@ def _cmd_meta(args: argparse.Namespace) -> int:
                 gw_sync.fechar()
 
     if acao == "train-recon":
-        mother_tr: Optional[MotherMind] = None
+        mother_tr, cod_boot = _instanciar_mothermind_cli(
+            args, "meta:train-recon", silencioso=True
+        )
+        if mother_tr is None:
+            return cod_boot
         try:
-            cfg_llm = _construir_config_llm(args)
-            mother_tr = MotherMind(db_path=db_path, silencioso=True, config_llm=cfg_llm)
             from Core.academia_recon import AcademiaReconMotherMind
 
             academia = AcademiaReconMotherMind(mother=mother_tr)
@@ -541,6 +543,14 @@ def _cmd_meta(args: argparse.Namespace) -> int:
             else:
                 _emitir_saida(f"[META-TRAIN-RECON] {res}", usar_json=False)
             return int(CodigoSaidaCLI.SUCESSO)
+        except RuntimeError as exc:
+            return _emitir_erro_estruturado(
+                "meta:train-recon",
+                str(exc),
+                usar_json,
+                CodigoSaidaCLI.FALHA_INFRA_EXTERNA,
+                db_path=db_path,
+            )
         except (sqlite3.Error, OSError, ValueError) as exc:
             return _emitir_erro_estruturado(
                 "meta:train-recon",
@@ -550,10 +560,17 @@ def _cmd_meta(args: argparse.Namespace) -> int:
                 db_path=db_path,
             )
         finally:
-            if mother_tr is not None:
-                mother_tr.fechar()
+            mother_tr.fechar()
 
     if acao == "export-dataset":
+        if not os.path.isfile(db_path):
+            return _emitir_erro_estruturado(
+                "meta:export-dataset",
+                f"Banco SQLite não encontrado para exportação: {db_path}",
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
         mother_exp: Optional[MotherMind] = None
         try:
             mother_exp = MotherMind(db_path=db_path, silencioso=True)
@@ -1757,7 +1774,7 @@ def _cmd_shell(args: argparse.Namespace) -> int:
                 ajuda = (
                     "Comandos: help | status | recon <pid> | policy <...> | tool <...> | "
                     "swarm <start|pause|resume|stop|scale <N>|status|run ...> | "
-                    "db <checkpoint|snapshot|integrity> | dossie <list|show|run> | exit"
+                    "db <checkpoint|snapshot|integrity> | dossie <list|show|run|export-md> | exit"
                 )
                 _emitir_saida({"comandos": ajuda} if usar_json else ajuda, usar_json=usar_json)
                 continue
@@ -1813,32 +1830,36 @@ def _cmd_shell(args: argparse.Namespace) -> int:
                 _executar_dossie_acao(db_path, sub_args, mother_aberto=mother)
                 continue
             if head == "swarm":
-                sub_sw = rest[0].lower() if rest else "status"
+                args_sw = [t for t in rest if t != "--json"]
+                sub_json_sw = usar_json or ("--json" in rest)
+                sub_sw = args_sw[0].lower() if args_sw else "status"
                 if sub_sw == "start":
                     orq.iniciar()
-                    _emitir_saida(orq.enviar_comando_controle("status"), usar_json=usar_json)
+                    _emitir_saida(orq.enviar_comando_controle("status"), usar_json=sub_json_sw)
                 elif sub_sw == "pause":
-                    _emitir_saida(orq.enviar_comando_controle("pausar"), usar_json=usar_json)
+                    _emitir_saida(orq.enviar_comando_controle("pausar"), usar_json=sub_json_sw)
                 elif sub_sw == "resume":
-                    _emitir_saida(orq.enviar_comando_controle("retomar"), usar_json=usar_json)
+                    _emitir_saida(orq.enviar_comando_controle("retomar"), usar_json=sub_json_sw)
                 elif sub_sw == "stop":
-                    _emitir_saida(orq.enviar_comando_controle("parar"), usar_json=usar_json)
+                    _emitir_saida(orq.enviar_comando_controle("parar"), usar_json=sub_json_sw)
                 elif sub_sw == "scale":
-                    if len(rest) < 2 or not rest[1].isdigit():
-                        _emitir_erro_estruturado("shell:swarm", "Uso: swarm scale <N>", usar_json, CodigoSaidaCLI.ERRO_USO)
+                    if len(args_sw) < 2 or not args_sw[1].isdigit():
+                        _emitir_erro_estruturado(
+                            "shell:swarm", "Uso: swarm scale <N>", sub_json_sw, CodigoSaidaCLI.ERRO_USO
+                        )
                         continue
                     _emitir_saida(
-                        orq.enviar_comando_controle("redimensionar", max_spores=int(rest[1])),
-                        usar_json=usar_json,
+                        orq.enviar_comando_controle("redimensionar", max_spores=int(args_sw[1])),
+                        usar_json=sub_json_sw,
                     )
                 elif sub_sw == "status":
-                    _emitir_saida(orq.enviar_comando_controle("status"), usar_json=usar_json)
-                elif sub_sw == "run" or "--json" in rest:
+                    _emitir_saida(orq.enviar_comando_controle("status"), usar_json=sub_json_sw)
+                elif sub_sw == "run":
                     try:
                         sub_args = p_swarm_shell.parse_args(rest)
                     except SystemExit:
                         continue
-                    sub_json = bool(getattr(sub_args, "json", usar_json))
+                    sub_json = bool(getattr(sub_args, "json", sub_json_sw))
                     if getattr(sub_args, "acao_swarm", "") == "run":
                         try:
                             _executar_swarm_run(orq, mother, sub_args, sub_json)
@@ -1849,7 +1870,7 @@ def _cmd_shell(args: argparse.Namespace) -> int:
                         _emitir_saida(orq.enviar_comando_controle("status"), usar_json=sub_json)
                 else:
                     _emitir_erro_estruturado(
-                        "shell:swarm", f"Ação swarm desconhecida no shell: {sub_sw}", usar_json, CodigoSaidaCLI.ERRO_USO
+                        "shell:swarm", f"Ação swarm desconhecida no shell: {sub_sw}", sub_json_sw, CodigoSaidaCLI.ERRO_USO
                     )
                 continue
 

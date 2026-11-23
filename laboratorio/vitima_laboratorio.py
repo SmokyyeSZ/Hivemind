@@ -28,8 +28,8 @@ def main() -> None:
     try:
         with open(pid_file, "w", encoding="utf-8") as f:
             f.write(str(pid))
-    except Exception:
-        pass
+    except Exception as exc:
+        sys.stderr.write(f"[VÍTIMA] Aviso ao gravar {pid_file}: {exc}\n")
 
     print(f"[VÍTIMA] PID: {pid} | Aguardando assimilação...", flush=True)
 
@@ -44,8 +44,8 @@ def main() -> None:
         try:
             if os.path.exists(pid_file):
                 os.remove(pid_file)
-        except Exception:
-            pass
+        except Exception as exc_rm:
+            sys.stderr.write(f"[VÍTIMA] Aviso ao remover {pid_file}: {exc_rm}\n")
         sys.exit(0)
 
 

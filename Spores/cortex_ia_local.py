@@ -1,6 +1,7 @@
 import ast
 import hashlib
 import inspect
+import logging
 import math
 import random
 import textwrap
@@ -9,6 +10,8 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from Skills.skill_base import SkillBase
 from .motor_dsu_binario import ControladorHotSwapDSU
+
+logger = logging.getLogger("Hivemind.CortexIALocal")
 
 
 @dataclass
@@ -63,8 +66,8 @@ class AnalisadorASTCodigoFonte:
                         try:
                             val = float(ast.literal_eval(no.args[1]))
                             recompensas.append(val)
-                        except Exception:
-                            pass
+                        except Exception as exc_lit:
+                            logger.debug("Recompensa não literal ignorada na AST de %s: %s", skill.nome, exc_lit)
 
             relatorio_ast.append(
                 RegraExtraidaAST(

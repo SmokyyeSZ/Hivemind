@@ -8,6 +8,9 @@ e atualização dinâmica de software (DSU) em processos externos.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import logging
+
+logger = logging.getLogger("Hivemind.DriverMMUBase")
 
 
 @dataclass(frozen=True)
@@ -170,15 +173,15 @@ class DriverMMUBase(ABC):
             if thread_handle:
                 try:
                     self.fechar_handle(thread_handle)
-                except Exception:
-                    pass
+                except Exception as exc_close:
+                    logger.debug("Falha ao fechar handle de thread no cleanup MMU: %s", exc_close)
             if handle_proc and endereco_remoto:
                 try:
                     self.liberar_pagina_remota(handle_proc, endereco_remoto)
-                except Exception:
-                    pass
+                except Exception as exc_free:
+                    logger.debug("Falha ao liberar página remota no cleanup MMU: %s", exc_free)
             if handle_proc:
                 try:
                     self.fechar_handle(handle_proc)
-                except Exception:
-                    pass
+                except Exception as exc_proc:
+                    logger.debug("Falha ao fechar handle do processo no cleanup MMU: %s", exc_proc)

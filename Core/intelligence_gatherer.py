@@ -209,8 +209,8 @@ class IntelligenceGatherer:
                             valor_pid = linha_limpa.split("=", 1)[1].strip()
                             if valor_pid == str(pid):
                                 return True, os.path.abspath(pid_file)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Falha ao ler arquivo PID %s: %s", pid_file, exc)
         return False, ""
 
     def analisar_alvo(self, pid: int) -> IntelReport:
@@ -894,14 +894,20 @@ class IntelligenceGatherer:
                         anticorpo_casa_alvo(anti, ferr_low or alvo_low, 0, alvo_recurso=recurso_com_porta)
                         or anticorpo_casa_alvo(anti, ferr_low or alvo_low, 0, alvo_recurso=recurso)
                     )
-                if not bate:
+                else:
                     ass_low = str(anti.get("padrao_assinatura", anti.get("assinatura", "")) or "").lower()
-                    rec_a = str(anti.get("alvo_recurso", "") or "").lower()
-                    bate = bool(
-                        (alvo_porta_low and (alvo_porta_low == rec_a or alvo_porta_low in ass_low))
-                        or (alvo_low and (alvo_low == rec_a or alvo_low in ass_low))
-                        or (ferr_low and ferr_low in ass_low)
-                    )
+                    rec_a = str(anti.get("alvo_recurso", "") or "").lower().strip()
+                    proc_a = str(anti.get("processo", "") or "").lower().strip()
+                    if rec_a and rec_a not in (alvo_porta_low, alvo_low):
+                        bate = False
+                    elif proc_a and proc_a not in (ferr_low, alvo_low, alvo_porta_low):
+                        bate = False
+                    else:
+                        bate = bool(
+                            (alvo_porta_low and (alvo_porta_low == rec_a or alvo_porta_low in ass_low))
+                            or (alvo_low and (alvo_low == rec_a or alvo_low in ass_low))
+                            or (ferr_low and (ferr_low == proc_a or ferr_low in ass_low))
+                        )
                 if bate:
                     if risco_a > max_risco:
                         max_risco = risco_a

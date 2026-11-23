@@ -16,20 +16,22 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
 import time
 from typing import Any, Dict, List, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
 
 try:
     import requests
     TEM_REQUESTS = True
 except ImportError:
-    import urllib.request
-    import urllib.error
     TEM_REQUESTS = False
     requests = None  # type: ignore
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QCloseEvent, QFont
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
@@ -40,6 +42,11 @@ from PyQt6.QtWidgets import (
 )
 
 logger = logging.getLogger("Hivemind.ChatWindow")
+
+
+def _eh_url_loopback(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
 
 
 # HIVEMIND-PET-FIX-BUG4: Worker robusto com tratamento exaustivo de exceções e timeouts
@@ -53,7 +60,7 @@ class OllamaThread(QThread):
         self,
         modelo: str,
         historico_mensagens: List[Dict[str, str]],
-        endpoint_url: str = "http://localhost:11434",
+        endpoint_url: str = "http://127.0.0.1:11434",
         system_prompt: str = "",
         timeout_segundos: float = 60.0,
         parent=None,
@@ -77,12 +84,16 @@ class OllamaThread(QThread):
             "stream": False,
         }
         url = f"{self.endpoint_url}/api/chat"
+        loopback = _eh_url_loopback(url)
 
         try:
             if TEM_REQUESTS and requests is not None:
-                resp = requests.post(url, json=payload, timeout=self.timeout)
-                resp.raise_for_status()
-                dados = resp.json()
+                with requests.Session() as sessao:
+                    if loopback:
+                        sessao.trust_env = False
+                    with sessao.post(url, json=payload, timeout=self.timeout) as resp:
+                        resp.raise_for_status()
+                        dados = resp.json()
                 conteudo = dados["message"]["content"]
                 self.resposta_recebida.emit(conteudo)
             else:
@@ -93,17 +104,39 @@ class OllamaThread(QThread):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                opener = (
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    if loopback
+                    else urllib.request.build_opener()
+                )
+                with opener.open(req, timeout=self.timeout) as resp:
                     dados = json.loads(resp.read().decode("utf-8"))
                     conteudo = dados["message"]["content"]
                     self.resposta_recebida.emit(conteudo)
-        except (requests.exceptions.ConnectionError if TEM_REQUESTS and requests is not None else urllib.error.URLError):
-            self.erro_ocorrido.emit("Ollama indisponível — verifique se 'ollama serve' está rodando.")
-        except (requests.exceptions.Timeout if TEM_REQUESTS and requests is not None else TimeoutError):
-            self.erro_ocorrido.emit("Timeout: Ollama não respondeu em 60s.")
+        except (TimeoutError, socket.timeout) as exc:
+            logger.debug("Timeout na inferência Ollama (%s): %s", url, exc)
+            self.erro_ocorrido.emit(f"Timeout: Ollama não respondeu em {self.timeout:g}s.")
+        except urllib.error.HTTPError as exc:
+            self.erro_ocorrido.emit(f"Erro HTTP do Ollama ({exc.code}): {exc.reason}")
+        except urllib.error.URLError as exc:
+            if isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+                self.erro_ocorrido.emit(f"Timeout: Ollama não respondeu em {self.timeout:g}s.")
+            else:
+                self.erro_ocorrido.emit("Ollama indisponível — verifique se 'ollama serve' está rodando.")
         except KeyError as e:
             self.erro_ocorrido.emit(f"Resposta inesperada do Ollama: campo ausente {e}")
         except Exception as e:
+            if TEM_REQUESTS and requests is not None:
+                if isinstance(e, requests.exceptions.Timeout):
+                    self.erro_ocorrido.emit(f"Timeout: Ollama não respondeu em {self.timeout:g}s.")
+                    return
+                if isinstance(e, requests.exceptions.HTTPError):
+                    status = getattr(getattr(e, "response", None), "status_code", "?")
+                    self.erro_ocorrido.emit(f"Erro HTTP do Ollama ({status}): {e}")
+                    return
+                if isinstance(e, requests.exceptions.ConnectionError):
+                    self.erro_ocorrido.emit("Ollama indisponível — verifique se 'ollama serve' está rodando.")
+                    return
             self.erro_ocorrido.emit(f"Erro inesperado: {type(e).__name__}: {e}")
 
 
@@ -123,7 +156,7 @@ class ChatWindow(QWidget):
         self,
         nome_pet: str = "Cordy",
         modelo: str = "llama3",
-        endpoint_url: str = "http://localhost:11434",
+        endpoint_url: str = "http://127.0.0.1:11434",
     ) -> None:
         super().__init__()
         self.nome_pet = nome_pet
@@ -140,14 +173,24 @@ class ChatWindow(QWidget):
         """Verifica se o daemon Ollama está respondendo e se o modelo configurado existe."""
         online = False
         url_base = self.endpoint_url.rstrip("/")
+        loopback = _eh_url_loopback(url_base)
         try:
             if TEM_REQUESTS and requests is not None:
-                r = requests.get(f"{url_base}/", timeout=3.0)
-                online = (r.status_code == 200)
+                with requests.Session() as sessao:
+                    if loopback:
+                        sessao.trust_env = False
+                    with sessao.get(f"{url_base}/", timeout=3.0) as r:
+                        online = (r.status_code == 200)
             else:
-                with urllib.request.urlopen(f"{url_base}/", timeout=3.0) as r:
+                opener = (
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    if loopback
+                    else urllib.request.build_opener()
+                )
+                with opener.open(f"{url_base}/", timeout=3.0) as r:
                     online = (getattr(r, "status", 200) == 200)
-        except Exception:
+        except Exception as exc_probe:
+            logger.debug("Probe inicial do Ollama falhou em %s: %s", url_base, exc_probe)
             online = False
 
         if not online:
@@ -162,11 +205,19 @@ class ChatWindow(QWidget):
         try:
             dados_tags = {}
             if TEM_REQUESTS and requests is not None:
-                r_tags = requests.get(f"{url_base}/api/tags", timeout=3.0)
-                if r_tags.status_code == 200:
-                    dados_tags = r_tags.json()
+                with requests.Session() as sessao:
+                    if loopback:
+                        sessao.trust_env = False
+                    with sessao.get(f"{url_base}/api/tags", timeout=3.0) as r_tags:
+                        if r_tags.status_code == 200:
+                            dados_tags = r_tags.json()
             else:
-                with urllib.request.urlopen(f"{url_base}/api/tags", timeout=3.0) as r_tags:
+                opener = (
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    if loopback
+                    else urllib.request.build_opener()
+                )
+                with opener.open(f"{url_base}/api/tags", timeout=3.0) as r_tags:
                     dados_tags = json.loads(r_tags.read().decode("utf-8"))
 
             modelos_disponiveis = [m.get("name", "") for m in dados_tags.get("models", [])]
@@ -264,6 +315,8 @@ class ChatWindow(QWidget):
 
     # HIVEMIND-PET-FIX-BUG4: Envio assíncrono com bloqueio de UI e tratamento de sinais
     def _enviar_mensagem(self) -> None:
+        if self._thread_inferencia is not None and self._thread_inferencia.isRunning():
+            return
         texto = self.input_msg.text().strip()
         if not texto:
             return
@@ -300,3 +353,19 @@ class ChatWindow(QWidget):
         self.btn_enviar.setEnabled(True)
         self.input_msg.setEnabled(True)
         self.input_msg.setFocus()
+
+    def encerrar(self, timeout_ms: int = 3000) -> None:
+        """Aguarda encerramento seguro da thread de inferência antes da destruição do widget."""
+        thread = self._thread_inferencia
+        if thread is not None and thread.isRunning():
+            thread.requestInterruption()
+            thread.quit()
+            if not thread.wait(timeout_ms):
+                logger.warning("Encerrando OllamaThread à força após timeout de %dms.", timeout_ms)
+                thread.terminate()
+                thread.wait(500)
+        self._thread_inferencia = None
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.encerrar()
+        super().closeEvent(event)

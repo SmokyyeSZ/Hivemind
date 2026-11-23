@@ -14,6 +14,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import logging
 import os
+import sys
 from typing import Optional
 
 try:
@@ -120,8 +121,8 @@ class AssimiladorPython:
                 logger.warning(
                     "[AVISO_PYTHON_3_12_PLUS] %s", AVISO_PYTHON_3_12_PLUS
                 )
-        except Exception:
-            pass
+        except Exception as exc_ver:
+            logger.debug("Falha ao avaliar versão Python do alvo (%r): %s", info.python_version, exc_ver)
 
         usar_pep788 = info.suporta_pep788
 
@@ -247,6 +248,8 @@ class AssimiladorPython:
                 )
 
             # 7. Inspeciona o código de saída da thread remota
+            if sys.platform != "win32" or kernel32 is None:
+                raise RuntimeError("AssimiladorPython requer plataforma Windows x64 (win32).")
             thread_exit = wintypes.DWORD()
             kernel32.GetExitCodeThread(wintypes.HANDLE(h_thread), ctypes.byref(thread_exit))
             logger.info("Thread remota concluída com exit code: %s", hex(thread_exit.value))
@@ -301,8 +304,8 @@ class AssimiladorPython:
             if h_thread:
                 try:
                     self.driver_mmu.fechar_handle(h_thread)
-                except Exception:
-                    pass
+                except Exception as exc_th:
+                    logger.debug("Falha ao fechar handle de thread em assimilador_python: %s", exc_th)
             # NOTA: Em caso de SUCESSO, NÃO liberar addr_sp — o estado injetado no
             # processo alvo permanece íntegro sem desalocação prematura. Em falha,
             # addr_sp é obrigatoriamente liberada para eliminar memory leak no alvo.
@@ -313,5 +316,5 @@ class AssimiladorPython:
                     logger.debug("Falha ao liberar shadow page remota em assimilador_python: %s", e)
             try:
                 self.driver_mmu.fechar_handle(h_proc)
-            except Exception:
-                pass
+            except Exception as exc_hp:
+                logger.debug("Falha ao fechar handle de processo em assimilador_python: %s", exc_hp)

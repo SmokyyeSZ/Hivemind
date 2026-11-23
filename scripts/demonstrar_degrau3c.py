@@ -35,45 +35,51 @@ PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_VM_READ = 0x0010
 STILL_ACTIVE = 259
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-psapi = ctypes.WinDLL("psapi", use_last_error=True)
+if sys.platform == "win32":
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
 
-kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
 
-kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
 
-kernel32.ReadProcessMemory.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_ulonglong,
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_size_t),
-]
-kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    kernel32.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_ulonglong,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
 
-kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
 
-psapi.EnumProcesses.argtypes = [
-    ctypes.POINTER(wintypes.DWORD),
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-]
-psapi.EnumProcesses.restype = wintypes.BOOL
+    psapi.EnumProcesses.argtypes = [
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    psapi.EnumProcesses.restype = wintypes.BOOL
 
-psapi.GetModuleBaseNameW.argtypes = [
-    wintypes.HANDLE,
-    wintypes.HMODULE,
-    wintypes.LPWSTR,
-    wintypes.DWORD,
-]
-psapi.GetModuleBaseNameW.restype = wintypes.DWORD
+    psapi.GetModuleBaseNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HMODULE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    psapi.GetModuleBaseNameW.restype = wintypes.DWORD
+else:
+    kernel32 = None
+    psapi = None
 
 
 def encontrar_pid_por_nome(nome_executavel: str) -> Optional[int]:
     """Localiza o PID do primeiro processo ativo cujo executável corresponde ao nome."""
+    if kernel32 is None or psapi is None:
+        return None
     max_pids = 4096
     pids_arr = (wintypes.DWORD * max_pids)()
     bytes_ret = wintypes.DWORD(0)
@@ -104,6 +110,8 @@ def encontrar_pid_por_nome(nome_executavel: str) -> Optional[int]:
 
 def ler_bytes_remotos(pid: int, endereco: int, tamanho: int) -> bytes:
     """Lê 'tamanho' bytes no espaço de endereçamento do PID via ReadProcessMemory."""
+    if kernel32 is None:
+        return b""
     h_proc = kernel32.OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, False, pid)
     if not h_proc:
         return b""
@@ -118,6 +126,8 @@ def ler_bytes_remotos(pid: int, endereco: int, tamanho: int) -> bytes:
 
 def verificar_processo_vivo(pid: int) -> tuple[bool, int]:
     """Consulta GetExitCodeProcess retornando (esta_ativo, exit_code)."""
+    if kernel32 is None:
+        return False, -1
     h_proc = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION, False, pid)
     if not h_proc:
         return False, -1
@@ -252,11 +262,18 @@ def executar_demonstracao(pid_arg: Optional[int], padrao_override: Optional[str]
         return 0 if vivo else 1
     finally:
         if proc_filho is not None:
-            proc_filho.terminate()
-            try:
-                proc_filho.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc_filho.kill()
+            if proc_filho.poll() is None:
+                proc_filho.terminate()
+                try:
+                    proc_filho.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc_filho.kill()
+                    try:
+                        proc_filho.wait(timeout=2)
+                    except subprocess.TimeoutExpired as exc_kill:
+                        sys.stderr.write(f"[AVISO] Timeout ao encerrar proc_filho: {exc_kill}\n")
+            if proc_filho.stdout is not None and not proc_filho.stdout.closed:
+                proc_filho.stdout.close()
 
 
 def main() -> int:

@@ -34,8 +34,8 @@ def main() -> None:
         print("[HIVEMIND] Pressione Enter quando o processo vítima estiver em execução...", end="")
         try:
             input()
-        except EOFError:
-            pass
+        except EOFError as exc_eof:
+            sys.stderr.write(f"[AVISO] Stdin fechado ({exc_eof}); prosseguindo auto-detecção.\n")
         pid_vitima = assimilador.localizar_pid("vitima_laboratorio")
 
     if not pid_vitima:

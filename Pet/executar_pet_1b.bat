@@ -9,8 +9,16 @@ echo =================================================================
 echo.
 
 cd /d "%~dp0"
-if exist "Hivemind\Hivemind\pet_desktop.py" (
-    cd "Hivemind\Hivemind"
+if not exist "pet_desktop.py" (
+    if exist "Pet\pet_desktop.py" (
+        cd "Pet"
+    ) else if exist "Hivemind\Hivemind\Pet\pet_desktop.py" (
+        cd "Hivemind\Hivemind\Pet"
+    ) else (
+        echo [-] ERRO: Script 'pet_desktop.py' nao encontrado em "%~dp0".
+        pause
+        exit /b 1
+    )
 )
 
 :: Verifica a imagem do pet
@@ -20,8 +28,8 @@ if not exist "pet_fungo.jpg" (
     exit /b 1
 )
 
-:: Executa o pet com o modelo 1B
-python pet_desktop.py --foto pet_fungo.jpg --nome Cordy --modelo llama3.2:1b --velocidade 2
+:: Executa o pet com o modelo 1B (repassa argumentos extras via %*)
+python pet_desktop.py --foto pet_fungo.jpg --nome Cordy --modelo llama3.2:1b --velocidade 2 %*
 
 if %ERRORLEVEL% NEQ 0 (
     echo.

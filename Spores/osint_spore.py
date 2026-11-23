@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import List, Optional
+import urllib.parse
 
 import requests
 
@@ -65,15 +66,21 @@ class OSINTSpore(SporeBase):
             return None
 
         self.estado.energia -= 0.10
+        host = (urllib.parse.urlparse(target_url).hostname or "").strip().lower()
+        loopback = host in {"127.0.0.1", "localhost", "::1"}
         try:
-            resp = requests.get(target_url, timeout=timeout)
-            servidor = resp.headers.get("Server", "Oculto/Não informado")
+            with requests.Session() as sessao:
+                if loopback:
+                    sessao.trust_env = False
+                with sessao.get(target_url, timeout=timeout) as resp:
+                    servidor = resp.headers.get("Server", "Oculto/Não informado")
+                    status_code = resp.status_code
             self.atualizar_crenca_bayesiana(0.80, 0.25)
             return self.emitir_pacote(
                 CategoriaIntel.RECON,
                 target_url,
                 "HTTP_Banner",
-                f"Status={resp.status_code} | Server={servidor}",
+                f"Status={status_code} | Server={servidor}",
             )
         except requests.RequestException as exc:
             self.estado.paranoia += 0.25

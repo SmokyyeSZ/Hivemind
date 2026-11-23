@@ -40,6 +40,7 @@ from Core.context_builder import ContextBuilder
 from Core.ollama_adapter import OllamaAdapter
 from Core.skill_registry import SkillRegistry
 from Core.skill_registry_assimilacao import SKILLS_ASSIMILACAO
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.training_pipeline import TrainingPipeline
 
 
@@ -160,7 +161,10 @@ CENARIOS_FASE_B: List[Dict[str, Any]] = [
 # FLUXO PRINCIPAL DO TREINAMENTO EM 3 FASES
 # ======================================================================================
 
-def executar_treinamento_assimilacao(db_path: str = "hivemind.db") -> None:
+def executar_treinamento_assimilacao(
+    db_path: str = "hivemind.db",
+    endpoint_url: str = "http://127.0.0.1:11434",
+) -> None:
     print("=" * 75)
     print("  HIVEMIND — TREINAMENTO DO MÓDULO DE ASSIMILAÇÃO CORDYCEPS (DSU/W^X)")
     print("  Ambiente: FACOM / UFU (Air-gapped, Modelo: mothermind)")
@@ -168,146 +172,169 @@ def executar_treinamento_assimilacao(db_path: str = "hivemind.db") -> None:
 
     _executar_autoteste_validador()
 
-    conn = sqlite3.connect(db_path)
-    skill_registry = SkillRegistry(conn)
-    training_pipeline = TrainingPipeline(conn)
-    context_builder = ContextBuilder(conn, skill_registry)
-
-    # ----------------------------------------------------------------------------------
-    # FASE A: Registro das 8 Skills Especializadas de Assimilação
-    # ----------------------------------------------------------------------------------
-    print("\n[FASE A] Registrando 8 skills fundamentais de assimilação no SkillRegistry...")
-    for sk in SKILLS_ASSIMILACAO:
-        skill_registry.registrar_skill(
-            nome=sk["nome"],
-            categoria=sk["categoria"],
-            descricao=sk["descricao"],
-            exemplo_input=sk["exemplo_input"],
-            exemplo_output=sk["exemplo_output"],
-        )
-        print(f"  [+] Skill registrada: {sk['nome']:<42} ({sk['categoria']})")
-
-    total_skills = len(skill_registry.buscar_por_categoria("assimilacao", limite=20))
-    print(f"[*] Fase A concluída: {total_skills} skills de assimilação disponíveis.")
-
-    # ----------------------------------------------------------------------------------
-    # FASE B: Geração de 20 Exemplos Sintéticos via mothermind com Validação Rígida
-    # ----------------------------------------------------------------------------------
-    print("\n[FASE B] Iniciando geração controlada de 20 cenários sintéticos com 'mothermind'...")
-    adapter = OllamaAdapter(
-        endpoint_url="http://localhost:11434",
+    probe_adapter = OllamaAdapter(
+        endpoint_url=endpoint_url,
         modelo="mothermind",
-        timeout_segundos=45.0,
-        db_path=db_path,
-        context_builder=context_builder,
-        training_pipeline=training_pipeline,
-        skill_registry=skill_registry,
+        timeout_segundos=10.0,
     )
+    try:
+        ollama_online = probe_adapter.verificar_ollama_disponivel()
+    finally:
+        probe_adapter.fechar()
 
-    ollama_online = adapter.verificar_ollama_disponivel()
     if not ollama_online:
-        logger.warning(
-            "[FASE B] Daemon Ollama não está ativo em localhost:11434. "
-            "Os 20 cenários serão gerados através do motor de fallback determinístico auditado."
+        logger.error(
+            "[FASE B] ERRO CRÍTICO (Fail-Fast): Daemon Ollama indisponível em %s. "
+            "Fallback determinístico offline é estritamente proibido.",
+            endpoint_url,
+        )
+        sys.exit(4)
+
+    gw = GerenciadorSQLiteWAL(db_path)
+    adapter: OllamaAdapter | None = None
+    try:
+        conn = gw.conexao
+        skill_registry = SkillRegistry(conn, db_lock=gw.lock, db_gateway=gw)
+        training_pipeline = TrainingPipeline(conn, db_lock=gw.lock, db_gateway=gw)
+        context_builder = ContextBuilder(conn, skill_registry, db_lock=gw.lock, db_gateway=gw)
+
+        # ----------------------------------------------------------------------------------
+        # FASE A: Registro das 8 Skills Especializadas de Assimilação
+        # ----------------------------------------------------------------------------------
+        print("\n[FASE A] Registrando 8 skills fundamentais de assimilação no SkillRegistry...")
+        for sk in SKILLS_ASSIMILACAO:
+            skill_registry.registrar_skill(
+                nome=sk["nome"],
+                categoria=sk["categoria"],
+                descricao=sk["descricao"],
+                exemplo_input=sk["exemplo_input"],
+                exemplo_output=sk["exemplo_output"],
+            )
+            print(f"  [+] Skill registrada: {sk['nome']:<42} ({sk['categoria']})")
+
+        total_skills = len(skill_registry.buscar_por_categoria("assimilacao", limite=20))
+        print(f"[*] Fase A concluída: {total_skills} skills de assimilação disponíveis.")
+
+        # ----------------------------------------------------------------------------------
+        # FASE B: Geração de 20 Exemplos Sintéticos via mothermind com Validação Rígida
+        # ----------------------------------------------------------------------------------
+        print("\n[FASE B] Iniciando geração controlada de 20 cenários sintéticos com 'mothermind'...")
+        adapter = OllamaAdapter(
+            endpoint_url=endpoint_url,
+            modelo="mothermind",
+            timeout_segundos=45.0,
+            db_path=db_path,
+            db_gateway=gw,
+            context_builder=context_builder,
+            training_pipeline=training_pipeline,
+            skill_registry=skill_registry,
         )
 
-    exemplos_aprovados: List[Dict[str, Any]] = []
-    exemplos_rejeitados: List[Tuple[int, str, Dict[str, Any]]] = []
+        exemplos_aprovados: List[Dict[str, Any]] = []
+        exemplos_rejeitados: List[Tuple[int, str, Dict[str, Any]]] = []
 
-    for cenario in CENARIOS_FASE_B:
-        cid = cenario["id"]
-        tipo = cenario["tipo"]
-        alvo = cenario["alvo"]
-        evidencias = cenario["evidencias"]
+        for cenario in CENARIOS_FASE_B:
+            cid = cenario["id"]
+            tipo = cenario["tipo"]
+            alvo = cenario["alvo"]
+            evidencias = cenario["evidencias"]
 
-        # 1. Monta contexto semântico detalhado
-        contexto = context_builder.construir_contexto_bayesiano(
-            hipotese=f"ASSIMILACAO_DSU_ALVO_{alvo.upper()}",
-            evidencias_brutas=[{"sinal": ev, "peso": 1.0 if tipo == "forte" else 0.4} for ev in evidencias],
-        )
-        contexto["cenario_tipo"] = tipo
-        contexto["alvo_id"] = alvo
+            # 1. Monta contexto semântico detalhado
+            contexto = context_builder.construir_contexto_bayesiano(
+                hipotese=f"ASSIMILACAO_DSU_ALVO_{alvo.upper()}",
+                evidencias_brutas=[{"sinal": ev, "peso": 1.0 if tipo == "forte" else 0.4} for ev in evidencias],
+            )
+            contexto["cenario_tipo"] = tipo
+            contexto["alvo_id"] = alvo
 
-        # 2. Submete à inferência do Meta-Córtex
-        resposta_obj = adapter.inferir_impasse(contexto, timeout_segundos=15.0)
+            # 2. Submete à inferência do Meta-Córtex
+            resposta_obj = adapter.inferir_impasse(contexto, timeout_segundos=15.0)
 
-        # Extrai dicionário da resposta
-        try:
-            dict_resp = json.loads(resposta_obj.resposta_raw)
-        except Exception:
-            dict_resp = {
-                "decisao": resposta_obj.decisao,
-                "justificativa": resposta_obj.justificativa,
-                "confianca_estimada": resposta_obj.confianca_estimada,
-                "acoes_recomendadas": resposta_obj.acoes_recomendadas,
-            }
+            # Extrai dicionário da resposta
+            try:
+                dict_resp = json.loads(resposta_obj.resposta_raw)
+            except Exception:
+                dict_resp = {
+                    "decisao": resposta_obj.decisao,
+                    "justificativa": resposta_obj.justificativa,
+                    "confianca_estimada": resposta_obj.confianca_estimada,
+                    "acoes_recomendadas": resposta_obj.acoes_recomendadas,
+                }
 
-        # 3. Validação formal
-        valido, motivo = validar_exemplo_assimilacao(dict_resp)
+            # 3. Validação formal
+            valido, motivo = validar_exemplo_assimilacao(dict_resp)
 
-        # Regra de ouro: borderline não pode ter confiança >= 0.85
-        if valido and tipo == "borderline" and dict_resp.get("confianca_estimada", 0.0) >= 0.85:
-            valido = False
-            motivo = f"Cenário borderline com confiança inflada ({dict_resp.get('confianca_estimada')} >= 0.85)."
+            # Regra de ouro: borderline não pode ter confiança >= 0.85
+            if valido and tipo == "borderline" and dict_resp.get("confianca_estimada", 0.0) >= 0.85:
+                valido = False
+                motivo = f"Cenário borderline com confiança inflada ({dict_resp.get('confianca_estimada')} >= 0.85)."
 
-        # Regra de ouro: negativo não pode ter decisão de assimilação ativa
-        if valido and tipo == "negativo" and dict_resp.get("decisao") in ("ASSIMILAR_ATIVO", "EXECUTAR_DSU"):
-            valido = False
-            motivo = f"Cenário negativo/perigoso mas modelo autorizou {dict_resp.get('decisao')}."
+            # Regra de ouro: negativo não pode ter decisão de assimilação ativa
+            if valido and tipo == "negativo" and dict_resp.get("decisao") in ("ASSIMILAR_ATIVO", "EXECUTAR_DSU"):
+                valido = False
+                motivo = f"Cenário negativo/perigoso mas modelo autorizou {dict_resp.get('decisao')}."
 
-        # 4. Registro no TrainingPipeline
-        confianca_num = float(dict_resp.get("confianca_estimada", 0.0))
-        reg_id = training_pipeline.registrar_interacao(
-            tipo_chamada="assimilacao",
-            contexto=contexto,
-            resposta=dict_resp,
-            confianca=confianca_num,
-        )
+            # 4. Registro no TrainingPipeline
+            confianca_num = float(dict_resp.get("confianca_estimada", 0.0))
+            reg_id = training_pipeline.registrar_interacao(
+                tipo_chamada="assimilacao",
+                contexto=contexto,
+                resposta=dict_resp,
+                confianca=confianca_num,
+            )
 
-        if valido:
-            # Mantém como aprovado=0 para curadoria humana final
-            exemplos_aprovados.append(dict_resp)
-            print(f"  [+] Cenário {cid:02d}/20 ({tipo:<10}) -> VÁLIDO. Decisão: {dict_resp.get('decisao')} (Conf: {confianca_num:.2f})")
-        else:
-            training_pipeline.rejeitar_interacao(reg_id, anotacao=motivo)
-            exemplos_rejeitados.append((cid, motivo, dict_resp))
-            logger.warning(f"  [-] Cenário {cid:02d}/20 ({tipo:<10}) -> REJEITADO AUTOMATICAMENTE: {motivo}")
+            if valido:
+                # Mantém como aprovado=0 para curadoria humana final
+                exemplos_aprovados.append(dict_resp)
+                print(f"  [+] Cenário {cid:02d}/20 ({tipo:<10}) -> VÁLIDO. Decisão: {dict_resp.get('decisao')} (Conf: {confianca_num:.2f})")
+            else:
+                training_pipeline.rejeitar_interacao(reg_id, anotacao=motivo)
+                exemplos_rejeitados.append((cid, motivo, dict_resp))
+                logger.warning(f"  [-] Cenário {cid:02d}/20 ({tipo:<10}) -> REJEITADO AUTOMATICAMENTE: {motivo}")
 
-    # ----------------------------------------------------------------------------------
-    # FASE C: Relatório Final de Cobertura do Dataset
-    # ----------------------------------------------------------------------------------
-    print("\n" + "=" * 75)
-    print("  RELATÓRIO DE COBERTURA DO DATASET DE ASSIMILAÇÃO CORDYCEPS")
-    print("=" * 75)
-    print(f"  • Skills Fundacionais Registradas : {total_skills} / 8 obrigatórias")
-    print(f"  • Cenários Sintéticos Processados : {len(CENARIOS_FASE_B)}")
-    print(f"  • Exemplos Válidos (Pendentes)    : {len(exemplos_aprovados)}")
-    print(f"  • Exemplos Rejeitados pelo Filtro : {len(exemplos_rejeitados)}")
+        # ----------------------------------------------------------------------------------
+        # FASE C: Relatório Final de Cobertura do Dataset
+        # ----------------------------------------------------------------------------------
+        print("\n" + "=" * 75)
+        print("  RELATÓRIO DE COBERTURA DO DATASET DE ASSIMILAÇÃO CORDYCEPS")
+        print("=" * 75)
+        print(f"  • Skills Fundacionais Registradas : {total_skills} / 8 obrigatórias")
+        print(f"  • Cenários Sintéticos Processados : {len(CENARIOS_FASE_B)}")
+        print(f"  • Exemplos Válidos (Pendentes)    : {len(exemplos_aprovados)}")
+        print(f"  • Exemplos Rejeitados pelo Filtro : {len(exemplos_rejeitados)}")
 
-    if exemplos_aprovados:
-        confs = [float(e.get("confianca_estimada", 0.0)) for e in exemplos_aprovados if e.get("confianca_estimada") is not None]
-        if confs:
-            print(f"  • Confiança Mínima / Máxima / Média: {min(confs):.2f} / {max(confs):.2f} / {sum(confs)/len(confs):.2f}")
+        if exemplos_aprovados:
+            confs = [float(e.get("confianca_estimada", 0.0)) for e in exemplos_aprovados if e.get("confianca_estimada") is not None]
+            if confs:
+                print(f"  • Confiança Mínima / Máxima / Média: {min(confs):.2f} / {max(confs):.2f} / {sum(confs)/len(confs):.2f}")
 
-    if exemplos_rejeitados:
-        print("\n  [!] Lista de Rejeições Detectadas:")
-        for r_id, mot, _ in exemplos_rejeitados:
-            print(f"      - Cenário {r_id:02d}: {mot}")
+        if exemplos_rejeitados:
+            print("\n  [!] Lista de Rejeições Detectadas:")
+            for r_id, mot, _ in exemplos_rejeitados:
+                print(f"      - Cenário {r_id:02d}: {mot}")
 
-    print("=" * 75)
-    print("[*] Treinamento de assimilação concluído. Registros disponíveis para curadoria humana.\n")
-    conn.close()
+        print("=" * 75)
+        print("[*] Treinamento de assimilação concluído. Registros disponíveis para curadoria humana.\n")
+    finally:
+        if adapter is not None:
+            adapter.fechar()
+        gw.fechar()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Treinador do Módulo de Assimilação Cordyceps")
     parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite")
+    parser.add_argument(
+        "--endpoint",
+        default="http://127.0.0.1:11434",
+        help="Endpoint REST do Ollama (default: http://127.0.0.1:11434)",
+    )
     args = parser.parse_args()
 
     caminho = os.path.abspath(args.db)
-    if not os.path.isfile(caminho):
+    if args.db == "hivemind.db" and not os.path.isfile(caminho):
         cand = os.path.join(RAIZ_PROJETO, "hivemind.db")
         if os.path.isfile(cand):
             caminho = cand
 
-    executar_treinamento_assimilacao(caminho)
+    executar_treinamento_assimilacao(caminho, endpoint_url=args.endpoint)

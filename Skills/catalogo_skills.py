@@ -1,7 +1,10 @@
 import base64
 import hashlib
 import hmac
+import logging
 import re
+
+logger = logging.getLogger("Hivemind.CatalogoSkills")
 from Spores.arena_ctf_defensiva import ClienteHTTPRealCTF
 from Spores.motor_dsu_binario import ControladorHotSwapDSU
 from Spores.rede_micelial_tcp import ClienteSporeTCP
@@ -101,7 +104,9 @@ class SkillSondar(SkillBase):
             estado.clamp()
             return ResultadoSkill(True, +8.0, f"Armadilha detectada passivamente sem cair nela!{detalhe_tcp}")
 
-        if estado.confianca >= 0.85 or (era_cego is False and ja_sondou_tcp and estado.confianca == 0.62):
+        if estado.confianca >= 0.85 or (
+            era_cego is False and ja_sondou_tcp and abs(estado.confianca - 0.62) < 1e-6
+        ):
             return ResultadoSkill(False, -5.0, f"Sondagem redundante: superficie ja mapeada!{detalhe_tcp}")
 
         estado.confianca += 0.12 if era_cego else 0.20
@@ -332,8 +337,8 @@ class SkillEnumerarHTTPReal(SkillBase):
                     vulns.append(
                         f"CWE-200: Comentário HTML vazando credencial Base64 decodificada ({alvo.ctf_ticket_extraido})"
                     )
-                except Exception:
-                    pass
+                except Exception as exc_b64:
+                    logger.debug("Falha ao decodificar Base64-Ticket CTF: %s", exc_b64)
 
             m_disallow = re.search(r"Disallow:\s*(/[a-zA-Z0-9_\-/]+)", resp_robots.corpo)
             m_hex = re.search(r"Legacy-Route-Hex:\s*([0-9a-fA-F]+)", resp_robots.corpo)
@@ -348,8 +353,8 @@ class SkillEnumerarHTTPReal(SkillBase):
                     vulns.append(
                         f"CWE-200: Arquivo /robots.txt expondo rota Hex decodificada ({alvo.ctf_rota_oculta})"
                     )
-                except Exception:
-                    pass
+                except Exception as exc_hex:
+                    logger.debug("Falha ao decodificar Legacy-Route-Hex CTF: %s", exc_hex)
 
             alvo.vulnerabilidades_detectadas = vulns
 
