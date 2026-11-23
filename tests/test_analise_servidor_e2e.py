@@ -152,13 +152,46 @@ class TestAnaliseServidorE2E(unittest.TestCase):
             gw.fechar()
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        # PEP pré-spawn OpenSSH
+        # PEP pré-spawn OpenSSH: aceita caminhos Windows/POSIX em -i e -o UserKnownHostsFile/ControlPath,
+        # mantendo bloqueio estrito contra metacaracteres e backslash fora de parâmetros de caminho.
+        for good_argv in (
+            [
+                "ssh",
+                "-n",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                r"UserKnownHostsFile=C:\Users\Lab\known_hosts",
+                "-i",
+                r"C:\Users\Lab\id_ed25519",
+                "audit@10.0.0.5",
+                "uname -a",
+            ],
+            [
+                "ssh",
+                "-i",
+                "/home/secops/.ssh/id_ed25519",
+                "-o",
+                "ControlPath=/run/user/1000/hm_ssh/cm.sock",
+                "audit@10.0.0.5",
+                "uname -a",
+            ],
+        ):
+            self.assertEqual(validar_argv_ssh_seguro(good_argv), tuple(good_argv))
+
         for bad_argv in (
             ["ssh", "-oProxyCommand=nc 127.0.0.1 4444", "user@127.0.0.1", "uname -a"],
             ["ssh", "-o", "LocalCommand=id", "user@127.0.0.1", "uname -a"],
             ["ssh", "-o", "PermitLocalCommand=yes", "user@127.0.0.1", "uname -a"],
+            ["ssh", "-o", r"ProxyCommand=C:\evil.exe", "user@127.0.0.1", "uname -a"],
             ["ssh", "-F", "/tmp/evil_cfg", "user@127.0.0.1", "uname -a"],
             ["ssh", "-I", "/tmp/evil.so", "user@127.0.0.1", "uname -a"],
+            ["ssh", "-i", "-oProxyCommand=id", "user@127.0.0.1", "uname -a"],
+            ["ssh", "-i", r"C:\key$(id)", "user@127.0.0.1", "uname -a"],
+            ["ssh", "-i", "uname -a"],
+            ["ssh", r"user@127.0.0.1\evil", "uname -a"],
+            ["ssh", "user@127.0.0.1", r"uname -a\\"],
             ["ssh", "user@127.0.0.1", "uname -a && id"],
             ["ssh", "user@127.0.0.1", "id | cat"],
             ["ssh", "user@127.0.0.1", "python3 -c 'print(1)'"],

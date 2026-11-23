@@ -1,7 +1,11 @@
 # HIVEMIND (FACOM / UFU) — Guia Completo de Uso, Migração e Requisitos para Arch Linux Hardened + Hyprland
 
 > **Guia técnico de referência para o Operador Humano e para o Antigravity no Arch Linux.**
-> Estado verificado do repositório: **`work/ufu-development`** (`137460f` / tag `milestone/2026-11-19_analise_completa_servidor_externa_interna_ssh` — **Ciclo 006**, Regras v2.0, Cofres Obsidian e Portabilidade `unittest discover` Linux).
+> Estado verificado do repositório: **`work/ufu-development`** (`Ciclo 006.1` — Otimizações KV Cache/Ollama `mothermind`, 21 sondas POSIX, SSH BatchMode, ondas paralelas `EXECUTAR_ONDA` no Q2, Cofres Obsidian e Portabilidade Win32/Arch Linux).
+
+> [!IMPORTANT]
+> **Onde abrir o Antigravity no Arch Linux (Crítico para não perder as regras!):**
+> Abra **SEMPRE** a pasta raiz **`Estudos/`** (que contém `AGENTS.md` e `.agents/`), e **nunca** abra diretamente `Hivemind/Hivemind/` como raiz do workspace. Abrir direto uma subpasta faz o agente no Arch operar sem as diretrizes globais (`AGENTS.md`) e sem as skills de `.agents/`.
 
 ---
 
@@ -23,7 +27,7 @@ Dentro de **`Hivemind/Hivemind/`**:
 | :--- | :--- | :--- |
 | **CLI & Cockpit** | `main.py` | Ponto de entrada único: `recon`, `operar`, `status`, `meta`, `demo`, `policy`, `tool`, `swarm`, `db`, `dossie` (`list`/`show`/`run`/`export-md`), `shell`, `ui` (`monitor`). |
 | **Córtex Central** | `mother.py` | Classe `MotherMind`: orquestra Tríade, `EscudoSimplexRTA`, `PolicyEngine`, `TerminalToolHarness`, `OllamaAdapter`, aprendizado SQLite WAL e persistência `dossie_servidores_alvo`. |
-| **Analisador Externo+Interno** | `Core/analisador_servidor.py` | Núcleo 100% stdlib com `_SONDAS_INTERNAS_ALLOWLIST` (13 sondas), `ConectorInternoServidor` (`LOCAL_OS` / OpenSSH `BatchMode` + `ControlMaster` em `$XDG_RUNTIME_DIR`/`tempfile` `0700` `< 100 B`), parsers `nmap`/`curl`/`tcp_sonda`/`ss -tulpn`/`netstat -ano`/`tasklist`, `CorrelatorExternoInterno` e exportador Obsidian (`exportar_dossie_obsidian_md`). |
+| **Analisador Externo+Interno** | `Core/analisador_servidor.py` | Núcleo 100% stdlib com `_SONDAS_INTERNAS_ALLOWLIST` (21 sondas POSIX + 3 Win32), `ConectorInternoServidor` (`LOCAL_OS` / OpenSSH `BatchMode` + `ControlMaster` em `$XDG_RUNTIME_DIR`/`tempfile` `0700` `< 100 B`, coleta SUID/caps parcial sob `rc in (0,1)`), parsers `nmap`/`curl`/`tcp_sonda`/`ss -tulpn`/`netstat -ano`/`tasklist`, `CorrelatorExternoInterno` e exportador Obsidian (`exportar_dossie_obsidian_md`). |
 | **Hemisférios** | `yuki_e_nythral.py` | `HemisferioYuki` (homeostase/entropia) e `HemisferioNythral` (castas/skills). |
 | **Cockpit TUI `btop++`** | `Core/tui_colonia.py` | Motor TUI 100% stdlib: `CellGrid` diferencial (`?2026h`/`?2026l`), `quebrar_texto_multilinha()` (word-wrap sem `…`), scroll independente Q3/Q4 (`PageUp`/`PageDown` + SGR `64`/`65`), `F2`/`/expand`, `F3`/`/mouse`, `RasterizadorBraille`, `ParserEntradaVT`, `TerminalRawGuard`, `ObservadorSQLiteHibrido` (`?mode=ro` incluindo contagem/risco de `dossie_servidores_alvo`). |
 | **MotherMind Soberana** | `Core/console_soberano.py` | `ProcessadorSoberanoMotherMind` + `MotherMindConsoleWorker`: agente cognitivo multi-passo ReAct ($K_{\max}=4$, `10`/teto `12` em auditoria completa) dirigido por LLM com streaming `[FASE EXTERNA]`/`[FASE INTERNA]`/`[CORRELACAO EXTERNA x INTERNA]`, *Target Scope Pinning*, `[PEP-SSH-VETO]` contra `ssh` livre, `<OBSERVACAO_STDOUT_NAO_CONFIAVEL>`, comandos `/analisar` e `/dossie [export]`. |
@@ -45,8 +49,9 @@ Todo o aprendizado da colônia permanece portátil em **`hivemind.db`** (SQLite 
 ### Fronteiras de Escopo (Estado Atual & Limitações Honestas)
 - **O que roda nativamente no Arch Linux:** `main.py ui`/`monitor`/`shell`/`dossie`/`swarm`/`tool`/`policy`/`db`, análise completa Externa + Interna (`/analisar`, `/dossie`), `ConectorInternoServidor` (`LOCAL_OS` e OpenSSH `BatchMode` + `ControlMaster`), `CorrelatorExternoInterno`, `OrquestradorColoniaViva`, exportação Obsidian (`Vault_HIVEMIND/`) e toda a suíte `tests/` (pulando apenas testes de MMU Win32/x64 e `PyQt6`).
 - **O que é exclusivo de Windows x64 (não executa no Linux):** subsistema Win32 MMU/ntdll (`Skills/driver_mmu_win32.py`, `Skills/assimilador_*`, `Core/pattern_scanner_win32.py`, `Core/native_resolver_win32.py`, `Spores/motor_dsu_binario.py`) e Desktop Pet (`PyQt6`).
-- **Atenção sobre Paralelismo dos Esporos vs `/analisar`:** Hoje, `swarm run` dispara múltiplos Spores simultâneos nos slots de Q2 (ex.: `tcp_sonda`/`nmap`/`curl` em lote), enquanto `/analisar` executa o loop ReAct da MotherMind despachando 1 `TarefaColonia` por passo e grava em `dossie_servidores_alvo`.
-- **Limitações honestas sem privilégios `root` / `sudo -n`:** No Arch Linux como usuário comum sem regra `NOPASSWD` no `sudoers`, `sudo -n -l` retorna falha não-fatal (`sudo_nopasswd=False`) e `ss -tulpn` omite a coluna `users:(("proc",pid=...))`; o parser dual-stack preserva todos os sockets passivos (`LISTEN`/`UNCONN`) mantendo `status_coleta="PARCIAL"`. Já no `nmap` sem `root`, prefira **`-sT`** (`TCP connect()`), pois `-sS` exige `CAP_NET_RAW`/`root`.
+- **Paralelismo dos Esporos vs `/analisar`:** `swarm run` dispara múltiplos Spores em lote no Q2, e dentro de `/analisar` / ReAct a `MotherMind` já pode escolher **`modo="EXECUTAR_ONDA"`** (`tarefas_paralelas`) para disparar múltiplas sondas externas simultâneas nos Esporos do Q2 antes da fase interna (`conector_interno`).
+- **Limitações honestas sem privilégios `root` / `sudo -n`:** No Arch Linux como usuário comum sem regra `NOPASSWD` no `sudoers`, `sudo -n -l` retorna falha não-fatal (`sudo_nopasswd=False`), `nft`/`iptables`/`ufw` não listam regras privilegiadas (`firewall_resumo` vazio) e `ss -tulpn` omite a coluna `users:(("proc",pid=...))`; o parser dual-stack preserva todos os sockets passivos (`LISTEN`/`UNCONN`) e enriquece o PID via `ps`, mantendo `status_coleta="PARCIAL"`. Já `find`/`getcap` aproveitam binários SUID/caps legíveis mesmo quando algum subdiretório restrito gera `rc=1`. Para `nmap` sem `root`, prefira **`-sT`** (`TCP connect()`), pois `-sS` exige `CAP_NET_RAW`/`root`.
+- **Nota sobre `tcp_sonda` vs ferramentas externas:** `tcp_sonda` no Q2 usa o protocolo JSON micelial (`ClienteSporeTCP`), voltado a nós/serviços compatíveis ou JSON; para servidores gerais da UFU/Lab (SSH, HTTP/HTTPS, bancos, RPC), use **`nmap`**, **`curl`**, **`dig`**, **`whois`** ou **`openssl`** cadastrados no `tool_registry`.
 
 ### Regras Inegociáveis para Agentes (Antigravity no Arch)
 1. **Air-Gap Git Absoluto (`AGENTS.md`):** Repositório exclusivamente local. **Nunca** executar `git push`, `git remote add`, `gh` ou qualquer upload externo.
@@ -131,8 +136,8 @@ sudo pacman -S --needed python openssh iproute2 nmap curl bind whois tcpdump git
 
 ## 3. Como Transferir Windows ↔ Arch via Pendrive Sem Perder Nada
 
-1. **Estrutura recomendada para copiar no pendrive:**
-   Não copie só o miolo interno — copie a árvore completa de `Estudos/` mantendo os caminhos relativos intactos:
+1. **Estrutura obrigatória ao copiar para o pendrive (não abra só a subpasta!):**
+   Copie a árvore completa a partir de `Estudos/` (garantindo que **`AGENTS.md`** e **`.agents/`** estejam juntos do `Hivemind/`) e, no Arch Linux, **abra o workspace no diretório raiz `Estudos/`**:
    ```text
    Estudos/
    ├── AGENTS.md                   <- Diretrizes carregadas por qualquer Antigravity

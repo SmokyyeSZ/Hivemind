@@ -693,8 +693,22 @@ def postura_indisponivel_padrao(
     )
 
 
-def _conter_metacaractere_proibido(valor: str) -> Optional[str]:
-    for ch in _METACARACTERES_PROIBIDOS_SSH:
+_METACARACTERES_PROIBIDOS_CAMINHO_SSH: Tuple[str, ...] = tuple(
+    ch for ch in _METACARACTERES_PROIBIDOS_SSH if ch != "\\"
+)
+
+
+def _conter_metacaractere_proibido(
+    valor: str,
+    *,
+    permitir_separador_windows: bool = False,
+) -> Optional[str]:
+    lista = (
+        _METACARACTERES_PROIBIDOS_CAMINHO_SSH
+        if permitir_separador_windows
+        else _METACARACTERES_PROIBIDOS_SSH
+    )
+    for ch in lista:
         if ch in valor:
             return ch
     if any(ord(c) < 32 for c in valor):
@@ -702,11 +716,34 @@ def _conter_metacaractere_proibido(valor: str) -> Optional[str]:
     return None
 
 
+def _conter_metacaractere_caminho_proibido(valor: str) -> Optional[str]:
+    return _conter_metacaractere_proibido(valor, permitir_separador_windows=True)
+
+
 def _normalizar_host_ssh_bruto(host_bruto: str) -> str:
     txt = str(host_bruto or "").strip()
     if txt.startswith("[") and txt.endswith("]"):
         txt = txt[1:-1].strip()
     return txt
+
+
+def _validar_caminho_local_ssh(
+    raw: Optional[str],
+    rotulo_erro: str,
+    *,
+    exigir_arquivo: bool = False,
+) -> Optional[str]:
+    if raw is None or not str(raw).strip():
+        return None
+    cand = str(raw).strip()
+    if cand.startswith("-") or _conter_metacaractere_caminho_proibido(cand) is not None:
+        raise ValueError(f"{rotulo_erro} inseguro: {cand!r}")
+    expandido = os.path.expanduser(cand)
+    if _conter_metacaractere_caminho_proibido(expandido) is not None:
+        raise ValueError(f"{rotulo_erro} expandido inseguro: {cand!r}")
+    if exigir_arquivo and not os.path.isfile(expandido):
+        raise ValueError(f"Arquivo de chave privada SSH não encontrado: {cand!r}")
+    return os.path.abspath(expandido) if exigir_arquivo else expandido
 
 
 def validar_spec_conexao_ssh(cfg: ConfigConexaoSSH) -> ConfigConexaoSSH:
@@ -758,21 +795,16 @@ def validar_spec_conexao_ssh(cfg: ConfigConexaoSSH) -> ConfigConexaoSSH:
     ):
         raise ValueError(f"connect_timeout_s fora de 1..30s: {cfg.connect_timeout_s!r}")
 
-    chave_limpa: Optional[str] = None
-    if cfg.chave_privada is not None and str(cfg.chave_privada).strip():
-        chave_cand = str(cfg.chave_privada).strip()
-        if chave_cand.startswith("-") or _conter_metacaractere_proibido(chave_cand) is not None:
-            raise ValueError(f"Caminho de chave privada SSH inseguro: {chave_cand!r}")
-        if not os.path.isfile(chave_cand):
-            raise ValueError(f"Arquivo de chave privada SSH não encontrado: {chave_cand!r}")
-        chave_limpa = os.path.abspath(chave_cand)
-
-    kh_limpo: Optional[str] = None
-    if cfg.known_hosts_file is not None and str(cfg.known_hosts_file).strip():
-        kh_cand = str(cfg.known_hosts_file).strip()
-        if kh_cand.startswith("-") or _conter_metacaractere_proibido(kh_cand) is not None:
-            raise ValueError(f"Caminho known_hosts_file inseguro: {kh_cand!r}")
-        kh_limpo = kh_cand
+    chave_limpa = _validar_caminho_local_ssh(
+        cfg.chave_privada,
+        "Caminho de chave privada SSH",
+        exigir_arquivo=True,
+    )
+    kh_limpo = _validar_caminho_local_ssh(
+        cfg.known_hosts_file,
+        "Caminho known_hosts_file",
+        exigir_arquivo=False,
+    )
 
     return ConfigConexaoSSH(
         host=host_limpo,
@@ -807,10 +839,44 @@ def validar_argv_ssh_seguro(
     if bin_base != "ssh":
         raise ValueError(f"Binário inesperado em argv SSH: {tokens[0]!r}")
 
+    opcoes_caminho_o = ("userknownhostsfile", "controlpath", "identityfile")
+
+    def _validar_opcao_o(op_val: str) -> None:
+        chave_op, sep_op, val_op = op_val.partition("=")
+        chave_op_l = chave_op.strip().lower()
+        if _conter_metacaractere_proibido(chave_op) is not None:
+            raise ValueError(f"Metacaractere proibido em chave de opção '-o': {op_val!r}")
+        if chave_op_l in _OPCOES_O_PROIBIDAS_SSH:
+            raise ValueError(f"Opção OpenSSH perigosa proibida (-o {chave_op_l}): {op_val!r}")
+        if sep_op and chave_op_l in opcoes_caminho_o:
+            if _conter_metacaractere_caminho_proibido(val_op) is not None:
+                raise ValueError(f"Metacaractere proibido em caminho da opção '-o': {op_val!r}")
+        elif _conter_metacaractere_proibido(op_val) is not None:
+            raise ValueError(f"Metacaractere proibido em opção '-o': {op_val!r}")
+
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
-        if _conter_metacaractere_proibido(tok) is not None:
+
+        if tok == "-i":
+            if idx + 1 >= len(tokens):
+                raise ValueError("Flag SSH '-i' sem caminho de chave.")
+            if exigir_sonda_allowlist and idx + 1 >= len(tokens) - 1:
+                raise ValueError("Flag SSH '-i' não pode ocupar o comando remoto final.")
+            path_i = tokens[idx + 1]
+            if not path_i or path_i.startswith("-") or _conter_metacaractere_caminho_proibido(path_i) is not None:
+                raise ValueError(f"Caminho de chave inválido em '-i': {path_i!r}")
+            idx += 2
+            continue
+
+        if tok.startswith("-i") and len(tok) > 2:
+            path_i = tok[2:]
+            if not path_i or path_i.startswith("-") or _conter_metacaractere_caminho_proibido(path_i) is not None:
+                raise ValueError(f"Caminho de chave inválido em '{tok!r}'.")
+            idx += 1
+            continue
+
+        if _conter_metacaractere_proibido(tok) is not None and not (tok.startswith("-o") and len(tok) > 2):
             raise ValueError(f"Metacaractere proibido em argumento SSH: {tok!r}")
 
         if tok in _FLAGS_PROIBIDAS_SSH or any(
@@ -821,20 +887,14 @@ def validar_argv_ssh_seguro(
         if tok == "-o":
             if idx + 1 >= len(tokens):
                 raise ValueError("Flag SSH '-o' sem valor.")
-            op_val = tokens[idx + 1]
-            if _conter_metacaractere_proibido(op_val) is not None:
-                raise ValueError(f"Metacaractere proibido em opção '-o': {op_val!r}")
-            chave_op = op_val.split("=", 1)[0].strip().lower()
-            if chave_op in _OPCOES_O_PROIBIDAS_SSH:
-                raise ValueError(f"Opção OpenSSH perigosa proibida (-o {chave_op}): {op_val!r}")
+            if exigir_sonda_allowlist and idx + 1 >= len(tokens) - 1:
+                raise ValueError("Flag SSH '-o' não pode ocupar o comando remoto final.")
+            _validar_opcao_o(tokens[idx + 1])
             idx += 2
             continue
 
         if tok.startswith("-o") and len(tok) > 2:
-            op_val = tok[2:]
-            chave_op = op_val.split("=", 1)[0].strip().lower()
-            if chave_op in _OPCOES_O_PROIBIDAS_SSH:
-                raise ValueError(f"Opção OpenSSH perigosa proibida ({tok!r}).")
+            _validar_opcao_o(tok[2:])
 
         idx += 1
 
@@ -1330,7 +1390,7 @@ class ConectorInternoServidor:
 
         if control_path and sys.platform != "win32":
             ctrl_bytes = len(control_path.encode("utf-8"))
-            if ctrl_bytes < 100 and _conter_metacaractere_proibido(control_path) is None:
+            if ctrl_bytes < 100 and _conter_metacaractere_caminho_proibido(control_path) is None:
                 argv.extend([
                     "-o",
                     "ControlMaster=auto",
@@ -1759,16 +1819,14 @@ class ConectorInternoServidor:
         if "containers_docker" in saidas and saidas["containers_docker"].returncode == 0 and saidas["containers_docker"].stdout.strip():
             containers_resumo = [ln.strip() for ln in saidas["containers_docker"].stdout.splitlines() if ln.strip()][:20]
 
-        if "suid_bins" in saidas and saidas["suid_bins"].returncode == 0:
-            for ln in saidas["suid_bins"].stdout.splitlines():
-                ln_s = ln.strip()
-                if ln_s:
-                    suid_e_caps.append(f"[suid] {ln_s}")
-        if "caps_bins" in saidas and saidas["caps_bins"].returncode == 0:
-            for ln in saidas["caps_bins"].stdout.splitlines():
-                ln_s = ln.strip()
-                if ln_s:
-                    suid_e_caps.append(f"[cap] {ln_s}")
+        for probe_k, tag_k in (("suid_bins", "[suid]"), ("caps_bins", "[cap]")):
+            if probe_k in saidas:
+                res_k = saidas[probe_k]
+                if res_k.returncode in (0, 1) and not self._eh_erro_transporte_ssh(probe_k, res_k):
+                    for ln in res_k.stdout.splitlines():
+                        ln_s = ln.strip()
+                        if ln_s.startswith("/"):
+                            suid_e_caps.append(f"{tag_k} {ln_s}")
         suid_e_caps = suid_e_caps[:30]
 
         sockets_finais = _mesclar_sockets_com_enriquecimento(sockets_coletados, mapa_ps_posix)
@@ -2049,7 +2107,34 @@ class CorrelatorExternoInterno:
             fatores.append(("suid_incomuns", 0.15, alerta_suid))
 
         tem_wildcard = any(s.escopo_bind == "WILDCARD" for s in postura.sockets)
-        if tem_wildcard and not postura.firewall_resumo and postura.sistema_operacional.lower() == "linux":
+        so_low = postura.sistema_operacional.lower()
+        eh_linux_real = (
+            bool(so_low)
+            and "windows" not in so_low
+            and (
+                "linux" in so_low
+                or any(
+                    distro in so_low
+                    for distro in (
+                        "arch",
+                        "ubuntu",
+                        "debian",
+                        "fedora",
+                        "kali",
+                        "rhel",
+                        "centos",
+                        "alpine",
+                        "suse",
+                        "manjaro",
+                        "mint",
+                        "rocky",
+                        "alma",
+                    )
+                )
+                or bool(postura.servicos_systemd or postura.suid_e_caps)
+            )
+        )
+        if tem_wildcard and not postura.firewall_resumo and eh_linux_real:
             alerta_fw = "[CIS/FIREWALL-INEXISTENTE] Listeners wildcard detectados sem regras de firewall (nft/iptables/ufw) ativas."
             alertas.append(alerta_fw)
             fatores.append(("firewall_ausente", 0.12, alerta_fw))
