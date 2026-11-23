@@ -59,6 +59,10 @@ class ConfiguracaoLLM:
     politica_epistemica: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None
     exigir_disponibilidade: bool = False
     validar_tags_boot: bool = False
+    keep_alive: str = "30m"
+    num_ctx: Optional[int] = 6144
+    num_predict: Optional[int] = 320
+    desativar_thinking: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.modo, ModoBackendLLM):
@@ -67,6 +71,17 @@ class ConfiguracaoLLM:
             except ValueError as exc:
                 raise ValueError(f"Modo LLM desconhecido: {self.modo!r}") from exc
             object.__setattr__(self, "modo", modo_norm)
+        if self.num_ctx is not None:
+            if isinstance(self.num_ctx, bool) or int(self.num_ctx) <= 0:
+                raise ValueError(f"num_ctx deve ser inteiro > 0 (recebido: {self.num_ctx!r}).")
+            object.__setattr__(self, "num_ctx", int(self.num_ctx))
+        if self.num_predict is not None:
+            if isinstance(self.num_predict, bool) or int(self.num_predict) <= 0:
+                raise ValueError(f"num_predict deve ser inteiro > 0 (recebido: {self.num_predict!r}).")
+            object.__setattr__(self, "num_predict", int(self.num_predict))
+        keep_norm = str(self.keep_alive or "").strip() or "30m"
+        object.__setattr__(self, "keep_alive", keep_norm)
+        object.__setattr__(self, "desativar_thinking", bool(self.desativar_thinking))
 
 
 class FabricaAdaptadorLLM:
@@ -133,6 +148,10 @@ class FabricaAdaptadorLLM:
                 auditoria_interna=auditoria_interna_ollama,
                 limiar_falhas_cb=config.limiar_falhas_cb,
                 janela_reset_cb_s=config.janela_reset_cb_s,
+                keep_alive=config.keep_alive,
+                num_ctx=config.num_ctx,
+                num_predict=config.num_predict,
+                desativar_thinking=config.desativar_thinking,
             )
             if config.exigir_disponibilidade:
                 if config.validar_tags_boot:

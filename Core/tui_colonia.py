@@ -1781,7 +1781,25 @@ class CockpitColoniaTUI:
         # Linha de prompt fixa no rodapé interno do quadrante 4
         y_prompt = y + h - 2
         proc_ativo = bool(self.console_worker is not None and self.console_worker.esta_processando())
-        prefixo = "mother[...]> " if proc_ativo else "mother> "
+        if proc_ativo:
+            adapter = getattr(self.mother, "llm_adapter", None) if self.mother is not None else None
+            prog = (
+                adapter.obter_progresso_ativo()
+                if adapter is not None and hasattr(adapter, "obter_progresso_ativo")
+                else None
+            )
+            if isinstance(prog, tuple) and len(prog) == 2:
+                elapsed_s = max(0.0, float(prog[0]))
+                eval_tok = int(prog[1] or 0)
+                prefixo = (
+                    f"mother[{elapsed_s:.1f}s · {eval_tok}t]> "
+                    if eval_tok > 0
+                    else f"mother[{elapsed_s:.1f}s]> "
+                )
+            else:
+                prefixo = "mother[...]> "
+        else:
+            prefixo = "mother> "
         texto_prompt = f"{prefixo}{self._buffer_prompt}_"
         if len(texto_prompt) > iw:
             texto_prompt = prefixo + self._buffer_prompt[-(max(1, iw - len(prefixo) - 1)) :] + "_"
@@ -1969,6 +1987,9 @@ class CockpitColoniaTUI:
         periodo = 1.0 / self.fps
         if not self.somente_observador:
             self._iniciar_autodescoberta_path_async()
+            adapter_boot = getattr(self.mother, "llm_adapter", None) if self.mother is not None else None
+            if adapter_boot is not None and hasattr(adapter_boot, "aquecer_modelo_async"):
+                adapter_boot.aquecer_modelo_async()
         with TerminalRawGuard(
             habilitar_mouse=self.habilitar_mouse,
             ativar_alt_screen=True,

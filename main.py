@@ -172,6 +172,11 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
         timeout_llm = float(getattr(args, "timeout_llm", 120.0))
         if timeout_llm <= 0.0:
             raise ValueError(f"--timeout-llm deve ser maior que zero (recebido: {timeout_llm}).")
+        num_ctx_raw = getattr(args, "num_ctx", 6144)
+        num_ctx = int(num_ctx_raw) if num_ctx_raw is not None else 6144
+        if num_ctx <= 0:
+            raise ValueError(f"--num-ctx deve ser maior que zero (recebido: {num_ctx}).")
+        keep_alive = str(getattr(args, "keep_alive", "30m") or "").strip() or "30m"
         return ConfiguracaoLLM(
             modo=ModoBackendLLM.OLLAMA,
             endpoint_url=getattr(args, "endpoint", "http://127.0.0.1:11434"),
@@ -179,6 +184,8 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
             timeout_segundos=timeout_llm,
             exigir_disponibilidade=True,
             validar_tags_boot=True,
+            keep_alive=keep_alive,
+            num_ctx=num_ctx,
         )
     if modo_str == ModoBackendLLM.LLAMACPP.value:
         return ConfiguracaoLLM(
@@ -1554,6 +1561,9 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         return cod_boot
 
     try:
+        adapter_shell = getattr(mother, "llm_adapter", None)
+        if adapter_shell is not None and hasattr(adapter_shell, "aquecer_modelo_async"):
+            adapter_shell.aquecer_modelo_async()
         if args.max_spores is not None and mother.policy_engine is not None:
             mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
         orq = OrquestradorColoniaViva(mother)
@@ -1819,6 +1829,8 @@ def _adicionar_flags_llm(
     dflt_end = "http://127.0.0.1:11434" if usar_default_global else argparse.SUPPRESS
     dflt_timeout = 120.0 if usar_default_global else argparse.SUPPRESS
     dflt_gguf = None if usar_default_global else argparse.SUPPRESS
+    dflt_num_ctx = 6144 if usar_default_global else argparse.SUPPRESS
+    dflt_keep_alive = "30m" if usar_default_global else argparse.SUPPRESS
     p.add_argument(
         "--modo-llm",
         default=dflt_modo,
@@ -1834,6 +1846,17 @@ def _adicionar_flags_llm(
         help="Timeout HTTP (s) por tentativa do motor Ollama (padrão: 120.0).",
     )
     p.add_argument("--gguf", default=dflt_gguf, help="Caminho para modelo GGUF local (seleciona llamacpp).")
+    p.add_argument(
+        "--num-ctx",
+        type=int,
+        default=dflt_num_ctx,
+        help="Janela de contexto num_ctx do Ollama (padrão: 6144).",
+    )
+    p.add_argument(
+        "--keep-alive",
+        default=dflt_keep_alive,
+        help="Tempo keep_alive do modelo em memória no Ollama (padrão: 30m).",
+    )
 
 
 def _registrar_subparsers_policy(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
