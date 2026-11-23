@@ -618,9 +618,12 @@ class EndpointExterno:
     origem_ferramenta: str = ""
     achados_seguranca: Tuple[str, ...] = ()
     detalhes_tls: Tuple[str, ...] = ()
+    rotas_web_descobertas: Tuple[str, ...] = ()
+    stack_web: Tuple[str, ...] = ()
+    superficie_web_resumo: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        res: Dict[str, Any] = {
             "proto": self.proto,
             "porta": int(self.porta),
             "servico": self.servico,
@@ -629,10 +632,20 @@ class EndpointExterno:
             "origem_ferramenta": self.origem_ferramenta,
             "achados_seguranca": list(self.achados_seguranca),
             "detalhes_tls": list(self.detalhes_tls),
+            "rotas_web_descobertas": list(self.rotas_web_descobertas),
+            "stack_web": list(self.stack_web),
+            "superficie_web_resumo": (
+                dict(self.superficie_web_resumo)
+                if isinstance(self.superficie_web_resumo, Mapping)
+                else None
+            ),
         }
+        return res
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "EndpointExterno":
+        raw_sw = raw.get("superficie_web_resumo")
+        sw_dict = dict(raw_sw) if isinstance(raw_sw, Mapping) else None
         return cls(
             proto=str(raw.get("proto", "tcp")),
             porta=int(raw.get("porta", 0)),
@@ -642,6 +655,9 @@ class EndpointExterno:
             origem_ferramenta=str(raw.get("origem_ferramenta", "")),
             achados_seguranca=tuple(str(x) for x in raw.get("achados_seguranca", ())),
             detalhes_tls=tuple(str(x) for x in raw.get("detalhes_tls", ())),
+            rotas_web_descobertas=tuple(str(x) for x in raw.get("rotas_web_descobertas", ())),
+            stack_web=tuple(str(x) for x in raw.get("stack_web", ())),
+            superficie_web_resumo=sw_dict,
         )
 
 
@@ -3424,7 +3440,7 @@ class CorrelatorExternoInterno:
             alertas.append(alerta_fw)
             fatores.append(("firewall_ausente", 0.12, alerta_fw))
 
-        # 3b. Achados externos de TLS/X.509 e HTTP headers/cookies/CORS/métodos (WAHH + Attacking Network Protocols)
+        # 3b. Achados externos de TLS/X.509, HTTP headers/cookies/CORS e superfície web WAHH 2e
         _pesos_achados_ext: Tuple[Tuple[str, float], ...] = (
             ("TLS-PROTOCOLO-OBSOLETO", 0.14),
             ("TLS-CIFRA-FRACA", 0.12),
@@ -3445,7 +3461,28 @@ class CorrelatorExternoInterno:
             ("HTTP-NOSNIFF-AUSENTE", 0.02),
             ("HTTP-CORS-WILDCARD", 0.03),
             ("HTTP-INFO-EXPOSTA", 0.02),
+            ("WEB-VCS-OU-ENV-EXPOSTO", 0.25),
+            ("WEB-DEBUG-TRACE-EXPOSTO", 0.16),
+            ("WEB-ADMIN-EXPOSTO", 0.12),
+            ("WEB-METRICS-ABERTO", 0.12),
+            ("WEB-API-DOCS-EXPOSTA", 0.08),
+            ("WEB-SITEMAP-DOCTYPE-BLOQUEADO", 0.08),
+            ("WEB-COMENTARIO-SENSIVEL", 0.05),
+            ("WEB-UPLOAD-DETECTADO", 0.05),
+            ("WEB-BLOQUEADO-POLITICA", 0.00),
         )
+        proc_partes: List[str] = []
+        for p_item in postura.processos_resumo:
+            if isinstance(p_item, Mapping):
+                proc_partes.extend(str(v) for v in p_item.values() if v)
+            else:
+                proc_partes.append(str(p_item))
+        texto_interno_proc = " ".join(
+            proc_partes
+            + [str(x) for x in postura.servicos_systemd]
+            + [str(x) for x in postura.containers_resumo]
+            + [str(s.processo) for s in postura.sockets if s.processo]
+        ).lower()
         for chave in sorted(mapa_ext):
             ext = mapa_ext[chave]
             for ach_ext in ext.achados_seguranca:
@@ -3458,7 +3495,44 @@ class CorrelatorExternoInterno:
                             peso_ext_ach = peso_v
                             cod_tag = f"{pref_tag.lower()}:{ext.porta}"
                             break
-                    fatores.append((cod_tag, peso_ext_ach, ach_ext))
+                    if peso_ext_ach > 0.0:
+                        fatores.append((cod_tag, peso_ext_ach, ach_ext))
+
+            # Correlação Externa × Interna específica da superfície web (WAHH 2e)
+            rotas_ep = [str(r) for r in ext.rotas_web_descobertas]
+            if rotas_ep and texto_interno_proc:
+                tem_metrics_ext = any(
+                    r.split("?", 1)[0] in ("/metrics", "/server-status", "/server-info")
+                    for r in rotas_ep
+                )
+                if tem_metrics_ext and any(
+                    tok in texto_interno_proc
+                    for tok in ("prometheus", "exporter", "nginx", "apache", "httpd", "uvicorn", "gunicorn", "caddy")
+                ):
+                    al_mei = (
+                        f"[CORRELACAO-WEB-EI] Endpoint externo de métricas na porta {ext.porta}/tcp "
+                        "correlacionado a proxy/exporter interno em execução."
+                    )
+                    if al_mei not in alertas:
+                        alertas.append(al_mei)
+                        fatores.append((f"correlacao_web_metrics:{ext.porta}", 0.08, al_mei))
+
+                stack_ep_low = " ".join(ext.stack_web + (ext.banner, ext.versao)).lower()
+                stacks_batidas = [
+                    tok
+                    for tok in ("nginx", "apache", "httpd", "uvicorn", "gunicorn", "flask", "django", "werkzeug", "node", "express", "caddy", "docker")
+                    if tok in stack_ep_low and tok in texto_interno_proc
+                ]
+                if stacks_batidas and any(
+                    "[WEB-" in a for a in ext.achados_seguranca
+                ):
+                    al_sei = (
+                        f"[CORRELACAO-WEB-STACK] Stack externa ({', '.join(stacks_batidas[:3])}) na porta "
+                        f"{ext.porta}/tcp confirmada em processos/containers internos com rotas sensíveis expostas."
+                    )
+                    if al_sei not in alertas:
+                        alertas.append(al_sei)
+                        fatores.append((f"correlacao_web_stack:{ext.porta}", 0.05, al_sei))
 
         # 3c. Degrau A interno: sshd_config, sysctl, MAC (LSM), UID 0, docker.sock, ~/.ssh, montagens
         sshd_map: Dict[str, str] = {}
@@ -3804,6 +3878,59 @@ def formatar_dossie_obsidian_md(
         )
     if not corr.filtrados and not corr.nat_ou_efemeros:
         linhas.append("- Nenhum item filtrado ou NAT/efêmero registrado.")
+
+    linhas.extend(["", "## Superfície Web Mapeada (WAHH 2e)"])
+    eps_web = [
+        ep for ep in dossie.superficie_externa
+        if ep.superficie_web_resumo or ep.rotas_web_descobertas or ep.stack_web
+    ]
+    if eps_web:
+        for ep in eps_web:
+            sw = ep.superficie_web_resumo if isinstance(ep.superficie_web_resumo, Mapping) else {}
+            modo_w = str(sw.get("modo_execucao", "COMPLETA"))
+            testadas_w = int(sw.get("rotas_testadas", len(ep.rotas_web_descobertas)))
+            rotas_det = sw.get("rotas_descobertas", ()) if isinstance(sw.get("rotas_descobertas"), Sequence) else ()
+            linhas.extend([
+                "",
+                f"### Endpoint Web `{_sanitizar_celula_md(ep.proto)}/{int(ep.porta)}` (`{_sanitizar_celula_md(ep.servico or 'http')}`)",
+                f"- **Modo / Rotas Testadas / Descobertas:** `{_sanitizar_celula_md(modo_w)}` | `{testadas_w}` testadas | `{len(ep.rotas_web_descobertas)}` rota(s)",
+                f"- **Stack Web:** `{_sanitizar_celula_md(', '.join(ep.stack_web) if ep.stack_web else 'não identificada')}`",
+                f"- **Arquivos Padrão:** `robots.txt={bool(sw.get('robots_txt_presente'))}`, `sitemap.xml={bool(sw.get('sitemap_xml_presente'))}`, `security.txt={bool(sw.get('security_txt_presente'))}`",
+            ])
+            if rotas_det:
+                for rd in list(rotas_det)[:20]:
+                    if isinstance(rd, Mapping):
+                        cam = _sanitizar_celula_md(rd.get("caminho", "/"), 100)
+                        st = int(rd.get("status_http", 0))
+                        cat = _sanitizar_celula_md(rd.get("categoria", "superficie"), 40)
+                        sens = " [SENSÍVEL]" if rd.get("sensivel") else ""
+                        linhas.append(f"  - `{cam}` -> HTTP `{st}` (`{cat}`){sens}")
+            elif ep.rotas_web_descobertas:
+                for r_str in ep.rotas_web_descobertas[:20]:
+                    linhas.append(f"  - `{_sanitizar_celula_md(r_str, 100)}`")
+            forms_sw = sw.get("formularios", ()) if isinstance(sw.get("formularios"), Sequence) else ()
+            if forms_sw:
+                linhas.append(f"- **Formulários Detectados ({len(forms_sw)}):**")
+                for frm in list(forms_sw)[:8]:
+                    if isinstance(frm, Mapping):
+                        flags_frm = []
+                        if frm.get("tem_password"):
+                            flags_frm.append("password")
+                        if frm.get("tem_upload"):
+                            flags_frm.append("upload")
+                        suf = f" [{'/'.join(flags_frm)}]" if flags_frm else ""
+                        linhas.append(
+                            f"  - `{_sanitizar_celula_md(frm.get('metodo', 'GET'))} "
+                            f"{_sanitizar_celula_md(frm.get('action', '/'), 100)}`{suf}"
+                        )
+            coms_sw = sw.get("comentarios_sensiveis", ()) if isinstance(sw.get("comentarios_sensiveis"), Sequence) else ()
+            if coms_sw:
+                linhas.append(f"- **Comentários HTML Sensíveis:** `{len(coms_sw)}` (ex.: `{_sanitizar_celula_md(coms_sw[0], 140)}`)")
+            exts_ign = sw.get("links_externos_ignorados", ()) if isinstance(sw.get("links_externos_ignorados"), Sequence) else ()
+            if exts_ign:
+                linhas.append(f"- **Links Externos Ignorados (Scope Pinning):** `{len(exts_ign)}`")
+    else:
+        linhas.append("- Nenhuma superfície web HTTP/HTTPS mapeada neste dossiê.")
 
     linhas.extend(["", "## 3. Alertas de Hardening & Fatores de Risco"])
     if corr.alertas_hardening:

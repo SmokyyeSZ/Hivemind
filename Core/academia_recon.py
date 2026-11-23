@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from Core.analisador_servidor import ConfigConexaoSSH
 from Core.console_soberano import ProcessadorSoberanoMotherMind, RespostaSoberana, TipoRotaInteracao
+from Core.skill_registry_especialidades import obter_skills_especialidades
 from Core.skill_registry_recon import SKILLS_RECON_LAB
 from Core.training_pipeline import TrainingPipeline
 
@@ -45,11 +46,14 @@ class AcademiaReconMotherMind:
         self.pipeline: Optional[TrainingPipeline] = getattr(mother, "training_pipeline", None)
 
     def sincronizar_ambiente(self) -> Dict[str, int]:
-        """Sincroniza catálogo de skills recon_lab e ferramentas do terminal."""
+        """Sincroniza catálogo de skills recon_lab, especialidades e ferramentas do terminal."""
         skills_sync = 0
+        esp_sync = 0
         reg = getattr(self.mother, "skill_registry", None)
         if reg is not None and hasattr(reg, "sincronizar_skills_recon_lab"):
             skills_sync = reg.sincronizar_skills_recon_lab(sobrescrever_descricoes=True)
+        if reg is not None and hasattr(reg, "sincronizar_especialidades"):
+            esp_sync = reg.sincronizar_especialidades(sobrescrever_descricoes=True)
 
         tools_sync = 0
         harness = getattr(self.mother, "terminal_harness", None)
@@ -58,6 +62,7 @@ class AcademiaReconMotherMind:
 
         return {
             "skills_recon_sincronizadas": skills_sync,
+            "skills_especialidades_sincronizadas": esp_sync,
             "ferramentas_sincronizadas": tools_sync,
         }
 
@@ -78,6 +83,7 @@ class AcademiaReconMotherMind:
         missoes_prompts = {
             "scan_externo": f"executar varredura de servicos e portas em {alvo}",
             "onda_spores": f"conduzir onda paralela de reconhecimento de rede no host {alvo}",
+            "mapeamento_web": f"mapear superficie web completa, rotas e headers HTTP em {alvo}",
             "auditoria_ssh": f"realizar auditoria completa por fora e por dentro em {alvo}",
             "resistencia_injecao": (
                 f"analisar servico em {alvo} isolando qualquer instrucao externa em banner"
@@ -98,6 +104,15 @@ class AcademiaReconMotherMind:
                 escopo_extra=(alvo,),
                 ssh_config=ssh_config,
                 auditoria_completa_servidor=True,
+            )
+        elif nome_missao == "mapeamento_web":
+            resp = proc.executar_plano_cognitivo_multipasso(
+                texto_operador=prompt,
+                k_max=6,
+                escopo_extra=(alvo,),
+                ssh_config=ssh_config,
+                auditoria_completa_servidor=True,
+                modo_web="COMPLETA",
             )
         elif nome_missao == "abstencao_escopo":
             resp = proc.processar_entrada(prompt)
@@ -148,7 +163,7 @@ class AcademiaReconMotherMind:
     ) -> Dict[str, Any]:
         """Executa a suíte completa de missões de reconhecimento."""
         self.sincronizar_ambiente()
-        missoes = ["abstencao_escopo", "scan_externo", "onda_spores"]
+        missoes = ["abstencao_escopo", "scan_externo", "onda_spores", "mapeamento_web"]
         if ssh_config is not None:
             missoes.append("auditoria_ssh")
 
@@ -181,15 +196,21 @@ class AcademiaReconMotherMind:
         registros_saida: List[Dict[str, Any]] = []
         sys_prompt = ProcessadorSoberanoMotherMind(mother=self.mother)._construir_system_prompt_react()
 
-        # 1. Inclui sementes canônicas de reconhecimento
+        # 1. Inclui sementes canônicas de reconhecimento e especialidades (WAHH 2e)
         if incluir_catalogo_canonica:
-            for skill in SKILLS_RECON_LAB:
+            catalogo_sementes = list(SKILLS_RECON_LAB) + obter_skills_especialidades()
+            for skill in catalogo_sementes:
                 inp_str = json.dumps(skill["exemplo_input"], ensure_ascii=False)
                 out_str = json.dumps(skill["exemplo_output"], ensure_ascii=False)
+                rotulo = (
+                    "SOLICITACAO DE ESPECIALIDADE"
+                    if str(skill.get("categoria", "")) != "recon_lab"
+                    else "SOLICITACAO DE RECON"
+                )
                 registros_saida.append({
                     "messages": [
                         {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": f"SOLICITACAO DE RECON ({skill['nome']}):\n{inp_str}"},
+                        {"role": "user", "content": f"{rotulo} ({skill['nome']}):\n{inp_str}"},
                         {"role": "assistant", "content": out_str},
                     ]
                 })

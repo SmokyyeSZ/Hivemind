@@ -68,6 +68,14 @@ try:
         postura_indisponivel_padrao,
         validar_spec_conexao_ssh,
     )
+    from Core.analise_web_superficie import (
+        MODO_WEB_COMPLETA,
+        MODO_WEB_DESATIVADA,
+        MODO_WEB_RAPIDA,
+        analisar_superficie_web_alvo,
+        resumir_web_para_llm_e_q4,
+    )
+    from Core.especialidades_catalogo import formatar_mapa_curricular
     from Core.colonia_viva import EstadoColonia, OrquestradorColoniaViva, TarefaColonia
     from Core.escudo_simplex import (
         AdaptadorEspacoBicameral,
@@ -89,6 +97,14 @@ try:
     )
     from Core.vetor_selector import VetorPrioritizado
 except ImportError:
+    from analise_web_superficie import (  # type: ignore
+        MODO_WEB_COMPLETA,
+        MODO_WEB_DESATIVADA,
+        MODO_WEB_RAPIDA,
+        analisar_superficie_web_alvo,
+        resumir_web_para_llm_e_q4,
+    )
+    from especialidades_catalogo import formatar_mapa_curricular  # type: ignore
     from colonia_viva import EstadoColonia, OrquestradorColoniaViva, TarefaColonia  # type: ignore
     from escudo_simplex import (  # type: ignore
         AdaptadorEspacoBicameral,
@@ -1229,7 +1245,10 @@ class ProcessadorSoberanoMotherMind:
                         f"[POLICY-CONFIG] max_spores={cfg.max_spores} fila={cfg.capacidade_fila} "
                         f"timeout={cfg.default_timeout_s}s rate_global={cfg.rate_limit_global_por_min}/min"
                     ),
-                    linhas_detalhe=(f"cb_limiar={cfg.cb_limiar_falhas} cb_janela={cfg.cb_janela_reset_s}s",),
+                    linhas_detalhe=(
+                        f"cb_limiar={cfg.cb_limiar_falhas} cb_janela={cfg.cb_janela_reset_s}s",
+                        f"web_max_rotas_crawl={cfg.web_max_rotas_crawl} web_profundidade_crawl={cfg.web_profundidade_crawl}",
+                    ),
                 )
             if acao == "config-set":
                 p = _construir_subparser_silencioso("policy config-set")
@@ -1239,15 +1258,24 @@ class ProcessadorSoberanoMotherMind:
                 p.add_argument("--rate-limit-global", type=int, default=None)
                 p.add_argument("--cb-limiar", type=int, default=None)
                 p.add_argument("--cb-janela", type=float, default=None)
+                p.add_argument("--web-max-rotas-crawl", type=int, default=None)
+                p.add_argument("--web-profundidade-crawl", type=int, default=None)
                 ns = p.parse_args(list(sub))
-                cfg = pe.atualizar_config_colonia(
-                    max_spores=ns.max_spores,
-                    capacidade_fila=ns.capacidade_fila,
-                    default_timeout_s=ns.default_timeout,
-                    rate_limit_global_por_min=ns.rate_limit_global,
-                    cb_limiar_falhas=ns.cb_limiar,
-                    cb_janela_reset_s=ns.cb_janela,
-                )
+                kwargs_cfg = {
+                    k: v
+                    for k, v in {
+                        "max_spores": ns.max_spores,
+                        "capacidade_fila": ns.capacidade_fila,
+                        "default_timeout_s": ns.default_timeout,
+                        "rate_limit_global_por_min": ns.rate_limit_global,
+                        "cb_limiar_falhas": ns.cb_limiar,
+                        "cb_janela_reset_s": ns.cb_janela,
+                        "web_max_rotas_crawl": ns.web_max_rotas_crawl,
+                        "web_profundidade_crawl": ns.web_profundidade_crawl,
+                    }.items()
+                    if v is not None
+                }
+                cfg = pe.atualizar_config_colonia(**kwargs_cfg)
                 if ns.max_spores is not None and self.colonia is not None:
                     self.colonia.redimensionar_pool(cfg.max_spores)
                 return RespostaSoberana(
@@ -1255,7 +1283,10 @@ class ProcessadorSoberanoMotherMind:
                     executado_autonomamente=True,
                     requer_escolha_operador=False,
                     modo_motor="CONTROLE_LOCAL",
-                    resumo_texto=f"[POLICY-CONFIG-SET] max_spores={cfg.max_spores} fila={cfg.capacidade_fila}",
+                    resumo_texto=(
+                        f"[POLICY-CONFIG-SET] max_spores={cfg.max_spores} fila={cfg.capacidade_fila} "
+                        f"web_rotas={cfg.web_max_rotas_crawl} web_prof={cfg.web_profundidade_crawl}"
+                    ),
                     linhas_detalhe=(),
                 )
             raise ValueError(f"Subcomando policy desconhecido: {acao}")
@@ -2220,6 +2251,19 @@ class ProcessadorSoberanoMotherMind:
         for d in novo.detalhes_tls:
             if d and d not in detalhes_tls:
                 detalhes_tls.append(d)
+        rotas_web: List[str] = list(ant.rotas_web_descobertas)
+        for r in novo.rotas_web_descobertas:
+            if r and r not in rotas_web:
+                rotas_web.append(r)
+        stacks_web: List[str] = list(ant.stack_web)
+        for st in novo.stack_web:
+            if st and st not in stacks_web:
+                stacks_web.append(st)
+        sw_res = (
+            dict(novo.superficie_web_resumo)
+            if isinstance(novo.superficie_web_resumo, dict)
+            else (dict(ant.superficie_web_resumo) if isinstance(ant.superficie_web_resumo, dict) else None)
+        )
         pref = novo if (len(novo.versao) > len(ant.versao) or len(novo.banner) > len(ant.banner)) else ant
         alt = ant if pref is novo else novo
         return EndpointExterno(
@@ -2231,6 +2275,9 @@ class ProcessadorSoberanoMotherMind:
             origem_ferramenta=pref.origem_ferramenta or alt.origem_ferramenta,
             achados_seguranca=tuple(achados),
             detalhes_tls=tuple(detalhes_tls),
+            rotas_web_descobertas=tuple(rotas_web),
+            stack_web=tuple(stacks_web),
+            superficie_web_resumo=sw_res,
         )
 
     @classmethod
@@ -2267,9 +2314,102 @@ class ProcessadorSoberanoMotherMind:
             destino[chave] = cls._mesclar_endpoint_externo(destino.get(chave), ep)
 
     @staticmethod
-    def _formatar_relatorio_correlacao_q4(dossie: DossieServidorAlvo) -> Tuple[str, ...]:
+    def _formatar_relatorio_correlacao_q4(
+        dossie: DossieServidorAlvo,
+        secao: Optional[str] = None,
+    ) -> Tuple[str, ...]:
         corr = dossie.correlacao
         post = dossie.postura_interna
+        sec = str(secao or "").strip().lower()
+
+        if sec == "web":
+            linhas_web: List[str] = [
+                f"[DOSSIE #{dossie.id or '-'} | SECAO WEB (WAHH 2e)] alvo={dossie.alvo_canonico} risco={dossie.risco_score:.2f}"
+            ]
+            eps_web = [
+                ep for ep in dossie.superficie_externa
+                if ep.superficie_web_resumo or ep.rotas_web_descobertas or ep.stack_web or ep.detalhes_tls
+                or any("[WEB-" in a or "[HTTP-" in a for a in ep.achados_seguranca)
+            ]
+            if eps_web:
+                for ep in eps_web:
+                    sw = ep.superficie_web_resumo if isinstance(ep.superficie_web_resumo, dict) else {}
+                    if sw:
+                        linhas_web.append(f"  * {resumir_web_para_llm_e_q4(sw, limite_chars=500)}")
+                    else:
+                        linhas_web.append(
+                            f"  * {ep.proto}/{ep.porta} ({ep.servico or 'http'}) rotas={len(ep.rotas_web_descobertas)}"
+                        )
+                    for r in ep.rotas_web_descobertas[:25]:
+                        linhas_web.append(f"    - rota: {r}")
+                    for frm in list(sw.get("formularios", ()))[:10]:
+                        if isinstance(frm, dict):
+                            linhas_web.append(
+                                f"    - form: {frm.get('metodo', 'GET')} {frm.get('action', '/')} "
+                                f"(pw={frm.get('tem_password')}, upload={frm.get('tem_upload')})"
+                            )
+                    for dbg in list(sw.get("debug_traces", ()))[:5]:
+                        linhas_web.append(f"    ! debug_trace: {dbg}")
+                    for com in list(sw.get("comentarios_sensiveis", ()))[:5]:
+                        linhas_web.append(f"    ! comentario: {com}")
+                    for ach in ep.achados_seguranca:
+                        if "[WEB-" in ach or "[HTTP-" in ach or "[TLS-" in ach:
+                            linhas_web.append(f"    * {ach}")
+            else:
+                linhas_web.append("  (nenhuma superfície web HTTP/HTTPS mapeada neste dossiê)")
+            return tuple(linhas_web)
+
+        if sec == "proto":
+            linhas_proto: List[str] = [
+                f"[DOSSIE #{dossie.id or '-'} | SECAO PROTOCOLOS & REDE] alvo={dossie.alvo_canonico}"
+            ]
+            for ep in dossie.superficie_externa:
+                linhas_proto.append(
+                    f"  - EXT {ep.proto}/{ep.porta} ({ep.servico or '?'}) ver={ep.versao or '-'} "
+                    f"tls={len(ep.detalhes_tls)} banner={ep.banner[:120]}"
+                )
+            for a in corr.expostos:
+                linhas_proto.append(f"  - E∩I {a.proto}/{a.porta} bind={a.ip_bind} proc={a.processo_interno} ({a.severidade})")
+            for a in corr.loopback_ocultos:
+                linhas_proto.append(f"  - LOOPBACK {a.proto}/{a.porta} bind={a.ip_bind} proc={a.processo_interno}")
+            return tuple(linhas_proto)
+
+        if sec == "win":
+            return (
+                f"[DOSSIE #{dossie.id or '-'} | SECAO WINDOWS INTERNALS] alvo={dossie.alvo_canonico}",
+                f"  - SO coletado no dossiê: {post.sistema_operacional or '?'} (kernel={post.kernel or '?'})",
+                f"  - Modo de coleta: {post.modo_coleta} | Status: {post.status_coleta}",
+                "  - Nota curricular: trilha Windows Internals 7e (LIVRO-04) planejada para Ciclo 010.",
+            )
+
+        if sec == "forense":
+            linhas_for: List[str] = [
+                f"[DOSSIE #{dossie.id or '-'} | SECAO FORENSE & INTEGRIDADE] alvo={dossie.alvo_canonico}"
+            ]
+            for item in post.integridade_host:
+                linhas_for.append(f"  - [integridade] {item}")
+            for item in post.suid_e_caps:
+                linhas_for.append(f"  - [suid/cap] {item}")
+            for item in post.contas_privilegiadas:
+                linhas_for.append(f"  - [conta/perm] {item}")
+            for item in post.montagens_seguranca:
+                linhas_for.append(f"  - [mount/nfs] {item}")
+            if len(linhas_for) == 1:
+                linhas_for.append("  (nenhum artefato forense/integridade coletado neste dossiê)")
+            return tuple(linhas_for)
+
+        if sec == "defesa":
+            linhas_def: List[str] = [
+                f"[DOSSIE #{dossie.id or '-'} | SECAO DEFESA & HARDENING] alvo={dossie.alvo_canonico} risco={dossie.risco_score:.2f}"
+            ]
+            for al in corr.alertas_hardening:
+                linhas_def.append(f"  * {al}")
+            for nome_f, peso_f, desc_f in corr.fatores_risco:
+                linhas_def.append(f"  + {peso_f:.2f} [{nome_f}] {desc_f}")
+            if dossie.sintese_llm:
+                linhas_def.append(f"  [SINTESE] {dossie.sintese_llm}")
+            return tuple(linhas_def)
+
         linhas: List[str] = [
             (
                 f"[CORRELACAO EXTERNA x INTERNA] dossie_id={dossie.id or '-'} | "
@@ -2347,6 +2487,21 @@ class ProcessadorSoberanoMotherMind:
                     f"  - {ep.proto}/{ep.porta} ({ep.servico or '?'}) tls=[{resumo_tls}] "
                     f"achados={len(ep.achados_seguranca)}"
                 )
+
+        eps_web_q4 = [
+            ep for ep in dossie.superficie_externa
+            if ep.superficie_web_resumo or ep.rotas_web_descobertas or ep.stack_web
+        ]
+        if eps_web_q4:
+            linhas.append(f"[SUPERFICIE_WEB] ({len(eps_web_q4)} endpoint(s) WAHH 2e):")
+            for ep in eps_web_q4:
+                if ep.superficie_web_resumo:
+                    linhas.append(f"  - {resumir_web_para_llm_e_q4(ep.superficie_web_resumo, limite_chars=360)}")
+                else:
+                    linhas.append(
+                        f"  - {ep.proto}/{ep.porta} rotas={len(ep.rotas_web_descobertas)} "
+                        f"stack={','.join(ep.stack_web[:3]) or '-'}"
+                    )
 
         linhas.append(f"[ALERTAS_HARDENING] ({len(corr.alertas_hardening)}):")
         for al in corr.alertas_hardening:
@@ -2486,11 +2641,13 @@ class ProcessadorSoberanoMotherMind:
         mapa_endpoints_ext: Dict[Tuple[str, int], EndpointExterno],
         callback_progresso: Optional[Callable[[RespostaSoberana], None]],
         motor_tag: str,
+        modo_web: str = MODO_WEB_COMPLETA,
+        rotas_web_extras: Sequence[str] = (),
     ) -> Tuple[str, ...]:
         """
         Complementa endpoints TCP/HTTP/TLS descobertos em FASE_EXTERNA com inspeção
-        passiva real de TLS/X.509 e cabeçalhos HTTP (WAHH 2e / Attacking Network Protocols),
-        sempre respeitando Target Scope Pinning e `PolicyEngine`.
+        passiva real de TLS/X.509, cabeçalhos HTTP e mapeamento web WAHH 2e,
+        sempre respeitando Target Scope Pinning, `PolicyEngine` e parâmetros dinâmicos.
         """
         alvo_limpo = str(alvo_missao or "").strip()
         if not alvo_limpo or not mapa_endpoints_ext:
@@ -2503,6 +2660,7 @@ class ProcessadorSoberanoMotherMind:
             return ()
 
         policy = getattr(self.mother, "policy_engine", None)
+        modo_web_norm = str(modo_web or MODO_WEB_COMPLETA).strip().upper()
         linhas_comp: List[str] = []
         inspecionados = 0
         for chave in sorted(mapa_endpoints_ext):
@@ -2527,6 +2685,7 @@ class ProcessadorSoberanoMotherMind:
 
             ep_tls: Optional[EndpointExterno] = None
             ep_http: Optional[EndpointExterno] = None
+            fez_web = False
 
             if eh_tls and not ep.detalhes_tls:
                 permitido_tls = True
@@ -2553,36 +2712,85 @@ class ProcessadorSoberanoMotherMind:
                     or "http/" in ban_low
                 )
             )
-            if eh_http and not ja_tem_http_auditado:
-                permitido_http = True
-                if policy is not None:
-                    dec_h = policy.avaliar(
-                        alvo_recurso=alvo_limpo,
-                        ferramenta="http_sonda",
-                        porta=porta,
-                        modo="rede",
-                        consumir_cota=False,
-                    )
-                    permitido_http = bool(dec_h.permitido)
-                if permitido_http:
-                    ep_http = inspecionar_http_cabecalhos_alvo(
-                        alvo_limpo,
-                        porta=porta,
-                        timeout_s=1.5,
-                        usar_tls=bool(eh_tls or ep_tls is not None),
-                    )
-                    if ep_http is not None:
-                        mapa_endpoints_ext[chave] = self._mesclar_endpoint_externo(
-                            mapa_endpoints_ext[chave], ep_http
-                        )
+            permitido_http = True
+            if eh_http and policy is not None:
+                dec_h = policy.avaliar(
+                    alvo_recurso=alvo_limpo,
+                    ferramenta="http_sonda",
+                    porta=porta,
+                    modo="rede",
+                    consumir_cota=False,
+                )
+                permitido_http = bool(dec_h.permitido)
 
-            if ep_tls is not None or ep_http is not None:
+            if eh_http and permitido_http and not ja_tem_http_auditado:
+                ep_http = inspecionar_http_cabecalhos_alvo(
+                    alvo_limpo,
+                    porta=porta,
+                    timeout_s=1.5,
+                    usar_tls=bool(eh_tls or ep_tls is not None),
+                )
+                if ep_http is not None:
+                    mapa_endpoints_ext[chave] = self._mesclar_endpoint_externo(
+                        mapa_endpoints_ext[chave], ep_http
+                    )
+
+            ep_atual = mapa_endpoints_ext[chave]
+            resumo_web_local = None
+            if (
+                eh_http
+                and permitido_http
+                and modo_web_norm != MODO_WEB_DESATIVADA
+                and not ep_atual.superficie_web_resumo
+            ):
+                resumo_web_local = analisar_superficie_web_alvo(
+                    alvo_limpo,
+                    porta=porta,
+                    usar_tls=bool(eh_tls or ep_tls is not None),
+                    modo_web=modo_web_norm,
+                    rotas_extras=rotas_web_extras,
+                    policy_engine=policy,
+                    escopo_pinado=escopo_pinado,
+                    timeout_s=1.5,
+                )
+                if not resumo_web_local.bloqueado_por_politica:
+                    achados_web_ep: List[str] = list(resumo_web_local.achados_web)
+                    for ck_msg in resumo_web_local.cookies_inseguros:
+                        for flag_ck in ("HttpOnly", "Secure", "SameSite"):
+                            if flag_ck in ck_msg:
+                                tag_ck = f"[HTTP-COOKIE-SEM-{flag_ck.upper()}]"
+                                if not any(tag_ck in a for a in ep_atual.achados_seguranca):
+                                    achados_web_ep.append(f"{tag_ck} {ck_msg}")
+                    ep_web = EndpointExterno(
+                        proto="tcp",
+                        porta=porta,
+                        servico=ep_atual.servico or ("https" if eh_tls else "http"),
+                        versao=ep_atual.versao,
+                        banner=ep_atual.banner,
+                        origem_ferramenta="web_sonda",
+                        achados_seguranca=tuple(achados_web_ep),
+                        rotas_web_descobertas=tuple(r.caminho for r in resumo_web_local.rotas_descobertas),
+                        stack_web=resumo_web_local.stack_detectada,
+                        superficie_web_resumo=resumo_web_local.to_dict(),
+                    )
+                    mapa_endpoints_ext[chave] = self._mesclar_endpoint_externo(ep_atual, ep_web)
+                    fez_web = True
+                else:
+                    resumo_web_local = None
+
+            if ep_tls is not None or ep_http is not None or fez_web:
                 inspecionados += 1
                 ep_final = mapa_endpoints_ext[chave]
+                web_suf = (
+                    f" | {resumir_web_para_llm_e_q4(resumo_web_local, limite_chars=220)}"
+                    if resumo_web_local is not None
+                    else ""
+                )
                 linhas_comp.append(
                     f"[FASE EXTERNA] Inspeção complementar tcp/{porta}: "
                     f"tls={len(ep_final.detalhes_tls)} detalhe(s) | "
-                    f"achados_seg={len(ep_final.achados_seguranca)}"
+                    f"web_rotas={len(ep_final.rotas_web_descobertas)} | "
+                    f"achados_seg={len(ep_final.achados_seguranca)}{web_suf}"
                 )
 
         if linhas_comp and callback_progresso is not None:
@@ -2925,6 +3133,8 @@ class ProcessadorSoberanoMotherMind:
         escopo_extra: Sequence[str] = (),
         ssh_config: Optional[ConfigConexaoSSH] = None,
         auditoria_completa_servidor: bool = False,
+        modo_web: Optional[str] = None,
+        rotas_web_extras: Sequence[str] = (),
     ) -> RespostaSoberana:
         """
         Motor cognitivo multi-passo ReAct dirigido pelo adaptador LLM ativo:
@@ -2965,6 +3175,25 @@ class ProcessadorSoberanoMotherMind:
             )
 
         auditoria_ativa = bool(auditoria_completa_servidor)
+        txt_op_low = str(texto_operador or "").lower()
+        if modo_web is not None and str(modo_web).strip():
+            mw_norm = str(modo_web).strip().upper()
+            if mw_norm in ("DESATIVADA", "OFF", "SEM_WEB"):
+                modo_web_eff = MODO_WEB_DESATIVADA
+            elif mw_norm in ("RAPIDO", "RAPIDA", "FAST"):
+                modo_web_eff = MODO_WEB_RAPIDA
+            else:
+                modo_web_eff = MODO_WEB_COMPLETA
+        elif "--sem-web" in txt_op_low or "sem varredura web" in txt_op_low or "sem web" in txt_op_low:
+            modo_web_eff = MODO_WEB_DESATIVADA
+        elif any(
+            tok in txt_op_low
+            for tok in ("--web-rapido", "analise rapida", "análise rápida", "varredura web rapida", "varredura rapida", "web rapido")
+        ):
+            modo_web_eff = MODO_WEB_RAPIDA
+        else:
+            modo_web_eff = MODO_WEB_COMPLETA
+
         if auditoria_ativa and int(k_max) <= 4:
             k_base = 10
         else:
@@ -3557,6 +3786,8 @@ class ProcessadorSoberanoMotherMind:
                 mapa_endpoints_ext=mapa_endpoints_ext,
                 callback_progresso=callback_progresso,
                 motor_tag=motor_tag,
+                modo_web=modo_web_eff,
+                rotas_web_extras=rotas_web_extras,
             )
             if linhas_comp_ext:
                 evidencias_linhas.extend(linhas_comp_ext)
@@ -3599,13 +3830,24 @@ class ProcessadorSoberanoMotherMind:
                         eh_parcial=True,
                     )
                 )
+            resumos_web_llm = [
+                resumir_web_para_llm_e_q4(ep.superficie_web_resumo, limite_chars=340)
+                for ep in superficie_ext
+                if ep.superficie_web_resumo
+            ]
+            bloco_web_llm = (
+                " | SUPERFICIE_WEB: " + " ; ".join(resumos_web_llm)[:680]
+                if resumos_web_llm
+                else ""
+            )
             mensagens.append(
                 {
                     "role": "user",
                     "content": (
                         "CORRELACAO DETERMINISTICA CONCLUIDA. NAO proponha novas execucoes de ferramentas. "
                         "Responda com modo='CONCLUIDO' e uma sintese tecnica executiva concisa sobre os achados reais: "
-                        + json.dumps(correlacao.to_dict(), ensure_ascii=False)[:2000]
+                        + json.dumps(correlacao.to_dict(), ensure_ascii=False)[:1800]
+                        + bloco_web_llm
                     ),
                 }
             )
@@ -3775,8 +4017,10 @@ class ProcessadorSoberanoMotherMind:
         ssh_config: Optional[ConfigConexaoSSH] = None,
         k_max: int = 10,
         callback_progresso: Optional[Callable[[RespostaSoberana], None]] = None,
+        modo_web: str = MODO_WEB_COMPLETA,
+        rotas_web_extras: Sequence[str] = (),
     ) -> RespostaSoberana:
-        """Executa análise completa Externa + Interna sobre o alvo especificado."""
+        """Executa análise completa Externa + Interna + Superfície Web WAHH 2e sobre o alvo especificado."""
         alvo_limpo = str(alvo or "").strip()
         if not alvo_limpo:
             raise ValueError("Alvo obrigatório para análise completa de servidor.")
@@ -3812,6 +4056,8 @@ class ProcessadorSoberanoMotherMind:
             escopo_extra=extras,
             ssh_config=cfg_ssh_v,
             auditoria_completa_servidor=True,
+            modo_web=modo_web,
+            rotas_web_extras=rotas_web_extras,
         )
 
     def _extrair_parametros_recon_natural(
@@ -3849,6 +4095,14 @@ class ProcessadorSoberanoMotherMind:
             "analisar servidor",
             "analise completa",
             "varredura completa",
+            "varredura web",
+            "superficie web",
+            "superfície web",
+            "mapear rotas",
+            "analise web",
+            "análise web",
+            "analise rapida",
+            "análise rápida",
             "reconhecimento completo",
             "auditar servidor",
             "auditoria completa",
@@ -3947,6 +4201,27 @@ class ProcessadorSoberanoMotherMind:
         auditoria = tem_intencao_recon or (ssh_cfg is not None)
         return ssh_cfg, auditoria, escopo_extra, None
 
+    @staticmethod
+    def _carregar_wordlist_web(caminho: Optional[str]) -> Tuple[str, ...]:
+        if not caminho or not str(caminho).strip():
+            return ()
+        arq = Path(os.path.expanduser(str(caminho).strip())).resolve()
+        if not arq.is_file():
+            raise ValueError(f"Wordlist web não encontrada: '{caminho}'")
+        rotas: List[str] = []
+        with open(arq, "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                limpa = ln.strip()
+                if not limpa or limpa.startswith("#"):
+                    continue
+                if not limpa.startswith("/"):
+                    limpa = "/" + limpa
+                if limpa not in rotas:
+                    rotas.append(limpa[:256])
+                if len(rotas) >= 500:
+                    break
+        return tuple(rotas)
+
     def _processar_analisar(
         self,
         args: Sequence[str],
@@ -3962,8 +4237,13 @@ class ProcessadorSoberanoMotherMind:
         parser.add_argument("--porta-ssh", type=int, default=22)
         parser.add_argument("--chave", default=None)
         parser.add_argument("--passos", type=int, default=10)
+        parser.add_argument("--web-rapido", action="store_true")
+        parser.add_argument("--sem-web", action="store_true")
+        parser.add_argument("--web-wordlist", default=None)
         try:
             ns = parser.parse_args(list(args))
+            if ns.web_rapido and ns.sem_web:
+                raise ValueError("--web-rapido e --sem-web são mutuamente exclusivos")
         except ValueError as exc:
             return RespostaSoberana(
                 rota=TipoRotaInteracao.ACAO_ATIVA,
@@ -3972,10 +4252,29 @@ class ProcessadorSoberanoMotherMind:
                 modo_motor="ACAO_SINTAXE",
                 resumo_texto=(
                     f"[ANALISAR-SINTAXE] {exc}. Uso: /analisar <alvo> "
-                    "[--ssh [usuario@]host] [--porta-ssh 22] [--chave <caminho>] [--passos 10]"
+                    "[--ssh [usuario@]host] [--porta-ssh 22] [--chave <caminho>] [--passos 10] "
+                    "[--web-rapido | --sem-web] [--web-wordlist <arquivo>]"
                 ),
                 linhas_detalhe=(),
             )
+
+        try:
+            rotas_extras = self._carregar_wordlist_web(ns.web_wordlist)
+        except ValueError as exc:
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="ANALISAR_WORDLIST_ERRO",
+                resumo_texto=f"[ANALISAR-WORDLIST-ERRO] {exc}",
+                linhas_detalhe=(),
+            )
+
+        modo_web_arg = (
+            MODO_WEB_DESATIVADA
+            if ns.sem_web
+            else (MODO_WEB_RAPIDA if ns.web_rapido else MODO_WEB_COMPLETA)
+        )
 
         ssh_cfg: Optional[ConfigConexaoSSH] = None
         if ns.ssh:
@@ -4012,6 +4311,8 @@ class ProcessadorSoberanoMotherMind:
             ssh_config=ssh_cfg,
             k_max=int(ns.passos),
             callback_progresso=callback_progresso,
+            modo_web=modo_web_arg,
+            rotas_web_extras=rotas_extras,
         )
 
     def _processar_dossie(self, args: Sequence[str]) -> RespostaSoberana:
@@ -4094,6 +4395,46 @@ class ProcessadorSoberanoMotherMind:
             )
 
         ident = sub[0].strip()
+        secao_val: Optional[str] = None
+        idx_s = 1
+        while idx_s < len(sub):
+            tok_s = str(sub[idx_s]).strip()
+            if tok_s == "--secao":
+                if idx_s + 1 >= len(sub):
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.CONSULTA_READONLY,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="CONTROLE_LOCAL",
+                        resumo_texto="[DOSSIE-SECAO-ERRO] Uso: /dossie <id|alvo> --secao <web|proto|win|forense|defesa>.",
+                        linhas_detalhe=(),
+                    )
+                secao_val = str(sub[idx_s + 1]).strip().lower()
+                idx_s += 2
+                continue
+            if tok_s.startswith("--secao="):
+                secao_val = tok_s.split("=", 1)[1].strip().lower()
+                idx_s += 1
+                continue
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="CONTROLE_LOCAL",
+                resumo_texto=f"[DOSSIE-SINTAXE] Argumento desconhecido '{tok_s}'. Uso: /dossie <id|alvo> [--secao web|proto|win|forense|defesa].",
+                linhas_detalhe=(),
+            )
+
+        if secao_val is not None and secao_val not in ("web", "proto", "win", "forense", "defesa"):
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="CONTROLE_LOCAL",
+                resumo_texto=f"[DOSSIE-SECAO-ERRO] Seção '{secao_val}' inválida. Use: web, proto, win, forense ou defesa.",
+                linhas_detalhe=(),
+            )
+
         dossie = self.mother.obter_dossie_servidor(ident)
         if dossie is None:
             return RespostaSoberana(
@@ -4104,7 +4445,8 @@ class ProcessadorSoberanoMotherMind:
                 resumo_texto=f"[DOSSIE] Nenhum dossiê encontrado para '{ident}'.",
                 linhas_detalhe=(),
             )
-        linhas_det = self._formatar_relatorio_correlacao_q4(dossie)
+        linhas_det = self._formatar_relatorio_correlacao_q4(dossie, secao=secao_val)
+        sufixo_sec = f" [secao={secao_val}]" if secao_val else ""
         return RespostaSoberana(
             rota=TipoRotaInteracao.CONSULTA_READONLY,
             executado_autonomamente=True,
@@ -4112,7 +4454,7 @@ class ProcessadorSoberanoMotherMind:
             modo_motor="CONTROLE_LOCAL",
             resumo_texto=(
                 f"[DOSSIE #{dossie.id}] {dossie.alvo_canonico} ({dossie.modo_interno}) "
-                f"risco={dossie.risco_score:.2f}"
+                f"risco={dossie.risco_score:.2f}{sufixo_sec}"
             ),
             linhas_detalhe=linhas_det,
         )
@@ -4386,10 +4728,14 @@ class ProcessadorSoberanoMotherMind:
             ):
                 return False
 
-            flags_valor = ("--ssh", "--porta-ssh", "--chave", "--passos")
+            flags_valor = ("--ssh", "--porta-ssh", "--chave", "--passos", "--web-wordlist")
+            flags_bool = ("--web-rapido", "--sem-web")
             idx_r = 1
             while idx_r < len(rest):
                 tok = str(rest[idx_r]).strip()
+                if tok in flags_bool:
+                    idx_r += 1
+                    continue
                 if any(tok.startswith(f"{flg}=") for flg in flags_valor):
                     idx_r += 1
                     continue
@@ -4408,7 +4754,14 @@ class ProcessadorSoberanoMotherMind:
             if prim == "list":
                 return len(rest) == 1
             if prim.isdigit():
-                return len(rest) == 1
+                if len(rest) == 1:
+                    return True
+                secoes_ok = ("web", "proto", "win", "forense", "defesa")
+                if len(rest) == 3 and str(rest[1]).strip() == "--secao":
+                    return str(rest[2]).strip().lower() in secoes_ok
+                if len(rest) == 2 and str(rest[1]).strip().startswith("--secao="):
+                    return str(rest[1]).strip().split("=", 1)[1].strip().lower() in secoes_ok
+                return False
             if prim in ("export", "export-md"):
                 idx_e = 1
                 pos_count = 0
@@ -4509,13 +4862,13 @@ class ProcessadorSoberanoMotherMind:
                 modo_motor="CONTROLE_LOCAL",
                 resumo_texto="Comandos do Mini-Terminal Soberano da MotherMind (prefixo '/' opcional):",
                 linhas_detalhe=(
-                    "Guia Rapido: /guia (ou /exemplos) -> exemplos praticos de uso com e sem --ssh",
+                    "Guia Rapido: /guia (ou /exemplos) -> exemplos praticos de uso | /especialidades -> mapa curricular dos livros",
                     "Controle: /help | /status | /spores | /recon <pid> | /pause | /resume | /spawn <N> | /quit",
                     "TUI: /expand (F2 expandir Q4) | /mouse (F3 alternar captura mouse para selecao nativa)",
                     "Swarm/DB: /swarm <start|pause|resume|stop|scale N|status|run> | /db <checkpoint|snapshot|integrity>",
                     "Governanca: /policy <list|create|get|update|enable|disable|delete|clear-all|config-get|config-set>",
                     "Ferramentas: /tools | /tool <list|info|forget|learn|add|run> | /exec ... | Linguagem natural (LLM ReAct)",
-                    "Analise Servidor: /analisar <alvo> [--ssh [u@]h] [--porta-ssh 22] [--chave k] [--passos 10] | /dossie [list|<alvo|id>|export [all|<id>]]",
+                    "Analise Servidor: /analisar <alvo> [--ssh [u@]h] [--web-rapido|--sem-web] [--web-wordlist f] | /dossie [list|<id> --secao web|proto|win|forense|defesa|export]",
                     "Obs. --ssh: alvos externos exigem apenas IP/dominio; coleta interna remota usa --ssh temporariamente.",
                 ),
             )
@@ -4528,15 +4881,25 @@ class ProcessadorSoberanoMotherMind:
                 modo_motor="CONTROLE_LOCAL",
                 resumo_texto="[GUIA RAPIDO] Como operar o HIVEMIND na pratica (CLI + Linguagem Natural):",
                 linhas_detalhe=(
-                    "1) Apenas IP/dominio (varredura externa TLS/HTTP/portas automatica): /analisar 192.168.1.50",
-                    "   Ou em linguagem natural: analise o servidor 192.168.1.50 por fora",
+                    "1) Apenas IP/dominio (varredura externa TLS/HTTP/Web WAHH 2e automatica): /analisar 192.168.1.50",
+                    "   Modos Web opcionais: --web-rapido | --sem-web | --web-wordlist rotas.txt",
                     "2) Maquina local (varredura externa + coleta interna automatica): /analisar 127.0.0.1",
                     "3) Auditoria completa Externa x Interna em servidor remoto (temporariamente requer --ssh):",
                     "   /analisar 192.168.1.50 --ssh ubuntu@192.168.1.50 --chave ~/.ssh/id_ed25519 --porta-ssh 22",
-                    "   (Versoes futuras da colonia buscarão acesso interno de forma autonoma.)",
-                    "4) Consultar e exportar dossies WAL/Obsidian: /dossie list | /dossie 1 | /dossie export all",
-                    "5) Inspecionar politicas e telemetria: /policy list | /status | /tools | /expand (F2) | /mouse (F3)",
+                    "4) Consultar dossies por especialidade e exportar Obsidian: /dossie list | /dossie 1 --secao web | /dossie export all",
+                    "5) Curriculo e politicas: /especialidades | /policy config-get | /status | /tools | /expand (F2) | /mouse (F3)",
                 ),
+            )
+
+        if head in ("especialidades", "curriculo") and (tem_barra or not rest):
+            mapa_txt = formatar_mapa_curricular()
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto="[CURRICULO] Especialidades técnicas e livros catalogados do HIVEMIND:",
+                linhas_detalhe=tuple(mapa_txt.splitlines()),
             )
 
         if head == "policy":

@@ -3270,14 +3270,18 @@ class MotherMind:
         k_max: int = 10,
         colonia: Optional[Any] = None,
         callback_progresso: Optional[Callable[[Any], None]] = None,
+        modo_web: str = "COMPLETA",
+        rotas_web_extras: Sequence[str] = (),
     ) -> Any:
-        """Fachada soberana para orquestração da análise completa Externa + Interna de servidor."""
+        """Fachada soberana para orquestração da análise completa Externa + Interna + Web de servidor."""
         proc = self._obter_processador_soberano(colonia=colonia)
         return proc.executar_analise_completa_servidor(
             alvo=alvo,
             ssh_config=ssh_config,
             k_max=k_max,
             callback_progresso=callback_progresso,
+            modo_web=modo_web,
+            rotas_web_extras=rotas_web_extras,
         )
 
     def fechar(self) -> None:

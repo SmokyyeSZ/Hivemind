@@ -46,6 +46,8 @@ _DEFAULTS_CONFIG_COLONIA: Dict[str, str] = {
     "rate_limit_global_por_min": "0",
     "cb_limiar_falhas": "3",
     "cb_janela_reset_s": "30.0",
+    "web_max_rotas_crawl": "0",
+    "web_profundidade_crawl": "0",
     "versao_politica": "1",
 }
 
@@ -102,6 +104,8 @@ class ConfigColoniaViva:
     cb_limiar_falhas: int
     cb_janela_reset_s: float
     versao_politica: int
+    web_max_rotas_crawl: int = 0
+    web_profundidade_crawl: int = 0
 
 
 @dataclass(frozen=True)
@@ -573,6 +577,8 @@ class PolicyEngine:
                 cb_limiar_falhas=max(1, int(mapa["cb_limiar_falhas"])),
                 cb_janela_reset_s=float(mapa["cb_janela_reset_s"]),
                 versao_politica=max(1, int(mapa.get("versao_politica", mapa.get("versaopolitica", "1")))),
+                web_max_rotas_crawl=max(0, int(mapa.get("web_max_rotas_crawl", "0"))),
+                web_profundidade_crawl=max(0, int(mapa.get("web_profundidade_crawl", "0"))),
             )
 
         return self.db_gateway.executar_leitura(_ler)
@@ -586,6 +592,8 @@ class PolicyEngine:
             "rate_limit_global_por_min",
             "cb_limiar_falhas",
             "cb_janela_reset_s",
+            "web_max_rotas_crawl",
+            "web_profundidade_crawl",
         }
         invalidas = set(kwargs.keys()) - permitidas
         if invalidas:
@@ -600,6 +608,8 @@ class PolicyEngine:
         novo_rate = int(kwargs.get("rate_limit_global_por_min", atual.rate_limit_global_por_min))
         novo_cb_lim = int(kwargs.get("cb_limiar_falhas", atual.cb_limiar_falhas))
         novo_cb_win = float(kwargs.get("cb_janela_reset_s", atual.cb_janela_reset_s))
+        novo_web_rotas = int(kwargs.get("web_max_rotas_crawl", atual.web_max_rotas_crawl))
+        novo_web_prof = int(kwargs.get("web_profundidade_crawl", atual.web_profundidade_crawl))
 
         if novo_max < 1 or nova_cap < 1:
             raise ValueError("max_spores e capacidade_fila devem ser >= 1.")
@@ -607,6 +617,8 @@ class PolicyEngine:
             raise ValueError("default_timeout_s e cb_janela_reset_s devem ser > 0.0.")
         if novo_rate < 0 or novo_cb_lim < 1:
             raise ValueError("rate_limit_global_por_min >= 0 e cb_limiar_falhas >= 1 requeridos.")
+        if novo_web_rotas < 0 or novo_web_prof < 0:
+            raise ValueError("web_max_rotas_crawl e web_profundidade_crawl devem ser >= 0.")
 
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         valores_persistir = {
@@ -616,6 +628,8 @@ class PolicyEngine:
             "rate_limit_global_por_min": str(novo_rate),
             "cb_limiar_falhas": str(novo_cb_lim),
             "cb_janela_reset_s": str(novo_cb_win),
+            "web_max_rotas_crawl": str(novo_web_rotas),
+            "web_profundidade_crawl": str(novo_web_prof),
         }
         with self.db_gateway.transacao_escrita() as conn:
             for k, v in valores_persistir.items():

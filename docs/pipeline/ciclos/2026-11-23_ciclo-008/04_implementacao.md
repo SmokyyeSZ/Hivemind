@@ -1,0 +1,30 @@
+---
+cycle_id: "2026-11-23_ciclo-008"
+stage: "04_implementacao"
+author_role: "Estagio 2 - Implementacao"
+status: "COMPLETED"
+based_on:
+  - "00_briefing.md"
+  - "commit:3c0701e"
+  - "ADR-012"
+updated_at: "2026-11-23T15:10:00-03:00"
+---
+
+# Implementação & Verificação — Ciclo 008 (Currículo SHA-256 & Especialidade 1: Análise Web *WAHH 2e*)
+
+## 1. Artefatos Criados e Modificados
+- `Core/especialidades_catalogo.py` [NOVO]: `EspecialidadeLivroSpec`, catálogo `CATALOGO_LIVROS_ACERVO` dos `17` PDFs (`16` hashes SHA-256 únicos), `listar_catalogo_livros()`, `resumo_curriculo()` e `formatar_mapa_curricular()`.
+- `Core/skill_registry_especialidades.py` [NOVO] & `Core/skill_registry.py`: catálogo `SKILLS_ANALISE_WEB` (`4` skills na categoria `"analise_web"`) e método explícito `SkillRegistry.sincronizar_especialidades()`, preservando estritamente `12` skills canônicas na inicialização (`__init__`).
+- `Core/academia_recon.py`: sincronização de especialidades em `sincronizar_ambiente()`, missão `"mapeamento_web"` em `executar_missao()` / `executar_bateria_completa()`, e inclusão de `SKILLS_ANALISE_WEB` na exportação ChatML `exportar_dataset_chatml()`.
+- `Core/analise_web_superficie.py` [NOVO]: analisador somente-leitura baseado em *The Web Application Hacker's Handbook (2nd Ed.)* com transporte stdlib IPv4 explícito, prevenção XXE em `sitemap.xml`, proteção anti-soft-404, `Target Scope Pinning`, `PolicyEngine` (`web_sonda`), limites dinâmicos de `colony_runtime_config`, extração HTML (`_ExtratorHTMLSuperficie`) e projeção compacta `resumir_web_para_llm_e_q4()` para orçamento `num_ctx=6144`.
+- `Core/policy_engine.py`: inclusão das chaves dinâmicas `web_max_rotas_crawl` e `web_profundidade_crawl` (padrão `0` = modo completo sem travas hardcoded) em `_DEFAULTS_CONFIG_COLONIA`, `ConfigColoniaViva`, `obter_config_colonia()` e `atualizar_config_colonia()`.
+- `Core/analisador_servidor.py`: extensão retrocompatível de `EndpointExterno` (`rotas_web_descobertas`, `stack_web`, `superficie_web_resumo`), pesos `[WEB-*]` e correlação cruzada `[CORRELACAO-WEB-EI]` / `[CORRELACAO-WEB-STACK]` em `CorrelatorExternoInterno.correlacionar()`, e seção `## Superfície Web Mapeada (WAHH 2e)` em `formatar_dossie_obsidian_md()`.
+- `Core/console_soberano.py`, `Core/tui_colonia.py`, `mother.py`, `main.py`: integração web completa/rápida/desativada/wordlist em `_enriquecer_superficie_externa_tls_http()` (consolidando 1 linha por porta e respeitando bloqueio `http_sonda` / `web_sonda`), comandos `/especialidades`, `meta curriculo [--json]`, `/dossie <id> --secao web|proto|win|forense|defesa`, `/analisar ... --web-rapido|--sem-web|--web-wordlist`, correção `_construir_config_llm` em `meta train-recon`, preservando `_construir_system_prompt_react()` 100% byte-estático.
+- `tests/test_ciclo_008_analise_web_e_curriculo.py` [NOVO]: `6` testes integrados Zero-Mocks com servidores HTTP/Ollama loopback, WAL real e `-W error::ResourceWarning`.
+
+## 2. Verificação Empírica Executada
+- **Compilação sintática (`py_compile`):** `11/11` módulos principais compilados com código `0`.
+- **CLI & WAL:** `main.py meta curriculo --json` (`17` PDFs, `16` SHA-256 únicos, `17` detectados em disco), `db checkpoint` `(0, 0, 0)`, `db integrity` `"ok"`.
+- **Suíte Ciclo 007 + Ciclo 008 (`test_ciclo_00*.py`):** `16/16 OK` em `21.629s` (`0 ResourceWarning`).
+- **Suíte Completa (`tests/test_*.py` com `-X faulthandler -W error::ResourceWarning`):** **`Ran 225 tests in 230.315s — OK (skipped=8)`** (`0` falhas, `0` erros, `0 ResourceWarning`; skips exclusivos `[LINUX-BANCADA]`).
+- **Auditoria Forense AST Zero-Mocks:** reexecutada após criação dos artefatos do pipeline (`9/9 OK`).

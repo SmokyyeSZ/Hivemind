@@ -471,23 +471,42 @@ def _cmd_meta(args: argparse.Namespace) -> int:
             if mother is not None:
                 mother.fechar()
 
+    if acao == "curriculo":
+        from Core.especialidades_catalogo import formatar_mapa_curricular, resumo_curriculo
+
+        payload_curr = resumo_curriculo()
+        if usar_json:
+            _emitir_saida(payload_curr, usar_json=True)
+        else:
+            _emitir_saida(formatar_mapa_curricular(), usar_json=False)
+        return int(CodigoSaidaCLI.SUCESSO)
+
     if acao == "sync-recon":
         gw_sync: Optional[GerenciadorSQLiteWAL] = None
         try:
             gw_sync = GerenciadorSQLiteWAL(db_path)
             reg = SkillRegistry(gw_sync.conexao, db_lock=gw_sync.lock, db_gateway=gw_sync)
             novas = reg.sincronizar_skills_recon_lab(sobrescrever_descricoes=True)
+            novas_esp = reg.sincronizar_especialidades(sobrescrever_descricoes=True)
             skills = reg.buscar_por_categoria("recon_lab", limite=20)
+            skills_esp = reg.buscar_por_categoria("analise_web", limite=20)
             payload = {
                 "sincronizadas": novas,
                 "total_recon": len(skills),
                 "skills": [s["nome"] for s in skills],
+                "especialidades_sincronizadas": novas_esp,
+                "total_especialidades": len(skills_esp),
+                "skills_especialidades": [s["nome"] for s in skills_esp],
             }
             if usar_json:
                 _emitir_saida(payload, usar_json=True)
             else:
                 _emitir_saida(
-                    f"[META-SYNC-RECON] Sincronizadas={novas} | Total={len(skills)}: {', '.join(payload['skills'])}",
+                    (
+                        f"[META-SYNC-RECON] recon_lab={novas} (total={len(skills)}) | "
+                        f"especialidades={novas_esp} (total={len(skills_esp)}): "
+                        + ", ".join(payload["skills"] + payload["skills_especialidades"])
+                    ),
                     usar_json=False,
                 )
             return int(CodigoSaidaCLI.SUCESSO)
@@ -506,7 +525,7 @@ def _cmd_meta(args: argparse.Namespace) -> int:
     if acao == "train-recon":
         mother_tr: Optional[MotherMind] = None
         try:
-            cfg_llm = _montar_config_llm_a_partir_de_args(args)
+            cfg_llm = _construir_config_llm(args)
             mother_tr = MotherMind(db_path=db_path, silencioso=True, config_llm=cfg_llm)
             from Core.academia_recon import AcademiaReconMotherMind
 
@@ -761,6 +780,10 @@ def _executar_policy_com_engine(pe: PolicyEngine, args: argparse.Namespace) -> i
                 kwargs_cfg["cb_limiar_falhas"] = int(args.cb_limiar)
             if args.cb_janela is not None:
                 kwargs_cfg["cb_janela_reset_s"] = float(args.cb_janela)
+            if getattr(args, "web_max_rotas_crawl", None) is not None:
+                kwargs_cfg["web_max_rotas_crawl"] = int(args.web_max_rotas_crawl)
+            if getattr(args, "web_profundidade_crawl", None) is not None:
+                kwargs_cfg["web_profundidade_crawl"] = int(args.web_profundidade_crawl)
             cfg = pe.atualizar_config_colonia(**kwargs_cfg)
             payload = asdict(cfg)
             msg = f"[POLICY-CONFIG-SET] max_spores={cfg.max_spores} versao={cfg.versao_politica}"
@@ -1366,6 +1389,7 @@ def _executar_dossie_acao(
                 )
 
             ident = str(args.identificador).strip()
+            secao = getattr(args, "secao", None)
             dos = mother_aberto.obter_dossie_servidor(ident)
             if dos is None:
                 return _emitir_erro_estruturado(
@@ -1375,10 +1399,15 @@ def _executar_dossie_acao(
                     CodigoSaidaCLI.ERRO_OPERACIONAL,
                     db_path=db_path,
                 )
+            linhas_q4 = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(dos, secao=secao)
             if usar_json:
-                _emitir_saida(dos.to_dict(), usar_json=True)
+                payload_show = (
+                    {"dossie_id": dos.id, "alvo": dos.alvo_canonico, "secao": secao, "linhas": list(linhas_q4)}
+                    if secao
+                    else dos.to_dict()
+                )
+                _emitir_saida(payload_show, usar_json=True)
             else:
-                linhas_q4 = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(dos)
                 _emitir_saida("\n".join(linhas_q4), usar_json=False)
             return int(CodigoSaidaCLI.SUCESSO)
 
@@ -1520,13 +1549,17 @@ def _executar_dossie_acao(
                     db_path=db_path,
                 )
             dos_ro = MotherMind._row_para_dossie_servidor(row)
+            secao_ro = getattr(args, "secao", None)
+            linhas_ro = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(dos_ro, secao=secao_ro)
             if usar_json:
-                _emitir_saida(dos_ro.to_dict(), usar_json=True)
-            else:
-                _emitir_saida(
-                    "\n".join(ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(dos_ro)),
-                    usar_json=False,
+                payload_ro = (
+                    {"dossie_id": dos_ro.id, "alvo": dos_ro.alvo_canonico, "secao": secao_ro, "linhas": list(linhas_ro)}
+                    if secao_ro
+                    else dos_ro.to_dict()
                 )
+                _emitir_saida(payload_ro, usar_json=True)
+            else:
+                _emitir_saida("\n".join(linhas_ro), usar_json=False)
             return int(CodigoSaidaCLI.SUCESSO)
         except (sqlite3.Error, OSError, ValueError) as exc:
             return _emitir_erro_estruturado(
@@ -1549,6 +1582,25 @@ def _executar_dossie_acao(
                 usar_json,
                 CodigoSaidaCLI.ERRO_USO,
             )
+        web_rapido = bool(getattr(args, "web_rapido", False))
+        sem_web = bool(getattr(args, "sem_web", False))
+        if web_rapido and sem_web:
+            return _emitir_erro_estruturado(
+                "dossie:run",
+                "Flags --web-rapido e --sem-web são mutuamente exclusivas.",
+                usar_json,
+                CodigoSaidaCLI.ERRO_USO,
+            )
+        try:
+            rotas_extras = ProcessadorSoberanoMotherMind._carregar_wordlist_web(
+                getattr(args, "web_wordlist", None)
+            )
+        except ValueError as exc:
+            return _emitir_erro_estruturado(
+                "dossie:run", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO
+            )
+        modo_web_cli = "DESATIVADA" if sem_web else ("RAPIDA" if web_rapido else "COMPLETA")
+
         try:
             ssh_cfg = _parsear_ssh_cli(
                 getattr(args, "ssh", None),
@@ -1576,6 +1628,8 @@ def _executar_dossie_acao(
                 alvo=alvo,
                 ssh_config=ssh_cfg,
                 k_max=int(getattr(args, "passos", 10)),
+                modo_web=modo_web_cli,
+                rotas_web_extras=rotas_extras,
             )
             if resp.modo_motor in ("SCOPE_VETO", "PEP_SSH_VETO"):
                 return _emitir_erro_estruturado(
@@ -2020,6 +2074,8 @@ def _registrar_subparsers_policy(parser: argparse.ArgumentParser, usar_default_g
     p_cset.add_argument("--rate-limit-global", type=int, default=None)
     p_cset.add_argument("--cb-limiar", type=int, default=None)
     p_cset.add_argument("--cb-janela", type=float, default=None)
+    p_cset.add_argument("--web-max-rotas-crawl", type=int, default=None)
+    p_cset.add_argument("--web-profundidade-crawl", type=int, default=None)
 
 
 def _registrar_subparsers_tool(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
@@ -2124,6 +2180,12 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
 
     p_dshow = sub.add_parser("show", help="Exibe dossiê por ID ou último alvo em modo somente leitura (?mode=ro).")
     p_dshow.add_argument("identificador", help="ID numérico ou alvo_canonico.")
+    p_dshow.add_argument(
+        "--secao",
+        default=None,
+        choices=("web", "proto", "win", "forense", "defesa"),
+        help="Filtra exibição por especialidade (web, proto, win, forense, defesa).",
+    )
     _adicionar_flags_comuns_subparser(p_dshow, False)
     _adicionar_flags_llm(p_dshow, False, modo_padrao="ollama")
 
@@ -2138,6 +2200,9 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     p_drun.add_argument("--porta-ssh", type=int, default=22, help="Porta SSH (1..65535).")
     p_drun.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
     p_drun.add_argument("--passos", type=int, default=10, help="Limite de passos ReAct (<= 12).")
+    p_drun.add_argument("--web-rapido", action="store_true", help="Executa apenas rotas críticas prioritárias na superfície web.")
+    p_drun.add_argument("--sem-web", action="store_true", help="Desativa mapeamento de superfície web WAHH 2e.")
+    p_drun.add_argument("--web-wordlist", default=None, help="Caminho de wordlist extra de rotas web (1 por linha).")
     _adicionar_flags_comuns_subparser(p_drun, False)
     _adicionar_flags_llm(p_drun, False, modo_padrao="ollama")
 
@@ -2187,7 +2252,8 @@ def construir_parser() -> argparse.ArgumentParser:
         ("skills", "Lista o catálogo unificado de skills canônicas."),
         ("dataset", "Exibe métricas de dataset de treinamento."),
         ("curar", "Inspeciona telemetria e executa supervisão homeostática da Yuki."),
-        ("sync-recon", "Sincroniza skills especializadas de reconhecimento (recon_lab)."),
+        ("curriculo", "Exibe o currículo técnico de livros e especialidades do HIVEMIND."),
+        ("sync-recon", "Sincroniza skills especializadas de reconhecimento (recon_lab + especialidades)."),
         ("train-recon", "Executa missões de treino e validação na AcademiaRecon."),
         ("export-dataset", "Exporta dataset de treinamento nos formatos ChatML, Alpaca ou JSONL."),
     ):

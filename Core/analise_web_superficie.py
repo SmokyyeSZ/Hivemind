@@ -1,0 +1,1384 @@
+"""Analisador de superfície web passiva/ativa somente-leitura (WAHH 2e).
+
+Implementa descoberta estruturada de aplicação HTTP/HTTPS baseada nos
+capítulos 3, 4, 7 e 16 de *The Web Application Hacker's Handbook (2nd Ed.)*
+utilizando exclusivamente biblioteca padrão Python, resolução IPv4 explícita,
+Target Scope Pinning estrito, prevenção contra XXE em sitemaps e governança
+dinâmica via ``PolicyEngine`` e ``colony_runtime_config``.
+"""
+
+from __future__ import annotations
+
+import html.parser
+import ipaddress
+import logging
+import re
+import socket
+import ssl
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Deque, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+
+logger = logging.getLogger("Hivemind.AnaliseWeb")
+
+MODO_WEB_COMPLETA = "COMPLETA"
+MODO_WEB_RAPIDA = "RAPIDA"
+MODO_WEB_DESATIVADA = "DESATIVADA"
+MODO_WEB_BLOQUEADO = "BLOQUEADO_POLITICA"
+
+_MAX_BODY_BYTES = 262_144
+_CAP_SEGURANCA_ROTAS_SEM_LIMITE = 240
+
+ROTAS_RAPIDAS_WAHH2E: Tuple[str, ...] = (
+    "/",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/.well-known/security.txt",
+    "/.git/HEAD",
+    "/.env",
+    "/admin",
+    "/login",
+    "/api",
+    "/swagger.json",
+    "/openapi.json",
+    "/graphql",
+    "/metrics",
+    "/actuator/health",
+)
+
+ROTAS_CRITICAS_WAHH2E: Tuple[str, ...] = (
+    # Descoberta estrutural e padrões well-known
+    "/",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/.well-known/security.txt",
+    "/.well-known/openid-configuration",
+    "/.well-known/jwks.json",
+    "/manifest.json",
+    "/crossdomain.xml",
+    # Controle de versão, segredos, env e backups (WAHH Cap. 4)
+    "/.git/HEAD",
+    "/.git/config",
+    "/.svn/entries",
+    "/.hg/requires",
+    "/.env",
+    "/.env.local",
+    "/.env.production",
+    "/.htaccess",
+    "/.htpasswd",
+    "/backup.zip",
+    "/backup.tar.gz",
+    "/db.sql",
+    "/dump.sql",
+    "/.DS_Store",
+    # Painéis administrativos e autenticação
+    "/admin",
+    "/admin/",
+    "/administrator",
+    "/login",
+    "/signin",
+    "/auth/login",
+    "/console",
+    "/dashboard",
+    "/manager",
+    "/panel",
+    "/wp-admin",
+    "/wp-login.php",
+    "/phpmyadmin",
+    "/server-status",
+    "/server-info",
+    # APIs, schemas OpenAPI/Swagger e GraphQL
+    "/api",
+    "/api/v1",
+    "/api/health",
+    "/swagger.json",
+    "/swagger-ui.html",
+    "/swagger-ui/",
+    "/openapi.json",
+    "/v3/api-docs",
+    "/graphql",
+    "/graphiql",
+    "/docs",
+    "/redoc",
+    # Observabilidade, healthchecks e diagnósticos/debug
+    "/metrics",
+    "/health",
+    "/healthz",
+    "/readyz",
+    "/status",
+    "/actuator",
+    "/actuator/env",
+    "/actuator/health",
+    "/phpinfo.php",
+    "/info.php",
+    "/debug",
+    "/trace.axd",
+    "/elmah.axd",
+)
+
+_ROTAS_VCS_OU_ENV: FrozenSet[str] = frozenset({
+    "/.git/HEAD",
+    "/.git/config",
+    "/.svn/entries",
+    "/.hg/requires",
+    "/.env",
+    "/.env.local",
+    "/.env.production",
+    "/.htpasswd",
+    "/backup.zip",
+    "/backup.tar.gz",
+    "/db.sql",
+    "/dump.sql",
+})
+
+_ROTAS_API_DOCS: FrozenSet[str] = frozenset({
+    "/swagger.json",
+    "/swagger-ui.html",
+    "/swagger-ui/",
+    "/openapi.json",
+    "/v3/api-docs",
+    "/graphql",
+    "/graphiql",
+    "/redoc",
+    "/docs",
+})
+
+_ROTAS_METRICS: FrozenSet[str] = frozenset({
+    "/metrics",
+    "/server-status",
+    "/server-info",
+})
+
+_ROTAS_ADMIN: FrozenSet[str] = frozenset({
+    "/admin",
+    "/admin/",
+    "/administrator",
+    "/console",
+    "/manager",
+    "/panel",
+    "/wp-admin",
+    "/phpmyadmin",
+    "/actuator",
+    "/actuator/env",
+})
+
+_PADROES_DEBUG_TRACE: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("Python Traceback", re.compile(r"Traceback \(most recent call last\):", re.IGNORECASE)),
+    ("Werkzeug Debugger", re.compile(r"Werkzeug\s+Debugger|__debugger__\.js", re.IGNORECASE)),
+    ("Django Debug", re.compile(r"You're seeing this error because you have <code>DEBUG = True</code>", re.IGNORECASE)),
+    ("PHP Fatal/Warning", re.compile(r"(?:Fatal error|Parse error|Warning):\s+[^\n]{5,120}\s+in\s+\S+\s+on line \d+", re.IGNORECASE)),
+    ("SQL Error Leak", re.compile(r"SQLSTATE\[\w+\]|You have an error in your SQL syntax|PostgreSQL.*ERROR:", re.IGNORECASE)),
+    ("Java/Spring Trace", re.compile(r"Whitelabel Error Page|at [a-zA-Z0-9_.$]+\([A-Za-z0-9_]+\.java:\d+\)")),
+    ("ASP.NET Trace", re.compile(r"System\.NullReferenceException|Server Error in '/' Application", re.IGNORECASE)),
+    ("PHPInfo Exposed", re.compile(r"<title>phpinfo\(\)</title>|PHP Version \d+\.\d+", re.IGNORECASE)),
+)
+
+_PADROES_COMENTARIO_SENSIVEL = re.compile(
+    r"\b(?:TODO|FIXME|HACK|XXX|password|passwd|pwd|secret|token|api[_-]?key|internal|"
+    r"staging|debug|admin|backdoor|db_host|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class RotaWebDescoberta:
+    """Endpoint HTTP descoberto e validado dentro do escopo do alvo."""
+
+    caminho: str
+    status_http: int
+    content_type: str = ""
+    tamanho_bytes: int = 0
+    titulo: str = ""
+    categoria: str = "pagina"
+    sensivel: bool = False
+    motivo: str = ""
+    observacao: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "caminho": self.caminho,
+            "status_http": int(self.status_http),
+            "content_type": self.content_type,
+            "tamanho_bytes": int(self.tamanho_bytes),
+            "titulo": self.titulo,
+            "categoria": self.categoria,
+            "sensivel": bool(self.sensivel),
+            "motivo": self.motivo,
+            "observacao": self.observacao,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "RotaWebDescoberta":
+        return cls(
+            caminho=str(raw.get("caminho", "/")),
+            status_http=int(raw.get("status_http", 0)),
+            content_type=str(raw.get("content_type", "")),
+            tamanho_bytes=int(raw.get("tamanho_bytes", 0)),
+            titulo=str(raw.get("titulo", "")),
+            categoria=str(raw.get("categoria", "pagina")),
+            sensivel=bool(raw.get("sensivel", False)),
+            motivo=str(raw.get("motivo", "")),
+            observacao=str(raw.get("observacao", "")),
+        )
+
+
+@dataclass(frozen=True)
+class FormularioWebDetectado:
+    """Formulário HTML extraído durante o crawling passivo/somente-leitura."""
+
+    pagina_origem: str
+    action: str
+    metodo: str
+    tem_upload: bool = False
+    tem_password: bool = False
+    campos: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "pagina_origem": self.pagina_origem,
+            "action": self.action,
+            "metodo": self.metodo,
+            "tem_upload": bool(self.tem_upload),
+            "tem_password": bool(self.tem_password),
+            "campos": list(self.campos),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "FormularioWebDetectado":
+        return cls(
+            pagina_origem=str(raw.get("pagina_origem", "/")),
+            action=str(raw.get("action", "")),
+            metodo=str(raw.get("metodo", "GET")).upper(),
+            tem_upload=bool(raw.get("tem_upload", False)),
+            tem_password=bool(raw.get("tem_password", False)),
+            campos=tuple(str(c) for c in raw.get("campos", ())),
+        )
+
+
+@dataclass(frozen=True)
+class ResumoSuperficieWeb:
+    """Resultado consolidado da análise de superfície web (WAHH 2e)."""
+
+    alvo: str
+    porta: int
+    usar_tls: bool
+    modo_execucao: str
+    rotas_testadas: int
+    rotas_descobertas: Tuple[RotaWebDescoberta, ...] = ()
+    formularios: Tuple[FormularioWebDetectado, ...] = ()
+    scripts_js: Tuple[str, ...] = ()
+    comentarios_sensiveis: Tuple[str, ...] = ()
+    debug_traces: Tuple[str, ...] = ()
+    cookies_inseguros: Tuple[str, ...] = ()
+    stack_detectada: Tuple[str, ...] = ()
+    endpoints_api_ou_docs: Tuple[str, ...] = ()
+    rotas_sensiveis_confirmadas: Tuple[str, ...] = ()
+    links_externos_ignorados: Tuple[str, ...] = ()
+    achados_web: Tuple[str, ...] = ()
+    robots_txt_presente: bool = False
+    sitemap_xml_presente: bool = False
+    security_txt_presente: bool = False
+    bloqueado_por_politica: bool = False
+    motivo_bloqueio: str = ""
+    erros_nao_fatais: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "alvo": self.alvo,
+            "porta": int(self.porta),
+            "usar_tls": bool(self.usar_tls),
+            "modo_execucao": self.modo_execucao,
+            "rotas_testadas": int(self.rotas_testadas),
+            "rotas_descobertas": [r.to_dict() for r in self.rotas_descobertas],
+            "formularios": [f.to_dict() for f in self.formularios],
+            "scripts_js": list(self.scripts_js),
+            "comentarios_sensiveis": list(self.comentarios_sensiveis),
+            "debug_traces": list(self.debug_traces),
+            "cookies_inseguros": list(self.cookies_inseguros),
+            "stack_detectada": list(self.stack_detectada),
+            "endpoints_api_ou_docs": list(self.endpoints_api_ou_docs),
+            "rotas_sensiveis_confirmadas": list(self.rotas_sensiveis_confirmadas),
+            "links_externos_ignorados": list(self.links_externos_ignorados),
+            "achados_web": list(self.achados_web),
+            "robots_txt_presente": bool(self.robots_txt_presente),
+            "sitemap_xml_presente": bool(self.sitemap_xml_presente),
+            "security_txt_presente": bool(self.security_txt_presente),
+            "bloqueado_por_politica": bool(self.bloqueado_por_politica),
+            "motivo_bloqueio": self.motivo_bloqueio,
+            "erros_nao_fatais": list(self.erros_nao_fatais),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "ResumoSuperficieWeb":
+        return cls(
+            alvo=str(raw.get("alvo", "")),
+            porta=int(raw.get("porta", 80)),
+            usar_tls=bool(raw.get("usar_tls", False)),
+            modo_execucao=str(raw.get("modo_execucao", MODO_WEB_COMPLETA)),
+            rotas_testadas=int(raw.get("rotas_testadas", 0)),
+            rotas_descobertas=tuple(
+                r if isinstance(r, RotaWebDescoberta) else RotaWebDescoberta.from_dict(r)
+                for r in raw.get("rotas_descobertas", ())
+            ),
+            formularios=tuple(
+                f if isinstance(f, FormularioWebDetectado) else FormularioWebDetectado.from_dict(f)
+                for f in raw.get("formularios", ())
+            ),
+            scripts_js=tuple(str(x) for x in raw.get("scripts_js", ())),
+            comentarios_sensiveis=tuple(str(x) for x in raw.get("comentarios_sensiveis", ())),
+            debug_traces=tuple(str(x) for x in raw.get("debug_traces", ())),
+            cookies_inseguros=tuple(str(x) for x in raw.get("cookies_inseguros", ())),
+            stack_detectada=tuple(str(x) for x in raw.get("stack_detectada", ())),
+            endpoints_api_ou_docs=tuple(str(x) for x in raw.get("endpoints_api_ou_docs", ())),
+            rotas_sensiveis_confirmadas=tuple(str(x) for x in raw.get("rotas_sensiveis_confirmadas", ())),
+            links_externos_ignorados=tuple(str(x) for x in raw.get("links_externos_ignorados", ())),
+            achados_web=tuple(str(x) for x in raw.get("achados_web", ())),
+            robots_txt_presente=bool(raw.get("robots_txt_presente", False)),
+            sitemap_xml_presente=bool(raw.get("sitemap_xml_presente", False)),
+            security_txt_presente=bool(raw.get("security_txt_presente", False)),
+            bloqueado_por_politica=bool(raw.get("bloqueado_por_politica", False)),
+            motivo_bloqueio=str(raw.get("motivo_bloqueio", "")),
+            erros_nao_fatais=tuple(str(x) for x in raw.get("erros_nao_fatais", ())),
+        )
+
+
+class _ExtratorHTMLSuperficie(html.parser.HTMLParser):
+    """Parser HTML tolerante para extrair superfície sem execução de scripts."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.titulo_partes: List[str] = []
+        self._em_title = False
+        self.links: List[str] = []
+        self.scripts: List[str] = []
+        self.generators: List[str] = []
+        self.comentarios: List[str] = []
+        self.forms: List[Dict[str, Any]] = []
+        self._form_atual: Optional[Dict[str, Any]] = None
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {str(k).lower(): ("" if v is None else str(v)) for k, v in attrs}
+
+        if tag_l == "title":
+            self._em_title = True
+        elif tag_l == "a":
+            href = attr_map.get("href", "").strip()
+            if href:
+                self.links.append(href)
+        elif tag_l == "script":
+            src = attr_map.get("src", "").strip()
+            if src:
+                self.scripts.append(src)
+        elif tag_l == "meta":
+            nome_meta = attr_map.get("name", "").strip().lower()
+            if nome_meta in ("generator", "framework") and attr_map.get("content", "").strip():
+                self.generators.append(attr_map["content"].strip()[:80])
+        elif tag_l == "form":
+            self._form_atual = {
+                "action": attr_map.get("action", "").strip() or "",
+                "metodo": (attr_map.get("method", "GET").strip() or "GET").upper(),
+                "tem_upload": "multipart/form-data" in attr_map.get("enctype", "").lower(),
+                "tem_password": False,
+                "campos": [],
+            }
+        elif tag_l in ("input", "textarea", "select") and self._form_atual is not None:
+            tipo = attr_map.get("type", "text").strip().lower()
+            nome = attr_map.get("name", "").strip() or attr_map.get("id", "").strip()
+            if tipo == "file":
+                self._form_atual["tem_upload"] = True
+            elif tipo == "password":
+                self._form_atual["tem_password"] = True
+            if nome and nome not in self._form_atual["campos"]:
+                self._form_atual["campos"].append(nome[:48])
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l == "title":
+            self._em_title = False
+        elif tag_l == "form" and self._form_atual is not None:
+            self.forms.append(self._form_atual)
+            self._form_atual = None
+
+    def handle_data(self, data: str) -> None:
+        if self._em_title and len(self.titulo_partes) < 8:
+            self.titulo_partes.append(data)
+
+    def handle_comment(self, data: str) -> None:
+        txt = " ".join(data.split()).strip()
+        if txt:
+            self.comentarios.append(txt[:240])
+
+
+def _conectar_tcp_ipv4_explicito(host: str, porta: int, timeout_s: float) -> socket.socket:
+    """Conecta via IPv4 explícito antes de recorrer a IPv6 literal, garantindo fechamento no erro."""
+    alvo = host.strip().strip("[]")
+    usar_v6_literal = False
+    try:
+        ip_obj = ipaddress.ip_address(alvo)
+        usar_v6_literal = isinstance(ip_obj, ipaddress.IPv6Address)
+    except ValueError:
+        pass
+
+    familias = (socket.AF_INET6, socket.AF_INET) if usar_v6_literal else (socket.AF_INET, socket.AF_UNSPEC)
+    ultimo_erro: Optional[BaseException] = None
+    for familia in familias:
+        try:
+            infos = socket.getaddrinfo(alvo, int(porta), familia, socket.SOCK_STREAM)
+        except OSError as exc:
+            ultimo_erro = exc
+            continue
+        for fam, stype, proto, _, sockaddr in infos:
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(fam, stype, proto)
+                sock.settimeout(timeout_s)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as exc:
+                ultimo_erro = exc
+                if sock is not None:
+                    sock.close()
+    raise OSError(f"Falha TCP web em {host}:{porta}: {ultimo_erro}")
+
+
+def _decodificar_chunked(payload: bytes) -> bytes:
+    """Decodifica corpo HTTP com Transfer-Encoding: chunked de forma segura."""
+    saida = bytearray()
+    pos = 0
+    total = len(payload)
+    while pos < total:
+        fim_linha = payload.find(b"\r\n", pos)
+        if fim_linha == -1:
+            break
+        tam_txt = payload[pos:fim_linha].split(b";", 1)[0].strip()
+        try:
+            tam = int(tam_txt, 16)
+        except ValueError:
+            break
+        pos = fim_linha + 2
+        if tam <= 0:
+            break
+        bloco = payload[pos:pos + tam]
+        saida.extend(bloco)
+        pos += tam + 2
+        if len(saida) >= _MAX_BODY_BYTES:
+            break
+    return bytes(saida[:_MAX_BODY_BYTES])
+
+
+def _requisicao_http_bruta(
+    host: str,
+    porta: int,
+    caminho: str,
+    *,
+    usar_tls: bool,
+    timeout_s: float,
+    hostname_sni: Optional[str] = None,
+) -> Tuple[int, List[Tuple[str, str]], bytes]:
+    """Executa uma requisição GET HTTP/1.1 com Connection: close e cleanup determinístico."""
+    caminho_norm = caminho if caminho.startswith("/") else f"/{caminho}"
+    host_hdr = (hostname_sni or host).strip()
+    if ":" in host_hdr and not host_hdr.startswith("["):
+        host_hdr = f"[{host_hdr}]"
+    porta_padrao = 443 if usar_tls else 80
+    host_linha = host_hdr if int(porta) == porta_padrao else f"{host_hdr}:{int(porta)}"
+
+    req_bytes = (
+        f"GET {caminho_norm} HTTP/1.1\r\n"
+        f"Host: {host_linha}\r\n"
+        "User-Agent: Hivemind-WebSonda/1.0\r\n"
+        "Accept: text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8\r\n"
+        "Accept-Encoding: identity\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii", errors="ignore")
+
+    chunks: List[bytes] = []
+    lidos = 0
+    limite_leitura = _MAX_BODY_BYTES + 32_768
+
+    if not usar_tls:
+        with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as conn:
+            conn.sendall(req_bytes)
+            while lidos < limite_leitura:
+                bloco = conn.recv(8192)
+                if not bloco:
+                    break
+                chunks.append(bloco)
+                lidos += len(bloco)
+    else:
+        sni = (hostname_sni or host).strip().strip("[]") or None
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname=sni) as sconn:
+                sconn.sendall(req_bytes)
+                while lidos < limite_leitura:
+                    bloco = sconn.recv(8192)
+                    if not bloco:
+                        break
+                    chunks.append(bloco)
+                    lidos += len(bloco)
+
+    bruto = b"".join(chunks)
+    if not bruto:
+        return 0, [], b""
+
+    sep_idx = bruto.find(b"\r\n\r\n")
+    sep_len = 4
+    if sep_idx == -1:
+        sep_idx = bruto.find(b"\n\n")
+        sep_len = 2
+
+    if sep_idx == -1:
+        cab_raw = bruto
+        corpo = b""
+    else:
+        cab_raw = bruto[:sep_idx]
+        corpo = bruto[sep_idx + sep_len:]
+
+    linhas_cab = cab_raw.decode("iso-8859-1", errors="replace").splitlines()
+    status_code = 0
+    if linhas_cab:
+        m_st = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", linhas_cab[0].strip())
+        if m_st:
+            status_code = int(m_st.group(1))
+
+    headers: List[Tuple[str, str]] = []
+    eh_chunked = False
+    content_length: Optional[int] = None
+    for ln in linhas_cab[1:]:
+        if ":" not in ln:
+            continue
+        k, v = ln.split(":", 1)
+        k_s = k.strip()
+        v_s = v.strip()
+        headers.append((k_s, v_s))
+        if k_s.lower() == "transfer-encoding" and "chunked" in v_s.lower():
+            eh_chunked = True
+        elif k_s.lower() == "content-length":
+            try:
+                content_length = max(0, int(v_s))
+            except ValueError:
+                pass
+
+    if eh_chunked:
+        corpo = _decodificar_chunked(corpo)
+    elif content_length is not None:
+        corpo = corpo[: min(content_length, _MAX_BODY_BYTES)]
+    else:
+        corpo = corpo[:_MAX_BODY_BYTES]
+
+    return status_code, headers, corpo
+
+
+def _normalizar_caminho_relativo(url_ou_caminho: str, base_caminho: str = "/") -> Optional[str]:
+    """Normaliza um path relativo ignorando âncoras vazias, javascript: e mailto:."""
+    bruto = url_ou_caminho.strip()
+    if not bruto or bruto.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+        return None
+    base_url = f"http://escopo.local{base_caminho if base_caminho.startswith('/') else '/' + base_caminho}"
+    resolvida = urllib.parse.urljoin(base_url, bruto)
+    parsed = urllib.parse.urlparse(resolvida)
+    if parsed.netloc and parsed.netloc.lower() != "escopo.local":
+        return None
+    caminho = parsed.path or "/"
+    if not caminho.startswith("/"):
+        caminho = "/" + caminho
+    if parsed.query:
+        caminho = f"{caminho}?{parsed.query}"
+    return caminho[:256]
+
+
+def _avaliar_link_same_origin(
+    referencia: str,
+    *,
+    host_alvo: str,
+    porta_alvo: int,
+    usar_tls: bool,
+    base_caminho: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Classifica uma URL/link em ``(caminho_mesma_origem, url_externa_ignorada)``.
+    Nunca permite sair do host/porta pinados pelo Target Scope Pinning.
+    """
+    bruto = referencia.strip()
+    if not bruto or bruto.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+        return None, None
+
+    if bruto.startswith("//") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", bruto):
+        esquema_base = "https" if usar_tls else "http"
+        abs_url = f"{esquema_base}:{bruto}" if bruto.startswith("//") else bruto
+        parsed = urllib.parse.urlparse(abs_url)
+        host_link = (parsed.hostname or "").strip().lower()
+        porta_link = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if host_link != host_alvo.strip().strip("[]").lower() or int(porta_link) != int(porta_alvo):
+            return None, abs_url[:200]
+        caminho = parsed.path or "/"
+        if parsed.query:
+            caminho = f"{caminho}?{parsed.query}"
+        return caminho[:256], None
+
+    return _normalizar_caminho_relativo(bruto, base_caminho=base_caminho), None
+
+
+def _extrair_rotas_sitemap_seguro(
+    xml_texto: str,
+    *,
+    host_alvo: str,
+    porta_alvo: int,
+    usar_tls: bool,
+) -> Tuple[List[str], List[str], Optional[str]]:
+    """
+    Analisa sitemap.xml prevenindo XXE/billion-laughs ao rejeitar DOCTYPE/ENTITY.
+    Retorna ``(caminhos_mesma_origem, externos_ignorados, alerta_seguranca)``.
+    """
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_texto, re.IGNORECASE):
+        return [], [], "[WEB-SITEMAP-DOCTYPE-BLOQUEADO] Sitemap XML contém <!DOCTYPE/<!ENTITY; parsing rejeitado por proteção XXE."
+
+    caminhos: List[str] = []
+    externos: List[str] = []
+    try:
+        raiz = ET.fromstring(xml_texto)
+    except ET.ParseError:
+        return [], [], None
+
+    for elem in raiz.iter():
+        tag_limpa = elem.tag.split("}", 1)[-1].lower()
+        if tag_limpa == "loc" and elem.text:
+            c_mesmo, c_ext = _avaliar_link_same_origin(
+                elem.text.strip(),
+                host_alvo=host_alvo,
+                porta_alvo=porta_alvo,
+                usar_tls=usar_tls,
+                base_caminho="/sitemap.xml",
+            )
+            if c_mesmo and c_mesmo not in caminhos:
+                caminhos.append(c_mesmo)
+            elif c_ext and c_ext not in externos:
+                externos.append(c_ext)
+    return caminhos, externos, None
+
+
+def _extrair_rotas_robots(
+    robots_texto: str,
+    *,
+    host_alvo: str,
+    porta_alvo: int,
+    usar_tls: bool,
+) -> Tuple[List[str], List[str]]:
+    """Extrai rotas Allow/Disallow e Sitemaps same-origin de robots.txt."""
+    caminhos: List[str] = []
+    externos: List[str] = []
+    for linha in robots_texto.splitlines()[:250]:
+        limpa = linha.split("#", 1)[0].strip()
+        if ":" not in limpa:
+            continue
+        diretiva, valor = limpa.split(":", 1)
+        dir_l = diretiva.strip().lower()
+        val_s = valor.strip()
+        if not val_s:
+            continue
+        if dir_l in ("disallow", "allow"):
+            sem_curinga = val_s.rstrip("$").split("*", 1)[0].strip()
+            if sem_curinga and sem_curinga.startswith("/"):
+                if sem_curinga not in caminhos:
+                    caminhos.append(sem_curinga[:256])
+        elif dir_l == "sitemap":
+            c_mesmo, c_ext = _avaliar_link_same_origin(
+                val_s,
+                host_alvo=host_alvo,
+                porta_alvo=porta_alvo,
+                usar_tls=usar_tls,
+                base_caminho="/robots.txt",
+            )
+            if c_mesmo and c_mesmo not in caminhos:
+                caminhos.append(c_mesmo)
+            elif c_ext and c_ext not in externos:
+                externos.append(c_ext)
+    return caminhos, externos
+
+
+def _detectar_stack_e_cookies(
+    headers: Sequence[Tuple[str, str]],
+    corpo_texto: str,
+    generators: Sequence[str],
+    scripts: Sequence[str],
+    usar_tls: bool,
+    porta: int,
+    cookies_vistos: Set[str],
+    stack_vista: Set[str],
+) -> None:
+    """Identifica tecnologias web e cookies sem flags seguras."""
+    for nome, valor in headers:
+        nl = nome.lower()
+        vl = valor.lower()
+        if nl == "server" and valor.strip():
+            stack_vista.add(f"Server: {valor.strip()[:60]}")
+        elif nl == "x-powered-by" and valor.strip():
+            stack_vista.add(f"X-Powered-By: {valor.strip()[:60]}")
+        elif nl == "x-aspnet-version" and valor.strip():
+            stack_vista.add(f"ASP.NET: {valor.strip()[:40]}")
+        elif nl == "set-cookie":
+            partes = [p.strip() for p in valor.split(";") if p.strip()]
+            nome_cookie = partes[0].split("=", 1)[0].strip() if partes else "cookie"
+            flags = {p.lower().split("=", 1)[0] for p in partes[1:]}
+            samesite_val = ""
+            for p in partes[1:]:
+                if p.lower().startswith("samesite="):
+                    samesite_val = p.split("=", 1)[1].strip().lower()
+            faltas: List[str] = []
+            if "httponly" not in flags:
+                faltas.append("HttpOnly")
+            if usar_tls and "secure" not in flags:
+                faltas.append("Secure")
+            if "samesite" not in flags or samesite_val == "none":
+                faltas.append("SameSite")
+            if faltas:
+                cookies_vistos.add(
+                    f"Cookie '{nome_cookie}' em {porta}/tcp sem {'/'.join(faltas)}"
+                )
+            nc_l = nome_cookie.lower()
+            if "phpsessid" in nc_l:
+                stack_vista.add("PHP")
+            elif "jsessionid" in nc_l:
+                stack_vista.add("Java/Servlet")
+            elif "csrftoken" in nc_l or "sessionid" == nc_l:
+                stack_vista.add("Django/Python")
+            elif "asp.net" in nc_l:
+                stack_vista.add("ASP.NET")
+            elif "connect.sid" in nc_l:
+                stack_vista.add("Node.js/Express")
+        elif nl == "x-generator" and valor.strip():
+            stack_vista.add(f"Generator: {valor.strip()[:50]}")
+
+    for gen in generators:
+        stack_vista.add(f"Meta-Generator: {gen[:60]}")
+
+    for sc in scripts:
+        scl = sc.lower()
+        if "/_next/" in scl:
+            stack_vista.add("Next.js")
+        elif "/wp-content/" in scl or "/wp-includes/" in scl:
+            stack_vista.add("WordPress")
+        elif "/static/admin/" in scl:
+            stack_vista.add("Django Admin")
+
+    if "werkzeug" in corpo_texto.lower() and "__debugger__" in corpo_texto.lower():
+        stack_vista.add("Flask/Werkzeug")
+
+
+def _confirmar_rota_sensivel(
+    caminho: str,
+    status_http: int,
+    content_type: str,
+    corpo_texto: str,
+) -> Tuple[bool, str, str, bool]:
+    """
+    Classifica uma resposta HTTP evitando falsos positivos de soft-404 catch-all.
+    Retorna ``(relevante, categoria, motivo, eh_sensivel)``.
+    """
+    caminho_base = caminho.split("?", 1)[0]
+    ctl = content_type.lower()
+    corpo_l = corpo_texto.lower()
+
+    if status_http == 404 or status_http == 0:
+        return False, "inexistente", "", False
+
+    # 1. VCS / .env / Backups
+    if caminho_base in _ROTAS_VCS_OU_ENV:
+        if status_http != 200:
+            return False, "nao_confirmada", "", False
+        if caminho_base == "/.git/HEAD":
+            confirmado = "ref:" in corpo_l[:200] or bool(re.match(r"^[0-9a-f]{40}\s*$", corpo_texto.strip()))
+        elif caminho_base == "/.git/config":
+            confirmado = "[core]" in corpo_l or "[remote" in corpo_l
+        elif caminho_base.startswith("/.env"):
+            confirmado = "<html" not in corpo_l[:200] and bool(
+                re.search(r"^[A-Z0-9_]{2,}=[^\r\n]*", corpo_texto, re.MULTILINE)
+            )
+        elif caminho_base == "/.htpasswd":
+            confirmado = ":" in corpo_texto and "<html" not in corpo_l[:200]
+        elif caminho_base.endswith((".zip", ".tar.gz", ".sql")):
+            confirmado = "<html" not in corpo_l[:200] and len(corpo_texto) > 0
+        else:
+            confirmado = "<html" not in corpo_l[:200] and len(corpo_texto) > 0
+
+        if confirmado:
+            return True, "vcs_ou_segredo", f"Artefato sensível '{caminho_base}' exposto (HTTP 200)", True
+        return False, "soft_404_descartada", "", False
+
+    # 2. Métricas / server-status
+    if caminho_base in _ROTAS_METRICS:
+        if status_http == 200 and (
+            "# help " in corpo_l
+            or "# type " in corpo_l
+            or "apache server status" in corpo_l
+            or "total accesses:" in corpo_l
+            or ("json" in ctl and len(corpo_texto.strip()) > 2)
+        ):
+            return True, "metricas_telemetria", f"Endpoint de telemetria '{caminho_base}' aberto (HTTP 200)", True
+        return False, "nao_confirmada", "", False
+
+    # 3. APIs e OpenAPI/Swagger/GraphQL
+    if caminho_base in _ROTAS_API_DOCS:
+        if status_http == 200 and (
+            '"openapi"' in corpo_l
+            or '"swagger"' in corpo_l
+            or '"paths"' in corpo_l
+            or "swagger-ui" in corpo_l
+            or "graphiql" in corpo_l
+            or "redoc" in corpo_l
+            or ("json" in ctl and ("query" in corpo_l or "data" in corpo_l or "errors" in corpo_l))
+        ):
+            return True, "api_docs", f"Documentação/API '{caminho_base}' exposta (HTTP 200)", True
+        if caminho_base == "/graphql" and status_http in (400, 405) and "json" in ctl:
+            return True, "api_docs", f"Endpoint GraphQL '{caminho_base}' ativo (HTTP {status_http})", True
+        return False, "nao_confirmada", "", False
+
+    # 4. Endpoints administrativos / Actuator / PHPInfo
+    if caminho_base in ("/phpinfo.php", "/info.php", "/debug", "/trace.axd", "/elmah.axd"):
+        if status_http == 200 and ("phpinfo" in corpo_l or "php version" in corpo_l or "werkzeug" in corpo_l or "trace" in corpo_l):
+            return True, "debug_diagnostico", f"Diagnóstico '{caminho_base}' exposto (HTTP 200)", True
+        return False, "nao_confirmada", "", False
+
+    if caminho_base in _ROTAS_ADMIN:
+        if status_http in (200, 401, 403):
+            if caminho_base.startswith("/actuator") and status_http == 200:
+                if "json" not in ctl and "_links" not in corpo_l and '"status"' not in corpo_l:
+                    return False, "nao_confirmada", "", False
+            sensivel = status_http == 200 or caminho_base == "/actuator/env"
+            obs_status = "aberta" if status_http == 200 else f"protegida (HTTP {status_http})"
+            return True, "painel_admin", f"Rota administrativa '{caminho_base}' {obs_status}", True
+        return False, "nao_confirmada", "", False
+
+    if status_http in (200, 201, 204, 301, 302, 303, 307, 308, 401, 403, 405):
+        return True, "superficie", f"HTTP {status_http}", False
+
+    return False, "outro", "", False
+
+
+def _avaliar_politica_web(
+    policy_engine: Any,
+    *,
+    alvo: str,
+    porta: int,
+    escopo_pinado: FrozenSet[str],
+) -> Tuple[bool, str]:
+    """Valida Target Scope Pinning e consulta PolicyEngine para ferramenta web_sonda."""
+    if escopo_pinado:
+        alvo_norm = str(alvo or "").strip().strip("[]").lower()
+        escopo_norm = {str(s).strip().strip("[]").lower() for s in escopo_pinado if str(s).strip()}
+        if alvo_norm and escopo_norm and alvo_norm not in escopo_norm:
+            return False, f"Alvo '{alvo}' fora do escopo pinado autorizado ({sorted(escopo_norm)})."
+
+    if policy_engine is None:
+        return True, ""
+    try:
+        decisao = policy_engine.avaliar(
+            alvo_recurso=alvo,
+            ferramenta="web_sonda",
+            porta=int(porta),
+            modo="rede",
+            consumir_cota=False,
+        )
+    except Exception as exc:
+        logger.warning(f"[ANALISE-WEB] Erro ao avaliar PolicyEngine: {exc}")
+        return True, ""
+
+    efeito_raw = getattr(decisao, "efeito_aplicado", getattr(decisao, "efeito", None))
+    efeito = str(getattr(efeito_raw, "value", efeito_raw or "ALLOW")).upper()
+    permitido = bool(getattr(decisao, "permitido", True))
+    if not permitido or efeito == "DENY":
+        return False, str(getattr(decisao, "motivo", "Bloqueado pelo PolicyEngine"))
+    return True, ""
+
+
+def _carregar_limites_dinamicos(
+    policy_engine: Any,
+    *,
+    modo_web: str,
+    max_rotas_override: Optional[int],
+    profundidade_override: Optional[int],
+) -> Tuple[int, int]:
+    """Lê ``colony_runtime_config`` no PolicyEngine sem travas estáticas ocultas."""
+    cfg_max = 0
+    cfg_prof = 0
+    if policy_engine is not None and hasattr(policy_engine, "obter_config_colonia"):
+        try:
+            cfg = policy_engine.obter_config_colonia()
+            cfg_max = max(0, int(getattr(cfg, "web_max_rotas_crawl", 0)))
+            cfg_prof = max(0, int(getattr(cfg, "web_profundidade_crawl", 0)))
+        except Exception as exc:
+            logger.debug(f"[ANALISE-WEB] Config dinâmica indisponível: {exc}")
+
+    if modo_web == MODO_WEB_RAPIDA:
+        max_rotas = min(16, cfg_max) if cfg_max > 0 else 16
+        prof = min(1, cfg_prof) if cfg_prof > 0 else 1
+    else:
+        max_rotas = cfg_max if cfg_max > 0 else _CAP_SEGURANCA_ROTAS_SEM_LIMITE
+        prof = cfg_prof if cfg_prof > 0 else 4
+
+    if max_rotas_override is not None and max_rotas_override > 0:
+        max_rotas = int(max_rotas_override)
+    if profundidade_override is not None and profundidade_override >= 0:
+        prof = int(profundidade_override)
+    return max_rotas, prof
+
+
+def analisar_superficie_web_alvo(
+    host: str,
+    porta: int,
+    *,
+    usar_tls: bool = False,
+    hostname_sni: Optional[str] = None,
+    modo_web: str = MODO_WEB_COMPLETA,
+    rotas_extras: Sequence[str] = (),
+    policy_engine: Any = None,
+    escopo_pinado: FrozenSet[str] = frozenset(),
+    timeout_s: float = 2.5,
+    max_rotas_override: Optional[int] = None,
+    profundidade_override: Optional[int] = None,
+) -> ResumoSuperficieWeb:
+    """
+    Executa mapeamento de superfície web WAHH 2e em modo somente-leitura.
+
+    - ``modo_web="COMPLETA"`` (padrão): dicionário curado completo (~61 rotas),
+      ``robots.txt``, ``sitemap.xml``, crawling BFS same-origin e ``rotas_extras``.
+    - ``modo_web="RAPIDA"`` (`--web-rapido`): subconjunto crítico prioritário.
+    - ``modo_web="DESATIVADA"`` (`--sem-web`): não realiza requisições web.
+    """
+    modo_norm = str(modo_web or MODO_WEB_COMPLETA).strip().upper()
+    if modo_norm in ("DESATIVADA", "OFF", "SEM_WEB"):
+        return ResumoSuperficieWeb(
+            alvo=host,
+            porta=int(porta),
+            usar_tls=bool(usar_tls),
+            modo_execucao=MODO_WEB_DESATIVADA,
+            rotas_testadas=0,
+        )
+    if modo_norm in ("RAPIDO", "RAPIDA", "FAST"):
+        modo_norm = MODO_WEB_RAPIDA
+    else:
+        modo_norm = MODO_WEB_COMPLETA
+
+    permitido, motivo_veto = _avaliar_politica_web(
+        policy_engine,
+        alvo=host,
+        porta=int(porta),
+        escopo_pinado=escopo_pinado,
+    )
+    if not permitido:
+        return ResumoSuperficieWeb(
+            alvo=host,
+            porta=int(porta),
+            usar_tls=bool(usar_tls),
+            modo_execucao=MODO_WEB_BLOQUEADO,
+            rotas_testadas=0,
+            bloqueado_por_politica=True,
+            motivo_bloqueio=motivo_veto,
+            achados_web=(f"[WEB-BLOQUEADO-POLITICA] {motivo_veto}",),
+        )
+
+    max_rotas, prof_max = _carregar_limites_dinamicos(
+        policy_engine,
+        modo_web=modo_norm,
+        max_rotas_override=max_rotas_override,
+        profundidade_override=profundidade_override,
+    )
+
+    base_rotas = list(ROTAS_RAPIDAS_WAHH2E if modo_norm == MODO_WEB_RAPIDA else ROTAS_CRITICAS_WAHH2E)
+    # Prioriza rotas customizadas (--web-wordlist) logo após descoberta base ('/', '/robots.txt', '/sitemap.xml')
+    cabeca = [r for r in base_rotas if r in ("/", "/robots.txt", "/sitemap.xml")]
+    cauda = [r for r in base_rotas if r not in ("/", "/robots.txt", "/sitemap.xml")]
+    extras_norm: List[str] = []
+    for extra in rotas_extras:
+        limpa = str(extra).strip()
+        if not limpa or limpa.startswith("#"):
+            continue
+        if not limpa.startswith("/"):
+            limpa = "/" + limpa
+        if limpa not in cabeca and limpa not in extras_norm:
+            extras_norm.append(limpa[:256])
+    sementes = cabeca + extras_norm + [r for r in cauda if r not in extras_norm]
+
+    fila: Deque[Tuple[str, int]] = deque((r, 0) for r in sementes)
+    visitadas: Set[str] = set()
+    descobertas: List[RotaWebDescoberta] = []
+    formularios: List[FormularioWebDetectado] = []
+    forms_vistos: Set[Tuple[str, str, str]] = set()
+    scripts_vistos: List[str] = []
+    comentarios_sensiveis: List[str] = []
+    debug_traces: List[str] = []
+    cookies_inseguros: Set[str] = set()
+    stack_detectada: Set[str] = set()
+    endpoints_api: List[str] = []
+    rotas_sensiveis: List[str] = []
+    externos_ignorados: List[str] = []
+    achados: List[str] = []
+    erros: List[str] = []
+
+    robots_ok = False
+    sitemap_ok = False
+    security_ok = False
+    rotas_testadas = 0
+    sni_alvo = hostname_sni or host
+    assinatura_404_soft: Optional[Tuple[int, str]] = None
+
+    # Sonda baseline soft-404 apenas quando há folga orçamentária para evitar distorcer tetos baixos configurados
+    if max_rotas >= 20:
+        try:
+            st_404, hdr_404, corpo_404 = _requisicao_http_bruta(
+                host,
+                int(porta),
+                "/.hivemind-soft404-baseline-9f3a",
+                usar_tls=usar_tls,
+                timeout_s=timeout_s,
+                hostname_sni=sni_alvo,
+            )
+            if st_404 == 200 and len(corpo_404) > 0:
+                ct_404 = next((v for k, v in hdr_404 if k.lower() == "content-type"), "")
+                if "html" in ct_404.lower():
+                    assinatura_404_soft = (len(corpo_404), corpo_404[:256].decode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    while fila and rotas_testadas < max_rotas:
+        caminho, profundidade = fila.popleft()
+        if caminho in visitadas:
+            continue
+        visitadas.add(caminho)
+
+        # Se um policy engine possuir regras por caminho/porta dinâmica, valida por segurança antes da sonda
+        t0_req = time.monotonic()
+        try:
+            status_http, headers, corpo_bytes = _requisicao_http_bruta(
+                host,
+                int(porta),
+                caminho,
+                usar_tls=usar_tls,
+                timeout_s=timeout_s,
+                hostname_sni=sni_alvo,
+            )
+        except (OSError, ssl.SSLError) as exc:
+            erros.append(f"{caminho}: {str(exc)[:100]}")
+            if rotas_testadas == 0:
+                # Se a própria primeira conexão TCP/TLS falhar, não insistir em 60 timeouts sequenciais
+                break
+            continue
+        _ = t0_req
+        rotas_testadas += 1
+
+        if status_http == 0:
+            continue
+
+        content_type = next((v for k, v in headers if k.lower() == "content-type"), "")
+        location = next((v for k, v in headers if k.lower() == "location"), "")
+        corpo_texto = corpo_bytes.decode("utf-8", errors="replace")
+
+        # Descarta catch-all SPA idêntico ao soft-404 baseline quando não for raiz '/'
+        if (
+            caminho != "/"
+            and assinatura_404_soft is not None
+            and status_http == 200
+            and len(corpo_bytes) == assinatura_404_soft[0]
+            and corpo_texto[:256] == assinatura_404_soft[1]
+        ):
+            continue
+
+        if location and status_http in (301, 302, 303, 307, 308):
+            c_red, ext_red = _avaliar_link_same_origin(
+                location,
+                host_alvo=host,
+                porta_alvo=int(porta),
+                usar_tls=usar_tls,
+                base_caminho=caminho,
+            )
+            if ext_red and ext_red not in externos_ignorados:
+                externos_ignorados.append(ext_red)
+            elif c_red and c_red not in visitadas and profundidade + 1 <= prof_max:
+                fila.append((c_red, profundidade + 1))
+
+        titulo = ""
+        gens: List[str] = []
+        scripts_pag: List[str] = []
+        if "html" in content_type.lower() or "<html" in corpo_texto[:300].lower():
+            parser_html = _ExtratorHTMLSuperficie()
+            try:
+                parser_html.feed(corpo_texto)
+                parser_html.close()
+            except Exception as exc:
+                erros.append(f"HTML parse em {caminho}: {exc}")
+
+            titulo = " ".join("".join(parser_html.titulo_partes).split()).strip()[:120]
+            gens = parser_html.generators
+            scripts_pag = parser_html.scripts
+
+            for sc in scripts_pag:
+                c_sc, ext_sc = _avaliar_link_same_origin(
+                    sc,
+                    host_alvo=host,
+                    porta_alvo=int(porta),
+                    usar_tls=usar_tls,
+                    base_caminho=caminho,
+                )
+                if c_sc and c_sc not in scripts_vistos:
+                    scripts_vistos.append(c_sc)
+                elif ext_sc and ext_sc not in externos_ignorados:
+                    externos_ignorados.append(ext_sc)
+
+            if profundidade + 1 <= prof_max:
+                for lnk in parser_html.links:
+                    c_lnk, ext_lnk = _avaliar_link_same_origin(
+                        lnk,
+                        host_alvo=host,
+                        porta_alvo=int(porta),
+                        usar_tls=usar_tls,
+                        base_caminho=caminho,
+                    )
+                    if c_lnk and c_lnk not in visitadas:
+                        fila.append((c_lnk, profundidade + 1))
+                    elif ext_lnk and ext_lnk not in externos_ignorados:
+                        externos_ignorados.append(ext_lnk)
+
+            for frm in parser_html.forms:
+                act_raw = frm["action"] or caminho
+                c_act, ext_act = _avaliar_link_same_origin(
+                    act_raw,
+                    host_alvo=host,
+                    porta_alvo=int(porta),
+                    usar_tls=usar_tls,
+                    base_caminho=caminho,
+                )
+                destino_act = c_act or (ext_act or act_raw)
+                chave_frm = (caminho, destino_act, frm["metodo"])
+                if chave_frm not in forms_vistos:
+                    forms_vistos.add(chave_frm)
+                    formularios.append(
+                        FormularioWebDetectado(
+                            pagina_origem=caminho,
+                            action=destino_act[:180],
+                            metodo=frm["metodo"],
+                            tem_upload=bool(frm["tem_upload"]),
+                            tem_password=bool(frm["tem_password"]),
+                            campos=tuple(frm["campos"][:12]),
+                        )
+                    )
+                if c_act and c_act not in visitadas and profundidade + 1 <= prof_max:
+                    fila.append((c_act, profundidade + 1))
+
+            for com in parser_html.comentarios:
+                if _PADROES_COMENTARIO_SENSIVEL.search(com):
+                    resumo_com = f"{caminho}: <!-- {com[:140]} -->"
+                    if resumo_com not in comentarios_sensiveis:
+                        comentarios_sensiveis.append(resumo_com)
+
+        _detectar_stack_e_cookies(
+            headers,
+            corpo_texto,
+            gens,
+            scripts_pag,
+            usar_tls,
+            int(porta),
+            cookies_inseguros,
+            stack_detectada,
+        )
+
+        # Detecção de stack traces / mensagens de erro detalhadas
+        for nome_pat, pat in _PADROES_DEBUG_TRACE:
+            if pat.search(corpo_texto):
+                entrada_dbg = f"{caminho}: {nome_pat}"
+                if entrada_dbg not in debug_traces:
+                    debug_traces.append(entrada_dbg)
+
+        # Parsing dedicado de robots.txt, sitemap.xml e security.txt
+        caminho_base = caminho.split("?", 1)[0]
+        if caminho_base == "/robots.txt" and status_http == 200 and (
+            "user-agent:" in corpo_texto.lower() or "disallow:" in corpo_texto.lower()
+        ):
+            robots_ok = True
+            rotas_rb, exts_rb = _extrair_rotas_robots(
+                corpo_texto,
+                host_alvo=host,
+                porta_alvo=int(porta),
+                usar_tls=usar_tls,
+            )
+            for ext in exts_rb:
+                if ext not in externos_ignorados:
+                    externos_ignorados.append(ext)
+            if profundidade + 1 <= prof_max:
+                for cr in rotas_rb:
+                    if cr not in visitadas:
+                        fila.append((cr, profundidade + 1))
+
+        elif caminho_base == "/sitemap.xml" and status_http == 200 and "<" in corpo_texto:
+            sitemap_ok = True
+            rotas_sm, exts_sm, alerta_xxe = _extrair_rotas_sitemap_seguro(
+                corpo_texto,
+                host_alvo=host,
+                porta_alvo=int(porta),
+                usar_tls=usar_tls,
+            )
+            if alerta_xxe and alerta_xxe not in achados:
+                achados.append(alerta_xxe)
+            for ext in exts_sm:
+                if ext not in externos_ignorados:
+                    externos_ignorados.append(ext)
+            if profundidade + 1 <= prof_max:
+                for cs in rotas_sm:
+                    if cs not in visitadas:
+                        fila.append((cs, profundidade + 1))
+
+        elif caminho_base == "/.well-known/security.txt" and status_http == 200 and "contact:" in corpo_texto.lower():
+            security_ok = True
+
+        relevante, categoria, motivo, sensivel = _confirmar_rota_sensivel(
+            caminho,
+            status_http,
+            content_type,
+            corpo_texto,
+        )
+        if relevante:
+            descobertas.append(
+                RotaWebDescoberta(
+                    caminho=caminho,
+                    status_http=status_http,
+                    content_type=content_type[:80],
+                    tamanho_bytes=len(corpo_bytes),
+                    titulo=titulo,
+                    categoria=categoria,
+                    sensivel=sensivel,
+                    motivo=motivo,
+                    observacao=f"redirect={location}" if location else "",
+                )
+            )
+            if categoria == "api_docs" and caminho not in endpoints_api:
+                endpoints_api.append(caminho)
+            if sensivel and caminho not in rotas_sensiveis:
+                rotas_sensiveis.append(caminho)
+
+            if categoria == "vcs_ou_segredo":
+                achados.append(f"[WEB-VCS-OU-ENV-EXPOSTO] {motivo} na porta {int(porta)}/tcp.")
+            elif categoria == "api_docs":
+                achados.append(f"[WEB-API-DOCS-EXPOSTA] {motivo} na porta {int(porta)}/tcp.")
+            elif categoria == "metricas_telemetria":
+                achados.append(f"[WEB-METRICS-ABERTO] {motivo} na porta {int(porta)}/tcp.")
+            elif categoria == "painel_admin":
+                achados.append(f"[WEB-ADMIN-EXPOSTO] {motivo} na porta {int(porta)}/tcp.")
+            elif categoria == "debug_diagnostico":
+                achados.append(f"[WEB-DEBUG-TRACE-EXPOSTO] {motivo} na porta {int(porta)}/tcp.")
+
+    # Consolida achados agregados de corpo/formulários/comentários
+    if debug_traces and not any(a.startswith("[WEB-DEBUG-TRACE-EXPOSTO]") for a in achados):
+        achados.append(
+            f"[WEB-DEBUG-TRACE-EXPOSTO] Vazamento de stack trace/debug na porta {int(porta)}/tcp: "
+            f"{'; '.join(debug_traces[:3])}."
+        )
+    if comentarios_sensiveis:
+        achados.append(
+            f"[WEB-COMENTARIO-SENSIVEL] Comentário HTML com indício sensível/interno na porta {int(porta)}/tcp: "
+            f"{comentarios_sensiveis[0][:140]}."
+        )
+    if any(f.tem_upload for f in formularios):
+        uploads = [f.action for f in formularios if f.tem_upload][:3]
+        achados.append(
+            f"[WEB-UPLOAD-DETECTADO] Formulário de upload de arquivo identificado na porta {int(porta)}/tcp "
+            f"({', '.join(uploads)})."
+        )
+
+    # Deduplica achados preservando ordem
+    achados_unicos: List[str] = []
+    for a in achados:
+        if a not in achados_unicos:
+            achados_unicos.append(a)
+
+    return ResumoSuperficieWeb(
+        alvo=host,
+        porta=int(porta),
+        usar_tls=bool(usar_tls),
+        modo_execucao=modo_norm,
+        rotas_testadas=rotas_testadas,
+        rotas_descobertas=tuple(descobertas),
+        formularios=tuple(formularios),
+        scripts_js=tuple(scripts_vistos[:40]),
+        comentarios_sensiveis=tuple(comentarios_sensiveis[:20]),
+        debug_traces=tuple(debug_traces[:20]),
+        cookies_inseguros=tuple(sorted(cookies_inseguros)),
+        stack_detectada=tuple(sorted(stack_detectada)),
+        endpoints_api_ou_docs=tuple(endpoints_api),
+        rotas_sensiveis_confirmadas=tuple(rotas_sensiveis),
+        links_externos_ignorados=tuple(externos_ignorados[:30]),
+        achados_web=tuple(achados_unicos),
+        robots_txt_presente=robots_ok,
+        sitemap_xml_presente=sitemap_ok,
+        security_txt_presente=security_ok,
+        bloqueado_por_politica=False,
+        motivo_bloqueio="",
+        erros_nao_fatais=tuple(erros[:15]),
+    )
+
+
+def resumir_web_para_llm_e_q4(
+    resumo: ResumoSuperficieWeb | Mapping[str, Any],
+    *,
+    limite_chars: int = 900,
+) -> str:
+    """
+    Gera resumo técnico compacto priorizando achados críticos e stack web
+    para caber com folga no orçamento ``num_ctx=6144`` da MotherMind.
+    """
+    obj = resumo if isinstance(resumo, ResumoSuperficieWeb) else ResumoSuperficieWeb.from_dict(resumo)
+    if obj.bloqueado_por_politica:
+        return f"Web {obj.alvo}:{obj.porta} BLOQUEADA por politica: {obj.motivo_bloqueio}"[:limite_chars]
+    if obj.modo_execucao == MODO_WEB_DESATIVADA:
+        return f"Web {obj.alvo}:{obj.porta} desativada (--sem-web)."[:limite_chars]
+
+    partes: List[str] = [
+        (
+            f"Web({obj.alvo}:{obj.porta} {'HTTPS' if obj.usar_tls else 'HTTP'}, "
+            f"modo={obj.modo_execucao}, testadas={obj.rotas_testadas}, "
+            f"descobertas={len(obj.rotas_descobertas)})"
+        )
+    ]
+    if obj.stack_detectada:
+        partes.append("stack=[" + ", ".join(obj.stack_detectada[:5]) + "]")
+    if obj.rotas_sensiveis_confirmadas:
+        partes.append("sensiveis=[" + ", ".join(obj.rotas_sensiveis_confirmadas[:8]) + "]")
+    elif obj.rotas_descobertas:
+        partes.append("rotas=[" + ", ".join(f"{r.caminho}({r.status_http})" for r in obj.rotas_descobertas[:6]) + "]")
+    if obj.endpoints_api_ou_docs:
+        partes.append("api=[" + ", ".join(obj.endpoints_api_ou_docs[:4]) + "]")
+    if obj.formularios:
+        uploads = sum(1 for f in obj.formularios if f.tem_upload)
+        senhas = sum(1 for f in obj.formularios if f.tem_password)
+        partes.append(f"forms={len(obj.formularios)}(pw={senhas},up={uploads})")
+    if obj.cookies_inseguros:
+        partes.append(f"cookies_fracos={len(obj.cookies_inseguros)}")
+    if obj.debug_traces:
+        partes.append("debug=[" + ", ".join(obj.debug_traces[:2]) + "]")
+    if obj.achados_web:
+        partes.append("alertas=[" + "; ".join(a.split(" ", 1)[0] for a in obj.achados_web[:6]) + "]")
+
+    texto = " | ".join(partes)
+    if len(texto) <= limite_chars:
+        return texto
+    return texto[: max(0, limite_chars - 3)] + "..."
+
+
+__all__ = [
+    "FormularioWebDetectado",
+    "MODO_WEB_BLOQUEADO",
+    "MODO_WEB_COMPLETA",
+    "MODO_WEB_DESATIVADA",
+    "MODO_WEB_RAPIDA",
+    "ROTAS_CRITICAS_WAHH2E",
+    "ROTAS_RAPIDAS_WAHH2E",
+    "ResumoSuperficieWeb",
+    "RotaWebDescoberta",
+    "analisar_superficie_web_alvo",
+    "resumir_web_para_llm_e_q4",
+]

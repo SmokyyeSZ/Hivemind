@@ -1515,9 +1515,16 @@ class CockpitColoniaTUI:
                 self._historico_mother.append(
                     (
                         "INFO",
-                        "Modo Observador: comandos locais: /help | /guia | /status | /spores | /expand (F2) | /mouse (F3) | /quit",
+                        "Modo Observador: comandos locais: /help | /guia | /especialidades | /status | /spores | /expand (F2) | /mouse (F3) | /quit",
                     )
                 )
+            elif low in ("especialidades", "curriculo"):
+                try:
+                    from Core.especialidades_catalogo import formatar_mapa_curricular
+                except ImportError:
+                    from especialidades_catalogo import formatar_mapa_curricular  # type: ignore
+                for ln_esp in formatar_mapa_curricular().splitlines():
+                    self._historico_mother.append(("INFO", ln_esp))
             elif low in ("status", "spores", "slots"):
                 _, snap = self.observador_db.poll(forcar=True)
                 self._historico_mother.append(

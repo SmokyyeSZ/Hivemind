@@ -19,7 +19,7 @@ import logging
 import sqlite3
 import threading
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 try:
     from Core.skill_registry_assimilacao import SKILLS_ASSIMILACAO
@@ -458,6 +458,65 @@ class SkillRegistry:
 
         num = self._executar_escrita(_sync)
         logger.info(f"[SKILL-REGISTRY] {num} skill(s) de recon_lab sincronizada(s).")
+        return num
+
+    def sincronizar_especialidades(
+        self,
+        dominios: Optional[Sequence[str]] = None,
+        sobrescrever_descricoes: bool = False,
+    ) -> int:
+        """
+        Sincroniza idempotentemente as skills de especialidades técnicas (ex.: ``analise_web``)
+        no banco relacional ``skill_registry``, preservando o seed inicial de 12 skills na partida.
+        """
+        try:
+            from Core.skill_registry_especialidades import obter_skills_especialidades
+        except ImportError:
+            from skill_registry_especialidades import obter_skills_especialidades  # type: ignore
+
+        skills_alvo = obter_skills_especialidades(dominios=dominios)
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def _sync(conn: sqlite3.Connection) -> int:
+            cur = conn.cursor()
+            cur.execute("SELECT nome FROM skill_registry")
+            existentes = {str(row[0]) for row in cur.fetchall()}
+            alteradas = 0
+
+            for skill in skills_alvo:
+                nome = str(skill["nome"])
+                cat = str(skill["categoria"])
+                desc = str(skill["descricao"])
+                conf = float(skill.get("confianca_media", 1.0))
+                inp_json = json.dumps(skill["exemplo_input"], ensure_ascii=False)
+                out_json = json.dumps(skill["exemplo_output"], ensure_ascii=False)
+
+                if nome not in existentes:
+                    cur.execute(
+                        """
+                        INSERT INTO skill_registry
+                        (nome, categoria, descricao, exemplo_input, exemplo_output, confianca_media, usos, criado_em, atualizado_em)
+                        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        """,
+                        (nome, cat, desc, inp_json, out_json, conf, agora, agora),
+                    )
+                    existentes.add(nome)
+                    alteradas += 1
+                elif sobrescrever_descricoes:
+                    cur.execute(
+                        """
+                        UPDATE skill_registry
+                        SET categoria = ?, descricao = ?, exemplo_input = ?, exemplo_output = ?, atualizado_em = ?
+                        WHERE nome = ?
+                        """,
+                        (cat, desc, inp_json, out_json, agora, nome),
+                    )
+                    alteradas += 1
+
+            return alteradas
+
+        num = self._executar_escrita(_sync)
+        logger.info(f"[SKILL-REGISTRY] {num} skill(s) de especialidade sincronizada(s).")
         return num
 
     def _verificar_e_aplicar_seed(self) -> None:
