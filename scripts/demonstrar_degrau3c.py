@@ -277,14 +277,6 @@ def executar_demonstracao(pid_arg: Optional[int], padrao_override: Optional[str]
 
 
 def main() -> int:
-    if sys.platform != "win32":
-        sys.stderr.write("[-] ERRO: demonstrar_degrau3c.py requer Windows x64 (Win32 MMU/AOB).\n")
-        return 1
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(levelname)s:%(name)s:%(message)s",
-    )
     parser = argparse.ArgumentParser(
         description="Demonstração do Degrau 3C: Pattern Scan AOB sem exports + HivemindResolver."
     )
@@ -301,6 +293,15 @@ def main() -> int:
         help="Padrão IDA customizado para localizar decisao_firewall (opcional).",
     )
     args = parser.parse_args()
+
+    if sys.platform != "win32":
+        sys.stderr.write("[-] ERRO: demonstrar_degrau3c.py requer Windows x64 (Win32 MMU/AOB).\n")
+        return 1
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s:%(name)s:%(message)s",
+    )
     return executar_demonstracao(args.pid, args.padrao)
 
 
