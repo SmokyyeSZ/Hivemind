@@ -2130,7 +2130,11 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     p_drun = sub.add_parser("run", help="Executa análise completa Externa + Interna e salva dossiê WAL.")
     p_drun.add_argument("alvo_pos", nargs="?", default=None, help="Alvo IP/host (opcional se informar --alvo).")
     p_drun.add_argument("--alvo", dest="alvo_flag", default=None, help="Alvo IP/host explícito.")
-    p_drun.add_argument("--ssh", default=None, help="[usuario@]host para coleta interna SSH BatchMode.")
+    p_drun.add_argument(
+        "--ssh",
+        default=None,
+        help="[usuario@]host para coleta interna remota SSH BatchMode (temporário para alvos remotos).",
+    )
     p_drun.add_argument("--porta-ssh", type=int, default=22, help="Porta SSH (1..65535).")
     p_drun.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
     p_drun.add_argument("--passos", type=int, default=10, help="Limite de passos ReAct (<= 12).")

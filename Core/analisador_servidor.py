@@ -18,6 +18,7 @@ Fornece:
 from __future__ import annotations
 
 import csv
+from datetime import datetime, timezone
 import io
 import ipaddress
 import json
@@ -26,6 +27,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import ssl
 import sys
 import tempfile
 import time
@@ -337,11 +340,207 @@ _SONDAS_INTERNAS_ALLOWLIST: Dict[str, SondaInternaSpec] = {
         requer_root_opcional=False,
         tecnica_mitre="T1548",
     ),
+    "sshd_config_eff": SondaInternaSpec(
+        probe_id="sshd_config_eff",
+        argv=("sshd", "-T"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=3.0,
+        requer_root_opcional=True,
+        tecnica_mitre="T1021.004",
+    ),
+    "sshd_config_file": SondaInternaSpec(
+        probe_id="sshd_config_file",
+        argv=("cat", "/etc/ssh/sshd_config"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1021.004",
+    ),
+    "sysctl_hardening": SondaInternaSpec(
+        probe_id="sysctl_hardening",
+        argv=(
+            "sysctl",
+            "net.ipv4.ip_forward",
+            "net.ipv4.conf.all.accept_redirects",
+            "net.ipv4.conf.all.accept_source_route",
+            "net.ipv4.tcp_syncookies",
+            "kernel.dmesg_restrict",
+            "kernel.kptr_restrict",
+            "kernel.yama.ptrace_scope",
+            "fs.protected_symlinks",
+            "fs.protected_hardlinks",
+            "fs.suid_dumpable",
+        ),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1518.001",
+    ),
+    "lsm_active": SondaInternaSpec(
+        probe_id="lsm_active",
+        argv=("cat", "/sys/kernel/security/lsm"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1518.001",
+    ),
+    "mac_apparmor": SondaInternaSpec(
+        probe_id="mac_apparmor",
+        argv=("aa-status",),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=3.0,
+        requer_root_opcional=True,
+        tecnica_mitre="T1518.001",
+    ),
+    "mac_selinux": SondaInternaSpec(
+        probe_id="mac_selinux",
+        argv=("getenforce",),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1518.001",
+    ),
+    "cron_dir": SondaInternaSpec(
+        probe_id="cron_dir",
+        argv=("ls", "-la", "/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1053.003",
+    ),
+    "cron_user": SondaInternaSpec(
+        probe_id="cron_user",
+        argv=("crontab", "-l"),
+        plataforma="posix",
+        criticidade="BAIXA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1053.003",
+    ),
+    "ssh_user_perms": SondaInternaSpec(
+        probe_id="ssh_user_perms",
+        argv=("ls", "-la", "~/.ssh"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1552.004",
+    ),
+    "passwd_accounts": SondaInternaSpec(
+        probe_id="passwd_accounts",
+        argv=("cat", "/etc/passwd"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1087.001",
+    ),
+    "docker_sock_perm": SondaInternaSpec(
+        probe_id="docker_sock_perm",
+        argv=("ls", "-la", "/var/run/docker.sock"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1611",
+    ),
+    "containers_podman": SondaInternaSpec(
+        probe_id="containers_podman",
+        argv=("podman", "ps", "-a"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1613",
+    ),
+    "mounts_security": SondaInternaSpec(
+        probe_id="mounts_security",
+        argv=("findmnt", "-rn", "-o", "TARGET,SOURCE,FSTYPE,OPTIONS"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1082",
+    ),
+    "exports_nfs": SondaInternaSpec(
+        probe_id="exports_nfs",
+        argv=("cat", "/etc/exports"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1135",
+    ),
+    "ld_so_preload": SondaInternaSpec(
+        probe_id="ld_so_preload",
+        argv=("cat", "/etc/ld.so.preload"),
+        plataforma="posix",
+        criticidade="CRITICA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1574.006",
+    ),
+    "net_promisc": SondaInternaSpec(
+        probe_id="net_promisc",
+        argv=("ip", "-d", "link", "show"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1040",
+    ),
+    "packet_sockets": SondaInternaSpec(
+        probe_id="packet_sockets",
+        argv=("cat", "/proc/net/packet"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1040",
+    ),
+    "kernel_modules": SondaInternaSpec(
+        probe_id="kernel_modules",
+        argv=("lsmod",),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1547.006",
+    ),
 }
 
 _MAPA_COMANDO_REMOTO_PROBE: Dict[str, str] = {
     " ".join(spec.argv): probe_id for probe_id, spec in _SONDAS_INTERNAS_ALLOWLIST.items()
 }
+
+_SONDAS_OPCIONAIS_BENIGNAS: frozenset[str] = frozenset({
+    "sshd_config_eff",
+    "sysctl_hardening",
+    "lsm_active",
+    "mac_apparmor",
+    "mac_selinux",
+    "cron_dir",
+    "cron_user",
+    "ssh_user_perms",
+    "docker_sock_perm",
+    "containers_docker",
+    "containers_podman",
+    "exports_nfs",
+    "ld_so_preload",
+    "firewall_nft",
+    "firewall_iptables",
+    "firewall_ufw",
+    "caps_bins",
+    "packet_sockets",
+    "kernel_modules",
+})
 
 _SONDAS_PADRAO_POSIX: Tuple[str, ...] = (
     "uname",
@@ -357,14 +556,32 @@ _SONDAS_PADRAO_POSIX: Tuple[str, ...] = (
     "systemd_services",
     "systemd_timers",
     "cron_sys",
+    "cron_dir",
+    "cron_user",
     "ip_neigh",
     "etc_hosts",
     "firewall_nft",
     "firewall_iptables",
     "firewall_ufw",
     "containers_docker",
+    "containers_podman",
+    "docker_sock_perm",
     "suid_bins",
     "caps_bins",
+    "sshd_config_eff",
+    "sshd_config_file",
+    "sysctl_hardening",
+    "lsm_active",
+    "mac_apparmor",
+    "mac_selinux",
+    "ssh_user_perms",
+    "passwd_accounts",
+    "mounts_security",
+    "exports_nfs",
+    "ld_so_preload",
+    "net_promisc",
+    "packet_sockets",
+    "kernel_modules",
 )
 
 _SONDAS_PADRAO_WIN32: Tuple[str, ...] = (
@@ -398,6 +615,8 @@ class EndpointExterno:
     versao: str = ""
     banner: str = ""
     origem_ferramenta: str = ""
+    achados_seguranca: Tuple[str, ...] = ()
+    detalhes_tls: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -407,6 +626,8 @@ class EndpointExterno:
             "versao": self.versao,
             "banner": self.banner,
             "origem_ferramenta": self.origem_ferramenta,
+            "achados_seguranca": list(self.achados_seguranca),
+            "detalhes_tls": list(self.detalhes_tls),
         }
 
     @classmethod
@@ -418,6 +639,8 @@ class EndpointExterno:
             versao=str(raw.get("versao", "")),
             banner=str(raw.get("banner", "")),
             origem_ferramenta=str(raw.get("origem_ferramenta", "")),
+            achados_seguranca=tuple(str(x) for x in raw.get("achados_seguranca", ())),
+            detalhes_tls=tuple(str(x) for x in raw.get("detalhes_tls", ())),
         )
 
 
@@ -486,6 +709,12 @@ class PosturaInternaSnapshot:
     firewall_resumo: Tuple[str, ...] = ()
     containers_resumo: Tuple[str, ...] = ()
     suid_e_caps: Tuple[str, ...] = ()
+    sshd_config_resumo: Tuple[str, ...] = ()
+    sysctl_hardening: Tuple[str, ...] = ()
+    mac_status: Tuple[str, ...] = ()
+    contas_privilegiadas: Tuple[str, ...] = ()
+    montagens_seguranca: Tuple[str, ...] = ()
+    integridade_host: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -510,6 +739,12 @@ class PosturaInternaSnapshot:
             "firewall_resumo": list(self.firewall_resumo),
             "containers_resumo": list(self.containers_resumo),
             "suid_e_caps": list(self.suid_e_caps),
+            "sshd_config_resumo": list(self.sshd_config_resumo),
+            "sysctl_hardening": list(self.sysctl_hardening),
+            "mac_status": list(self.mac_status),
+            "contas_privilegiadas": list(self.contas_privilegiadas),
+            "montagens_seguranca": list(self.montagens_seguranca),
+            "integridade_host": list(self.integridade_host),
         }
 
     @classmethod
@@ -536,6 +771,12 @@ class PosturaInternaSnapshot:
             firewall_resumo=tuple(str(x) for x in raw.get("firewall_resumo", ())),
             containers_resumo=tuple(str(x) for x in raw.get("containers_resumo", ())),
             suid_e_caps=tuple(str(x) for x in raw.get("suid_e_caps", ())),
+            sshd_config_resumo=tuple(str(x) for x in raw.get("sshd_config_resumo", ())),
+            sysctl_hardening=tuple(str(x) for x in raw.get("sysctl_hardening", ())),
+            mac_status=tuple(str(x) for x in raw.get("mac_status", ())),
+            contas_privilegiadas=tuple(str(x) for x in raw.get("contas_privilegiadas", ())),
+            montagens_seguranca=tuple(str(x) for x in raw.get("montagens_seguranca", ())),
+            integridade_host=tuple(str(x) for x in raw.get("integridade_host", ())),
         )
 
 
@@ -982,20 +1223,38 @@ def parsear_saida_tcp_sonda(
 
     resultados: Dict[Tuple[str, int], EndpointExterno] = {}
 
-    def _registrar(proto: str, porta: int, servico: str, versao: str, banner: str) -> None:
+    def _registrar(
+        proto: str,
+        porta: int,
+        servico: str,
+        versao: str,
+        banner: str,
+        achados_seguranca: Tuple[str, ...] = (),
+        detalhes_tls: Tuple[str, ...] = (),
+    ) -> None:
         if not (1 <= porta <= 65535):
             return
         chave = (proto.lower(), int(porta))
+        ant = resultados.get(chave)
+        ach_uniao: List[str] = list(ant.achados_seguranca) if ant else []
+        for a in achados_seguranca:
+            if a and a not in ach_uniao:
+                ach_uniao.append(a)
+        tls_uniao: List[str] = list(ant.detalhes_tls) if ant else []
+        for d in detalhes_tls:
+            if d and d not in tls_uniao:
+                tls_uniao.append(d)
         cand = EndpointExterno(
             proto=chave[0],
             porta=chave[1],
-            servico=servico.strip(),
-            versao=versao.strip(),
-            banner=banner.strip()[:256],
+            servico=servico.strip() or (ant.servico if ant else ""),
+            versao=versao.strip() or (ant.versao if ant else ""),
+            banner=banner.strip()[:256] or (ant.banner if ant else ""),
             origem_ferramenta="tcp_sonda",
+            achados_seguranca=tuple(ach_uniao),
+            detalhes_tls=tuple(tls_uniao),
         )
-        ant = resultados.get(chave)
-        if ant is None or len(cand.banner) > len(ant.banner):
+        if ant is None or len(cand.banner) > len(ant.banner) or ach_uniao != list(ant.achados_seguranca):
             resultados[chave] = cand
 
     for linha in bruto.splitlines():
@@ -1016,7 +1275,17 @@ def parsear_saida_tcp_sonda(
                 banner_obj = str(obj.get("banner", obj.get("versao", "")) or "")
                 servico_obj = str(obj.get("servico", "") or "")
                 versao_obj = str(obj.get("versao", "") or "")
-                _registrar("tcp", p_int, servico_obj, versao_obj, banner_obj)
+                achados_obj = tuple(str(x) for x in (obj.get("achados_seguranca") or ()) if str(x).strip())
+                detalhes_obj = tuple(str(x) for x in (obj.get("detalhes_tls") or ()) if str(x).strip())
+                _registrar(
+                    "tcp",
+                    p_int,
+                    servico_obj,
+                    versao_obj,
+                    banner_obj,
+                    achados_seguranca=achados_obj,
+                    detalhes_tls=detalhes_obj,
+                )
 
     low_all = bruto.lower()
     indicadores_fechado = (
@@ -1061,15 +1330,33 @@ def parsear_saida_tcp_sonda(
     return tuple(resultados[k] for k in sorted(resultados))
 
 
-def parsear_saida_http_cabecalhos(texto: str, porta: int = 80) -> Tuple[EndpointExterno, ...]:
-    """Extrai `EndpointExterno` a partir de cabeçalhos HTTP retornados por `curl -I` / `curl -i`."""
+def _extrair_bloco_final_http(bruto: str) -> str:
+    """Seleciona o bloco de cabeçalhos da resposta HTTP terminal (após eventuais redirects)."""
+    blocos = re.split(r"\r?\n\r?\n", str(bruto or "").strip())
+    blocos_http = [b for b in blocos if re.search(r"(?im)^HTTP/[0-9.]+\s+\d{3}", b)]
+    if blocos_http:
+        return blocos_http[-1]
+    return str(bruto or "")
+
+
+def parsear_saida_http_cabecalhos(
+    texto: str,
+    porta: int = 80,
+    tls_ativo: Optional[bool] = None,
+    origem_ferramenta: str = "curl",
+) -> Tuple[EndpointExterno, ...]:
+    """
+    Extrai `EndpointExterno` e achados objetivos de cabeçalhos/cookies/CORS/métodos HTTP
+    (WAHH 2e) a partir de respostas retornadas por `curl -I`/`-i` ou `http_sonda`.
+    """
     bruto = str(texto or "")
     if not bruto.strip() or not (1 <= int(porta) <= 65535):
         return ()
 
-    status_linhas = re.findall(r"(?im)^(HTTP/[0-9.]+\s+\d{3}[^\r\n]*)", bruto)
-    server_hdrs = re.findall(r"(?im)^server:\s*([^\r\n]+)", bruto)
-    x_powered = re.findall(r"(?im)^x-powered-by:\s*([^\r\n]+)", bruto)
+    bloco = _extrair_bloco_final_http(bruto)
+    status_linhas = re.findall(r"(?im)^(HTTP/[0-9.]+\s+\d{3}[^\r\n]*)", bloco)
+    server_hdrs = re.findall(r"(?im)^server:\s*([^\r\n]+)", bloco)
+    x_powered = re.findall(r"(?im)^x-powered-by:\s*([^\r\n]+)", bloco)
     if not status_linhas and not server_hdrs:
         return ()
 
@@ -1080,7 +1367,98 @@ def parsear_saida_http_cabecalhos(texto: str, porta: int = 80) -> Tuple[Endpoint
         versao_partes.append(x_powered[-1].strip())
     versao = " ".join(versao_partes).strip()
     banner = status_linhas[-1].strip() if status_linhas else versao
-    servico = "https" if int(porta) in (443, 8443) else "http"
+    eh_https = bool(tls_ativo) if tls_ativo is not None else int(porta) in (443, 8443)
+    servico = "https" if eh_https else "http"
+
+    hdr_map: Dict[str, List[str]] = {}
+    for ln in bloco.splitlines():
+        if ":" not in ln or ln.upper().startswith("HTTP/"):
+            continue
+        nome, valor = ln.split(":", 1)
+        chave = nome.strip().lower()
+        val_limpo = valor.strip()
+        if chave:
+            hdr_map.setdefault(chave, []).append(val_limpo)
+
+    achados: List[str] = []
+
+    def _add_achado(msg: str) -> None:
+        if msg not in achados:
+            achados.append(msg)
+
+    if eh_https and not hdr_map.get("strict-transport-security"):
+        _add_achado(
+            f"[HTTP-HSTS-AUSENTE] Porta {int(porta)}/tcp (HTTPS) sem cabeçalho Strict-Transport-Security."
+        )
+
+    csp_vals = " ".join(hdr_map.get("content-security-policy", ()))
+    if not csp_vals:
+        _add_achado(
+            f"[HTTP-CSP-AUSENTE] Porta {int(porta)}/tcp sem cabeçalho Content-Security-Policy."
+        )
+
+    xfo_vals = hdr_map.get("x-frame-options", ())
+    if not xfo_vals and "frame-ancestors" not in csp_vals.lower():
+        _add_achado(
+            f"[HTTP-CLICKJACKING-EXPOSTO] Porta {int(porta)}/tcp sem X-Frame-Options nem CSP frame-ancestors."
+        )
+
+    xcto_vals = " ".join(hdr_map.get("x-content-type-options", ())).lower()
+    if "nosniff" not in xcto_vals:
+        _add_achado(
+            f"[HTTP-NOSNIFF-AUSENTE] Porta {int(porta)}/tcp sem X-Content-Type-Options: nosniff."
+        )
+
+    for cookie_hdr in hdr_map.get("set-cookie", ()):
+        c_low = cookie_hdr.lower()
+        c_nome = cookie_hdr.split("=", 1)[0].strip() or "cookie"
+        if "httponly" not in c_low:
+            _add_achado(
+                f"[HTTP-COOKIE-SEM-HTTPONLY] Cookie '{c_nome}' na porta {int(porta)}/tcp emitido sem flag HttpOnly."
+            )
+        if eh_https and "secure" not in c_low:
+            _add_achado(
+                f"[HTTP-COOKIE-SEM-SECURE] Cookie '{c_nome}' em HTTPS ({int(porta)}/tcp) emitido sem flag Secure."
+            )
+        if "samesite" not in c_low:
+            _add_achado(
+                f"[HTTP-COOKIE-SEM-SAMESITE] Cookie '{c_nome}' na porta {int(porta)}/tcp emitido sem flag SameSite."
+            )
+
+    acao_vals = [v.strip() for v in hdr_map.get("access-control-allow-origin", ())]
+    acac_vals = [v.strip().lower() for v in hdr_map.get("access-control-allow-credentials", ())]
+    if any(v == "*" for v in acao_vals):
+        if any(v == "true" for v in acac_vals):
+            _add_achado(
+                f"[HTTP-CORS-PERMISSIVO-CRITICO] Porta {int(porta)}/tcp combina "
+                "Access-Control-Allow-Origin: * com Allow-Credentials: true."
+            )
+        else:
+            _add_achado(
+                f"[HTTP-CORS-WILDCARD] Porta {int(porta)}/tcp expõe Access-Control-Allow-Origin: *."
+            )
+
+    metodos_brutos = " , ".join(list(hdr_map.get("allow", ())) + list(hdr_map.get("public", ())))
+    if metodos_brutos:
+        tokens_met = {m.strip().upper() for m in re.split(r"[,\s]+", metodos_brutos) if m.strip()}
+        perigosos = sorted(tokens_met.intersection({"PUT", "DELETE", "TRACE", "CONNECT"}))
+        if perigosos:
+            _add_achado(
+                f"[HTTP-METODO-PERIGOSO] Porta {int(porta)}/tcp anuncia métodos perigosos em Allow: "
+                f"{', '.join(perigosos)}."
+            )
+
+    for auth_val in hdr_map.get("www-authenticate", ()):
+        if not eh_https and auth_val.strip().lower().startswith("basic"):
+            _add_achado(
+                f"[HTTP-BASIC-CLEARTEXT] Porta {int(porta)}/tcp usa autenticação HTTP Basic sem TLS."
+            )
+
+    if x_powered or (server_hdrs and re.search(r"\d+\.\d+", server_hdrs[-1])):
+        _add_achado(
+            f"[HTTP-INFO-EXPOSTA] Porta {int(porta)}/tcp expõe banner/tecnologia em cabeçalhos ({versao[:80]})."
+        )
+
     return (
         EndpointExterno(
             proto="tcp",
@@ -1088,9 +1466,310 @@ def parsear_saida_http_cabecalhos(texto: str, porta: int = 80) -> Tuple[Endpoint
             servico=servico,
             versao=versao,
             banner=banner,
-            origem_ferramenta="curl",
+            origem_ferramenta=origem_ferramenta,
+            achados_seguranca=tuple(achados),
         ),
     )
+
+
+def _resolver_endpoints_ip_explicito(host: str, porta: int) -> List[Tuple[int, int, int, Any]]:
+    """Resolve `host:porta` priorizando IPv4 explícito (Linux Hardened) ou IPv6 se literal."""
+    host_limpo = str(host or "").strip()
+    if host_limpo.startswith("[") and host_limpo.endswith("]"):
+        host_limpo = host_limpo[1:-1].strip()
+    if not host_limpo:
+        raise ValueError("Host vazio para resolução TCP.")
+
+    af_alvo = socket.AF_INET
+    try:
+        ip_obj = ipaddress.ip_address(host_limpo.split("%", 1)[0])
+        af_alvo = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+    except ValueError:
+        af_alvo = socket.AF_INET
+
+    infos = socket.getaddrinfo(host_limpo, int(porta), af_alvo, socket.SOCK_STREAM)
+    return [(af, stype, proto, sa) for af, stype, proto, _, sa in infos]
+
+
+def _criar_conexao_tcp_explicita(host: str, porta: int, timeout_s: float = 3.0) -> socket.socket:
+    """Abre socket TCP explícito IPv4 (ou IPv6 literal) sem vazar descritor em erro."""
+    ultimo_erro: Optional[OSError] = None
+    for af, stype, proto, sa in _resolver_endpoints_ip_explicito(host, int(porta)):
+        sock = socket.socket(af, stype, proto)
+        try:
+            sock.settimeout(float(timeout_s))
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            ultimo_erro = exc
+            sock.close()
+    if ultimo_erro is not None:
+        raise ultimo_erro
+    raise OSError(f"Nenhum endereço resolvido para {host}:{porta}")
+
+
+def _ler_cabecalhos_http_socket(conn: socket.socket, max_bytes: int = 16384) -> str:
+    """Lê até o terminador de cabeçalhos HTTP sem bufferizar corpo nem vazar socket."""
+    buf = bytearray()
+    while len(buf) < max_bytes:
+        try:
+            chunk = conn.recv(min(4096, max_bytes - len(buf)))
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if b"\r\n\r\n" in buf or b"\n\n" in buf:
+            break
+    if not buf:
+        return ""
+    raw_txt = bytes(buf).decode("latin-1", errors="replace")
+    for sep in ("\r\n\r\n", "\n\n"):
+        if sep in raw_txt:
+            return raw_txt.split(sep, 1)[0]
+    return raw_txt
+
+
+def _formatar_subject_cert(cert_dict: Mapping[str, Any]) -> str:
+    for rdn in cert_dict.get("subject", ()):
+        for k, v in rdn:
+            if str(k).lower() == "commonname":
+                return str(v)
+    return ""
+
+
+def inspecionar_tls_alvo(
+    host: str,
+    porta: int = 443,
+    timeout_s: float = 3.0,
+    hostname_sni: Optional[str] = None,
+) -> Optional[EndpointExterno]:
+    """
+    Inspeciona handshake TLS, versão negociada, cifra e validade/confiança do certificado X.509
+    usando apenas stdlib `ssl` + socket IPv4 explícito (*Attacking Network Protocols* / WAHH).
+    """
+    host_limpo = str(host or "").strip().strip("[]")
+    if not host_limpo or not (1 <= int(porta) <= 65535):
+        return None
+    sni = (hostname_sni or host_limpo).strip() or None
+
+    achados: List[str] = []
+    detalhes: List[str] = []
+    versao_tls = ""
+    cifra_nome = ""
+    cert_dict: Dict[str, Any] = {}
+    verificado = False
+
+    ctx_verif = ssl.create_default_context()
+    ctx_verif.check_hostname = True
+    ctx_verif.verify_mode = ssl.CERT_REQUIRED
+
+    try:
+        with _criar_conexao_tcp_explicita(host_limpo, int(porta), timeout_s=timeout_s) as raw_sock:
+            with ctx_verif.wrap_socket(raw_sock, server_hostname=sni) as ssock:
+                verificado = True
+                versao_tls = str(ssock.version() or "")
+                c_info = ssock.cipher()
+                cifra_nome = str(c_info[0]) if c_info else ""
+                cert_dict = dict(ssock.getpeercert() or {})
+                detalhes.append("cadeia=CONFIAVEL")
+    except ssl.SSLCertVerificationError as exc_cert:
+        motivo_cert = str(getattr(exc_cert, "verify_message", "") or exc_cert).strip()
+        detalhes.append(f"cadeia=NAO_CONFIAVEL ({motivo_cert[:120]})")
+        achados.append(
+            f"[TLS-CADEIA-NAO-CONFIAVEL] Porta {int(porta)}/tcp com certificado não confiável/autoassinado: {motivo_cert[:120]}."
+        )
+        ctx_noverif = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx_noverif.check_hostname = False
+        ctx_noverif.verify_mode = ssl.CERT_NONE
+        try:
+            with _criar_conexao_tcp_explicita(host_limpo, int(porta), timeout_s=timeout_s) as raw_sock2:
+                with ctx_noverif.wrap_socket(raw_sock2, server_hostname=sni) as ssock2:
+                    versao_tls = str(ssock2.version() or "")
+                    c_info2 = ssock2.cipher()
+                    cifra_nome = str(c_info2[0]) if c_info2 else ""
+                    der = ssock2.getpeercert(binary_form=True)
+                    if der:
+                        import hashlib
+
+                        fp = hashlib.sha256(der).hexdigest()[:24]
+                        detalhes.append(f"cert_sha256_prefix={fp}")
+        except (OSError, ssl.SSLError, TimeoutError) as exc2:
+            logger.debug("[TLS-SONDA] Falha secundária ao ler detalhes TLS em %s:%s: %s", host_limpo, porta, exc2)
+    except (OSError, ssl.SSLError, TimeoutError) as exc_tls:
+        logger.debug("[TLS-SONDA] Sem handshake TLS em %s:%s: %s", host_limpo, porta, exc_tls)
+        return None
+
+    if versao_tls:
+        detalhes.append(f"protocolo={versao_tls}")
+        if versao_tls.upper() in ("TLSV1", "TLSV1.0", "TLSV1.1", "SSLV2", "SSLV3"):
+            achados.append(
+                f"[TLS-PROTOCOLO-OBSOLETO] Porta {int(porta)}/tcp negociou protocolo obsoleto ({versao_tls})."
+            )
+    if cifra_nome:
+        detalhes.append(f"cifra={cifra_nome}")
+        c_up = cifra_nome.upper()
+        if any(fraca in c_up for fraca in ("RC4", "3DES", "DES", "NULL", "EXPORT", "MD5", "ANON")):
+            achados.append(
+                f"[TLS-CIFRA-FRACA] Porta {int(porta)}/tcp negociou cifra fraca ({cifra_nome})."
+            )
+
+    if verificado and cert_dict:
+        cn = _formatar_subject_cert(cert_dict)
+        if cn:
+            detalhes.append(f"cn={cn}")
+        sans = [f"{t}:{v}" for t, v in cert_dict.get("subjectAltName", ())[:6]]
+        if sans:
+            detalhes.append(f"san={','.join(sans)}")
+        not_after = str(cert_dict.get("notAfter", "")).strip()
+        if not_after:
+            try:
+                exp_ts = ssl.cert_time_to_seconds(not_after)
+                dias_rest = int((exp_ts - datetime.now(timezone.utc).timestamp()) // 86400)
+                detalhes.append(f"expira_em_dias={dias_rest} ({not_after})")
+                if dias_rest < 0:
+                    achados.append(
+                        f"[TLS-CERT-EXPIRADO] Certificado na porta {int(porta)}/tcp expirou há {-dias_rest} dia(s)."
+                    )
+                elif dias_rest <= 30:
+                    achados.append(
+                        f"[TLS-CERT-EXPIRANDO] Certificado na porta {int(porta)}/tcp expira em {dias_rest} dia(s)."
+                    )
+            except (ValueError, OSError) as exc_dt:
+                logger.debug("[TLS-SONDA] Falha ao parsear notAfter %r: %s", not_after, exc_dt)
+
+    versao_res = f"{versao_tls} {cifra_nome}".strip()
+    banner_res = "; ".join(detalhes[:4])
+    return EndpointExterno(
+        proto="tcp",
+        porta=int(porta),
+        servico="https" if int(porta) in (443, 8443) else "tls",
+        versao=versao_res,
+        banner=banner_res,
+        origem_ferramenta="tls_sonda",
+        achados_seguranca=tuple(achados),
+        detalhes_tls=tuple(detalhes),
+    )
+
+
+def _executar_requisicao_http_direta(
+    host: str,
+    porta: int,
+    metodo: str,
+    timeout_s: float,
+    usar_tls: bool,
+    hostname_sni: Optional[str] = None,
+) -> str:
+    host_hdr = (hostname_sni or host).strip()
+    if ":" in host_hdr and not host_hdr.startswith("["):
+        host_hdr = f"[{host_hdr}]"
+    req_bytes = (
+        f"{metodo} / HTTP/1.1\r\n"
+        f"Host: {host_hdr}:{int(porta)}\r\n"
+        f"User-Agent: Hivemind-Sonda/1.0\r\n"
+        f"Accept: */*\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii", errors="ignore")
+
+    if not usar_tls:
+        with _criar_conexao_tcp_explicita(host, int(porta), timeout_s=timeout_s) as conn:
+            conn.sendall(req_bytes)
+            return _ler_cabecalhos_http_socket(conn)
+
+    sni = (hostname_sni or host).strip().strip("[]") or None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with _criar_conexao_tcp_explicita(host, int(porta), timeout_s=timeout_s) as raw_sock:
+        with ctx.wrap_socket(raw_sock, server_hostname=sni) as sconn:
+            sconn.sendall(req_bytes)
+            return _ler_cabecalhos_http_socket(sconn)
+
+
+def inspecionar_http_cabecalhos_alvo(
+    host: str,
+    porta: int = 80,
+    timeout_s: float = 3.0,
+    usar_tls: bool = False,
+    hostname_sni: Optional[str] = None,
+) -> Optional[EndpointExterno]:
+    """
+    Executa sonda HTTP passiva direta (`HEAD /` e `OPTIONS /` quando suportado) sobre socket
+    IPv4 explícito para coletar cabeçalhos de segurança, cookies, CORS e métodos (WAHH 2e).
+    """
+    host_limpo = str(host or "").strip().strip("[]")
+    if not host_limpo or not (1 <= int(porta) <= 65535):
+        return None
+    try:
+        raw_head = _executar_requisicao_http_direta(
+            host_limpo,
+            int(porta),
+            "HEAD",
+            timeout_s=timeout_s,
+            usar_tls=usar_tls,
+            hostname_sni=hostname_sni,
+        )
+    except (OSError, ssl.SSLError, TimeoutError) as exc_h:
+        logger.debug("[HTTP-SONDA] Falha HEAD %s:%s (tls=%s): %s", host_limpo, porta, usar_tls, exc_h)
+        return None
+
+    if not re.search(r"(?im)^HTTP/[0-9.]+\s+\d{3}", raw_head):
+        return None
+
+    combinado = raw_head
+    if not re.search(r"(?im)^allow:", raw_head):
+        try:
+            raw_opt = _executar_requisicao_http_direta(
+                host_limpo,
+                int(porta),
+                "OPTIONS",
+                timeout_s=min(float(timeout_s), 2.0),
+                usar_tls=usar_tls,
+                hostname_sni=hostname_sni,
+            )
+            m_allow = re.search(r"(?im)^((?:allow|public):\s*[^\r\n]+)", raw_opt)
+            if m_allow:
+                combinado = raw_head.rstrip() + "\r\n" + m_allow.group(1).strip() + "\r\n"
+        except (OSError, ssl.SSLError, TimeoutError) as exc_opt:
+            logger.debug("[HTTP-SONDA] OPTIONS indisponível em %s:%s: %s", host_limpo, porta, exc_opt)
+
+    parsed = parsear_saida_http_cabecalhos(
+        combinado,
+        porta=int(porta),
+        tls_ativo=usar_tls,
+        origem_ferramenta="http_sonda",
+    )
+    return parsed[0] if parsed else None
+
+
+def diagnosticar_erro_ssh_amigavel(
+    erro_bruto: str,
+    alvo: str = "",
+) -> Optional[str]:
+    """
+    Gera diagnóstico orientativo `[DICA-SSH]` preservando integralmente o erro OpenSSH original.
+    """
+    txt = str(erro_bruto or "").strip()
+    if not txt:
+        return None
+    low = txt.lower()
+    alvo_ref = str(alvo or "alvo").strip() or "alvo"
+    if any(k in low for k in ("permission denied", "publickey", "too many authentication", "authentication")):
+        return (
+            f"[DICA-SSH] Autenticação rejeitada para '{alvo_ref}'. Confira usuário, permissões 0600 da chave "
+            f"ou tente: --ssh usuario@{alvo_ref} --chave ~/.ssh/id_ed25519"
+        )
+    if "host key verification" in low or "remote host identification has changed" in low:
+        return (
+            f"[DICA-SSH] Falha na verificação de host key de '{alvo_ref}'. Confirme a fingerprint do servidor "
+            "antes de atualizar ~/.ssh/known_hosts."
+        )
+    if any(k in low for k in ("timed out", "connection refused", "no route to host", "could not resolve")):
+        return (
+            f"[DICA-SSH] Conexão SSH inacessível para '{alvo_ref}'. Verifique rede, firewall e porta "
+            f"(--ssh usuario@{alvo_ref}:PORTA)."
+        )
+    return None
 
 
 def _split_host_porta_socket(endereco: str) -> Optional[Tuple[str, int]]:
@@ -1452,8 +2131,23 @@ class ConectorInternoServidor:
 
     @staticmethod
     def _eh_erro_transporte_ssh(probe_id: str, res: ResultadoExecucaoTerminal) -> bool:
-        # 1. Exit code 255 é o código de protocolo/autenticação/transporte exclusivo do cliente ssh
+        # 1. Exit code 255 é o código de protocolo/autenticação/transporte exclusivo do cliente ssh,
+        # salvo comandos remotos como `sshd -T` sem root que também podem sair com 255 localmente.
         if res.returncode == 255:
+            if probe_id == "sshd_config_eff":
+                err_l = (res.stderr or res.stdout or "").lower()
+                if any(
+                    m in err_l
+                    for m in (
+                        "privilege separation",
+                        "hostkeys",
+                        "host key",
+                        "sshd_config",
+                        "sshd:",
+                        "missing privilege",
+                    )
+                ):
+                    return False
             return True
         # 2. Timeout de conexão SSH ou recusa/queda de rede direta no cliente
         if res.causa in (CausaErroTerminal.TIMEOUT_OR_STALL, CausaErroTerminal.NET_REFUSED_OR_DROP):
@@ -1474,6 +2168,232 @@ class ConectorInternoServidor:
             )
             return any(m in err_l for m in marcadores_ssh)
         return False
+
+    @staticmethod
+    def _inspecionar_dir_ssh_local() -> List[str]:
+        """Inspeciona apenas metadados/permissões locais de `~/.ssh` sem ler conteúdo de chaves."""
+        ssh_dir = Path.home() / ".ssh"
+        if not ssh_dir.exists() or not ssh_dir.is_dir():
+            return []
+        achados: List[str] = []
+        try:
+            st_dir = os.stat(ssh_dir)
+            modo_dir = oct(st_dir.st_mode & 0o777)
+            achados.append(f"[ssh_perms] dir={ssh_dir.name} mode={modo_dir}")
+            with os.scandir(ssh_dir) as it:
+                for entry in sorted(it, key=lambda e: e.name)[:20]:
+                    try:
+                        st_e = entry.stat(follow_symlinks=False)
+                        modo_e = oct(st_e.st_mode & 0o777)
+                        achados.append(f"[ssh_perms] {entry.name} mode={modo_e}")
+                    except OSError as exc_entry:
+                        logger.debug("[SSH-PERMS] Erro stat em %s: %s", entry.name, exc_entry)
+        except OSError as exc_dir:
+            logger.debug("[SSH-PERMS] Falha ao listar metadados ~/.ssh local: %s", exc_dir)
+        return achados
+
+    @staticmethod
+    def _eh_ausencia_opcional_benigna(probe_id: str, res: ResultadoExecucaoTerminal) -> bool:
+        if probe_id not in _SONDAS_OPCIONAIS_BENIGNAS:
+            return False
+        err_l = f"{res.stderr or ''} {res.stdout or ''}".lower()
+        if any(
+            m in err_l
+            for m in (
+                "no such file or directory",
+                "cannot access",
+                "não localizado no path",
+                "command not found",
+                "not found",
+                "no crontab for",
+                "permission denied",
+                "operation not permitted",
+                "privilege separation",
+                "hostkeys",
+                "could not load host key",
+                "docker daemon",
+                "cannot connect to the docker",
+                "is disabled",
+                "no profiles are loaded",
+            )
+        ):
+            return True
+        if res.causa == CausaErroTerminal.BINARY_NOT_FOUND:
+            return True
+        if probe_id in ("ld_so_preload", "exports_nfs", "cron_user", "mac_selinux", "mac_apparmor"):
+            return True
+        return False
+
+    @staticmethod
+    def _interpretar_saidas_extras_posix(
+        saidas: Mapping[str, ResultadoExecucaoTerminal],
+        ssh_perms_locais: Sequence[str] = (),
+    ) -> Dict[str, Tuple[str, ...]]:
+        """Extrai estruturas de hardening Degrau A + B a partir de saídas das sondas POSIX."""
+        cron_dir_itens: List[str] = []
+        if "cron_dir" in saidas and saidas["cron_dir"].stdout.strip():
+            dir_atual = ""
+            for ln in saidas["cron_dir"].stdout.splitlines():
+                ln_s = ln.strip()
+                if not ln_s or ln_s.startswith("total "):
+                    continue
+                if ln_s.endswith(":"):
+                    dir_atual = ln_s[:-1]
+                    continue
+                partes_ls = ln_s.split()
+                if len(partes_ls) >= 8 and partes_ls[-1] not in (".", "..", ".placeholder"):
+                    cron_dir_itens.append(f"[cron_dir:{dir_atual}] {ln_s[:140]}")
+        if "cron_user" in saidas and saidas["cron_user"].returncode == 0:
+            for ln in saidas["cron_user"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s and not ln_s.startswith("#"):
+                    cron_dir_itens.append(f"[cron_user] {ln_s[:140]}")
+
+        containers_podman: List[str] = []
+        if "containers_podman" in saidas and saidas["containers_podman"].returncode == 0 and saidas["containers_podman"].stdout.strip():
+            containers_podman.extend(
+                f"[podman] {ln.strip()}" for ln in saidas["containers_podman"].stdout.splitlines() if ln.strip()
+            )
+
+        sshd_config_resumo: List[str] = []
+        _chaves_sshd = frozenset({
+            "permitrootlogin",
+            "passwordauthentication",
+            "permitemptypasswords",
+            "pubkeyauthentication",
+            "kbdinteractiveauthentication",
+            "challengeresponseauthentication",
+            "x11forwarding",
+            "allowtcpforwarding",
+            "allowagentforwarding",
+            "maxauthtries",
+            "logingracetime",
+            "permituserenvironment",
+            "allowusers",
+            "allowgroups",
+            "port",
+            "usepam",
+        })
+        if "sshd_config_eff" in saidas and saidas["sshd_config_eff"].returncode == 0 and saidas["sshd_config_eff"].stdout.strip():
+            for ln in saidas["sshd_config_eff"].stdout.splitlines():
+                partes_ssh = ln.strip().split(None, 1)
+                if len(partes_ssh) == 2 and partes_ssh[0].lower() in _chaves_sshd:
+                    sshd_config_resumo.append(f"{partes_ssh[0].lower()} {partes_ssh[1].strip()}")
+        elif "sshd_config_file" in saidas and saidas["sshd_config_file"].returncode == 0:
+            chaves_vistas_ssh: set[str] = set()
+            for ln in saidas["sshd_config_file"].stdout.splitlines():
+                ln_s = ln.strip()
+                if not ln_s or ln_s.startswith("#"):
+                    continue
+                partes_ssh = ln_s.split(None, 1)
+                if len(partes_ssh) == 2:
+                    chave_sshl = partes_ssh[0].lower()
+                    if chave_sshl in _chaves_sshd and chave_sshl not in chaves_vistas_ssh:
+                        chaves_vistas_ssh.add(chave_sshl)
+                        sshd_config_resumo.append(f"{chave_sshl} {partes_ssh[1].strip()}")
+
+        sysctl_hardening: List[str] = []
+        if "sysctl_hardening" in saidas and saidas["sysctl_hardening"].stdout.strip():
+            for ln in saidas["sysctl_hardening"].stdout.splitlines():
+                m_sys = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.+?)\s*$", ln)
+                if m_sys:
+                    sysctl_hardening.append(f"{m_sys.group(1)} = {m_sys.group(2)}")
+
+        mac_status: List[str] = []
+        if "lsm_active" in saidas and saidas["lsm_active"].returncode == 0 and saidas["lsm_active"].stdout.strip():
+            mac_status.append(f"lsm={saidas['lsm_active'].stdout.strip()[:120]}")
+        if "mac_selinux" in saidas and saidas["mac_selinux"].returncode == 0 and saidas["mac_selinux"].stdout.strip():
+            mac_status.append(f"selinux={saidas['mac_selinux'].stdout.strip()[:60]}")
+        if "mac_apparmor" in saidas and saidas["mac_apparmor"].stdout.strip():
+            for ln in saidas["mac_apparmor"].stdout.splitlines():
+                ln_s = ln.strip()
+                if any(
+                    tok in ln_s.lower()
+                    for tok in ("apparmor module", "profiles are loaded", "profiles are in enforce", "profiles are in complain")
+                ):
+                    mac_status.append(f"apparmor:{ln_s[:100]}")
+
+        contas_privilegiadas: List[str] = []
+        if "passwd_accounts" in saidas and saidas["passwd_accounts"].returncode == 0:
+            shells_login = ("/bash", "/sh", "/zsh", "/fish", "/ash", "/dash", "/ksh")
+            contas_shell: List[str] = []
+            for ln in saidas["passwd_accounts"].stdout.splitlines():
+                campos_pw = ln.strip().split(":")
+                if len(campos_pw) < 7:
+                    continue
+                usr_pw, uid_pw, sh_pw = campos_pw[0].strip(), campos_pw[2].strip(), campos_pw[6].strip()
+                if uid_pw == "0":
+                    contas_privilegiadas.append(f"[uid0] {usr_pw}:uid=0:{sh_pw}")
+                elif any(sh_pw.endswith(suf) for suf in shells_login):
+                    contas_shell.append(f"[login_shell] {usr_pw}:uid={uid_pw}:{sh_pw}")
+            contas_privilegiadas.extend(contas_shell[:15])
+        if "docker_sock_perm" in saidas and saidas["docker_sock_perm"].returncode == 0:
+            for ln in saidas["docker_sock_perm"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s:
+                    contas_privilegiadas.append(f"[docker_sock] {ln_s[:140]}")
+        if ssh_perms_locais:
+            contas_privilegiadas.extend(ssh_perms_locais[:16])
+        elif "ssh_user_perms" in saidas and saidas["ssh_user_perms"].returncode == 0:
+            for ln in saidas["ssh_user_perms"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s and not ln_s.startswith("total "):
+                    contas_privilegiadas.append(f"[ssh_perms] {ln_s[:140]}")
+
+        montagens_seguranca: List[str] = []
+        if "mounts_security" in saidas and saidas["mounts_security"].returncode == 0:
+            for ln in saidas["mounts_security"].stdout.splitlines():
+                partes_m = ln.strip().split(None, 3)
+                if len(partes_m) < 4:
+                    continue
+                alvo_m, _src_m, fstype_m, opts_m = partes_m
+                if alvo_m in ("/", "/home", "/var") or re.fullmatch(r"/(?:tmp|var/tmp|dev/shm)", alvo_m):
+                    montagens_seguranca.append(f"[mount] {alvo_m} {fstype_m} {opts_m[:120]}")
+        if "exports_nfs" in saidas and saidas["exports_nfs"].returncode == 0:
+            for ln in saidas["exports_nfs"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s and not ln_s.startswith("#"):
+                    montagens_seguranca.append(f"[nfs_export] {ln_s[:140]}")
+
+        integridade_host: List[str] = []
+        if "ld_so_preload" in saidas and saidas["ld_so_preload"].returncode == 0:
+            for ln in saidas["ld_so_preload"].stdout.splitlines():
+                ln_s = ln.strip()
+                if ln_s and not ln_s.startswith("#"):
+                    integridade_host.append(f"[ld_so_preload] {ln_s[:160]}")
+        if "net_promisc" in saidas and saidas["net_promisc"].returncode == 0:
+            iface_atual = ""
+            for ln in saidas["net_promisc"].stdout.splitlines():
+                m_if = re.match(r"^\d+:\s+([^:@]+)", ln.strip())
+                if m_if:
+                    iface_atual = m_if.group(1).strip()
+                flags_m = re.search(r"<([^>]+)>", ln)
+                has_promisc_flag = bool(
+                    flags_m and "PROMISC" in [f.strip().upper() for f in flags_m.group(1).split(",")]
+                )
+                has_promisc_cnt = bool(re.search(r"\bpromiscuity\s+[1-9]\d*\b", ln))
+                if has_promisc_flag or has_promisc_cnt:
+                    integridade_host.append(f"[net_promisc] {iface_atual or '?'}: {ln.strip()[:120]}")
+        if "packet_sockets" in saidas and saidas["packet_sockets"].returncode == 0:
+            linhas_pkt = [ln.strip() for ln in saidas["packet_sockets"].stdout.splitlines() if ln.strip()]
+            for ln in linhas_pkt[1:11]:
+                integridade_host.append(f"[packet_socket] {ln[:140]}")
+        if "kernel_modules" in saidas and saidas["kernel_modules"].returncode == 0:
+            linhas_mod = [ln.strip() for ln in saidas["kernel_modules"].stdout.splitlines() if ln.strip()]
+            mods_nomes = [ln.split()[0] for ln in linhas_mod[1:] if ln.split()]
+            if mods_nomes:
+                integridade_host.append(f"[lsmod] {len(mods_nomes)} módulo(s): {', '.join(mods_nomes[:12])}")
+
+        return {
+            "cron_extra": tuple(cron_dir_itens),
+            "containers_podman": tuple(containers_podman),
+            "sshd_config_resumo": tuple(sshd_config_resumo[:25]),
+            "sysctl_hardening": tuple(sysctl_hardening[:25]),
+            "mac_status": tuple(mac_status[:10]),
+            "contas_privilegiadas": tuple(contas_privilegiadas[:35]),
+            "montagens_seguranca": tuple(montagens_seguranca[:25]),
+            "integridade_host": tuple(integridade_host[:30]),
+        }
 
     def coletar_postura_interna(
         self,
@@ -1570,6 +2490,7 @@ class ConectorInternoServidor:
         erros_nao_fatais: List[str] = []
         status_curto: Optional[str] = None
         sucessos = 0
+        ssh_perms_locais: List[str] = []
 
         try:
             for probe_id in sondas_exec:
@@ -1589,7 +2510,20 @@ class ConectorInternoServidor:
                     and saidas["firewall_nft"].stdout.strip()
                 ):
                     continue
+                if (
+                    probe_ids is None
+                    and probe_id == "sshd_config_file"
+                    and "sshd_config_eff" in saidas
+                    and saidas["sshd_config_eff"].returncode == 0
+                    and saidas["sshd_config_eff"].stdout.strip()
+                ):
+                    continue
                 spec = _SONDAS_INTERNAS_ALLOWLIST[probe_id]
+                if cfg_validada is None and probe_id == "ssh_user_perms":
+                    ssh_perms_locais = self._inspecionar_dir_ssh_local()
+                    if ssh_perms_locais:
+                        sucessos += 1
+                    continue
                 if cfg_validada is None and spec.plataforma not in (
                     "ambos",
                     "win32" if sys.platform == "win32" else "posix",
@@ -1637,12 +2571,28 @@ class ConectorInternoServidor:
                     erros_nao_fatais.append(
                         f"[SSH-{res.causa.value}] Curto-circuito na sonda '{probe_id}' (rc={res.returncode}): {err_resumo}"
                     )
+                    dica_ssh = diagnosticar_erro_ssh_amigavel(err_resumo, alvo=cfg_validada.host)
+                    if dica_ssh:
+                        erros_nao_fatais.append(dica_ssh)
                     status_curto = (
                         "PERMISSION_DENIED"
                         if res.causa == CausaErroTerminal.PERMISSION_DENIED
                         else "INDISPONIVEL"
                     )
                     break
+
+                if res.stdout.strip() and probe_id in ("sysctl_hardening", "cron_dir"):
+                    sucessos += 1
+                    continue
+
+                if self._eh_ausencia_opcional_benigna(probe_id, res):
+                    logger.debug(
+                        "[SONDA-OPCIONAL] '%s' ausente/restrita benignamente (rc=%s): %s",
+                        probe_id,
+                        res.returncode,
+                        (res.stderr or "")[:120],
+                    )
+                    continue
 
                 err_txt = (res.stderr or "").strip().replace("\n", " ")[:200]
                 erros_nao_fatais.append(
@@ -1801,7 +2751,9 @@ class ConectorInternoServidor:
                 ln_s = ln.strip()
                 if ln_s and not ln_s.startswith("#"):
                     cron_e_timers.append(f"[cron] {ln_s}")
-        cron_e_timers = cron_e_timers[:30]
+        extras_posix = self._interpretar_saidas_extras_posix(saidas, ssh_perms_locais=ssh_perms_locais)
+        cron_e_timers.extend(extras_posix["cron_extra"])
+        cron_e_timers = cron_e_timers[:40]
 
         if "ip_neigh" in saidas and saidas["ip_neigh"].returncode == 0:
             vizinhos_rede = [ln.strip() for ln in saidas["ip_neigh"].stdout.splitlines() if ln.strip()][:25]
@@ -1817,7 +2769,9 @@ class ConectorInternoServidor:
             firewall_resumo = [f"[ufw] {ln.strip()}" for ln in saidas["firewall_ufw"].stdout.splitlines() if ln.strip()][:25]
 
         if "containers_docker" in saidas and saidas["containers_docker"].returncode == 0 and saidas["containers_docker"].stdout.strip():
-            containers_resumo = [ln.strip() for ln in saidas["containers_docker"].stdout.splitlines() if ln.strip()][:20]
+            containers_resumo.extend(ln.strip() for ln in saidas["containers_docker"].stdout.splitlines() if ln.strip())
+        containers_resumo.extend(extras_posix["containers_podman"])
+        containers_resumo = containers_resumo[:25]
 
         for probe_k, tag_k in (("suid_bins", "[suid]"), ("caps_bins", "[cap]")):
             if probe_k in saidas:
@@ -1828,6 +2782,13 @@ class ConectorInternoServidor:
                         if ln_s.startswith("/"):
                             suid_e_caps.append(f"{tag_k} {ln_s}")
         suid_e_caps = suid_e_caps[:30]
+
+        sshd_config_resumo = extras_posix["sshd_config_resumo"]
+        sysctl_hardening = extras_posix["sysctl_hardening"]
+        mac_status = extras_posix["mac_status"]
+        contas_privilegiadas = extras_posix["contas_privilegiadas"]
+        montagens_seguranca = extras_posix["montagens_seguranca"]
+        integridade_host = extras_posix["integridade_host"]
 
         sockets_finais = _mesclar_sockets_com_enriquecimento(sockets_coletados, mapa_ps_posix)
 
@@ -1862,6 +2823,12 @@ class ConectorInternoServidor:
             firewall_resumo=tuple(firewall_resumo),
             containers_resumo=tuple(containers_resumo),
             suid_e_caps=tuple(suid_e_caps),
+            sshd_config_resumo=tuple(sshd_config_resumo),
+            sysctl_hardening=tuple(sysctl_hardening),
+            mac_status=tuple(mac_status),
+            contas_privilegiadas=tuple(contas_privilegiadas),
+            montagens_seguranca=tuple(montagens_seguranca),
+            integridade_host=tuple(integridade_host),
         )
 
 
@@ -1911,8 +2878,29 @@ class CorrelatorExternoInterno:
         for ext in externos:
             chave = (ext.proto.lower(), int(ext.porta))
             ant = mapa_ext.get(chave)
-            if ant is None or len(ext.versao) > len(ant.versao):
+            if ant is None:
                 mapa_ext[chave] = ext
+            else:
+                ach_merged = list(ant.achados_seguranca)
+                for item in ext.achados_seguranca:
+                    if item not in ach_merged:
+                        ach_merged.append(item)
+                tls_merged = list(ant.detalhes_tls)
+                for item in ext.detalhes_tls:
+                    if item not in tls_merged:
+                        tls_merged.append(item)
+                pref = ext if len(ext.versao) > len(ant.versao) else ant
+                alt = ant if pref is ext else ext
+                mapa_ext[chave] = EndpointExterno(
+                    proto=pref.proto,
+                    porta=pref.porta,
+                    servico=pref.servico or alt.servico,
+                    versao=pref.versao or alt.versao,
+                    banner=pref.banner or alt.banner,
+                    origem_ferramenta=pref.origem_ferramenta or alt.origem_ferramenta,
+                    achados_seguranca=tuple(ach_merged),
+                    detalhes_tls=tuple(tls_merged),
+                )
 
         mapa_int_por_porta: Dict[Tuple[str, int], List[SocketInterno]] = {}
         for sock in postura.sockets:
@@ -2139,6 +3127,192 @@ class CorrelatorExternoInterno:
             alertas.append(alerta_fw)
             fatores.append(("firewall_ausente", 0.12, alerta_fw))
 
+        # 3b. Achados externos de TLS/X.509 e HTTP headers/cookies/CORS/métodos (WAHH + Attacking Network Protocols)
+        _pesos_achados_ext: Tuple[Tuple[str, float], ...] = (
+            ("TLS-PROTOCOLO-OBSOLETO", 0.14),
+            ("TLS-CIFRA-FRACA", 0.12),
+            ("TLS-CERT-EXPIRADO", 0.12),
+            ("TLS-CADEIA-NAO-CONFIAVEL", 0.10),
+            ("TLS-CERT-EXPIRANDO", 0.04),
+            ("HTTP-CORS-PERMISSIVO-CRITICO", 0.14),
+            ("HTTP-BASIC-CLEARTEXT", 0.12),
+            ("HTTP-METODO-PERIGOSO", 0.07),
+            ("HTTP-HSTS-AUSENTE", 0.05),
+            ("HTTP-COOKIE-SEM-HTTPONLY", 0.04),
+            ("HTTP-COOKIE-SEM-SECURE", 0.04),
+            ("HTTP-COOKIE-SEM-SAMESITE", 0.03),
+            ("HTTP-CSP-AUSENTE", 0.03),
+            ("HTTP-CLICKJACKING-EXPOSTO", 0.03),
+            ("HTTP-NOSNIFF-AUSENTE", 0.02),
+            ("HTTP-CORS-WILDCARD", 0.03),
+            ("HTTP-INFO-EXPOSTA", 0.02),
+        )
+        for chave in sorted(mapa_ext):
+            ext = mapa_ext[chave]
+            for ach_ext in ext.achados_seguranca:
+                if ach_ext not in alertas:
+                    alertas.append(ach_ext)
+                    peso_ext_ach = 0.03
+                    cod_tag = "achado_ext"
+                    for pref_tag, peso_v in _pesos_achados_ext:
+                        if f"[{pref_tag}]" in ach_ext:
+                            peso_ext_ach = peso_v
+                            cod_tag = f"{pref_tag.lower()}:{ext.porta}"
+                            break
+                    fatores.append((cod_tag, peso_ext_ach, ach_ext))
+
+        # 3c. Degrau A interno: sshd_config, sysctl, MAC (LSM), UID 0, docker.sock, ~/.ssh, montagens
+        sshd_map: Dict[str, str] = {}
+        for item_ssh in postura.sshd_config_resumo:
+            partes_s = item_ssh.strip().split(None, 1)
+            if len(partes_s) == 2:
+                sshd_map[partes_s[0].lower()] = partes_s[1].strip().lower()
+        if sshd_map.get("permitrootlogin") == "yes":
+            al_ssh_root = "[CIS/SSHD-ROOT-LOGIN] PermitRootLogin yes habilitado no daemon SSH."
+            alertas.append(al_ssh_root)
+            fatores.append(("sshd_root_login", 0.15, al_ssh_root))
+        if sshd_map.get("passwordauthentication") == "yes":
+            al_ssh_pw = "[CIS/SSHD-SENHA-ATIVA] PasswordAuthentication yes habilitado (exposto a força bruta)."
+            alertas.append(al_ssh_pw)
+            fatores.append(("sshd_password_auth", 0.10, al_ssh_pw))
+        if sshd_map.get("permitemptypasswords") == "yes":
+            al_ssh_emp = "[CIS/SSHD-SENHA-VAZIA] PermitEmptyPasswords yes habilitado em sshd_config."
+            alertas.append(al_ssh_emp)
+            fatores.append(("sshd_empty_passwords", 0.25, al_ssh_emp))
+        if sshd_map.get("x11forwarding") == "yes":
+            al_ssh_x11 = "[CIS/SSHD-X11] X11Forwarding yes ativo no daemon SSH."
+            alertas.append(al_ssh_x11)
+            fatores.append(("sshd_x11", 0.04, al_ssh_x11))
+
+        sysctl_map: Dict[str, str] = {}
+        for item_sc in postura.sysctl_hardening:
+            if "=" in item_sc:
+                k_sc, v_sc = item_sc.split("=", 1)
+                sysctl_map[k_sc.strip()] = v_sc.strip()
+        if sysctl_map.get("net.ipv4.ip_forward") == "1":
+            al_ipf = "[CIS/KERNEL-IP-FORWARD] net.ipv4.ip_forward = 1 habilitado (roteamento/forwarding ativo)."
+            alertas.append(al_ipf)
+            fatores.append(("sysctl_ip_forward", 0.06, al_ipf))
+        if sysctl_map.get("net.ipv4.conf.all.accept_redirects") == "1":
+            al_red = "[CIS/KERNEL-ICMP-REDIRECT] net.ipv4.conf.all.accept_redirects = 1 ativo."
+            alertas.append(al_red)
+            fatores.append(("sysctl_accept_redirects", 0.05, al_red))
+        if sysctl_map.get("kernel.yama.ptrace_scope") == "0":
+            al_pt = "[CIS/KERNEL-PTRACE-ABERTO] kernel.yama.ptrace_scope = 0 permite ptrace irrestrito entre processos."
+            alertas.append(al_pt)
+            fatores.append(("sysctl_ptrace_scope", 0.08, al_pt))
+        if sysctl_map.get("kernel.dmesg_restrict") == "0" or sysctl_map.get("kernel.kptr_restrict") == "0":
+            al_kl = "[CIS/KERNEL-INFO-LEAK] kernel.dmesg_restrict=0 ou kernel.kptr_restrict=0 expõe endereços/logs do kernel."
+            alertas.append(al_kl)
+            fatores.append(("sysctl_kernel_info_leak", 0.05, al_kl))
+        if sysctl_map.get("fs.protected_symlinks") == "0" or sysctl_map.get("fs.protected_hardlinks") == "0":
+            al_fl = "[CIS/KERNEL-FS-LINKS] fs.protected_symlinks=0 ou fs.protected_hardlinks=0 desativado."
+            alertas.append(al_fl)
+            fatores.append(("sysctl_fs_links", 0.06, al_fl))
+        if sysctl_map.get("fs.suid_dumpable") in ("1", "2"):
+            al_sd = f"[CIS/KERNEL-SUID-DUMP] fs.suid_dumpable = {sysctl_map.get('fs.suid_dumpable')} (risco de core dump privilegiado)."
+            alertas.append(al_sd)
+            fatores.append(("sysctl_suid_dumpable", 0.06, al_sd))
+
+        if postura.mac_status and eh_linux_real:
+            mac_txt = " ".join(postura.mac_status).lower()
+            mac_ativo = False
+            if "selinux=enforcing" in mac_txt:
+                mac_ativo = True
+            elif "apparmor" in mac_txt and "0 profiles are loaded" not in mac_txt:
+                if "profiles are in enforce" in mac_txt or "apparmor:" not in mac_txt:
+                    mac_ativo = True
+            if not mac_ativo:
+                al_mac = "[CIS/MAC-INATIVO] Nenhum módulo MAC (AppArmor/SELinux) em modo enforce ativo."
+                alertas.append(al_mac)
+                fatores.append(("mac_inativo", 0.08, al_mac))
+
+        for item_cp in postura.contas_privilegiadas:
+            if item_cp.startswith("[uid0] "):
+                corpo_u = item_cp[7:].strip()
+                nome_u = corpo_u.split(":", 1)[0].strip()
+                if nome_u and nome_u != "root":
+                    al_u0 = f"[CIS/UID0-EXTRA] Conta privilegiada UID 0 adicional detectada: {corpo_u}."
+                    alertas.append(al_u0)
+                    fatores.append((f"uid0_extra:{nome_u}", 0.25, al_u0))
+            elif item_cp.startswith("[docker_sock] "):
+                corpo_d = item_cp[14:].strip()
+                tok_perm = corpo_d.split()[0] if corpo_d.split() else ""
+                if len(tok_perm) >= 10 and (
+                    "w" in tok_perm[4:10] or "r" in tok_perm[7:10]
+                ):
+                    al_ds = f"[ATT&CK T1611/DOCKER-SOCK-EXPOSTO] Socket Docker acessível a grupo/outros ({corpo_d[:100]})."
+                    alertas.append(al_ds)
+                    fatores.append(("docker_sock_exposto", 0.20, al_ds))
+            elif item_cp.startswith("[ssh_perms] "):
+                corpo_sp = item_cp[12:].strip()
+                fraca_ssh = False
+                m_mode = re.search(r"mode=0o([0-7]{3,4})", corpo_sp)
+                if m_mode:
+                    modo_oct = int(m_mode.group(1), 8)
+                    if ".pub" not in corpo_sp.lower():
+                        if corpo_sp.startswith("authorized_keys "):
+                            fraca_ssh = bool(modo_oct & 0o022)
+                        elif corpo_sp.startswith("dir=") or any(
+                            k in corpo_sp for k in ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+                        ):
+                            fraca_ssh = bool(modo_oct & 0o077)
+                elif len(corpo_sp.split()) >= 8 and re.match(r"^[d\-lbcps][rwxstST\-]{9}", corpo_sp.split()[0]):
+                    toks_sp = corpo_sp.split()
+                    perm_ls = toks_sp[0]
+                    nome_ls = toks_sp[-1]
+                    if len(perm_ls) >= 10 and not nome_ls.endswith(".pub"):
+                        if nome_ls == ".":
+                            fraca_ssh = perm_ls[4:10] != "------"
+                        elif nome_ls == "authorized_keys":
+                            fraca_ssh = perm_ls[5] == "w" or perm_ls[8] == "w"
+                        elif any(nome_ls.startswith(k) for k in ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")):
+                            fraca_ssh = perm_ls[4:10] != "------"
+                if fraca_ssh:
+                    al_sp = f"[CIS/SSH-PERMS-FRACAS] Permissões permissivas em ~/.ssh: {corpo_sp[:100]}."
+                    if al_sp not in alertas:
+                        alertas.append(al_sp)
+                        fatores.append(("ssh_perms_fracas", 0.12, al_sp))
+
+        for item_mt in postura.montagens_seguranca:
+            if item_mt.startswith("[mount] "):
+                partes_mt = item_mt[8:].strip().split(None, 2)
+                if len(partes_mt) >= 3:
+                    alvo_mt, _fs_mt, opts_mt = partes_mt
+                    if re.fullmatch(r"/(?:tmp|var/tmp|dev/shm)", alvo_mt):
+                        opts_set = {o.strip().lower() for o in opts_mt.split(",") if o.strip()}
+                        faltando = [o for o in ("noexec", "nosuid") if o not in opts_set]
+                        if faltando:
+                            al_mt = (
+                                f"[CIS/MOUNT-SEM-NOEXEC] Montagem compartilhada {alvo_mt} "
+                                f"sem opção(ões) {', '.join(faltando)}."
+                            )
+                            alertas.append(al_mt)
+                            fatores.append((f"mount_insegura:{alvo_mt}", 0.07, al_mt))
+            elif item_mt.startswith("[nfs_export] "):
+                corpo_nfs = item_mt[13:].strip()
+                low_nfs = corpo_nfs.lower()
+                if "no_root_squash" in low_nfs or "insecure" in low_nfs or "*(" in corpo_nfs or " * " in corpo_nfs:
+                    al_nfs = f"[CIS/NFS-EXPORT-PERMISSIVO] Exportação NFS permissiva em /etc/exports: {corpo_nfs[:100]}."
+                    alertas.append(al_nfs)
+                    fatores.append(("nfs_export_permissivo", 0.18, al_nfs))
+
+        # 3d. Degrau B interno (Art of Memory Forensics / Practical Binary Analysis)
+        for item_int in postura.integridade_host:
+            if item_int.startswith("[ld_so_preload] "):
+                al_ld = f"[ATT&CK T1574.006/LD-PRELOAD-ATIVO] Entrada em /etc/ld.so.preload detectada: {item_int[16:]}."
+                alertas.append(al_ld)
+                fatores.append(("ld_so_preload_ativo", 0.30, al_ld))
+            elif item_int.startswith("[net_promisc] "):
+                al_pr = f"[ATT&CK T1040/INTERFACE-PROMISC] Interface de rede em modo promíscuo: {item_int[14:]}."
+                alertas.append(al_pr)
+                fatores.append(("interface_promisc", 0.20, al_pr))
+            elif item_int.startswith("[packet_socket] "):
+                al_pk = f"[ATT&CK T1040/PACKET-SOCKET-ATIVO] Socket raw/AF_PACKET ativo no kernel: {item_int[16:]}."
+                if al_pk not in alertas:
+                    alertas.append(al_pk)
+                    fatores.append(("packet_socket_ativo", 0.15, al_pk))
+
         if postura.status_coleta in ("PERMISSION_DENIED", "INDISPONIVEL", "SEM_CREDENCIAL_SSH"):
             alertas.append(
                 f"[POSTURA-INTERNA-{postura.status_coleta}] Análise interna indisponível/negada; "
@@ -2247,12 +3421,23 @@ def formatar_dossie_obsidian_md(
         f"> - **Superfície Externa:** `{dossie.status_externo}` ({len(dossie.superficie_externa)} endpoint(s)) | **Sockets Internos:** {len(post.sockets)}",
         f"> - **Referências:** [[00_INDEX_CORTEX]] | [[Arch_Linux_Hardened]] | [[Alvo_{alvo_safe}]]",
         "",
+    ])
+    if post.status_coleta == "SEM_CREDENCIAL_SSH":
+        linhas.extend([
+            "> [!tip] Coleta Interna Remota (Requisito Temporário --ssh)",
+            f"> A varredura externa foi concluída automaticamente. Para coletar postura interna de `{_sanitizar_celula_md(dossie.alvo_canonico)}` (sockets, sshd, sysctl, MAC e integridade), reexecute com `--ssh usuario@{_sanitizar_celula_md(dossie.alvo_canonico)}`.",
+            "",
+        ])
+
+    linhas.extend([
         "## 1. Postura Interna do Hospedeiro",
         f"- **SO / Kernel:** `{_sanitizar_celula_md(post.sistema_operacional or '?')}` — `{_sanitizar_celula_md(post.kernel or '?')}`",
         f"- **Usuário / Privilégios:** `{_sanitizar_celula_md(post.usuario_atual or '?')}` (`sudo_nopasswd={post.sudo_nopasswd}`)",
         f"- **Serviços / Timers:** `{len(post.servicos_systemd)} serviços ativos`, `{len(post.cron_e_timers)} cron/timers`",
         f"- **Firewall / Rede:** `{len(post.firewall_resumo)} regras`, `{len(post.vizinhos_rede)} vizinhos ARP`",
         f"- **Containers / SUID:** `{len(post.containers_resumo)} containers`, `{len(post.suid_e_caps)} SUID/caps`",
+        f"- **Hardening SSH / Sysctl / MAC:** `{len(post.sshd_config_resumo)} diretivas sshd`, `{len(post.sysctl_hardening)} parâmetros sysctl`, `{len(post.mac_status)} sinais MAC`",
+        f"- **Contas / Montagens / Integridade:** `{len(post.contas_privilegiadas)} contas/perms`, `{len(post.montagens_seguranca)} montagens/NFS`, `{len(post.integridade_host)} sinais de integridade`",
         f"- **Latência Coleta Interna:** `{post.latencia_total_ms:.1f} ms`",
         "",
         "## 2. Correlação Externa × Interna (`E × I`)",

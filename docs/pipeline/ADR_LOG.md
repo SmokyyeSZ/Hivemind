@@ -156,3 +156,15 @@ Registro permanente de decisões arquiteturais, rotas **rejeitadas** pelo Filtro
 
 
 
+
+---
+
+## ADR-011 — Expansão Externa TLS/HTTP, Hardening Interno SSH (Degrau A+B) & Clareza UX (`--ssh`, Opção 1)
+- **Data:** 2026-11-23
+- **Status:** Aceita (Implementada no Ciclo 007 — branch `work/ufu-development`)
+- **Contexto:** Após o Ciclo 006 (`ADR-010`), a base externa limitava-se a `nmap`/banners brutos sem inspeção dedicada de X.509/TLS e cabeçalhos/cookies/CORS/métodos HTTP, a `REDE_SONDA` falhava diante de daemons TCP não-miceliais, a coleta interna POSIX omitia `sshd_config`, `sysctl`, LSM/MAC, contas UID `0`, permissões `~/.ssh`/`docker.sock`, montagens/NFS e sinais de integridade de runtime (`ld.so.preload`, `PROMISC`, `AF_PACKET`, `lsmod`), e o fluxo UX confundia frases em linguagem natural iniciadas por `"analisar"` / `"dossie"` ou alvos remotos sem `--ssh`.
+- **Decisão:**
+  1. **Frente UX + Opção 1 SSH + Roteamento NL:** Banner Q4 didático, `/guia` (alias `/exemplos`), `_eh_comando_cli_sem_barra()` separando comandos CLI estritos sem `/` de frases em linguagem natural enviadas ao ReAct/LLM, **Opção 1** para alvos remotos sem `--ssh` (executa `FASE_EXTERNA` automaticamente sem gastar turno extra forçado de `conector_interno`, registra `SEM_CREDENCIAL_SSH` e exibe `[AVISO-SSH]` com comando pronto `/analisar <alvo> --ssh usuario@<alvo>`), diagnósticos `[DICA-SSH]` preservando `stderr` OpenSSH bruto e 1 linha estática no `system` prompt mantendo KV cache **100% byte-estático**.
+  2. **Frente Externa (WAHH 2e + Attacking Network Protocols):** Extensão retrocompatível de `EndpointExterno` (`achados_seguranca`, `detalhes_tls`), inspeção stdlib IPv4 `inspecionar_tls_alvo()` / `inspecionar_http_cabecalhos_alvo()`, enriquecimento pós-`FASE_EXTERNA` sob Target Scope Pinning + `PolicyEngine`, e fallback passivo IPv4 em `SporeChassis` (`REDE_SONDA`) para listeners TCP não-miceliais mantendo `NoServidorTCP` como primário.
+  3. **Frente Interna POSIX (Degrau A + Degrau B — 4 Livros Curados):** Adição de 18 sondas read-only em `_SONDAS_INTERNAS_ALLOWLIST` (`shell=False`, sem caminho literal `/tmp`), tratamento seguro de exit `255` local em `sshd -T`, filtro de ausências opcionais benignas, extensão retrocompatível de `PosturaInternaSnapshot` e regras objetivas de correlação CIS/MITRE ATT&CK em `CorrelatorExternoInterno` + Obsidian `formatar_dossie_obsidian_md()`.
+- **Consequências:** Cobertura completa E2E validada por 9 testes reais sem mocks (incluindo certificado X.509 ECDSA P-256 gerado em stdlib pura), elevando a suíte total para **218 testes (`OK (skipped=8)`)**, `9/9` na auditoria forense AST e `0` `ResourceWarning`. Permanece pendente apenas a validação real em bancada Arch Linux + SSH remoto para as novas sondas POSIX em SO Linux ao vivo.

@@ -232,6 +232,111 @@ class SporeChassis(SporeBase):
 
         return res_red, pacotes
 
+    @staticmethod
+    def _sondar_banner_passivo_ipv4(
+        host: str,
+        porta: int,
+        timeout_s: float = 2.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Fallback seguro IPv4 para alvos TCP não-miceliais (SSH/SMTP/FTP/HTTP/TLS):
+        lê banner passivo ou cabeçalhos HTTP/TLS sem enviar payloads ofensivos.
+        """
+        import socket
+
+        from Core.analisador_servidor import (
+            _criar_conexao_tcp_explicita,
+            inspecionar_http_cabecalhos_alvo,
+            inspecionar_tls_alvo,
+        )
+
+        p_int = int(porta)
+        if not (1 <= p_int <= 65535):
+            return None
+
+        banner_bruto = b""
+        try:
+            with _criar_conexao_tcp_explicita(host, p_int, timeout_s=min(float(timeout_s), 1.5)) as conn:
+                conn.settimeout(min(float(timeout_s), 0.6))
+                try:
+                    banner_bruto = conn.recv(512)
+                except (socket.timeout, TimeoutError):
+                    banner_bruto = b""
+        except (OSError, TimeoutError, ValueError):
+            return None
+
+        if banner_bruto:
+            texto_b = banner_bruto.decode("utf-8", errors="replace").strip()
+            primeira = texto_b.splitlines()[0].strip() if texto_b else ""
+            low_b = primeira.lower()
+            servico_inf = ""
+            if low_b.startswith("ssh-"):
+                servico_inf = "ssh"
+            elif low_b.startswith("http/"):
+                servico_inf = "http"
+            elif low_b.startswith("220") and "smtp" in low_b:
+                servico_inf = "smtp"
+            elif low_b.startswith("220") and "ftp" in low_b:
+                servico_inf = "ftp"
+            elif low_b.startswith("+ok") or low_b.startswith("-err"):
+                servico_inf = "pop3"
+            return {
+                "status": "OK",
+                "modo": "PASSIVO_BANNER",
+                "porta": p_int,
+                "servico": servico_inf,
+                "versao": primeira[:120] if servico_inf == "ssh" else "",
+                "banner": primeira[:256] or repr(banner_bruto[:64]),
+            }
+
+        portas_tls = (443, 8443, 9443, 465, 993, 995)
+        ep_tls = None
+        ep_http = None
+        if p_int in portas_tls:
+            ep_tls = inspecionar_tls_alvo(host, p_int, timeout_s=timeout_s)
+            if ep_tls is not None:
+                ep_http = inspecionar_http_cabecalhos_alvo(host, p_int, timeout_s=timeout_s, usar_tls=True)
+        else:
+            ep_http = inspecionar_http_cabecalhos_alvo(host, p_int, timeout_s=timeout_s, usar_tls=False)
+            if ep_http is None:
+                ep_tls = inspecionar_tls_alvo(host, p_int, timeout_s=timeout_s)
+                if ep_tls is not None:
+                    ep_http = inspecionar_http_cabecalhos_alvo(host, p_int, timeout_s=timeout_s, usar_tls=True)
+
+        if ep_http is not None or ep_tls is not None:
+            achados: List[str] = []
+            detalhes_tls: List[str] = []
+            for ep_cur in (ep_tls, ep_http):
+                if ep_cur is None:
+                    continue
+                for a in ep_cur.achados_seguranca:
+                    if a not in achados:
+                        achados.append(a)
+                for d in ep_cur.detalhes_tls:
+                    if d not in detalhes_tls:
+                        detalhes_tls.append(d)
+            srv = (ep_http.servico if ep_http else "") or (ep_tls.servico if ep_tls else "")
+            ver = " | ".join(v for v in (ep_http.versao if ep_http else "", ep_tls.versao if ep_tls else "") if v)
+            ban = " | ".join(b for b in (ep_http.banner if ep_http else "", ep_tls.banner if ep_tls else "") if b)
+            return {
+                "status": "OK",
+                "modo": "PASSIVO_HTTP_TLS",
+                "porta": p_int,
+                "servico": srv,
+                "versao": ver[:160],
+                "banner": ban[:256],
+                "achados_seguranca": achados,
+                "detalhes_tls": detalhes_tls,
+            }
+
+        return {
+            "status": "OK",
+            "modo": "PASSIVO_TCP_ABERTO",
+            "porta": p_int,
+            "servico": "",
+            "banner": "tcp-open",
+        }
+
     def executar_missao_ferramenta(
         self,
         token: Any,
@@ -326,6 +431,7 @@ class SporeChassis(SporeBase):
             resp_sonda: Dict[str, Any] = {}
             erro_sonda = ""
             timed_out_sonda = False
+            tentar_passivo = False
             try:
                 resp_raw, rtt_ms = ClienteSporeTCP.enviar_comando(
                     host=str(host_sonda),
@@ -336,13 +442,32 @@ class SporeChassis(SporeBase):
                 resp_sonda = dict(resp_raw)
                 ok_sonda = str(resp_sonda.get("status", "")).upper() == "OK"
                 dur_ms = float(rtt_ms)
+            except (ConnectionRefusedError, PermissionError) as exc:
+                dur_ms = (time.perf_counter() - t_ini) * 1000.0
+                erro_sonda = f"{type(exc).__name__}: {exc}"
             except TimeoutError as exc:
                 dur_ms = (time.perf_counter() - t_ini) * 1000.0
                 erro_sonda = f"{type(exc).__name__}: {exc}"
                 timed_out_sonda = True
+                tentar_passivo = True
             except (OSError, ValueError, RuntimeError) as exc:
                 dur_ms = (time.perf_counter() - t_ini) * 1000.0
                 erro_sonda = f"{type(exc).__name__}: {exc}"
+                if not isinstance(exc, ConnectionAbortedError):
+                    tentar_passivo = True
+
+            if not ok_sonda and tentar_passivo:
+                resp_passiva = self._sondar_banner_passivo_ipv4(
+                    host=str(host_sonda),
+                    porta=int(porta_sonda),
+                    timeout_s=min(max(0.5, float(timeout_eff)), 2.5),
+                )
+                if resp_passiva is not None:
+                    resp_sonda = resp_passiva
+                    ok_sonda = True
+                    timed_out_sonda = False
+                    erro_sonda = ""
+                    dur_ms = (time.perf_counter() - t_ini) * 1000.0
 
             stdout_txt = json.dumps(resp_sonda, ensure_ascii=False) if ok_sonda else ""
             stderr_txt = "" if ok_sonda else (erro_sonda or json.dumps(resp_sonda, ensure_ascii=False))

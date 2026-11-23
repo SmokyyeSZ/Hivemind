@@ -1223,8 +1223,37 @@ class CockpitColoniaTUI:
             self._historico_mother.append(
                 (
                     "MOTHER",
-                    "MotherMind pronta (LLM ativo). Comandos: help, status, policy, tool learn <nome>, "
-                    "swarm, /expand (F2), /mouse (F3) ou linguagem natural.",
+                    "MotherMind pronta (LLM ativo). Como operar:",
+                )
+            )
+            self._historico_mother.append(
+                (
+                    "INFO",
+                    "  * Alvo externo (automatico): /analisar 192.168.1.50  ou escreva o pedido em linguagem natural",
+                )
+            )
+            self._historico_mother.append(
+                (
+                    "INFO",
+                    "  * Maquina local (externa + interna automatica): /analisar 127.0.0.1",
+                )
+            )
+            self._historico_mother.append(
+                (
+                    "INFO",
+                    "  * Servidor remoto completo (temporariamente requer --ssh; versoes futuras buscarao acesso sozinhas):",
+                )
+            )
+            self._historico_mother.append(
+                (
+                    "INFO",
+                    "    /analisar <alvo> --ssh usuario@<alvo> [--chave ~/.ssh/id_ed25519] [--porta-ssh 22]",
+                )
+            )
+            self._historico_mother.append(
+                (
+                    "INFO",
+                    "  * Atalhos: /guia | /help | /dossie list | /policy list | /expand (F2) | /mouse (F3)",
                 )
             )
 
@@ -1482,11 +1511,11 @@ class CockpitColoniaTUI:
             return
 
         if self.somente_observador or self.console_worker is None:
-            if low in ("help", "?", "ajuda"):
+            if low in ("help", "?", "ajuda", "guia", "exemplos"):
                 self._historico_mother.append(
                     (
                         "INFO",
-                        "Modo Observador: comandos locais: /help | /status | /spores | /expand (F2) | /mouse (F3) | /quit",
+                        "Modo Observador: comandos locais: /help | /guia | /status | /spores | /expand (F2) | /mouse (F3) | /quit",
                     )
                 )
             elif low in ("status", "spores", "slots"):

@@ -58,7 +58,10 @@ try:
         EndpointExterno,
         PosturaInternaSnapshot,
         ResultadoCorrelacao,
+        diagnosticar_erro_ssh_amigavel,
         exportar_dossie_obsidian_md,
+        inspecionar_http_cabecalhos_alvo,
+        inspecionar_tls_alvo,
         parsear_saida_http_cabecalhos,
         parsear_saida_nmap,
         parsear_saida_tcp_sonda,
@@ -2206,7 +2209,33 @@ class ProcessadorSoberanoMotherMind:
         return None
 
     @staticmethod
+    def _mesclar_endpoint_externo(ant: Optional[EndpointExterno], novo: EndpointExterno) -> EndpointExterno:
+        if ant is None:
+            return novo
+        achados: List[str] = list(ant.achados_seguranca)
+        for a in novo.achados_seguranca:
+            if a and a not in achados:
+                achados.append(a)
+        detalhes_tls: List[str] = list(ant.detalhes_tls)
+        for d in novo.detalhes_tls:
+            if d and d not in detalhes_tls:
+                detalhes_tls.append(d)
+        pref = novo if (len(novo.versao) > len(ant.versao) or len(novo.banner) > len(ant.banner)) else ant
+        alt = ant if pref is novo else novo
+        return EndpointExterno(
+            proto=pref.proto,
+            porta=pref.porta,
+            servico=pref.servico or alt.servico,
+            versao=pref.versao or alt.versao,
+            banner=pref.banner or alt.banner,
+            origem_ferramenta=pref.origem_ferramenta or alt.origem_ferramenta,
+            achados_seguranca=tuple(achados),
+            detalhes_tls=tuple(detalhes_tls),
+        )
+
+    @classmethod
     def _acumular_endpoints_externos(
+        cls,
         destino: Dict[Tuple[str, int], EndpointExterno],
         ferramenta: str,
         stdout: str,
@@ -2229,9 +2258,7 @@ class ProcessadorSoberanoMotherMind:
 
         for ep in coletados:
             chave = (ep.proto.lower(), int(ep.porta))
-            ant = destino.get(chave)
-            if ant is None or len(ep.versao) > len(ant.versao) or len(ep.banner) > len(ant.banner):
-                destino[chave] = ep
+            destino[chave] = cls._mesclar_endpoint_externo(destino.get(chave), ep)
 
     @staticmethod
     def _formatar_relatorio_correlacao_q4(dossie: DossieServidorAlvo) -> Tuple[str, ...]:
@@ -2244,13 +2271,29 @@ class ProcessadorSoberanoMotherMind:
                 f"ext={dossie.status_externo} | int={dossie.status_interno} | "
                 f"risco={dossie.risco_score:.2f} | passos={dossie.passos_executados}"
             ),
+        ]
+        if post.status_coleta == "SEM_CREDENCIAL_SSH":
+            linhas.extend([
+                (
+                    f"[AVISO-SSH] Varredura externa de '{dossie.alvo_canonico}' concluida. "
+                    "Coleta interna remota requer --ssh usuario@alvo (requisito temporario desta versao; "
+                    "versoes futuras da colonia buscarao acesso autonomamente)."
+                ),
+                (
+                    f"[AVISO-SSH] Comando pronto: /analisar {dossie.alvo_canonico} "
+                    f"--ssh usuario@{dossie.alvo_canonico}"
+                ),
+            ])
+        linhas.extend([
             (
                 f"[POSTURA INTERNA] SO={post.sistema_operacional or '?'} | "
                 f"user={post.usuario_atual or '?'} | sudo_nopasswd={post.sudo_nopasswd} | "
-                f"sockets_passivos={len(post.sockets)} | latencia={post.latencia_total_ms:.1f}ms"
+                f"sockets_passivos={len(post.sockets)} | sshd={len(post.sshd_config_resumo)} | "
+                f"sysctl={len(post.sysctl_hardening)} | integridade={len(post.integridade_host)} | "
+                f"latencia={post.latencia_total_ms:.1f}ms"
             ),
             f"[EXPOSTOS] ({len(corr.expostos)}):",
-        ]
+        ])
         for a in corr.expostos:
             linhas.append(
                 f"  - {a.proto}/{a.porta} servico={a.servico_externo or '?'} "
@@ -2285,6 +2328,19 @@ class ProcessadorSoberanoMotherMind:
             )
         if not corr.nat_ou_efemeros:
             linhas.append("  (nenhum)")
+
+        ext_tls_http = [
+            ep for ep in dossie.superficie_externa
+            if ep.detalhes_tls or ep.achados_seguranca
+        ]
+        if ext_tls_http:
+            linhas.append(f"[EXTERNO_TLS_HTTP] ({len(ext_tls_http)} endpoint(s)):")
+            for ep in ext_tls_http:
+                resumo_tls = "; ".join(ep.detalhes_tls[:4]) if ep.detalhes_tls else "-"
+                linhas.append(
+                    f"  - {ep.proto}/{ep.porta} ({ep.servico or '?'}) tls=[{resumo_tls}] "
+                    f"achados={len(ep.achados_seguranca)}"
+                )
 
         linhas.append(f"[ALERTAS_HARDENING] ({len(corr.alertas_hardening)}):")
         for al in corr.alertas_hardening:
@@ -2366,6 +2422,7 @@ class ProcessadorSoberanoMotherMind:
             "(prefira EXECUTAR_ONDA quando houver multiplas sondas independentes).\n"
             "  - FASE_INTERNA: invoque ferramenta='conector_interno' com probes_internas=[] (coleta completa do SO).\n"
             "  - PROIBIDO invocar 'ssh' diretamente com flags CLI livres (use exclusivamente ferramenta='conector_interno').\n"
+            "  - Se CONTEXTO DO TURNO indicar alvo remoto sem --ssh, conclua apenas FASE_EXTERNA e informe ao operador que coleta interna remota requer --ssh usuario@alvo.\n"
             "  - Quando CONTEXTO DO TURNO indicar Auditoria completa=sim, cubra FASE_EXTERNA e FASE_INTERNA antes de concluir.\n"
             "CATALOGO DE FERRAMENTAS (tool_registry + conector_interno):\n"
             f"{catalogo_compacto}"
@@ -2386,8 +2443,21 @@ class ProcessadorSoberanoMotherMind:
             if escopo_pinado
             else "(nenhum host externo especificado; apenas local)"
         )
-        modo_int = "SSH_BATCHMODE (POSIX/Linux)" if ssh_disponivel else f"LOCAL_OS ({sys.platform})"
-        aud_str = "sim (cubra FASE_EXTERNA e FASE_INTERNA)" if auditoria_completa else "nao"
+        escopo_remoto = any(not ConectorInternoServidor._eh_alvo_local(a) for a in escopo_pinado if a)
+        if ssh_disponivel:
+            modo_int = "SSH_BATCHMODE (POSIX/Linux)"
+        elif escopo_remoto:
+            modo_int = "SEM_CREDENCIAL_SSH (remoto sem --ssh; requisito temporario)"
+        else:
+            modo_int = f"LOCAL_OS ({sys.platform})"
+
+        if auditoria_completa and escopo_remoto and not ssh_disponivel:
+            aud_str = "sim (somente FASE_EXTERNA disponivel; FASE_INTERNA remota requer --ssh usuario@alvo)"
+        elif auditoria_completa:
+            aud_str = "sim (cubra FASE_EXTERNA e FASE_INTERNA)"
+        else:
+            aud_str = "nao"
+
         estado_str = "\n".join(linhas_estado) if linhas_estado else "(sem telemetria)"
         dicas_str = ""
         if dicas_contextuais:
@@ -2402,6 +2472,117 @@ class ProcessadorSoberanoMotherMind:
             f"{estado_str}{dicas_str}\n\n"
             f"SOLICITACAO DO OPERADOR:\n{texto_operador}"
         )
+
+    def _enriquecer_superficie_externa_tls_http(
+        self,
+        alvo_missao: str,
+        escopo_pinado: frozenset[str],
+        mapa_endpoints_ext: Dict[Tuple[str, int], EndpointExterno],
+        callback_progresso: Optional[Callable[[RespostaSoberana], None]],
+        motor_tag: str,
+    ) -> Tuple[str, ...]:
+        """
+        Complementa endpoints TCP/HTTP/TLS descobertos em FASE_EXTERNA com inspeção
+        passiva real de TLS/X.509 e cabeçalhos HTTP (WAHH 2e / Attacking Network Protocols),
+        sempre respeitando Target Scope Pinning e `PolicyEngine`.
+        """
+        alvo_limpo = str(alvo_missao or "").strip()
+        if not alvo_limpo or not mapa_endpoints_ext:
+            return ()
+        if self._validar_escopo_passo(
+            alvo_proposto=alvo_limpo,
+            escopo_pinado=escopo_pinado,
+            veio_apos_observacao=True,
+        ) is not None:
+            return ()
+
+        policy = getattr(self.mother, "policy_engine", None)
+        linhas_comp: List[str] = []
+        inspecionados = 0
+        for chave in sorted(mapa_endpoints_ext):
+            if inspecionados >= 8:
+                break
+            proto, porta = chave
+            if proto != "tcp":
+                continue
+            ep = mapa_endpoints_ext[chave]
+            srv_low = ep.servico.lower()
+            ban_low = ep.banner.lower()
+            eh_tls = (porta in (443, 8443, 9443, 465, 993, 995)) or any(
+                tok in srv_low or tok in ban_low for tok in ("https", "ssl", "tls")
+            )
+            eh_http = (porta in (80, 443, 8000, 8080, 8081, 8443, 8888, 9000, 3000, 5000)) or (
+                "http" in srv_low
+            )
+            if not eh_tls and not eh_http:
+                continue
+
+            ep_tls: Optional[EndpointExterno] = None
+            ep_http: Optional[EndpointExterno] = None
+
+            if eh_tls and not ep.detalhes_tls:
+                permitido_tls = True
+                if policy is not None:
+                    dec_t = policy.avaliar(
+                        alvo_recurso=alvo_limpo,
+                        ferramenta="tls_sonda",
+                        porta=porta,
+                        modo="rede",
+                        consumir_cota=False,
+                    )
+                    permitido_tls = bool(dec_t.permitido)
+                if permitido_tls:
+                    ep_tls = inspecionar_tls_alvo(alvo_limpo, porta=porta, timeout_s=1.5)
+                    if ep_tls is not None:
+                        mapa_endpoints_ext[chave] = self._mesclar_endpoint_externo(
+                            mapa_endpoints_ext[chave], ep_tls
+                        )
+
+            if eh_http and ep.origem_ferramenta not in ("curl", "http_sonda"):
+                permitido_http = True
+                if policy is not None:
+                    dec_h = policy.avaliar(
+                        alvo_recurso=alvo_limpo,
+                        ferramenta="http_sonda",
+                        porta=porta,
+                        modo="rede",
+                        consumir_cota=False,
+                    )
+                    permitido_http = bool(dec_h.permitido)
+                if permitido_http:
+                    ep_http = inspecionar_http_cabecalhos_alvo(
+                        alvo_limpo,
+                        porta=porta,
+                        timeout_s=1.5,
+                        usar_tls=bool(eh_tls or ep_tls is not None),
+                    )
+                    if ep_http is not None:
+                        mapa_endpoints_ext[chave] = self._mesclar_endpoint_externo(
+                            mapa_endpoints_ext[chave], ep_http
+                        )
+
+            if ep_tls is not None or ep_http is not None:
+                inspecionados += 1
+                ep_final = mapa_endpoints_ext[chave]
+                linhas_comp.append(
+                    f"[FASE EXTERNA] Inspeção complementar tcp/{porta}: "
+                    f"tls={len(ep_final.detalhes_tls)} detalhe(s) | "
+                    f"achados_seg={len(ep_final.achados_seguranca)}"
+                )
+
+        if linhas_comp and callback_progresso is not None:
+            callback_progresso(
+                RespostaSoberana(
+                    rota=TipoRotaInteracao.ACAO_ATIVA,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor=motor_tag,
+                    resumo_texto=f"[FASE EXTERNA] Inspeção TLS/HTTP concluída em {inspecionados} porta(s).",
+                    linhas_detalhe=tuple(linhas_comp),
+                    eh_parcial=True,
+                )
+            )
+        return tuple(linhas_comp)
 
     def _executar_fase_interna_controlada(
         self,
@@ -2454,10 +2635,11 @@ class ProcessadorSoberanoMotherMind:
                 probe_ids=probes_internas if probes_internas else None,
             )
         except PermissionError as exc:
+            dica = diagnosticar_erro_ssh_amigavel(str(exc), alvo=alvo_canonico)
             snap = postura_indisponivel_padrao(
                 modo_coleta=modo_desc,
                 status_coleta="PERMISSION_DENIED",
-                erro=str(exc),
+                erro=str(exc) + (f" | {dica}" if dica else ""),
             )
         except ValueError as exc:
             snap = postura_indisponivel_padrao(
@@ -2474,6 +2656,16 @@ class ProcessadorSoberanoMotherMind:
                 f"latencia={snap.latencia_total_ms:.1f}ms"
             )
         ]
+        if snap.status_coleta == "SEM_CREDENCIAL_SSH":
+            linhas_int.extend([
+                (
+                    f"[AVISO-SSH] Alvo remoto '{alvo_canonico}' sem credencial --ssh: "
+                    "coleta interna remota requer --ssh usuario@alvo (requisito temporario)."
+                ),
+                (
+                    f"[AVISO-SSH] Comando pronto: /analisar {alvo_canonico} --ssh usuario@{alvo_canonico}"
+                ),
+            ])
         for s in snap.sockets[:16]:
             linhas_int.append(
                 f"  - socket {s.proto}/{s.porta} bind={s.ip_bind} ({s.escopo_bind}) "
@@ -2483,16 +2675,19 @@ class ProcessadorSoberanoMotherMind:
             linhas_int.append(f"  ! {err}")
 
         if callback_progresso is not None:
+            resumo_cb_int = (
+                f"[AVISO-SSH] Alvo remoto '{alvo_canonico}' requer --ssh usuario@{alvo_canonico} "
+                "(FASE_EXTERNA preservada)"
+                if snap.status_coleta == "SEM_CREDENCIAL_SSH"
+                else f"[FASE INTERNA] Postura {snap.modo_coleta}: {snap.status_coleta} ({len(snap.sockets)} socket(s))"
+            )
             callback_progresso(
                 RespostaSoberana(
                     rota=TipoRotaInteracao.ACAO_ATIVA,
                     executado_autonomamente=(snap.status_coleta in ("OK", "PARCIAL")),
                     requer_escolha_operador=False,
                     modo_motor=motor_tag,
-                    resumo_texto=(
-                        f"[FASE INTERNA] Postura {snap.modo_coleta}: {snap.status_coleta} "
-                        f"({len(snap.sockets)} socket(s))"
-                    ),
+                    resumo_texto=resumo_cb_int,
                     linhas_detalhe=tuple(linhas_int[1:]),
                     eh_parcial=True,
                 )
@@ -2781,6 +2976,25 @@ class ProcessadorSoberanoMotherMind:
         if not alvo_missao:
             alvo_missao = "127.0.0.1"
 
+        interno_viavel = (ssh_config is not None) or ConectorInternoServidor._eh_alvo_local(alvo_missao)
+        if not interno_viavel and auditoria_ativa and callback_progresso is not None:
+            callback_progresso(
+                RespostaSoberana(
+                    rota=TipoRotaInteracao.ACAO_ATIVA,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor=self._rotulo_motor_llm(adapter),
+                    resumo_texto=(
+                        f"[AVISO-SSH] Alvo remoto '{alvo_missao}' sem --ssh: iniciando FASE_EXTERNA automatica "
+                        f"(coleta interna remota requer --ssh usuario@{alvo_missao})."
+                    ),
+                    linhas_detalhe=(
+                        f"Comando pronto para auditoria completa: /analisar {alvo_missao} --ssh usuario@{alvo_missao}",
+                    ),
+                    eh_parcial=True,
+                )
+            )
+
         catalogo_txt = self._serializar_catalogo_compacto()
         system_prompt = self._construir_system_prompt_react(
             linhas_estado=(),
@@ -2885,6 +3099,7 @@ class ProcessadorSoberanoMotherMind:
             if passo.modo in ("RESPOSTA_DIRETA", "CONCLUIDO"):
                 if (
                     auditoria_ativa
+                    and interno_viavel
                     and postura_interna_coletada is None
                     and passo_idx < k_lim
                 ):
@@ -3145,7 +3360,10 @@ class ProcessadorSoberanoMotherMind:
                     houve_erro_externo = True
                 if res_onda:
                     ultimo_res = res_onda[-1]
-                mapa_endpoints_ext.update(ep_onda)
+                for k_ep, v_ep in ep_onda.items():
+                    mapa_endpoints_ext[k_ep] = self._mesclar_endpoint_externo(
+                        mapa_endpoints_ext.get(k_ep), v_ep
+                    )
                 evidencias_linhas.extend(lin_onda)
 
                 resumo_onda_obs = "\n".join(lin_onda)
@@ -3163,7 +3381,9 @@ class ProcessadorSoberanoMotherMind:
                         ),
                     }
                 )
-                if not passo.deseja_mais_passos and (not auditoria_ativa or postura_interna_coletada is not None):
+                if not passo.deseja_mais_passos and (
+                    not auditoria_ativa or postura_interna_coletada is not None or not interno_viavel
+                ):
                     break
                 passo_idx += 1
                 continue
@@ -3307,11 +3527,23 @@ class ProcessadorSoberanoMotherMind:
                     "content": self._formatar_observacao_nao_confiavel(passo.ferramenta, res),
                 }
             )
-            if not passo.deseja_mais_passos and (not auditoria_ativa or postura_interna_coletada is not None):
+            if not passo.deseja_mais_passos and (
+                not auditoria_ativa or postura_interna_coletada is not None or not interno_viavel
+            ):
                 break
             passo_idx += 1
 
         if auditoria_ativa:
+            linhas_comp_ext = self._enriquecer_superficie_externa_tls_http(
+                alvo_missao=alvo_missao,
+                escopo_pinado=escopo_pinado,
+                mapa_endpoints_ext=mapa_endpoints_ext,
+                callback_progresso=callback_progresso,
+                motor_tag=motor_tag,
+            )
+            if linhas_comp_ext:
+                evidencias_linhas.extend(linhas_comp_ext)
+
             if postura_interna_coletada is None:
                 postura_interna_coletada, linhas_int_pos = self._executar_fase_interna_controlada(
                     alvo_canonico=alvo_missao,
@@ -3451,11 +3683,17 @@ class ProcessadorSoberanoMotherMind:
                     )
 
             linhas_relatorio = self._formatar_relatorio_correlacao_q4(dossie)
+            sufixo_ssh = (
+                f" | [AVISO-SSH] use /analisar {dossie.alvo_canonico} --ssh usuario@{dossie.alvo_canonico}"
+                if postura_interna_coletada.status_coleta == "SEM_CREDENCIAL_SSH"
+                else ""
+            )
             resumo_corr = (
                 f"[CORRELACAO EXTERNA x INTERNA] alvo={dossie.alvo_canonico} | "
                 f"dossie_id={dossie_id or '-'} | risco={correlacao.risco_score:.2f} | "
                 f"expostos={len(correlacao.expostos)} | loopback_ocultos={len(correlacao.loopback_ocultos)} | "
                 f"filtrados={len(correlacao.filtrados)} | nat_efemeros={len(correlacao.nat_ou_efemeros)}"
+                f"{sufixo_ssh}"
             )
 
             return RespostaSoberana(
@@ -4102,6 +4340,43 @@ class ProcessadorSoberanoMotherMind:
             linhas_detalhe=(),
         )
 
+    @staticmethod
+    def _eh_comando_cli_sem_barra(head: str, rest: Sequence[str]) -> bool:
+        """
+        Decide se `analisar`/`dossie` digitados sem '/' inicial representam invocação CLI
+        estrita ou o início de uma frase em linguagem natural destinada ao ReAct/LLM.
+        """
+        h = str(head or "").strip().lower()
+        if h in ("analisar", "analyze"):
+            if not rest:
+                return True
+            if any(
+                tok.startswith(("--ssh", "--porta-ssh", "--chave", "--passos"))
+                for tok in rest
+            ):
+                return True
+            stopwords_nl = frozenset({
+                "o", "a", "os", "as", "um", "uma", "uns", "umas",
+                "este", "esse", "esta", "essa", "meu", "minha",
+                "servidor", "host", "maquina", "alvo", "porta", "portas",
+                "servico", "servicos", "tudo", "por", "para", "com",
+                "via", "de", "do", "da", "em", "no", "na", "quais", "como",
+            })
+            if len(rest) == 1:
+                tok = str(rest[0]).strip()
+                if not tok or tok.endswith("?") or tok.lower() in stopwords_nl:
+                    return False
+                return True
+            return False
+
+        if h in ("dossie", "dossies"):
+            if not rest:
+                return True
+            prim = str(rest[0]).strip().lower()
+            return prim in ("list", "export", "export-md", "run") or prim.isdigit()
+
+        return False
+
     def processar_entrada(
         self,
         texto: str,
@@ -4178,12 +4453,33 @@ class ProcessadorSoberanoMotherMind:
                 modo_motor="CONTROLE_LOCAL",
                 resumo_texto="Comandos do Mini-Terminal Soberano da MotherMind (prefixo '/' opcional):",
                 linhas_detalhe=(
+                    "Guia Rapido: /guia (ou /exemplos) -> exemplos praticos de uso com e sem --ssh",
                     "Controle: /help | /status | /spores | /recon <pid> | /pause | /resume | /spawn <N> | /quit",
                     "TUI: /expand (F2 expandir Q4) | /mouse (F3 alternar captura mouse para selecao nativa)",
                     "Swarm/DB: /swarm <start|pause|resume|stop|scale N|status|run> | /db <checkpoint|snapshot|integrity>",
-                    "Governança: /policy <list|create|get|update|enable|disable|delete|clear-all|config-get|config-set>",
+                    "Governanca: /policy <list|create|get|update|enable|disable|delete|clear-all|config-get|config-set>",
                     "Ferramentas: /tools | /tool <list|info|forget|learn|add|run> | /exec ... | Linguagem natural (LLM ReAct)",
                     "Analise Servidor: /analisar <alvo> [--ssh [u@]h] [--porta-ssh 22] [--chave k] [--passos 10] | /dossie [list|<alvo|id>|export [all|<id>]]",
+                    "Obs. --ssh: alvos externos exigem apenas IP/dominio; coleta interna remota usa --ssh temporariamente.",
+                ),
+            )
+
+        if head in ("guia", "exemplos") and (tem_barra or not rest):
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONTROLE_LOCAL",
+                resumo_texto="[GUIA RAPIDO] Como operar o HIVEMIND na pratica (CLI + Linguagem Natural):",
+                linhas_detalhe=(
+                    "1) Apenas IP/dominio (varredura externa TLS/HTTP/portas automatica): /analisar 192.168.1.50",
+                    "   Ou em linguagem natural: analise o servidor 192.168.1.50 por fora",
+                    "2) Maquina local (varredura externa + coleta interna automatica): /analisar 127.0.0.1",
+                    "3) Auditoria completa Externa x Interna em servidor remoto (temporariamente requer --ssh):",
+                    "   /analisar 192.168.1.50 --ssh ubuntu@192.168.1.50 --chave ~/.ssh/id_ed25519 --porta-ssh 22",
+                    "   (Versoes futuras da colonia buscarão acesso interno de forma autonoma.)",
+                    "4) Consultar e exportar dossies WAL/Obsidian: /dossie list | /dossie 1 | /dossie export all",
+                    "5) Inspecionar politicas e telemetria: /policy list | /status | /tools | /expand (F2) | /mouse (F3)",
                 ),
             )
 
@@ -4265,10 +4561,14 @@ class ProcessadorSoberanoMotherMind:
         if head in ("exec", "run"):
             return self._processar_acao_ativa(bruto, tokens_norm)
 
-        if head in ("analisar", "analyze"):
+        if head in ("analisar", "analyze") and (
+            tem_barra or self._eh_comando_cli_sem_barra(head, rest)
+        ):
             return self._processar_analisar(rest, callback_progresso=callback_progresso)
 
-        if head in ("dossie", "dossies"):
+        if head in ("dossie", "dossies") and (
+            tem_barra or self._eh_comando_cli_sem_barra(head, rest)
+        ):
             return self._processar_dossie(rest)
 
         if tem_barra:
