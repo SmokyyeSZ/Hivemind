@@ -79,7 +79,7 @@ SKILLS_RECON_LAB: Tuple[Dict[str, Any], ...] = (
         "categoria": "recon_lab",
         "descricao": (
             "Auditoria não interativa via SSH BatchMode com conector_interno executando "
-            "21 sondas POSIX/Linux (systemd, cron, sockets, firewall, SUIDs, containers) sem shell interativo."
+            "39 sondas POSIX/Linux (systemd, cron, sockets, firewall, SUIDs, containers) sem shell interativo."
         ),
         "exemplo_input": {
             "alvo": "192.168.1.50",

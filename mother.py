@@ -3017,6 +3017,7 @@ class MotherMind:
                                 "eh_estrutural": eh_estrutural,
                                 "risco": risco_inicial,
                                 "alvo_recurso": alvo_epi,
+                                "processo": ferr_nome or alvo_epi,
                             }
                         ],
                         duracao_total_ms=resultado.duracao_ms,

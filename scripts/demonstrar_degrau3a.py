@@ -50,8 +50,8 @@ def main() -> None:
     if not simbolo:
         print("\n[HIVEMIND] Processo 'vitima_nativa.exe' não detectado via arquivo de controle.")
         print("[HIVEMIND] Siga as etapas abaixo para preparar o alvo:")
-        print("           1. Se necessário, compile: compilar_vitima.bat")
-        print("           2. Em outro terminal, execute: vitima_nativa.exe")
+        print("           1. Se necessário, compile: laboratorio\\compilar_vitima.bat")
+        print("           2. Em outro terminal, execute: laboratorio\\vitima_nativa.exe")
         print("[HIVEMIND] Pressione Enter quando a vitima estiver em execucao...", end="")
         try:
             input()

@@ -34,6 +34,10 @@ def banner() -> None:
 
 
 def main() -> None:
+    if sys.platform != "win32":
+        sys.stderr.write("[-] ERRO: demonstrar_degrau3b.py requer Windows x64 (Win32 MMU/CPython).\n")
+        sys.exit(1)
+
     banner()
 
     pid_alvo = None

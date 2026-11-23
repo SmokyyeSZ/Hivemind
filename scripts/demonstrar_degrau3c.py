@@ -277,6 +277,10 @@ def executar_demonstracao(pid_arg: Optional[int], padrao_override: Optional[str]
 
 
 def main() -> int:
+    if sys.platform != "win32":
+        sys.stderr.write("[-] ERRO: demonstrar_degrau3c.py requer Windows x64 (Win32 MMU/AOB).\n")
+        return 1
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(levelname)s:%(name)s:%(message)s",

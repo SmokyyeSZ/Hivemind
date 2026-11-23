@@ -890,9 +890,10 @@ class IntelligenceGatherer:
                 risco_a = float(anti.get("risco_aprendido", anti.get("risco", 0.0)) or 0.0)
                 bate = False
                 if anticorpo_casa_alvo is not None:
+                    proc_q = ferr_low if (ferr_low or anti.get("alvo_recurso")) else alvo_low
                     bate = bool(
-                        anticorpo_casa_alvo(anti, ferr_low or alvo_low, 0, alvo_recurso=recurso_com_porta)
-                        or anticorpo_casa_alvo(anti, ferr_low or alvo_low, 0, alvo_recurso=recurso)
+                        anticorpo_casa_alvo(anti, proc_q, 0, alvo_recurso=recurso_com_porta)
+                        or anticorpo_casa_alvo(anti, proc_q, 0, alvo_recurso=recurso)
                     )
                 else:
                     ass_low = str(anti.get("padrao_assinatura", anti.get("assinatura", "")) or "").lower()

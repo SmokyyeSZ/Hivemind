@@ -867,19 +867,27 @@ def _detectar_stack_e_cookies(
         elif nl == "x-aspnet-version" and valor.strip():
             stack_vista.add(f"ASP.NET: {valor.strip()[:40]}")
         elif nl == "set-cookie":
-            partes = [p.strip() for p in valor.split(";") if p.strip()]
-            nome_cookie = partes[0].split("=", 1)[0].strip() if partes else "cookie"
-            flags = {p.lower().split("=", 1)[0] for p in partes[1:]}
+            segmentos = [p.strip() for p in valor.split(";")]
+            par_principal = segmentos[0] if segmentos else ""
+            nome_cookie = par_principal.split("=", 1)[0].strip() or "cookie"
+            flags: Set[str] = set()
             samesite_val = ""
-            for p in partes[1:]:
-                if p.lower().startswith("samesite="):
-                    samesite_val = p.split("=", 1)[1].strip().lower()
+            for p in segmentos[1:]:
+                if not p:
+                    continue
+                k_raw, sep_a, v_raw = p.partition("=")
+                k_low = k_raw.strip().lower()
+                if not k_low:
+                    continue
+                flags.add(k_low)
+                if k_low == "samesite" and sep_a:
+                    samesite_val = v_raw.strip().lower()
             faltas: List[str] = []
             if "httponly" not in flags:
                 faltas.append("HttpOnly")
-            if usar_tls and "secure" not in flags:
+            if (usar_tls or samesite_val == "none") and "secure" not in flags:
                 faltas.append("Secure")
-            if "samesite" not in flags or samesite_val == "none":
+            if "samesite" not in flags or samesite_val not in ("strict", "lax", "none"):
                 faltas.append("SameSite")
             if faltas:
                 cookies_vistos.add(

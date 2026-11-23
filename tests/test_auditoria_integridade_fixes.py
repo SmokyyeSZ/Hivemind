@@ -1057,7 +1057,26 @@ class TestAuditoriaIntegridadeFixes(unittest.TestCase):
     def test_portabilidade_posix_sem_windll_top_level_e_fail_closed(self) -> None:
         chaves_win32 = ("WinDLL", "windll", ".argtypes", ".restype", "ctypes.sizeof", "msvcrt", "winreg")
         violacoes: List[str] = []
-        for pasta in ("Core", "Skills", "Spores", "Pet", "scripts", "."):
+
+        def _auditar_bloco(nos: List[ast.stmt], fonte: str, rel: str, escopo_classe: bool = False) -> None:
+            for no in nos:
+                if isinstance(no, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom)):
+                    continue
+                if isinstance(no, ast.Expr) and isinstance(no.value, ast.Constant) and isinstance(no.value.value, str):
+                    continue
+                if isinstance(no, ast.ClassDef):
+                    _auditar_bloco(no.body, fonte, rel, escopo_classe=True)
+                    continue
+                if isinstance(no, ast.If):
+                    teste_seg = ast.get_source_segment(fonte, no.test) or ""
+                    if "win32" in teste_seg or "nt" in teste_seg:
+                        continue
+                seg = ast.get_source_segment(fonte, no) or ""
+                if any(ch in seg for ch in chaves_win32):
+                    suf = " (class)" if escopo_classe else ""
+                    violacoes.append(f"{rel}:L{no.lineno}{suf}")
+
+        for pasta in ("Core", "Skills", "Spores", "Pet", "scripts", "laboratorio", "."):
             dir_alvo = os.path.join(RAIZ_REPOSITORIO, pasta) if pasta != "." else RAIZ_REPOSITORIO
             if not os.path.isdir(dir_alvo):
                 continue
@@ -1071,22 +1090,8 @@ class TestAuditoriaIntegridadeFixes(unittest.TestCase):
                 with open(arq, "r", encoding="utf-8") as fh:
                     fonte = fh.read()
                 arvore = ast.parse(fonte, filename=rel)
-                for no in arvore.body:
-                    if isinstance(no, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom)):
-                        continue
-                    if isinstance(no, ast.Expr) and isinstance(no.value, ast.Constant) and isinstance(no.value.value, str):
-                        continue
-                    seg = ast.get_source_segment(fonte, no) or ""
-                    if not any(ch in seg for ch in chaves_win32):
-                        continue
-                    protegido = False
-                    if isinstance(no, ast.If):
-                        teste_seg = ast.get_source_segment(fonte, no.test) or ""
-                        if "win32" in teste_seg or "nt" in teste_seg:
-                            protegido = True
-                    if not protegido:
-                        violacoes.append(f"{rel}:L{no.lineno}")
-        self.assertEqual(violacoes, [], msg=f"Chamadas Win32 sem guarda sys.platform no topo: {violacoes}")
+                _auditar_bloco(arvore.body, fonte, rel)
+        self.assertEqual(violacoes, [], msg=f"Chamadas Win32 sem guarda sys.platform no topo/classe: {violacoes}")
 
         modulos_win32 = (
             "Core.native_resolver_win32",
@@ -1097,7 +1102,10 @@ class TestAuditoriaIntegridadeFixes(unittest.TestCase):
             "Skills.assimilador_nativo",
             "Skills.assimilador_externo",
             "Skills.assimilador_python",
+            "scripts.demonstrar_assimilacao",
             "scripts.demonstrar_degrau3a",
+            "scripts.demonstrar_degrau3b",
+            "scripts.demonstrar_degrau3c",
         )
         for mod_nome in modulos_win32:
             mod = importlib.import_module(mod_nome)
@@ -1315,6 +1323,222 @@ class TestAuditoriaIntegridadeFixes(unittest.TestCase):
             self.assertEqual(res_fail.returncode, 4, msg=res_fail.stderr)
             self.assertFalse(os.path.exists(db_ausente))
             self.assertFalse(os.path.exists(mf_ausente))
+
+    def test_cookies_parse_estrito_e_samesite_none_em_servidor_e_superficie_web(self) -> None:
+        from Core.analisador_servidor import parsear_saida_http_cabecalhos
+        from Core.analise_web_superficie import _detectar_stack_e_cookies
+
+        hdr_falso_positivo = (
+            "HTTP/1.1 200 OK\r\n"
+            "Strict-Transport-Security: max-age=31536000\r\n"
+            "Content-Security-Policy: default-src 'self'\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Set-Cookie: SecureSameSiteToken=HttpOnlyFake; Path=/\r\n\r\n"
+        )
+        ep_fp = parsear_saida_http_cabecalhos(hdr_falso_positivo, porta=443, tls_ativo=True)[0]
+        txt_fp = "\n".join(ep_fp.achados_seguranca)
+        self.assertIn("[HTTP-COOKIE-SEM-HTTPONLY]", txt_fp)
+        self.assertIn("[HTTP-COOKIE-SEM-SECURE]", txt_fp)
+        self.assertIn("[HTTP-COOKIE-SEM-SAMESITE]", txt_fp)
+
+        hdr_http_val_cookie = (
+            "HTTP/1.1 200 OK\r\n"
+            "Strict-Transport-Security: max-age=31536000\r\n"
+            "Content-Security-Policy: default-src 'self'\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Set-Cookie: HttpOnlyValue=1; Secure; SameSite=Strict\r\n\r\n"
+        )
+        ep_hv = parsear_saida_http_cabecalhos(hdr_http_val_cookie, porta=443, tls_ativo=True)[0]
+        txt_hv = "\n".join(ep_hv.achados_seguranca)
+        self.assertIn("[HTTP-COOKIE-SEM-HTTPONLY]", txt_hv)
+        self.assertNotIn("[HTTP-COOKIE-SEM-SECURE]", txt_hv)
+        self.assertNotIn("[HTTP-COOKIE-SEM-SAMESITE]", txt_hv)
+
+        cookies_none_http: set[str] = set()
+        _detectar_stack_e_cookies(
+            headers=[("Set-Cookie", "cross=1; HttpOnly; SameSite=None")],
+            corpo_texto="",
+            generators=[],
+            scripts=[],
+            usar_tls=False,
+            porta=80,
+            cookies_vistos=cookies_none_http,
+            stack_vista=set(),
+        )
+        self.assertEqual(cookies_none_http, {"Cookie 'cross' em 80/tcp sem Secure"})
+
+        cookies_none_tls_ok: set[str] = set()
+        _detectar_stack_e_cookies(
+            headers=[("Set-Cookie", "cross_ok=1; HttpOnly; Secure; SameSite=None")],
+            corpo_texto="",
+            generators=[],
+            scripts=[],
+            usar_tls=True,
+            porta=443,
+            cookies_vistos=cookies_none_tls_ok,
+            stack_vista=set(),
+        )
+        self.assertEqual(cookies_none_tls_ok, set())
+
+        cookies_sub: set[str] = set()
+        _detectar_stack_e_cookies(
+            headers=[("Set-Cookie", "SecureSameSiteToken=HttpOnlyFake; Path=/")],
+            corpo_texto="",
+            generators=[],
+            scripts=[],
+            usar_tls=True,
+            porta=443,
+            cookies_vistos=cookies_sub,
+            stack_vista=set(),
+        )
+        self.assertEqual(cookies_sub, {"Cookie 'SecureSameSiteToken' em 443/tcp sem HttpOnly/Secure/SameSite"})
+
+    def test_epigenetica_isola_ferramentas_distintas_no_mesmo_alvo_recurso(self) -> None:
+        from Core.intelligence_gatherer import IntelligenceGatherer
+
+        anti_nmap = {
+            "padrao_assinatura": "ferramenta:nmap:FAIL:127.0.0.1:8080",
+            "alvo_recurso": "127.0.0.1:8080",
+            "processo": "nmap",
+            "risco_aprendido": 0.96,
+            "eh_estrutural": 1,
+            "classe_causa": "AMBIENT_HOSTILE",
+        }
+        self.assertTrue(anticorpo_casa_alvo(anti_nmap, "nmap", 0, alvo_recurso="127.0.0.1:8080"))
+        self.assertFalse(anticorpo_casa_alvo(anti_nmap, "curl", 0, alvo_recurso="127.0.0.1:8080"))
+
+        db_path = os.path.join(self.tmp_dir, "epi_cross_tool.db")
+        mother = MotherMind(db_path=db_path, silencioso=True)
+        try:
+            with mother._db_lock:
+                mother.epigenetica_updater.garantir_schema(mother.conexao)
+                mother.conexao.execute(
+                    """
+                    INSERT INTO epigenetica (
+                        padrao_assinatura, risco_aprendido, observacoes,
+                        s_hostil, f_seguro, cusum_acumulado, eh_estrutural,
+                        classe_causa, atualizado_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "ferramenta:nmap:FAIL:127.0.0.1:8080",
+                        0.96,
+                        json.dumps({"processo": "nmap", "alvo_recurso": "127.0.0.1:8080"}),
+                        5.0,
+                        1.0,
+                        2.0,
+                        1,
+                        "AMBIENT_HOSTILE",
+                        "",
+                    ),
+                )
+                mother.conexao.commit()
+
+            carregados_curl = mother.epigenetica_updater.carregar_anticorpos_relevantes(
+                pid=0,
+                nome_processo="curl",
+                db_conn=mother.conexao,
+                db_lock=mother._db_lock,
+                alvo_recurso="127.0.0.1:8080",
+            )
+            self.assertEqual(carregados_curl, [])
+
+            carregados_nmap = mother.epigenetica_updater.carregar_anticorpos_relevantes(
+                pid=0,
+                nome_processo="nmap",
+                db_conn=mother.conexao,
+                db_lock=mother._db_lock,
+                alvo_recurso="127.0.0.1:8080",
+            )
+            self.assertEqual(len(carregados_nmap), 1)
+            self.assertEqual(carregados_nmap[0]["processo"], "nmap")
+
+            escudo = EscudoSimplexRTA()
+            op_neutra = OpiniaoSubjetiva(crenca=0.0, descrenca=0.0, incerteza=1.0, taxa_base=0.5)
+            log_curl = escudo._calcular_log_odds_sprt_cli_rede(
+                dominio=DominioOperacional.CLI_TERMINAL,
+                alvo_recurso="127.0.0.1:8080",
+                ferramenta_alvo="curl",
+                decisao_politica=None,
+                historico_epigenetico=[anti_nmap],
+                opiniao_fundida=op_neutra,
+            )
+            log_nmap = escudo._calcular_log_odds_sprt_cli_rede(
+                dominio=DominioOperacional.CLI_TERMINAL,
+                alvo_recurso="127.0.0.1:8080",
+                ferramenta_alvo="nmap",
+                decisao_politica=None,
+                historico_epigenetico=[anti_nmap],
+                opiniao_fundida=op_neutra,
+            )
+            self.assertGreater(log_curl, 1.5)
+            self.assertLess(log_nmap, -1.5)
+
+            intel_curl = IntelligenceGatherer().analisar_recurso_portatil(
+                alvo_recurso="127.0.0.1",
+                porta=8080,
+                tipo_recurso="cli",
+                ferramenta="curl",
+                historico_epigenetico=[anti_nmap],
+            )
+            intel_nmap = IntelligenceGatherer().analisar_recurso_portatil(
+                alvo_recurso="127.0.0.1",
+                porta=8080,
+                tipo_recurso="cli",
+                ferramenta="nmap",
+                historico_epigenetico=[anti_nmap],
+            )
+            self.assertGreater(intel_nmap.nivel_paranoia_inicial, intel_curl.nivel_paranoia_inicial)
+        finally:
+            mother.fechar()
+
+    def test_console_soberano_swarm_run_rede_default_e_caminho_resolvido(self) -> None:
+        db_path = os.path.join(self.tmp_dir, "swarm_parse.db")
+        mother = MotherMind(db_path=db_path, silencioso=True)
+        try:
+            proc = ProcessadorSoberanoMotherMind(mother=mother)
+            txt = "swarm run --alvos 127.0.0.1 --porta 8080 --dominio rede"
+            ferr, argv, alvo, porta, dom, ambig, timeout = proc._extrair_intencao_ativa(txt, txt.split())
+            self.assertEqual(ferr, "tcp_sonda")
+            self.assertEqual(argv, ("tcp_sonda",))
+            self.assertEqual(alvo, "127.0.0.1")
+            self.assertEqual(porta, 8080)
+            self.assertEqual(dom, DominioOperacional.REDE_SONDA)
+            self.assertFalse(ambig)
+            self.assertEqual(timeout, 15.0)
+        finally:
+            mother.fechar()
+
+    def test_rede_micelial_encerrar_limpo_sem_race_handle(self) -> None:
+        servidores = [NoServidorTCP(host="127.0.0.1", porta=0) for _ in range(10)]
+        try:
+            for srv in servidores:
+                self.assertEqual(srv.familia, "AF_INET_TCP")
+                self.assertGreater(srv.porta, 0)
+        finally:
+            for srv in servidores:
+                srv.encerrar()
+
+    def test_demonstrar_scripts_possuem_guarda_posix_e_caminhos_laboratorio(self) -> None:
+        for rel in (
+            "scripts/demonstrar_assimilacao.py",
+            "scripts/demonstrar_degrau3a.py",
+            "scripts/demonstrar_degrau3b.py",
+            "scripts/demonstrar_degrau3c.py",
+        ):
+            caminho = os.path.join(RAIZ_REPOSITORIO, rel)
+            with open(caminho, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn('sys.platform != "win32"', src, msg=rel)
+        res = subprocess.run(
+            [sys.executable, os.path.join(RAIZ_REPOSITORIO, "scripts", "demonstrar_degrau3c.py"), "--help"],
+            cwd=RAIZ_REPOSITORIO,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10.0,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
 
 
 if __name__ == "__main__":

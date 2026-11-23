@@ -44,15 +44,25 @@ def anticorpo_casa_alvo(
     """
     alvo_low = str(alvo_recurso or "").lower().strip()
     rec_meta = str(anti.get("alvo_recurso", "") or "").lower().strip()
-    if rec_meta:
-        return bool(alvo_low and rec_meta == alvo_low)
-
     assinatura = str(anti.get("padrao_assinatura", anti.get("assinatura", "")) or "")
     ass_low = assinatura.lower()
     proc_low = str(nome_processo or "").lower().strip()
     proc_san = proc_low.replace(".", "_")
-
     proc_meta = str(anti.get("processo", "") or "").lower().strip()
+
+    if rec_meta:
+        if not (alvo_low and rec_meta == alvo_low):
+            return False
+        if (
+            proc_meta
+            and proc_low
+            and proc_low != alvo_low
+            and proc_meta != alvo_low
+            and proc_meta != proc_low
+        ):
+            return False
+        return True
+
     if proc_meta:
         return bool(proc_low and proc_meta == proc_low)
 
@@ -628,9 +638,14 @@ class EpigeneticaUpdater:
                     if rec_meta_glob and rec_meta_glob != alvo_iso_low:
                         continue
                     proc_meta_glob = str(detalhes.get("processo", "") or "").lower().strip()
-                    if proc_meta_glob and proc_meta_glob != proc_iso_low:
-                        if not (alvo_iso_low and rec_meta_glob == alvo_iso_low):
-                            continue
+                    if (
+                        proc_meta_glob
+                        and proc_iso_low
+                        and proc_meta_glob != proc_iso_low
+                        and proc_meta_glob != alvo_iso_low
+                        and proc_iso_low != alvo_iso_low
+                    ):
+                        continue
                     pid_meta_glob = detalhes.get("pid_alvo")
                     if pid_meta_glob is not None:
                         try:

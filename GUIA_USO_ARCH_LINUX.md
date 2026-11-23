@@ -43,7 +43,7 @@ Dentro de **`Hivemind/Hivemind/`**:
 **O Ollama é apenas o motor de inferência LLM (`127.0.0.1:11434`), NÃO é o banco de memória.**
 Todo o aprendizado da colônia permanece portátil em **`hivemind.db`** (SQLite WAL), principalmente nas tabelas:
 - `estrategias`, `epigenetica` (anticorpos/falhas aprendidas), `sinapses_yuki`
-- `skill_registry` (12 skills canônicas), `tool_registry` (ferramentas e flags descobertas via `--help`)
+- `skill_registry` (12 skills canônicas + currículo `recon_lab` + especialidades), `tool_registry` (ferramentas e flags descobertas via `--help`)
 - `policy_rules` e `colony_runtime_config` (`max_spores`, fila, timeouts, rate-limit, CB)
 - `policy_audit_log`, `dataset_treinamento`, `historico_llm_inferencia`, `historico_autorecodificacao`, `dossie_servidores_alvo`
 
@@ -220,7 +220,7 @@ Dentro do prompt `mother> _`:
      python3 main.py monitor --db hivemind.db --somente-observador --fps 20
      ```
      - Usa conexões `?mode=ro` efêmeras fechadas imediatamente após cada leitura (nunca cria `.db` fantasma e nunca bloqueia `main.py db checkpoint` com `busy=1`).
-     - No modo observador, o prompt aceita comandos locais passivos: `/help`, `/status`, `/spores`, `/quit`.
+     - No modo observador, o prompt aceita comandos locais passivos: `/help`, `/guia`, `/especialidades`, `/status`, `/spores`, `/expand (F2)`, `/mouse (F3)`, `/quit`.
    - **Workspace 1 (seu terminal normal para rodar CLI e scripts):**
      Você executa `main.py policy ...`, `main.py tool ...`, `main.py swarm run ...`, `main.py db ...` — o painel do Workspace 2 detecta mudanças no `.db` / `.db-wal` e atualiza auditoria/contadores automaticamente.
    - *(Dica: se quiser operar tudo diretamente pela MotherMind no Workspace 2, abra **sem** `--somente-observador` e comande `policy`, `tool`, `swarm`, `db` e perguntas direto no quadrante 4).*

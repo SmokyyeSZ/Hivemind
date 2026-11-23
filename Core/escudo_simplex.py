@@ -931,7 +931,8 @@ class EscudoSimplexRTA:
             risco_a = float(anti.get("risco_aprendido", anti.get("risco", 0.0)))
             if classe_a == "TRANSIENT_LOCAL" and not eh_est and risco_a < 0.70:
                 continue
-            bate_alvo = anticorpo_casa_alvo(anti, ferr_cmp or alvo_cmp, 0, alvo_recurso=alvo_recurso)
+            proc_q = ferr_cmp if (ferr_cmp or not anti.get("alvo_recurso")) else ""
+            bate_alvo = anticorpo_casa_alvo(anti, proc_q or ("" if anti.get("alvo_recurso") else alvo_cmp), 0, alvo_recurso=alvo_recurso)
             if not bate_alvo:
                 ass_low = str(anti.get("padrao_assinatura", anti.get("assinatura", "")) or "").lower()
                 rec_a = str(anti.get("alvo_recurso", "") or "").lower().strip()

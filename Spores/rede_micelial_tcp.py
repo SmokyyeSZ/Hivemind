@@ -426,10 +426,13 @@ class NoServidorTCP:
             return
         self._ativo.clear()
         if self.familia in ("AF_INET_TCP", "AF_UNIX_SOCKET"):
+            self._thread.join(timeout=1.0)
             try:
                 self._sock_servidor.close()
             except OSError as exc_sock:
                 logger.debug("Erro ao fechar socket servidor TCP/UNIX: %s", exc_sock)
+            if self._thread.is_alive():
+                self._thread.join(timeout=1.0)
         else:
             try:
                 cli = mc.Client(self.host, family="AF_PIPE")
@@ -437,11 +440,13 @@ class NoServidorTCP:
                 cli.close()
             except Exception as exc_cli:
                 logger.debug("Erro ao sinalizar encerramento para pipe local: %s", exc_cli)
+            self._thread.join(timeout=1.0)
             try:
                 self._listener_pipe.close()
             except Exception as exc_lst:
                 logger.debug("Erro ao fechar listener AF_PIPE: %s", exc_lst)
-        self._thread.join(timeout=1.0)
+            if self._thread.is_alive():
+                self._thread.join(timeout=1.0)
         if self._dir_unix:
             try:
                 if os.path.exists(self.host):

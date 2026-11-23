@@ -18,6 +18,10 @@ from Skills.assimilador_externo import AssimiladorExterno
 
 
 def main() -> None:
+    if sys.platform != "win32":
+        sys.stderr.write("[-] ERRO: demonstrar_assimilacao.py requer Windows x64 (Win32 MMU).\n")
+        sys.exit(1)
+
     print("=" * 75)
     print(" HIVEMIND — ASSIMILAÇÃO INTER-PROCESSO (DEGRAU 1: CONTROLE & W^X)")
     print(" Laboratório de Sistemas Distribuídos e Segurança — FACOM/UFU")
@@ -30,7 +34,7 @@ def main() -> None:
 
     if not pid_vitima:
         print("\n[HIVEMIND] Processo vítima não detectado.")
-        print("[HIVEMIND] Inicie a vítima em outro terminal: python vitima_laboratorio.py")
+        print("[HIVEMIND] Inicie a vítima em outro terminal: python laboratorio/vitima_laboratorio.py")
         print("[HIVEMIND] Pressione Enter quando o processo vítima estiver em execução...", end="")
         try:
             input()

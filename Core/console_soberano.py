@@ -1612,7 +1612,7 @@ class ProcessadorSoberanoMotherMind:
                 binario = "tcp_sonda"
                 nome = "tcp_sonda"
             if not binario:
-                binario = ficha.binario if ficha is not None else (nome or "")
+                binario = (ficha.caminho_resolvido or ficha.binario) if ficha is not None else (nome or "")
             ferr_nome = str(nome or os.path.basename(str(binario))).strip()
             alvo = str(ns.alvo or "").strip()
             ambig = (not ferr_nome) or (not alvo)
@@ -1640,11 +1640,20 @@ class ProcessadorSoberanoMotherMind:
             alvo = alvos[0] if alvos else ""
             dom = DominioOperacional.REDE_SONDA if ns.dominio == "rede" else DominioOperacional.CLI_TERMINAL
             ferr_nome = str(ns.ferramenta or "").strip()
-            ficha = harness.obter_ferramenta(ferr_nome) if (harness is not None and ferr_nome) else None
             extras = _limpar_args_extra(ns.args_extra)
             cmd_toks = _tokenizar_entrada(ns.cmd) if str(ns.cmd).strip() else []
             args_in = cmd_toks + extras
-            binario = ficha.binario if ficha is not None else ferr_nome
+            binario = ""
+            if not ferr_nome:
+                if dom == DominioOperacional.REDE_SONDA and not args_in:
+                    ferr_nome = "tcp_sonda"
+                    binario = "tcp_sonda"
+                elif args_in:
+                    binario = sys.executable
+                    ferr_nome = os.path.basename(binario) or binario
+            ficha = harness.obter_ferramenta(ferr_nome) if (harness is not None and ferr_nome) else None
+            if not binario:
+                binario = (ficha.caminho_resolvido or ficha.binario) if ficha is not None else ferr_nome
             ambig = (not alvo) or (not ferr_nome)
             if not alvo:
                 alvo = "local"

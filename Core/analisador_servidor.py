@@ -1428,17 +1428,30 @@ def parsear_saida_http_cabecalhos(
         )
 
     for cookie_hdr in hdr_map.get("set-cookie", ()):
-        c_low = cookie_hdr.lower()
-        c_nome = cookie_hdr.split("=", 1)[0].strip() or "cookie"
-        if "httponly" not in c_low:
+        segmentos = [p.strip() for p in cookie_hdr.split(";")]
+        par_principal = segmentos[0] if segmentos else ""
+        c_nome = par_principal.split("=", 1)[0].strip() or "cookie"
+        attr_names: Set[str] = set()
+        samesite_val = ""
+        for p in segmentos[1:]:
+            if not p:
+                continue
+            k_raw, sep_a, v_raw = p.partition("=")
+            k_low = k_raw.strip().lower()
+            if not k_low:
+                continue
+            attr_names.add(k_low)
+            if k_low == "samesite" and sep_a:
+                samesite_val = v_raw.strip().lower()
+        if "httponly" not in attr_names:
             _add_achado(
                 f"[HTTP-COOKIE-SEM-HTTPONLY] Cookie '{c_nome}' na porta {int(porta)}/tcp emitido sem flag HttpOnly."
             )
-        if (eh_https or "samesite=none" in c_low) and "secure" not in c_low:
+        if (eh_https or samesite_val == "none") and "secure" not in attr_names:
             _add_achado(
                 f"[HTTP-COOKIE-SEM-SECURE] Cookie '{c_nome}' ({int(porta)}/tcp) emitido sem flag Secure."
             )
-        if "samesite" not in c_low:
+        if "samesite" not in attr_names or samesite_val not in ("strict", "lax", "none"):
             _add_achado(
                 f"[HTTP-COOKIE-SEM-SAMESITE] Cookie '{c_nome}' na porta {int(porta)}/tcp emitido sem flag SameSite."
             )
