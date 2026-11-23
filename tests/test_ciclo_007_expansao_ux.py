@@ -226,7 +226,15 @@ def _ecdsa_p256_keygen_e_assinar(msg_bytes: bytes) -> Tuple[int, int, int, int, 
             return d, qx, qy, r, s
 
 
-def _gerar_certificado_autoassinado_real(pasta: str) -> Tuple[str, str]:
+def _gerar_certificado_autoassinado_real(
+    pasta: str,
+    cn: str = "127.0.0.1",
+    san_dns: Optional[str] = "localhost",
+    san_ip: Optional[str] = "127.0.0.1",
+    valid_from: bytes = b"250101000000Z",
+    valid_to: bytes = b"350101000000Z",
+    sufixo: str = "lab",
+) -> Tuple[str, str]:
     """Gera certificado X.509 v3 ECDSA P-256 + chave PEM reais em Python stdlib (sem MSYS2)."""
     oid_p256 = _der_oid((1, 2, 840, 10045, 3, 1, 7))
     oid_ec_pub = _der_oid((1, 2, 840, 10045, 2, 1))
@@ -238,14 +246,18 @@ def _gerar_certificado_autoassinado_real(pasta: str) -> Tuple[str, str]:
     d, qx, qy, _, _ = _ecdsa_p256_keygen_e_assinar(b"init")
     pub_bytes = b"\x04" + qx.to_bytes(32, "big") + qy.to_bytes(32, "big")
 
-    nome_rdn = _der_tlv(0x31, _der_tlv(0x30, oid_cn + _der_tlv(0x0C, b"127.0.0.1")))
+    nome_rdn = _der_tlv(0x31, _der_tlv(0x30, oid_cn + _der_tlv(0x0C, cn.encode("utf-8"))))
     nome_der = _der_tlv(0x30, nome_rdn)
     sig_alg = _der_tlv(0x30, oid_ecdsa_sha256)
-    validade = _der_tlv(0x30, _der_tlv(0x17, b"250101000000Z") + _der_tlv(0x17, b"350101000000Z"))
+    validade = _der_tlv(0x30, _der_tlv(0x17, valid_from) + _der_tlv(0x17, valid_to))
     spki = _der_tlv(0x30, _der_tlv(0x30, oid_ec_pub + oid_p256) + _der_bitstring(pub_bytes))
-    san_seq = _der_tlv(0x30, _der_tlv(0x82, b"localhost") + _der_tlv(0x87, socket.inet_aton("127.0.0.1")))
-    ext_san = _der_tlv(0x30, oid_san + _der_tlv(0x04, san_seq))
-    exts = _der_tlv(0xA3, _der_tlv(0x30, ext_san))
+    san_itens = b""
+    if san_dns:
+        san_itens += _der_tlv(0x82, san_dns.encode("ascii"))
+    if san_ip:
+        san_itens += _der_tlv(0x87, socket.inet_aton(san_ip))
+    san_seq = _der_tlv(0x30, san_itens) if san_itens else b""
+    exts = _der_tlv(0xA3, _der_tlv(0x30, _der_tlv(0x30, oid_san + _der_tlv(0x04, san_seq)))) if san_seq else b""
 
     tbs_body = (
         _der_tlv(0xA0, _der_int(2))
@@ -317,8 +329,8 @@ def _gerar_certificado_autoassinado_real(pasta: str) -> Tuple[str, str]:
         b64 = base64.encodebytes(raw_b).decode("ascii")
         return f"-----BEGIN {rotulo}-----\n{b64}-----END {rotulo}-----\n"
 
-    cert_path = os.path.join(pasta, "cert_lab.pem")
-    key_path = os.path.join(pasta, "key_lab.pem")
+    cert_path = os.path.join(pasta, f"cert_{sufixo}.pem")
+    key_path = os.path.join(pasta, f"key_{sufixo}.pem")
     with open(cert_path, "w", encoding="ascii", newline="\n") as f_c:
         f_c.write(_pem("CERTIFICATE", cert_der))
     with open(key_path, "w", encoding="ascii", newline="\n") as f_k:
@@ -378,6 +390,13 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
             self.assertIn("127.0.0.1", hist_txt)
             self.assertIn("/guia", hist_txt)
             self.assertIn("versoes futuras", hist_txt.lower())
+
+            # Garante que todo o banner inicial cabe visível em 80x24 Q4 sem cortar o topo
+            grid80, _ = tui.renderizar_frame_em_buffer(80, 24)
+            txt_80 = "\n".join(grid80.extrair_linhas_texto())
+            self.assertIn("MotherMind pronta", txt_80)
+            self.assertIn("127.0.0.1", txt_80)
+            self.assertIn("--ssh", txt_80)
             worker.encerrar()
 
             for cmd_g in ("/guia", "guia", "/exemplos"):
@@ -426,13 +445,27 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
         )
         self.assertFalse(
             ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra(
+                "analisar", ["o", "servidor", "10.0.0.5", "--ssh", "admin@10.0.0.5"]
+            )
+        )
+        self.assertFalse(
+            ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra(
                 "analisar", ["portas", "abertas", "em", "127.0.0.1"]
             )
         )
+        self.assertFalse(ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("analisar", ["firewall"]))
         self.assertTrue(ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("dossie", []))
         self.assertTrue(ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("dossie", ["list"]))
+        self.assertFalse(ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("dossie", ["list", "hoje"]))
         self.assertTrue(ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("dossie", ["1"]))
+        self.assertFalse(ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("dossie", ["1", "tem", "alerta?"]))
+        self.assertFalse(ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("dossie", ["run", "127.0.0.1"]))
         self.assertTrue(ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("dossie", ["export", "all"]))
+        self.assertTrue(
+            ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra(
+                "dossie", ["export", "all", "--vault", r"C:\vault"]
+            )
+        )
         self.assertFalse(
             ProcessadorSoberanoMotherMind._eh_comando_cli_sem_barra("dossie", ["salvo", "tem", "alerta?"])
         )
@@ -441,6 +474,8 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
             [
                 {"modo": "RESPOSTA_DIRETA", "resposta_final": "Entendido em NL via ReAct."},
                 {"modo": "RESPOSTA_DIRETA", "resposta_final": "Guia conceitual via ReAct."},
+                {"modo": "RESPOSTA_DIRETA", "resposta_final": "Risco firewall explicado via ReAct."},
+                {"modo": "RESPOSTA_DIRETA", "resposta_final": "NL com --ssh encaminhado via ReAct."},
             ]
         )
         try:
@@ -453,7 +488,22 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
             r_guia_nl = proc.processar_entrada("guia pratico de hardening linux")
             self.assertNotIn("[GUIA RAPIDO]", r_guia_nl.resumo_texto)
             self.assertTrue(r_guia_nl.modo_motor.startswith("LLM_LOCAL_"))
-            self.assertEqual(len(est.chamadas_chat), 2)
+
+            r_fw_nl = proc.processar_entrada("analisar risco de firewall em 10.0.0.5")
+            self.assertNotIn("ANALISAR-SINTAXE", r_fw_nl.resumo_texto)
+            self.assertEqual(len(est.chamadas_chat), 3)
+
+            r_nl_ssh = proc.processar_entrada("analisar o servidor 10.0.0.5 --ssh admin@10.0.0.5")
+            self.assertNotIn("ANALISAR-SINTAXE", r_nl_ssh.resumo_texto)
+            self.assertTrue(r_nl_ssh.modo_motor.startswith("LLM_LOCAL_"))
+            self.assertGreater(len(est.chamadas_chat), 3)
+            self.assertTrue(
+                any(
+                    "DIRETRIZ SOBERANA DE FASE" in str(msg.get("content", ""))
+                    for ch in est.chamadas_chat[3:]
+                    for msg in ch.get("messages", [])
+                )
+            )
         finally:
             srv.shutdown()
             srv.server_close()
@@ -564,6 +614,23 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
         )
         ep_ok = parsear_saida_http_cabecalhos(hdrs_fortes, porta=443, tls_ativo=True)[0]
         self.assertEqual(ep_ok.achados_seguranca, ())
+
+        # HSTS max-age=0, WebDAV PROPFIND/MOVE/COPY e SameSite=None sem Secure
+        hdrs_webdav = (
+            "HTTP/1.1 200 OK\r\n"
+            "Strict-Transport-Security: max-age=0\r\n"
+            "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Set-Cookie: cross=1; HttpOnly; SameSite=None\r\n"
+            "Public: GET, PROPFIND, MOVE, COPY\r\n\r\n"
+        )
+        ep_wd = parsear_saida_http_cabecalhos(hdrs_webdav, porta=443, tls_ativo=True)[0]
+        wd_txt = "\n".join(ep_wd.achados_seguranca)
+        self.assertIn("[HTTP-HSTS-AUSENTE]", wd_txt)
+        self.assertIn("[HTTP-COOKIE-SEM-SECURE]", wd_txt)
+        self.assertIn("PROPFIND", wd_txt)
+        self.assertIn("MOVE", wd_txt)
+        self.assertIn("COPY", wd_txt)
 
         class _HttpSegurancaHandler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
@@ -1165,6 +1232,207 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
             parar_p.set()
             srv_plain.close()
             th_p.join(timeout=2.0)
+
+    def test_10_tls_expirado_hostname_divergente_pfs_e_correcao_degrau_ab(self) -> None:
+        """
+        Valida em sockets TLS reais:
+        - `[TLS-CERT-EXPIRADO]` e extração X.509 DER mesmo quando `CERT_REQUIRED` rejeita;
+        - `[TLS-HOSTNAME-DIVERGENTE]` para CN/SAN incompatível com o alvo;
+        - `[TLS-SEM-PFS]` + `[TLS-CIFRA-FRACA]` via handshake diagnóstico real (`AECDH-AES256-SHA`);
+        - Correções Degrau A+B (`sshd_config` `#` / `Match`, `net_promisc` único, `packet_sockets`,
+          `sysctl` `accept_source_route`/`syncookies`/`randomize_va_space` e guarda Win32 `~/.ssh`).
+        """
+        import ssl
+
+        # 1. Certificado X.509 expirado real (valid_to=220101000000Z)
+        cert_exp, key_exp = _gerar_certificado_autoassinado_real(
+            self._tmp_dir.name,
+            valid_from=b"200101000000Z",
+            valid_to=b"220101000000Z",
+            sufixo="exp",
+        )
+        srv_exp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_exp.bind(("127.0.0.1", 0))
+        srv_exp.listen(2)
+        p_exp = srv_exp.getsockname()[1]
+        ctx_exp = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx_exp.load_cert_chain(certfile=cert_exp, keyfile=key_exp)
+        parar_exp = threading.Event()
+
+        def _srv_exp() -> None:
+            srv_exp.settimeout(0.2)
+            while not parar_exp.is_set():
+                try:
+                    c, _ = srv_exp.accept()
+                    with ctx_exp.wrap_socket(c, server_side=True) as ss:
+                        ss.recv(16)
+                except (socket.timeout, TimeoutError, OSError, ssl.SSLError):
+                    continue
+
+        th_exp = threading.Thread(target=_srv_exp, daemon=True)
+        th_exp.start()
+        try:
+            ep_exp = inspecionar_tls_alvo("127.0.0.1", porta=p_exp, timeout_s=3.0)
+            self.assertIsNotNone(ep_exp)
+            assert ep_exp is not None
+            self.assertTrue(any("[TLS-CERT-EXPIRADO]" in a for a in ep_exp.achados_seguranca))
+            self.assertTrue(any("cn=127.0.0.1" == d for d in ep_exp.detalhes_tls))
+            self.assertTrue(any(d.startswith("expira_em_dias=-") for d in ep_exp.detalhes_tls))
+        finally:
+            parar_exp.set()
+            srv_exp.close()
+            th_exp.join(timeout=2.0)
+
+        # 2. Certificado com hostname divergente (CN=outro.interno, SAN=DNS:outro.interno)
+        cert_mis, key_mis = _gerar_certificado_autoassinado_real(
+            self._tmp_dir.name,
+            cn="outro.interno",
+            san_dns="outro.interno",
+            san_ip=None,
+            sufixo="mis",
+        )
+        srv_mis = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_mis.bind(("127.0.0.1", 0))
+        srv_mis.listen(2)
+        p_mis = srv_mis.getsockname()[1]
+        ctx_mis = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx_mis.load_cert_chain(certfile=cert_mis, keyfile=key_mis)
+        parar_mis = threading.Event()
+
+        def _srv_mis() -> None:
+            srv_mis.settimeout(0.2)
+            while not parar_mis.is_set():
+                try:
+                    c, _ = srv_mis.accept()
+                    with ctx_mis.wrap_socket(c, server_side=True) as ss:
+                        ss.recv(16)
+                except (socket.timeout, TimeoutError, OSError, ssl.SSLError):
+                    continue
+
+        th_mis = threading.Thread(target=_srv_mis, daemon=True)
+        th_mis.start()
+        try:
+            ep_mis = inspecionar_tls_alvo(
+                "127.0.0.1", porta=p_mis, timeout_s=3.0, hostname_sni="alvo.interno"
+            )
+            self.assertIsNotNone(ep_mis)
+            assert ep_mis is not None
+            self.assertTrue(any("[TLS-HOSTNAME-DIVERGENTE]" in a for a in ep_mis.achados_seguranca))
+            self.assertTrue(any("cn=outro.interno" == d for d in ep_mis.detalhes_tls))
+        finally:
+            parar_mis.set()
+            srv_mis.close()
+            th_mis.join(timeout=2.0)
+
+        # 3. Cifra fraca sem PFS (`AECDH-AES256-SHA`, TLSv1.2) via fallback diagnóstico
+        srv_pfs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_pfs.bind(("127.0.0.1", 0))
+        srv_pfs.listen(2)
+        p_pfs = srv_pfs.getsockname()[1]
+        ctx_pfs = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx_pfs.maximum_version = ssl.TLSVersion.TLSv1_2
+        ctx_pfs.set_ciphers("AECDH-AES256-SHA:@SECLEVEL=0")
+        parar_pfs = threading.Event()
+
+        def _srv_pfs() -> None:
+            srv_pfs.settimeout(0.2)
+            while not parar_pfs.is_set():
+                try:
+                    c, _ = srv_pfs.accept()
+                    with ctx_pfs.wrap_socket(c, server_side=True) as ss:
+                        ss.recv(16)
+                except (socket.timeout, TimeoutError, OSError, ssl.SSLError):
+                    continue
+
+        th_pfs = threading.Thread(target=_srv_pfs, daemon=True)
+        th_pfs.start()
+        try:
+            ep_pfs = inspecionar_tls_alvo("127.0.0.1", porta=p_pfs, timeout_s=3.0)
+            self.assertIsNotNone(ep_pfs)
+            assert ep_pfs is not None
+            self.assertTrue(any("[TLS-SEM-PFS]" in a for a in ep_pfs.achados_seguranca))
+            self.assertTrue(any("[TLS-CIFRA-FRACA]" in a for a in ep_pfs.achados_seguranca))
+        finally:
+            parar_pfs.set()
+            srv_pfs.close()
+            th_pfs.join(timeout=2.0)
+
+        # 4. Degrau A+B correções: sshd inline comment + Match, net_promisc único, packet_sockets agregado, sysctl extra
+        def _res_px(cmd: str, stdout: str) -> ResultadoExecucaoTerminal:
+            return ResultadoExecucaoTerminal(
+                comando=tuple(cmd.split()),
+                binario=cmd.split()[0],
+                returncode=0,
+                stdout=stdout,
+                stderr="",
+                duracao_ms=2.0,
+                timed_out=False,
+                causa=CausaErroTerminal.SUCESSO,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+
+        parsed_fix = ConectorInternoServidor._interpretar_saidas_extras_posix(
+            {
+                "sshd_config_file": _res_px(
+                    "cat /etc/ssh/sshd_config",
+                    "PermitRootLogin yes # temporario\nMatch Address 127.0.0.1\n  PermitEmptyPasswords yes\n",
+                ),
+                "sysctl_hardening": _res_px(
+                    "sysctl",
+                    "net.ipv4.conf.all.accept_source_route = 1\n"
+                    "net.ipv4.tcp_syncookies = 0\n"
+                    "kernel.randomize_va_space = 1\n",
+                ),
+                "net_promisc": _res_px(
+                    "ip -d link show",
+                    "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP,PROMISC> mtu 1500\n"
+                    "    link/ether 00:11:22:33:44:55 promiscuity 1\n",
+                ),
+                "packet_sockets": _res_px(
+                    "cat /proc/net/packet",
+                    "sk       RefCnt Type Proto  Iface R Rmem   User   Inode\n"
+                    "ffff8880 2      3    0800   2     1 0      0      1001\n"
+                    "ffff8881 2      3    0806   2     1 0      0      1002\n"
+                    "ffff8882 2      3    888e   2     1 0      0      1003\n",
+                ),
+            }
+        )
+        self.assertIn("permitrootlogin yes", parsed_fix["sshd_config_resumo"])
+        self.assertFalse(any("permitemptypasswords" in s for s in parsed_fix["sshd_config_resumo"]))
+        self.assertEqual(len([x for x in parsed_fix["integridade_host"] if x.startswith("[net_promisc]")]), 1)
+
+        snap_fix = PosturaInternaSnapshot(
+            modo_coleta="SSH_BATCHMODE",
+            status_coleta="OK",
+            sistema_operacional="Arch Linux",
+            kernel="6.11.0",
+            usuario_atual="audit",
+            uid_ou_priv="uid=1000(audit)",
+            sudo_nopasswd=False,
+            regras_sudo_resumo=(),
+            sockets=(),
+            processos_resumo=(),
+            interfaces_resumo=(),
+            rotas_resumo=(),
+            erros_nao_fatais=(),
+            latencia_total_ms=5.0,
+            sshd_config_resumo=parsed_fix["sshd_config_resumo"],
+            sysctl_hardening=parsed_fix["sysctl_hardening"],
+            integridade_host=parsed_fix["integridade_host"],
+        )
+        corr_fix = CorrelatorExternoInterno.correlacionar((), snap_fix)
+        al_fix = "\n".join(corr_fix.alertas_hardening)
+        self.assertIn("[CIS/SSHD-ROOT-LOGIN]", al_fix)
+        self.assertNotIn("[CIS/SSHD-SENHA-VAZIA]", al_fix)
+        self.assertIn("[CIS/KERNEL-SOURCE-ROUTE]", al_fix)
+        self.assertIn("[CIS/KERNEL-SEM-SYNCOOKIES]", al_fix)
+        self.assertIn("[CIS/KERNEL-ASLR-FRACO]", al_fix)
+        self.assertEqual(sum(1 for n, _, _ in corr_fix.fatores_risco if n == "interface_promisc"), 1)
+        self.assertEqual(sum(1 for n, _, _ in corr_fix.fatores_risco if n == "packet_socket_ativo"), 1)
+        if sys.platform == "win32":
+            self.assertEqual(ConectorInternoServidor._inspecionar_dir_ssh_local(), [])
 
 
 if __name__ == "__main__":

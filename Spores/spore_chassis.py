@@ -257,7 +257,7 @@ class SporeChassis(SporeBase):
         banner_bruto = b""
         try:
             with _criar_conexao_tcp_explicita(host, p_int, timeout_s=min(float(timeout_s), 1.5)) as conn:
-                conn.settimeout(min(float(timeout_s), 0.6))
+                conn.settimeout(min(float(timeout_s), 0.25))
                 try:
                     banner_bruto = conn.recv(512)
                 except (socket.timeout, TimeoutError):
@@ -268,18 +268,23 @@ class SporeChassis(SporeBase):
         if banner_bruto:
             texto_b = banner_bruto.decode("utf-8", errors="replace").strip()
             primeira = texto_b.splitlines()[0].strip() if texto_b else ""
+            primeira = "".join(ch for ch in primeira if 32 <= ord(ch) < 127 or ord(ch) > 159)
             low_b = primeira.lower()
             servico_inf = ""
             if low_b.startswith("ssh-"):
                 servico_inf = "ssh"
             elif low_b.startswith("http/"):
                 servico_inf = "http"
-            elif low_b.startswith("220") and "smtp" in low_b:
+            elif low_b.startswith("220") and ("smtp" in low_b or p_int in (25, 465, 587)):
                 servico_inf = "smtp"
-            elif low_b.startswith("220") and "ftp" in low_b:
+            elif low_b.startswith("220") and ("ftp" in low_b or p_int in (21, 2121)):
                 servico_inf = "ftp"
-            elif low_b.startswith("+ok") or low_b.startswith("-err"):
+            elif low_b.startswith(("+ok", "-err")):
                 servico_inf = "pop3"
+            elif low_b.startswith("* ok"):
+                servico_inf = "imap"
+            elif low_b.startswith("+pong"):
+                servico_inf = "redis"
             return {
                 "status": "OK",
                 "modo": "PASSIVO_BANNER",
@@ -437,7 +442,7 @@ class SporeChassis(SporeBase):
                     host=str(host_sonda),
                     porta=int(porta_sonda),
                     payload={"acao": "SONDAR"},
-                    timeout=timeout_eff,
+                    timeout=min(float(timeout_eff), 2.0),
                 )
                 resp_sonda = dict(resp_raw)
                 ok_sonda = str(resp_sonda.get("status", "")).upper() == "OK"
@@ -453,8 +458,7 @@ class SporeChassis(SporeBase):
             except (OSError, ValueError, RuntimeError) as exc:
                 dur_ms = (time.perf_counter() - t_ini) * 1000.0
                 erro_sonda = f"{type(exc).__name__}: {exc}"
-                if not isinstance(exc, ConnectionAbortedError):
-                    tentar_passivo = True
+                tentar_passivo = True
 
             if not ok_sonda and tentar_passivo:
                 resp_passiva = self._sondar_banner_passivo_ipv4(

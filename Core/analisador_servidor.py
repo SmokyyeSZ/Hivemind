@@ -369,6 +369,7 @@ _SONDAS_INTERNAS_ALLOWLIST: Dict[str, SondaInternaSpec] = {
             "kernel.dmesg_restrict",
             "kernel.kptr_restrict",
             "kernel.yama.ptrace_scope",
+            "kernel.randomize_va_space",
             "fs.protected_symlinks",
             "fs.protected_hardlinks",
             "fs.suid_dumpable",
@@ -1386,9 +1387,10 @@ def parsear_saida_http_cabecalhos(
         if msg not in achados:
             achados.append(msg)
 
-    if eh_https and not hdr_map.get("strict-transport-security"):
+    hsts_vals = " ".join(hdr_map.get("strict-transport-security", ()))
+    if eh_https and (not hsts_vals or re.search(r"(?i)\bmax-age\s*=\s*0\b", hsts_vals)):
         _add_achado(
-            f"[HTTP-HSTS-AUSENTE] Porta {int(porta)}/tcp (HTTPS) sem cabeçalho Strict-Transport-Security."
+            f"[HTTP-HSTS-AUSENTE] Porta {int(porta)}/tcp (HTTPS) sem cabeçalho Strict-Transport-Security efetivo."
         )
 
     csp_vals = " ".join(hdr_map.get("content-security-policy", ()))
@@ -1416,9 +1418,9 @@ def parsear_saida_http_cabecalhos(
             _add_achado(
                 f"[HTTP-COOKIE-SEM-HTTPONLY] Cookie '{c_nome}' na porta {int(porta)}/tcp emitido sem flag HttpOnly."
             )
-        if eh_https and "secure" not in c_low:
+        if (eh_https or "samesite=none" in c_low) and "secure" not in c_low:
             _add_achado(
-                f"[HTTP-COOKIE-SEM-SECURE] Cookie '{c_nome}' em HTTPS ({int(porta)}/tcp) emitido sem flag Secure."
+                f"[HTTP-COOKIE-SEM-SECURE] Cookie '{c_nome}' ({int(porta)}/tcp) emitido sem flag Secure."
             )
         if "samesite" not in c_low:
             _add_achado(
@@ -1441,7 +1443,9 @@ def parsear_saida_http_cabecalhos(
     metodos_brutos = " , ".join(list(hdr_map.get("allow", ())) + list(hdr_map.get("public", ())))
     if metodos_brutos:
         tokens_met = {m.strip().upper() for m in re.split(r"[,\s]+", metodos_brutos) if m.strip()}
-        perigosos = sorted(tokens_met.intersection({"PUT", "DELETE", "TRACE", "CONNECT"}))
+        perigosos = sorted(
+            tokens_met.intersection({"PUT", "DELETE", "TRACE", "CONNECT", "PROPFIND", "MOVE", "COPY"})
+        )
         if perigosos:
             _add_achado(
                 f"[HTTP-METODO-PERIGOSO] Porta {int(porta)}/tcp anuncia métodos perigosos em Allow: "
@@ -1538,6 +1542,193 @@ def _formatar_subject_cert(cert_dict: Mapping[str, Any]) -> str:
     return ""
 
 
+def _ler_der_tlv(data: bytes, offset: int = 0) -> Tuple[int, bytes, int]:
+    """Lê um elemento ASN.1 DER `(tag, valor, proximo_offset)` com checagem estrita de limites."""
+    if offset >= len(data):
+        raise ValueError("Offset além do buffer DER.")
+    tag = data[offset]
+    pos = offset + 1
+    if pos >= len(data):
+        raise ValueError("Comprimento DER truncado.")
+    len_byte = data[pos]
+    pos += 1
+    if len_byte < 0x80:
+        tam = len_byte
+    else:
+        num_oct = len_byte & 0x7F
+        if num_oct == 0 or num_oct > 4 or pos + num_oct > len(data):
+            raise ValueError("Cabeçalho de comprimento DER inválido.")
+        tam = int.from_bytes(data[pos : pos + num_oct], "big")
+        pos += num_oct
+    fim = pos + tam
+    if fim > len(data):
+        raise ValueError("Valor DER truncado além do buffer.")
+    return tag, data[pos:fim], fim
+
+
+def _ler_der_elementos(data: bytes) -> List[Tuple[int, bytes]]:
+    itens: List[Tuple[int, bytes]] = []
+    pos = 0
+    while pos < len(data):
+        tag, val, pos = _ler_der_tlv(data, pos)
+        itens.append((tag, val))
+    return itens
+
+
+def _extrair_cn_x509_name(name_der: bytes) -> str:
+    oid_cn = b"\x55\x04\x03"
+    for rdn_tag, rdn_body in _ler_der_elementos(name_der):
+        if rdn_tag != 0x31:
+            continue
+        for atv_tag, atv_body in _ler_der_elementos(rdn_body):
+            if atv_tag != 0x30:
+                continue
+            pares = _ler_der_elementos(atv_body)
+            if len(pares) >= 2 and pares[0][0] == 0x06 and pares[0][1] == oid_cn:
+                return pares[1][1].decode("utf-8", errors="replace").strip()
+    return ""
+
+
+def _decodificar_tempo_asn1(tag: int, raw: bytes) -> Optional[datetime]:
+    txt = raw.decode("ascii", errors="ignore").strip()
+    if tag == 0x17 and len(txt) >= 13 and txt.endswith("Z"):
+        yy = int(txt[0:2])
+        ano = 1900 + yy if yy >= 50 else 2000 + yy
+        return datetime(
+            ano,
+            int(txt[2:4]),
+            int(txt[4:6]),
+            int(txt[6:8]),
+            int(txt[8:10]),
+            int(txt[10:12]),
+            tzinfo=timezone.utc,
+        )
+    if tag == 0x18 and len(txt) >= 15 and txt.endswith("Z"):
+        return datetime(
+            int(txt[0:4]),
+            int(txt[4:6]),
+            int(txt[6:8]),
+            int(txt[8:10]),
+            int(txt[10:12]),
+            int(txt[12:14]),
+            tzinfo=timezone.utc,
+        )
+    return None
+
+
+def _decodificar_cert_x509_der(der: bytes) -> Dict[str, Any]:
+    """
+    Parser stdlib puro de campos X.509 v1/v3 (`TBSCertificate`) em DER:
+    extrai `cn`, `issuer_cn`, `autoassinado`, `sans` e `not_after_dt` mesmo quando
+    `CERT_REQUIRED` recusa a cadeia (`CERT_NONE`).
+    """
+    out: Dict[str, Any] = {
+        "cn": "",
+        "issuer_cn": "",
+        "autoassinado": False,
+        "sans": [],
+        "not_after_dt": None,
+    }
+    if not der:
+        return out
+    try:
+        tag_cert, body_cert, _ = _ler_der_tlv(der, 0)
+        if tag_cert != 0x30:
+            return out
+        tag_tbs, body_tbs, _ = _ler_der_tlv(body_cert, 0)
+        if tag_tbs != 0x30:
+            return out
+        campos = _ler_der_elementos(body_tbs)
+        idx = 0
+        if idx < len(campos) and campos[idx][0] == 0xA0:
+            idx += 1
+        # serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo
+        if idx + 5 >= len(campos):
+            return out
+        issuer_raw = campos[idx + 2][1]
+        validity_raw = campos[idx + 3][1]
+        subject_raw = campos[idx + 4][1]
+
+        out["issuer_cn"] = _extrair_cn_x509_name(issuer_raw)
+        out["cn"] = _extrair_cn_x509_name(subject_raw)
+        out["autoassinado"] = issuer_raw == subject_raw
+
+        val_campos = _ler_der_elementos(validity_raw)
+        if len(val_campos) >= 2:
+            out["not_after_dt"] = _decodificar_tempo_asn1(val_campos[1][0], val_campos[1][1])
+
+        oid_san = b"\x55\x1d\x11"
+        for ext_tag, ext_wrap in campos[idx + 6 :]:
+            if ext_tag != 0xA3:
+                continue
+            tag_seq, seq_body, _ = _ler_der_tlv(ext_wrap, 0)
+            if tag_seq != 0x30:
+                continue
+            for item_tag, item_body in _ler_der_elementos(seq_body):
+                if item_tag != 0x30:
+                    continue
+                ext_parts = _ler_der_elementos(item_body)
+                if not ext_parts or ext_parts[0][0] != 0x06 or ext_parts[0][1] != oid_san:
+                    continue
+                for p_t, p_v in ext_parts[1:]:
+                    if p_t == 0x04:
+                        tag_gn, gn_body, _ = _ler_der_tlv(p_v, 0)
+                        if tag_gn == 0x30:
+                            for gn_t, gn_v in _ler_der_elementos(gn_body):
+                                if gn_t == 0x82:
+                                    out["sans"].append(("DNS", gn_v.decode("ascii", errors="ignore").strip()))
+                                elif gn_t == 0x87 and len(gn_v) in (4, 16):
+                                    out["sans"].append(("IP", str(ipaddress.ip_address(gn_v))))
+    except (ValueError, OSError, IndexError) as exc_der:
+        logger.debug("[TLS-DER] Falha ao decodificar X.509 DER: %s", exc_der)
+    return out
+
+
+def _hostname_casa_certificado(host_alvo: str, padrao: str) -> bool:
+    h = str(host_alvo or "").strip().lower().rstrip(".")
+    p = str(padrao or "").strip().lower().rstrip(".")
+    if not h or not p:
+        return False
+    if h == p:
+        return True
+    if p.startswith("*.") and "." in h:
+        suf = p[1:]  # '.exemplo.com'
+        primeiro_rotulo, resto = h.split(".", 1)
+        if primeiro_rotulo and f".{resto}" == suf:
+            return True
+    return False
+
+
+def _verificar_hostname_cert(
+    host_alvo: str,
+    cn: str,
+    sans: Sequence[Tuple[str, str]],
+) -> bool:
+    alvo = str(host_alvo or "").strip().strip("[]").split("%", 1)[0]
+    if not alvo:
+        return True
+    eh_ip = False
+    try:
+        ip_obj = ipaddress.ip_address(alvo)
+        alvo_norm = str(ip_obj)
+        eh_ip = True
+    except ValueError:
+        alvo_norm = alvo.lower()
+
+    if eh_ip:
+        ips_san = [v for t, v in sans if t.upper() in ("IP", "IP ADDRESS")]
+        if ips_san:
+            return any(v.strip() == alvo_norm for v in ips_san)
+        return (not sans) and (cn.strip() == alvo_norm)
+
+    dns_san = [v for t, v in sans if t.upper() == "DNS"]
+    if dns_san:
+        return any(_hostname_casa_certificado(alvo_norm, d) for d in dns_san)
+    if cn:
+        return _hostname_casa_certificado(alvo_norm, cn)
+    return False
+
+
 def inspecionar_tls_alvo(
     host: str,
     porta: int = 443,
@@ -1545,7 +1736,7 @@ def inspecionar_tls_alvo(
     hostname_sni: Optional[str] = None,
 ) -> Optional[EndpointExterno]:
     """
-    Inspeciona handshake TLS, versão negociada, cifra e validade/confiança do certificado X.509
+    Inspeciona handshake TLS, versão negociada, cifra/PFS e validade/hostname/confiança X.509
     usando apenas stdlib `ssl` + socket IPv4 explícito (*Attacking Network Protocols* / WAHH).
     """
     host_limpo = str(host or "").strip().strip("[]")
@@ -1558,7 +1749,10 @@ def inspecionar_tls_alvo(
     versao_tls = ""
     cifra_nome = ""
     cert_dict: Dict[str, Any] = {}
+    cert_der_info: Dict[str, Any] = {}
     verificado = False
+    motivo_cert = ""
+    verify_code: Optional[int] = None
 
     ctx_verif = ssl.create_default_context()
     ctx_verif.check_hostname = True
@@ -1575,10 +1769,8 @@ def inspecionar_tls_alvo(
                 detalhes.append("cadeia=CONFIAVEL")
     except ssl.SSLCertVerificationError as exc_cert:
         motivo_cert = str(getattr(exc_cert, "verify_message", "") or exc_cert).strip()
+        verify_code = getattr(exc_cert, "verify_code", None)
         detalhes.append(f"cadeia=NAO_CONFIAVEL ({motivo_cert[:120]})")
-        achados.append(
-            f"[TLS-CADEIA-NAO-CONFIAVEL] Porta {int(porta)}/tcp com certificado não confiável/autoassinado: {motivo_cert[:120]}."
-        )
         ctx_noverif = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx_noverif.check_hostname = False
         ctx_noverif.verify_mode = ssl.CERT_NONE
@@ -1594,9 +1786,42 @@ def inspecionar_tls_alvo(
 
                         fp = hashlib.sha256(der).hexdigest()[:24]
                         detalhes.append(f"cert_sha256_prefix={fp}")
+                        cert_der_info = _decodificar_cert_x509_der(der)
         except (OSError, ssl.SSLError, TimeoutError) as exc2:
             logger.debug("[TLS-SONDA] Falha secundária ao ler detalhes TLS em %s:%s: %s", host_limpo, porta, exc2)
-    except (OSError, ssl.SSLError, TimeoutError) as exc_tls:
+    except ssl.SSLError as exc_ssl:
+        logger.debug("[TLS-SONDA] Handshake padrão falhou em %s:%s (%s); tentando fallback legado.", host_limpo, porta, exc_ssl)
+        ctx_leg = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx_leg.check_hostname = False
+        ctx_leg.verify_mode = ssl.CERT_NONE
+        try:
+            ctx_leg.set_ciphers("ALL:@SECLEVEL=0")
+        except ssl.SSLError as exc_cp:
+            logger.debug("[TLS-SONDA] Sem suporte a SECLEVEL=0 diagnóstico: %s", exc_cp)
+        if hasattr(ssl, "TLSVersion"):
+            try:
+                ctx_leg.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+            except (ValueError, ssl.SSLError) as exc_mv:
+                logger.debug("[TLS-SONDA] Sem suporte a minimum_version reduzido: %s", exc_mv)
+        try:
+            with _criar_conexao_tcp_explicita(host_limpo, int(porta), timeout_s=timeout_s) as raw_sock3:
+                with ctx_leg.wrap_socket(raw_sock3, server_hostname=sni) as ssock3:
+                    versao_tls = str(ssock3.version() or "")
+                    c_info3 = ssock3.cipher()
+                    cifra_nome = str(c_info3[0]) if c_info3 else ""
+                    motivo_cert = "handshake em modo diagnóstico sem validação padrão"
+                    detalhes.append("cadeia=NAO_VERIFICADA")
+                    der3 = ssock3.getpeercert(binary_form=True)
+                    if der3:
+                        import hashlib
+
+                        fp3 = hashlib.sha256(der3).hexdigest()[:24]
+                        detalhes.append(f"cert_sha256_prefix={fp3}")
+                        cert_der_info = _decodificar_cert_x509_der(der3)
+        except (OSError, ssl.SSLError, TimeoutError) as exc3:
+            logger.debug("[TLS-SONDA] Sem handshake TLS em %s:%s: %s", host_limpo, porta, exc3)
+            return None
+    except (OSError, TimeoutError) as exc_tls:
         logger.debug("[TLS-SONDA] Sem handshake TLS em %s:%s: %s", host_limpo, porta, exc_tls)
         return None
 
@@ -1609,34 +1834,90 @@ def inspecionar_tls_alvo(
     if cifra_nome:
         detalhes.append(f"cifra={cifra_nome}")
         c_up = cifra_nome.upper()
-        if any(fraca in c_up for fraca in ("RC4", "3DES", "DES", "NULL", "EXPORT", "MD5", "ANON")):
+        if any(fraca in c_up for fraca in ("RC4", "3DES", "DES", "NULL", "EXPORT", "MD5", "ANON", "ADH", "AECDH")):
             achados.append(
                 f"[TLS-CIFRA-FRACA] Porta {int(porta)}/tcp negociou cifra fraca ({cifra_nome})."
             )
+        tem_pfs = (
+            versao_tls == "TLSv1.3"
+            or "ECDHE" in c_up
+            or "DHE" in c_up
+            or "EDH" in c_up
+            or c_up.startswith(("TLS_AES_", "TLS_CHACHA20_"))
+        )
+        if versao_tls and not tem_pfs:
+            achados.append(
+                f"[TLS-SEM-PFS] Porta {int(porta)}/tcp negociou troca sem Perfect Forward Secrecy ({versao_tls} {cifra_nome})."
+            )
+
+    cn = ""
+    sans_list: List[Tuple[str, str]] = []
+    not_after_dt: Optional[datetime] = None
+    not_after_str = ""
 
     if verificado and cert_dict:
         cn = _formatar_subject_cert(cert_dict)
-        if cn:
-            detalhes.append(f"cn={cn}")
-        sans = [f"{t}:{v}" for t, v in cert_dict.get("subjectAltName", ())[:6]]
-        if sans:
-            detalhes.append(f"san={','.join(sans)}")
-        not_after = str(cert_dict.get("notAfter", "")).strip()
-        if not_after:
+        sans_list = [(str(t), str(v)) for t, v in cert_dict.get("subjectAltName", ())]
+        not_after_str = str(cert_dict.get("notAfter", "")).strip()
+        if not_after_str:
             try:
-                exp_ts = ssl.cert_time_to_seconds(not_after)
-                dias_rest = int((exp_ts - datetime.now(timezone.utc).timestamp()) // 86400)
-                detalhes.append(f"expira_em_dias={dias_rest} ({not_after})")
-                if dias_rest < 0:
-                    achados.append(
-                        f"[TLS-CERT-EXPIRADO] Certificado na porta {int(porta)}/tcp expirou há {-dias_rest} dia(s)."
-                    )
-                elif dias_rest <= 30:
-                    achados.append(
-                        f"[TLS-CERT-EXPIRANDO] Certificado na porta {int(porta)}/tcp expira em {dias_rest} dia(s)."
-                    )
+                exp_ts = ssl.cert_time_to_seconds(not_after_str)
+                not_after_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
             except (ValueError, OSError) as exc_dt:
-                logger.debug("[TLS-SONDA] Falha ao parsear notAfter %r: %s", not_after, exc_dt)
+                logger.debug("[TLS-SONDA] Falha ao parsear notAfter %r: %s", not_after_str, exc_dt)
+    elif cert_der_info:
+        cn = str(cert_der_info.get("cn", "") or "")
+        sans_list = list(cert_der_info.get("sans", ()))
+        dt_der = cert_der_info.get("not_after_dt")
+        if isinstance(dt_der, datetime):
+            not_after_dt = dt_der
+            not_after_str = dt_der.strftime("%Y-%m-%d %H:%M:%SZ")
+
+    if cn:
+        detalhes.append(f"cn={cn}")
+    if sans_list:
+        detalhes.append(f"san={','.join(f'{t}:{v}' for t, v in sans_list[:6])}")
+
+    cert_expirado = False
+    if not_after_dt is not None:
+        dias_rest = int((not_after_dt.timestamp() - datetime.now(timezone.utc).timestamp()) // 86400)
+        detalhes.append(f"expira_em_dias={dias_rest} ({not_after_str})")
+        if dias_rest < 0:
+            cert_expirado = True
+            achados.append(
+                f"[TLS-CERT-EXPIRADO] Certificado na porta {int(porta)}/tcp expirou há {-dias_rest} dia(s)."
+            )
+        elif dias_rest <= 30:
+            achados.append(
+                f"[TLS-CERT-EXPIRANDO] Certificado na porta {int(porta)}/tcp expira em {dias_rest} dia(s)."
+            )
+    elif verify_code == 10 or "expired" in motivo_cert.lower():
+        cert_expirado = True
+        achados.append(
+            f"[TLS-CERT-EXPIRADO] Certificado na porta {int(porta)}/tcp expirado ({motivo_cert[:80]})."
+        )
+
+    host_divergente = False
+    if not verificado:
+        if verify_code == 62 or "hostname mismatch" in motivo_cert.lower():
+            host_divergente = True
+        elif (cn or sans_list) and sni and not _verificar_hostname_cert(sni, cn, sans_list):
+            host_divergente = True
+    if host_divergente:
+        achados.append(
+            f"[TLS-HOSTNAME-DIVERGENTE] Certificado na porta {int(porta)}/tcp (CN={cn or '?'}) "
+            f"não corresponde ao alvo '{sni}'."
+        )
+
+    if not verificado and (
+        bool(cert_der_info.get("autoassinado"))
+        or (verify_code not in (10, 62) and not (cert_expirado and "self-signed" not in motivo_cert.lower()))
+        or any(tok in motivo_cert.lower() for tok in ("self-signed", "self signed", "local issuer", "untrusted"))
+    ):
+        achados.append(
+            f"[TLS-CADEIA-NAO-CONFIAVEL] Porta {int(porta)}/tcp com certificado não confiável/autoassinado: "
+            f"{motivo_cert[:120] or 'cadeia sem raiz confiável'}."
+        )
 
     versao_res = f"{versao_tls} {cifra_nome}".strip()
     banner_res = "; ".join(detalhes[:4])
@@ -1663,9 +1944,11 @@ def _executar_requisicao_http_direta(
     host_hdr = (hostname_sni or host).strip()
     if ":" in host_hdr and not host_hdr.startswith("["):
         host_hdr = f"[{host_hdr}]"
+    porta_padrao = 443 if usar_tls else 80
+    host_linha = host_hdr if int(porta) == porta_padrao else f"{host_hdr}:{int(porta)}"
     req_bytes = (
         f"{metodo} / HTTP/1.1\r\n"
-        f"Host: {host_hdr}:{int(porta)}\r\n"
+        f"Host: {host_linha}\r\n"
         f"User-Agent: Hivemind-Sonda/1.0\r\n"
         f"Accept: */*\r\n"
         f"Connection: close\r\n\r\n"
@@ -1727,9 +2010,9 @@ def inspecionar_http_cabecalhos_alvo(
                 usar_tls=usar_tls,
                 hostname_sni=hostname_sni,
             )
-            m_allow = re.search(r"(?im)^((?:allow|public):\s*[^\r\n]+)", raw_opt)
-            if m_allow:
-                combinado = raw_head.rstrip() + "\r\n" + m_allow.group(1).strip() + "\r\n"
+            allows_opt = [m.strip() for m in re.findall(r"(?im)^((?:allow|public):\s*[^\r\n]+)", raw_opt)]
+            if allows_opt:
+                combinado = raw_head.rstrip() + "\r\n" + "\r\n".join(allows_opt) + "\r\n"
         except (OSError, ssl.SSLError, TimeoutError) as exc_opt:
             logger.debug("[HTTP-SONDA] OPTIONS indisponível em %s:%s: %s", host_limpo, porta, exc_opt)
 
@@ -2171,7 +2454,9 @@ class ConectorInternoServidor:
 
     @staticmethod
     def _inspecionar_dir_ssh_local() -> List[str]:
-        """Inspeciona apenas metadados/permissões locais de `~/.ssh` sem ler conteúdo de chaves."""
+        """Inspeciona apenas metadados/permissões locais POSIX de `~/.ssh` sem ler conteúdo de chaves."""
+        if sys.platform == "win32":
+            return []
         ssh_dir = Path.home() / ".ssh"
         if not ssh_dir.exists() or not ssh_dir.is_dir():
             return []
@@ -2278,7 +2563,9 @@ class ConectorInternoServidor:
             for ln in saidas["sshd_config_eff"].stdout.splitlines():
                 partes_ssh = ln.strip().split(None, 1)
                 if len(partes_ssh) == 2 and partes_ssh[0].lower() in _chaves_sshd:
-                    sshd_config_resumo.append(f"{partes_ssh[0].lower()} {partes_ssh[1].strip()}")
+                    val_eff = re.split(r"\s+#", partes_ssh[1], maxsplit=1)[0].strip()
+                    if val_eff:
+                        sshd_config_resumo.append(f"{partes_ssh[0].lower()} {val_eff}")
         elif "sshd_config_file" in saidas and saidas["sshd_config_file"].returncode == 0:
             chaves_vistas_ssh: set[str] = set()
             for ln in saidas["sshd_config_file"].stdout.splitlines():
@@ -2288,9 +2575,12 @@ class ConectorInternoServidor:
                 partes_ssh = ln_s.split(None, 1)
                 if len(partes_ssh) == 2:
                     chave_sshl = partes_ssh[0].lower()
-                    if chave_sshl in _chaves_sshd and chave_sshl not in chaves_vistas_ssh:
+                    if chave_sshl == "match":
+                        break
+                    val_ssh = re.split(r"\s+#", partes_ssh[1], maxsplit=1)[0].strip()
+                    if val_ssh and chave_sshl in _chaves_sshd and chave_sshl not in chaves_vistas_ssh:
                         chaves_vistas_ssh.add(chave_sshl)
-                        sshd_config_resumo.append(f"{chave_sshl} {partes_ssh[1].strip()}")
+                        sshd_config_resumo.append(f"{chave_sshl} {val_ssh}")
 
         sysctl_hardening: List[str] = []
         if "sysctl_hardening" in saidas and saidas["sysctl_hardening"].stdout.strip():
@@ -2338,6 +2628,9 @@ class ConectorInternoServidor:
             for ln in saidas["ssh_user_perms"].stdout.splitlines():
                 ln_s = ln.strip()
                 if ln_s and not ln_s.startswith("total "):
+                    toks_u = ln_s.split()
+                    if len(toks_u) >= 8 and toks_u[-1] == "..":
+                        continue
                     contas_privilegiadas.append(f"[ssh_perms] {ln_s[:140]}")
 
         montagens_seguranca: List[str] = []
@@ -2348,7 +2641,7 @@ class ConectorInternoServidor:
                     continue
                 alvo_m, _src_m, fstype_m, opts_m = partes_m
                 if alvo_m in ("/", "/home", "/var") or re.fullmatch(r"/(?:tmp|var/tmp|dev/shm)", alvo_m):
-                    montagens_seguranca.append(f"[mount] {alvo_m} {fstype_m} {opts_m[:120]}")
+                    montagens_seguranca.append(f"[mount] {alvo_m} {fstype_m} {opts_m[:240]}")
         if "exports_nfs" in saidas and saidas["exports_nfs"].returncode == 0:
             for ln in saidas["exports_nfs"].stdout.splitlines():
                 ln_s = ln.strip()
@@ -2363,6 +2656,7 @@ class ConectorInternoServidor:
                     integridade_host.append(f"[ld_so_preload] {ln_s[:160]}")
         if "net_promisc" in saidas and saidas["net_promisc"].returncode == 0:
             iface_atual = ""
+            ifaces_promisc_vistas: set[str] = set()
             for ln in saidas["net_promisc"].stdout.splitlines():
                 m_if = re.match(r"^\d+:\s+([^:@]+)", ln.strip())
                 if m_if:
@@ -2373,7 +2667,10 @@ class ConectorInternoServidor:
                 )
                 has_promisc_cnt = bool(re.search(r"\bpromiscuity\s+[1-9]\d*\b", ln))
                 if has_promisc_flag or has_promisc_cnt:
-                    integridade_host.append(f"[net_promisc] {iface_atual or '?'}: {ln.strip()[:120]}")
+                    chave_if = iface_atual or "?"
+                    if chave_if not in ifaces_promisc_vistas:
+                        ifaces_promisc_vistas.add(chave_if)
+                        integridade_host.append(f"[net_promisc] {chave_if}: {ln.strip()[:120]}")
         if "packet_sockets" in saidas and saidas["packet_sockets"].returncode == 0:
             linhas_pkt = [ln.strip() for ln in saidas["packet_sockets"].stdout.splitlines() if ln.strip()]
             for ln in linhas_pkt[1:11]:
@@ -2519,15 +2816,15 @@ class ConectorInternoServidor:
                 ):
                     continue
                 spec = _SONDAS_INTERNAS_ALLOWLIST[probe_id]
-                if cfg_validada is None and probe_id == "ssh_user_perms":
-                    ssh_perms_locais = self._inspecionar_dir_ssh_local()
-                    if ssh_perms_locais:
-                        sucessos += 1
-                    continue
                 if cfg_validada is None and spec.plataforma not in (
                     "ambos",
                     "win32" if sys.platform == "win32" else "posix",
                 ):
+                    continue
+                if cfg_validada is None and probe_id == "ssh_user_perms":
+                    ssh_perms_locais = self._inspecionar_dir_ssh_local()
+                    if ssh_perms_locais:
+                        sucessos += 1
                     continue
 
                 if self.policy_engine is not None:
@@ -3132,7 +3429,9 @@ class CorrelatorExternoInterno:
             ("TLS-PROTOCOLO-OBSOLETO", 0.14),
             ("TLS-CIFRA-FRACA", 0.12),
             ("TLS-CERT-EXPIRADO", 0.12),
+            ("TLS-HOSTNAME-DIVERGENTE", 0.10),
             ("TLS-CADEIA-NAO-CONFIAVEL", 0.10),
+            ("TLS-SEM-PFS", 0.08),
             ("TLS-CERT-EXPIRANDO", 0.04),
             ("HTTP-CORS-PERMISSIVO-CRITICO", 0.14),
             ("HTTP-BASIC-CLEARTEXT", 0.12),
@@ -3197,6 +3496,18 @@ class CorrelatorExternoInterno:
             al_red = "[CIS/KERNEL-ICMP-REDIRECT] net.ipv4.conf.all.accept_redirects = 1 ativo."
             alertas.append(al_red)
             fatores.append(("sysctl_accept_redirects", 0.05, al_red))
+        if sysctl_map.get("net.ipv4.conf.all.accept_source_route") == "1":
+            al_sr = "[CIS/KERNEL-SOURCE-ROUTE] net.ipv4.conf.all.accept_source_route = 1 ativo."
+            alertas.append(al_sr)
+            fatores.append(("sysctl_source_route", 0.05, al_sr))
+        if sysctl_map.get("net.ipv4.tcp_syncookies") == "0":
+            al_syn = "[CIS/KERNEL-SEM-SYNCOOKIES] net.ipv4.tcp_syncookies = 0 desabilitado."
+            alertas.append(al_syn)
+            fatores.append(("sysctl_syncookies", 0.05, al_syn))
+        if sysctl_map.get("kernel.randomize_va_space") in ("0", "1"):
+            al_aslr = f"[CIS/KERNEL-ASLR-FRACO] kernel.randomize_va_space = {sysctl_map.get('kernel.randomize_va_space')} (ASLR parcial/desativado)."
+            alertas.append(al_aslr)
+            fatores.append(("sysctl_aslr", 0.10, al_aslr))
         if sysctl_map.get("kernel.yama.ptrace_scope") == "0":
             al_pt = "[CIS/KERNEL-PTRACE-ABERTO] kernel.yama.ptrace_scope = 0 permite ptrace irrestrito entre processos."
             alertas.append(al_pt)
@@ -3298,6 +3609,7 @@ class CorrelatorExternoInterno:
                     fatores.append(("nfs_export_permissivo", 0.18, al_nfs))
 
         # 3d. Degrau B interno (Art of Memory Forensics / Practical Binary Analysis)
+        packet_sockets_itens: List[str] = []
         for item_int in postura.integridade_host:
             if item_int.startswith("[ld_so_preload] "):
                 al_ld = f"[ATT&CK T1574.006/LD-PRELOAD-ATIVO] Entrada em /etc/ld.so.preload detectada: {item_int[16:]}."
@@ -3308,10 +3620,16 @@ class CorrelatorExternoInterno:
                 alertas.append(al_pr)
                 fatores.append(("interface_promisc", 0.20, al_pr))
             elif item_int.startswith("[packet_socket] "):
-                al_pk = f"[ATT&CK T1040/PACKET-SOCKET-ATIVO] Socket raw/AF_PACKET ativo no kernel: {item_int[16:]}."
-                if al_pk not in alertas:
-                    alertas.append(al_pk)
-                    fatores.append(("packet_socket_ativo", 0.15, al_pk))
+                packet_sockets_itens.append(item_int[16:])
+        if packet_sockets_itens:
+            eh_eth_p_all = any(
+                len(p.split()) >= 4 and p.split()[3].lower() == "0003"
+                for p in packet_sockets_itens
+            )
+            resumo_pkt = f"{len(packet_sockets_itens)} socket(s) — ex.: {packet_sockets_itens[0]}"
+            al_pk = f"[ATT&CK T1040/PACKET-SOCKET-ATIVO] Socket raw/AF_PACKET ativo no kernel: {resumo_pkt}."
+            alertas.append(al_pk)
+            fatores.append(("packet_socket_ativo", 0.15 if eh_eth_p_all else 0.06, al_pk))
 
         if postura.status_coleta in ("PERMISSION_DENIED", "INDISPONIVEL", "SEM_CREDENCIAL_SSH"):
             alertas.append(

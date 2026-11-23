@@ -2240,6 +2240,7 @@ class ProcessadorSoberanoMotherMind:
         ferramenta: str,
         stdout: str,
         porta_hint: Optional[int],
+        args_exec: Sequence[str] = (),
     ) -> None:
         if not str(stdout or "").strip():
             return
@@ -2248,8 +2249,13 @@ class ProcessadorSoberanoMotherMind:
         if "nmap" in nome_low:
             coletados.extend(parsear_saida_nmap(stdout))
         elif "curl" in nome_low:
+            tls_url = any("https://" in str(a).lower() for a in args_exec)
             coletados.extend(
-                parsear_saida_http_cabecalhos(stdout, porta=porta_hint or 80)
+                parsear_saida_http_cabecalhos(
+                    stdout,
+                    porta=porta_hint or (443 if tls_url else 80),
+                    tls_ativo=True if tls_url else None,
+                )
             )
         else:
             coletados.extend(parsear_saida_tcp_sonda(stdout, porta_padrao=porta_hint))
@@ -2511,8 +2517,10 @@ class ProcessadorSoberanoMotherMind:
             eh_tls = (porta in (443, 8443, 9443, 465, 993, 995)) or any(
                 tok in srv_low or tok in ban_low for tok in ("https", "ssl", "tls")
             )
-            eh_http = (porta in (80, 443, 8000, 8080, 8081, 8443, 8888, 9000, 3000, 5000)) or (
-                "http" in srv_low
+            eh_http = (
+                (porta in (80, 443, 8000, 8080, 8081, 8443, 8888, 9000, 3000, 5000))
+                or ("http" in srv_low)
+                or ("http/" in ban_low)
             )
             if not eh_tls and not eh_http:
                 continue
@@ -2538,7 +2546,14 @@ class ProcessadorSoberanoMotherMind:
                             mapa_endpoints_ext[chave], ep_tls
                         )
 
-            if eh_http and ep.origem_ferramenta not in ("curl", "http_sonda"):
+            ja_tem_http_auditado = ep.origem_ferramenta in ("curl", "http_sonda") or (
+                ep.origem_ferramenta == "tcp_sonda"
+                and (
+                    any(a.startswith("[HTTP-") for a in ep.achados_seguranca)
+                    or "http/" in ban_low
+                )
+            )
+            if eh_http and not ja_tem_http_auditado:
                 permitido_http = True
                 if policy is not None:
                     dec_h = policy.avaliar(
@@ -2890,6 +2905,7 @@ class ProcessadorSoberanoMotherMind:
                 ferr_meta or res.binario,
                 res.stdout,
                 p_hint,
+                args_exec=args_meta,
             )
             linhas_onda.append(
                 f"[ONDA-RES] {res.binario} -> rc={res.returncode} | causa={res.causa.value} | {res.duracao_ms:.1f}ms | cmd={' '.join(res.comando)}"
@@ -3493,6 +3509,7 @@ class ProcessadorSoberanoMotherMind:
                 passo.ferramenta,
                 res.stdout,
                 porta_hint,
+                args_exec=passo.args,
             )
 
             linhas_passo = [
@@ -4350,30 +4367,69 @@ class ProcessadorSoberanoMotherMind:
         if h in ("analisar", "analyze"):
             if not rest:
                 return True
-            if any(
-                tok.startswith(("--ssh", "--porta-ssh", "--chave", "--passos"))
-                for tok in rest
-            ):
-                return True
             stopwords_nl = frozenset({
                 "o", "a", "os", "as", "um", "uma", "uns", "umas",
                 "este", "esse", "esta", "essa", "meu", "minha",
                 "servidor", "host", "maquina", "alvo", "porta", "portas",
-                "servico", "servicos", "tudo", "por", "para", "com",
-                "via", "de", "do", "da", "em", "no", "na", "quais", "como",
+                "servico", "servicos", "tudo", "algo", "isso", "aquilo",
+                "logs", "firewall", "sistema", "rede", "seguranca", "ssh",
+                "por", "para", "com", "via", "de", "do", "da", "em",
+                "no", "na", "quais", "como", "completamente", "totalmente",
             })
-            if len(rest) == 1:
-                tok = str(rest[0]).strip()
-                if not tok or tok.endswith("?") or tok.lower() in stopwords_nl:
-                    return False
-                return True
-            return False
+            alvo_tok = str(rest[0]).strip()
+            alvo_low = alvo_tok.lower().rstrip("?!.,;:")
+            if (
+                not alvo_tok
+                or alvo_tok.startswith("-")
+                or alvo_tok.endswith("?")
+                or alvo_low in stopwords_nl
+            ):
+                return False
+
+            flags_valor = ("--ssh", "--porta-ssh", "--chave", "--passos")
+            idx_r = 1
+            while idx_r < len(rest):
+                tok = str(rest[idx_r]).strip()
+                if any(tok.startswith(f"{flg}=") for flg in flags_valor):
+                    idx_r += 1
+                    continue
+                if tok in flags_valor:
+                    if idx_r + 1 >= len(rest):
+                        return False
+                    idx_r += 2
+                    continue
+                return False
+            return True
 
         if h in ("dossie", "dossies"):
             if not rest:
                 return True
             prim = str(rest[0]).strip().lower()
-            return prim in ("list", "export", "export-md", "run") or prim.isdigit()
+            if prim == "list":
+                return len(rest) == 1
+            if prim.isdigit():
+                return len(rest) == 1
+            if prim in ("export", "export-md"):
+                idx_e = 1
+                pos_count = 0
+                while idx_e < len(rest):
+                    tok_e = str(rest[idx_e]).strip()
+                    if tok_e == "--vault":
+                        if idx_e + 1 >= len(rest):
+                            return False
+                        idx_e += 2
+                        continue
+                    if tok_e.startswith("--vault="):
+                        idx_e += 1
+                        continue
+                    if tok_e.startswith("-") or tok_e.endswith("?"):
+                        return False
+                    pos_count += 1
+                    if pos_count > 1:
+                        return False
+                    idx_e += 1
+                return True
+            return False
 
         return False
 

@@ -1223,37 +1223,37 @@ class CockpitColoniaTUI:
             self._historico_mother.append(
                 (
                     "MOTHER",
-                    "MotherMind pronta (LLM ativo). Como operar:",
+                    "MotherMind pronta (LLM ativo). Uso:",
                 )
             )
             self._historico_mother.append(
                 (
                     "INFO",
-                    "  * Alvo externo (automatico): /analisar 192.168.1.50  ou escreva o pedido em linguagem natural",
+                    "* Externo: /analisar <ip> ou frase NL",
                 )
             )
             self._historico_mother.append(
                 (
                     "INFO",
-                    "  * Maquina local (externa + interna automatica): /analisar 127.0.0.1",
+                    "* Local: /analisar 127.0.0.1",
                 )
             )
             self._historico_mother.append(
                 (
                     "INFO",
-                    "  * Servidor remoto completo (temporariamente requer --ssh; versoes futuras buscarao acesso sozinhas):",
+                    "* Remoto (--ssh temporario; versoes futuras buscarao acesso sozinhas):",
                 )
             )
             self._historico_mother.append(
                 (
                     "INFO",
-                    "    /analisar <alvo> --ssh usuario@<alvo> [--chave ~/.ssh/id_ed25519] [--porta-ssh 22]",
+                    "  /analisar <ip> --ssh u@<ip>",
                 )
             )
             self._historico_mother.append(
                 (
                     "INFO",
-                    "  * Atalhos: /guia | /help | /dossie list | /policy list | /expand (F2) | /mouse (F3)",
+                    "* /guia /help /dossie F2=exp F3=mouse",
                 )
             )
 

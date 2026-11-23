@@ -466,7 +466,7 @@ class ClienteSporeTCP:
         timeout: float = 2.0,
     ) -> Tuple[Dict[str, object], float]:
         inicio = time.perf_counter()
-        payload_json = json.dumps(payload)
+        payload_json = json.dumps(payload) + "\n"
 
         if host.startswith("\\\\.\\pipe\\"):
             ultimo_erro = None
