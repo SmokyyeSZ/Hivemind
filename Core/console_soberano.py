@@ -45,6 +45,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -2352,6 +2353,10 @@ class ProcessadorSoberanoMotherMind:
                         linhas_web.append(f"    ! debug_trace: {dbg}")
                     for com in list(sw.get("comentarios_sensiveis", ()))[:5]:
                         linhas_web.append(f"    ! comentario: {com}")
+                    for ck in list(sw.get("cookies_inseguros", ()))[:5]:
+                        linhas_web.append(f"    ! cookie: {ck}")
+                    for sc in list(sw.get("scripts_js", ()))[:5]:
+                        linhas_web.append(f"    - script: {sc}")
                     for ach in ep.achados_seguranca:
                         if "[WEB-" in ach or "[HTTP-" in ach or "[TLS-" in ach:
                             linhas_web.append(f"    * {ach}")
@@ -2372,6 +2377,10 @@ class ProcessadorSoberanoMotherMind:
                 linhas_proto.append(f"  - E∩I {a.proto}/{a.porta} bind={a.ip_bind} proc={a.processo_interno} ({a.severidade})")
             for a in corr.loopback_ocultos:
                 linhas_proto.append(f"  - LOOPBACK {a.proto}/{a.porta} bind={a.ip_bind} proc={a.processo_interno}")
+            for a in corr.filtrados:
+                linhas_proto.append(f"  - FILTRADO {a.proto}/{a.porta} bind={a.ip_bind} proc={a.processo_interno} ({a.severidade})")
+            for a in corr.nat_ou_efemeros:
+                linhas_proto.append(f"  - NAT/EFEMERO {a.proto}/{a.porta} servico={a.servico_externo or '?'} ({a.severidade})")
             return tuple(linhas_proto)
 
         if sec == "win":
@@ -2379,7 +2388,7 @@ class ProcessadorSoberanoMotherMind:
                 f"[DOSSIE #{dossie.id or '-'} | SECAO WINDOWS INTERNALS] alvo={dossie.alvo_canonico}",
                 f"  - SO coletado no dossiê: {post.sistema_operacional or '?'} (kernel={post.kernel or '?'})",
                 f"  - Modo de coleta: {post.modo_coleta} | Status: {post.status_coleta}",
-                "  - Nota curricular: trilha Windows Internals 7e (LIVRO-04) planejada para Ciclo 010.",
+                "  - Nota curricular: trilha Windows Internals 7e (LIVRO-04 & LIVRO-16) planejada para Ciclo 010.",
             )
 
         if sec == "forense":
@@ -2753,30 +2762,28 @@ class ProcessadorSoberanoMotherMind:
                     escopo_pinado=escopo_pinado,
                     timeout_s=1.5,
                 )
+                achados_web_ep: List[str] = list(resumo_web_local.achados_web)
                 if not resumo_web_local.bloqueado_por_politica:
-                    achados_web_ep: List[str] = list(resumo_web_local.achados_web)
                     for ck_msg in resumo_web_local.cookies_inseguros:
                         for flag_ck in ("HttpOnly", "Secure", "SameSite"):
                             if flag_ck in ck_msg:
                                 tag_ck = f"[HTTP-COOKIE-SEM-{flag_ck.upper()}]"
                                 if not any(tag_ck in a for a in ep_atual.achados_seguranca):
                                     achados_web_ep.append(f"{tag_ck} {ck_msg}")
-                    ep_web = EndpointExterno(
-                        proto="tcp",
-                        porta=porta,
-                        servico=ep_atual.servico or ("https" if eh_tls else "http"),
-                        versao=ep_atual.versao,
-                        banner=ep_atual.banner,
-                        origem_ferramenta="web_sonda",
-                        achados_seguranca=tuple(achados_web_ep),
-                        rotas_web_descobertas=tuple(r.caminho for r in resumo_web_local.rotas_descobertas),
-                        stack_web=resumo_web_local.stack_detectada,
-                        superficie_web_resumo=resumo_web_local.to_dict(),
-                    )
-                    mapa_endpoints_ext[chave] = self._mesclar_endpoint_externo(ep_atual, ep_web)
-                    fez_web = True
-                else:
-                    resumo_web_local = None
+                ep_web = EndpointExterno(
+                    proto="tcp",
+                    porta=porta,
+                    servico=ep_atual.servico or ("https" if eh_tls else "http"),
+                    versao=ep_atual.versao,
+                    banner=ep_atual.banner,
+                    origem_ferramenta="web_sonda",
+                    achados_seguranca=tuple(achados_web_ep),
+                    rotas_web_descobertas=tuple(r.caminho for r in resumo_web_local.rotas_descobertas),
+                    stack_web=resumo_web_local.stack_detectada,
+                    superficie_web_resumo=resumo_web_local.to_dict(),
+                )
+                mapa_endpoints_ext[chave] = self._mesclar_endpoint_externo(ep_atual, ep_web)
+                fez_web = True
 
             if ep_tls is not None or ep_http is not None or fez_web:
                 inspecionados += 1
@@ -3176,6 +3183,9 @@ class ProcessadorSoberanoMotherMind:
 
         auditoria_ativa = bool(auditoria_completa_servidor)
         txt_op_low = str(texto_operador or "").lower()
+        txt_op_ascii = "".join(
+            ch for ch in unicodedata.normalize("NFKD", txt_op_low) if not unicodedata.combining(ch)
+        )
         if modo_web is not None and str(modo_web).strip():
             mw_norm = str(modo_web).strip().upper()
             if mw_norm in ("DESATIVADA", "OFF", "SEM_WEB"):
@@ -3184,11 +3194,14 @@ class ProcessadorSoberanoMotherMind:
                 modo_web_eff = MODO_WEB_RAPIDA
             else:
                 modo_web_eff = MODO_WEB_COMPLETA
-        elif "--sem-web" in txt_op_low or "sem varredura web" in txt_op_low or "sem web" in txt_op_low:
+        elif any(
+            tok in txt_op_ascii
+            for tok in ("--sem-web", "sem varredura web", "sem analise web", "sem mapeamento web", "sem web")
+        ):
             modo_web_eff = MODO_WEB_DESATIVADA
         elif any(
-            tok in txt_op_low
-            for tok in ("--web-rapido", "analise rapida", "análise rápida", "varredura web rapida", "varredura rapida", "web rapido")
+            tok in txt_op_ascii
+            for tok in ("--web-rapido", "analise rapida", "analise web rapida", "varredura web rapida", "varredura rapida", "web rapido")
         ):
             modo_web_eff = MODO_WEB_RAPIDA
         else:
@@ -4762,6 +4775,17 @@ class ProcessadorSoberanoMotherMind:
                 if len(rest) == 2 and str(rest[1]).strip().startswith("--secao="):
                     return str(rest[1]).strip().split("=", 1)[1].strip().lower() in secoes_ok
                 return False
+            stopwords_dossie = frozenset({"run", "salvo", "salva", "atual", "recente", "ultimo", "ultima", "o", "a"})
+            if (
+                prim not in stopwords_dossie
+                and not prim.startswith("-")
+                and not prim.endswith("?")
+            ):
+                secoes_ok = ("web", "proto", "win", "forense", "defesa")
+                if len(rest) == 3 and str(rest[1]).strip() == "--secao":
+                    return str(rest[2]).strip().lower() in secoes_ok
+                if len(rest) == 2 and str(rest[1]).strip().startswith("--secao="):
+                    return str(rest[1]).strip().split("=", 1)[1].strip().lower() in secoes_ok
             if prim in ("export", "export-md"):
                 idx_e = 1
                 pos_count = 0

@@ -17,20 +17,27 @@ e Zero Mocks:
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from typing import Any, Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+TESTS_ROOT = Path(__file__).resolve().parent
+if str(TESTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(TESTS_ROOT))
 
 from Core.academia_recon import AcademiaReconMotherMind  # noqa: E402
 from Core.analisador_servidor import (  # noqa: E402
@@ -55,12 +62,14 @@ from Core.especialidades_catalogo import (  # noqa: E402
     STATUS_BLOQUEADO_ENCRYPT,
     STATUS_DUPLICATA,
     STATUS_IMPLEMENTADO,
+    STATUS_PLANEJADO,
     listar_catalogo_livros,
     resumo_curriculo,
 )
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM  # noqa: E402
 from Core.policy_engine import EfeitoPolitica  # noqa: E402
 from mother import MotherMind  # noqa: E402
+from test_ciclo_007_expansao_ux import _gerar_certificado_autoassinado_real  # noqa: E402
 
 
 class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
@@ -168,9 +177,31 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
         self.assertEqual(wahh.status, STATUS_IMPLEMENTADO)
         self.assertEqual(wahh.ciclo_alvo, "Ciclo 008")
 
+        mem_for = [s for s in CATALOGO_LIVROS_ACERVO if s.id_livro == "LIVRO-05-ART-OF-MEMORY-FORENSICS"][0]
+        self.assertEqual(mem_for.ciclo_alvo, "Ciclo 011")
+
+        win_p2 = [s for s in CATALOGO_LIVROS_ACERVO if s.id_livro == "LIVRO-16-SAMPLE-9780135462409"][0]
+        self.assertEqual(win_p2.status, STATUS_PLANEJADO)
+        self.assertEqual(win_p2.ciclo_alvo, "Ciclo 010")
+        self.assertIn("Windows Internals", win_p2.titulo)
+
+        ev_edr = [s for s in CATALOGO_LIVROS_ACERVO if s.id_livro == "LIVRO-12-EVADING-EDR"][0]
+        self.assertEqual(ev_edr.status, STATUS_PLANEJADO)
+        self.assertEqual(ev_edr.ciclo_alvo, "Ciclo 012")
+
         thp3 = [s for s in CATALOGO_LIVROS_ACERVO if s.id_livro == "LIVRO-17-HACKER-PLAYBOOK-3"][0]
         self.assertEqual(thp3.status, STATUS_BLOQUEADO_ENCRYPT)
         self.assertEqual(thp3.paginas, 0)
+
+        # Verifica correspondência real de SHA-256 e tamanho em disco para os 17 PDFs
+        livros_dir = REPO_ROOT.parent / "Livros"
+        if livros_dir.is_dir():
+            for spec in CATALOGO_LIVROS_ACERVO:
+                arq_pdf = livros_dir / spec.arquivo_pdf
+                self.assertTrue(arq_pdf.is_file(), msg=f"PDF ausente: {arq_pdf}")
+                raw_pdf = arq_pdf.read_bytes()
+                self.assertEqual(len(raw_pdf), spec.tamanho_bytes)
+                self.assertEqual(hashlib.sha256(raw_pdf).hexdigest(), spec.sha256)
 
         sem_dups = listar_catalogo_livros(incluir_duplicatas=False)
         self.assertEqual(len(sem_dups), 14)
@@ -180,6 +211,8 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
         self.assertEqual(res["total_arquivos_catalogados"], 17)
         self.assertEqual(res["total_hashes_unicos"], 16)
         self.assertEqual(res["implementados"], 1)
+        self.assertEqual(res["planejados_fase_1"], 9)
+        self.assertEqual(res["fase_2_estrategias"], 3)
         self.assertEqual(res["bloqueados_encrypt"], 1)
 
         proc_cli = subprocess.run(
@@ -225,7 +258,11 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
                         "<form action='/upload' method='POST' enctype='multipart/form-data'>"
                         "<input type='file' name='arquivo'><input type='password' name='pin'>"
                         "</form>"
+                        "<form action='/login-nao-fechado' method='POST'><input type='password' name='pwd'>"
                         "<a href='/painel-interno'>Interno</a>"
+                        "<a href='JavaScript:void(0)'>JS</a>"
+                        "<a href='MAILTO:sec@lab.local'>Mail</a>"
+                        f"<a href='https://127.0.0.1:{self.server.server_address[1]}/cross-scheme'>Cross</a>"
                         "<a href='https://externo-fora.invalid/exfil'>Fora</a>"
                         "<script src='/static/app.js'></script>"
                         "</body></html>"
@@ -337,6 +374,11 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
             self.assertTrue(comp.robots_txt_presente)
             self.assertTrue(comp.sitemap_xml_presente)
             self.assertTrue(any(f.tem_upload and f.tem_password for f in comp.formularios))
+            self.assertTrue(any(f.action == "/login-nao-fechado" and f.tem_password for f in comp.formularios))
+            self.assertNotIn("/void(0)", rotas_requisitadas)
+            self.assertNotIn("/sec@lab.local", rotas_requisitadas)
+            self.assertNotIn("/cross-scheme", rotas_requisitadas)
+            self.assertTrue(any("127.0.0.1" in u and "cross-scheme" in u for u in comp.links_externos_ignorados))
             self.assertTrue(any("10.10.0.5" in c for c in comp.comentarios_sensiveis))
             self.assertTrue(any("Python Traceback" in d for d in comp.debug_traces))
             self.assertTrue(any("SESSIONID" in ck for ck in comp.cookies_inseguros))
@@ -419,6 +461,16 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
             self.assertNotIn("/admin", caminhos)
             self.assertFalse(any("[WEB-VCS-OU-ENV-EXPOSTO]" in a for a in res.achados_web))
 
+            # Modo RAPIDA também descarta soft-404 catch-all sem gerar falso positivo de /admin
+            res_rap_404 = analisar_superficie_web_alvo(
+                "127.0.0.1",
+                porta=porta,
+                modo_web=MODO_WEB_RAPIDA,
+                escopo_pinado=frozenset({"127.0.0.1"}),
+            )
+            self.assertNotIn("/admin", {r.caminho for r in res_rap_404.rotas_descobertas})
+            self.assertFalse(any("[WEB-ADMIN-EXPOSTO]" in a for a in res_rap_404.achados_web))
+
             # Target Scope Pinning rejeita alvo fora do escopo antes de abrir qualquer socket
             vetado = analisar_superficie_web_alvo(
                 "198.51.100.77",
@@ -476,7 +528,48 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
             )
             self.assertLessEqual(res_lim.rotas_testadas, 4)
 
-            # Regra CRUD DENY bloqueia web_sonda sem enviar requisições HTTP
+            # Reset para aberto e testa rate_limit_por_min=3 sobre web_sonda
+            pe.atualizar_config_colonia(web_max_rotas_crawl=0, web_profundidade_crawl=0)
+            pe.criar_regra(
+                nome="allow_web_rate_3",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=("127.0.0.1",),
+                portas=(porta,),
+                ferramentas=("web_sonda",),
+                rate_limit_por_min=3,
+            )
+            res_rate = analisar_superficie_web_alvo(
+                "127.0.0.1",
+                porta=porta,
+                policy_engine=pe,
+                escopo_pinado=frozenset({"127.0.0.1"}),
+            )
+            self.assertEqual(res_rate.rotas_testadas, 3)
+            self.assertTrue(any("RATE_LIMIT" in e for e in res_rate.erros_nao_fatais))
+
+            # DENY em http_sonda bloqueia todo enriquecimento HTTP (contrato Ciclo 007)
+            pe.limpar_todas_regras()
+            pe.criar_regra(
+                nome="deny_http_sonda_only",
+                efeito=EfeitoPolitica.DENY,
+                escopo_alvos=("127.0.0.1",),
+                portas=(porta,),
+                ferramentas=("http_sonda",),
+            )
+            mapa_ep_indep = {("tcp", porta): EndpointExterno(proto="tcp", porta=porta, servico="http")}
+            linhas_http_deny = proc._enriquecer_superficie_externa_tls_http(
+                alvo_missao="127.0.0.1",
+                escopo_pinado=frozenset({"127.0.0.1"}),
+                mapa_endpoints_ext=mapa_ep_indep,
+                callback_progresso=None,
+                motor_tag="TEST",
+                modo_web=MODO_WEB_RAPIDA,
+            )
+            self.assertEqual(linhas_http_deny, ())
+            self.assertIsNone(mapa_ep_indep[("tcp", porta)].superficie_web_resumo)
+
+            # Regra CRUD DENY bloqueia web_sonda sem enviar requisições HTTP e registra [WEB-BLOQUEADO-POLITICA]
+            pe.limpar_todas_regras()
             pe.criar_regra(
                 nome="deny_web_sonda_lab",
                 efeito=EfeitoPolitica.DENY,
@@ -484,6 +577,16 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
                 portas=(porta,),
                 ferramentas=("web_sonda",),
             )
+            mapa_ep_deny = {("tcp", porta): EndpointExterno(proto="tcp", porta=porta, servico="http")}
+            proc._enriquecer_superficie_externa_tls_http(
+                alvo_missao="127.0.0.1",
+                escopo_pinado=frozenset({"127.0.0.1"}),
+                mapa_endpoints_ext=mapa_ep_deny,
+                callback_progresso=None,
+                motor_tag="TEST",
+                modo_web=MODO_WEB_RAPIDA,
+            )
+            self.assertTrue(any("[WEB-BLOQUEADO-POLITICA]" in a for a in mapa_ep_deny[("tcp", porta)].achados_seguranca))
             qtd_antes = len(requisicoes)
             res_deny = analisar_superficie_web_alvo(
                 "127.0.0.1",
@@ -608,6 +711,7 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
 
             proc = ProcessadorSoberanoMotherMind(mother=mother)
             self.assertTrue(proc._eh_comando_cli_sem_barra("dossie", [str(did), "--secao", "web"]))
+            self.assertTrue(proc._eh_comando_cli_sem_barra("dossie", ["127.0.0.1", "--secao", "web"]))
             self.assertFalse(proc._eh_comando_cli_sem_barra("dossie", [str(did), "tem", "alerta?"]))
 
             resp_sec = proc.processar_entrada(f"/dossie {did} --secao web")
@@ -615,6 +719,10 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
             sec_txt = "\n".join(resp_sec.linhas_detalhe)
             self.assertIn("SECAO WEB (WAHH 2e)", sec_txt)
             self.assertIn("/.git/HEAD", sec_txt)
+
+            resp_sec_ip = proc.processar_entrada("dossie 127.0.0.1 --secao proto")
+            self.assertTrue(resp_sec_ip.executado_autonomamente)
+            self.assertIn("SECAO PROTOCOLOS & REDE", "\n".join(resp_sec_ip.linhas_detalhe))
 
             proc_show = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "main.py"), "dossie", "show", str(did), "--secao", "web", "--db", self.db_path],
@@ -722,10 +830,10 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
             assert ep_sem is not None
             self.assertIsNone(ep_sem.superficie_web_resumo)
 
-            # 7. Linguagem natural 'analise rapida' ativa modo RAPIDA
+            # 7. Linguagem natural 'varredura rápida' (com acento) ativa modo RAPIDA
             estado_oll["turnos"] = 0
             resp_rap_nl = proc.executar_plano_cognitivo_multipasso(
-                texto_operador="faca analise rapida em 127.0.0.1",
+                texto_operador="faca varredura rápida em 127.0.0.1",
                 escopo_extra=("127.0.0.1",),
                 auditoria_completa_servidor=True,
             )
@@ -746,6 +854,223 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
             mother.fechar()
             self._encerrar_servidor_http(srv_oll, th_oll)
             self._encerrar_servidor_http(srv_web, th_web)
+
+    def test_7_tls_real_keepalive_chunked_e_cli_subprocess_completo(self) -> None:
+        """Valida usar_tls=True real, Keep-Alive HTTP/1.1, chunked, TLS EOF abrupto e subcomandos CLI."""
+        # 1. TLS real com certificado ECDSA P-256 autoassinado
+        cert_p, key_p = _gerar_certificado_autoassinado_real(self.tmpdir.name)
+
+        class _HandlerHttpsCiclo008(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+            def do_GET(self) -> None:
+                if self.path == "/":
+                    b = b"<html><title>TLS</title><body><a href='/sec-tls'>Sec</a></body></html>"
+                    ct = "text/html"
+                elif self.path == "/sec-tls":
+                    b = b"<html><body>TLS OK</body></html>"
+                    ct = "text/html"
+                elif self.path == "/.git/HEAD":
+                    b = b"ref: refs/heads/main\n"
+                    ct = "text/plain"
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Set-Cookie", "SIDTLS=abc; Path=/")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        srv_tls = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HandlerHttpsCiclo008)
+        ctx_srv = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx_srv.load_cert_chain(certfile=cert_p, keyfile=key_p)
+        srv_tls.socket = ctx_srv.wrap_socket(srv_tls.socket, server_side=True)
+        th_tls = threading.Thread(target=srv_tls.serve_forever, daemon=True)
+        th_tls.start()
+        try:
+            res_tls = analisar_superficie_web_alvo(
+                "127.0.0.1",
+                porta=int(srv_tls.server_address[1]),
+                usar_tls=True,
+                modo_web=MODO_WEB_RAPIDA,
+                timeout_s=2.0,
+            )
+            caminhos_tls = {r.caminho for r in res_tls.rotas_descobertas}
+            self.assertIn("/", caminhos_tls)
+            self.assertIn("/.git/HEAD", caminhos_tls)
+            self.assertIn("/sec-tls", caminhos_tls)
+            self.assertTrue(any("Secure" in ck for ck in res_tls.cookies_inseguros))
+            self.assertTrue(any("[WEB-VCS-OU-ENV-EXPOSTO]" in a for a in res_tls.achados_web))
+        finally:
+            self._encerrar_servidor_http(srv_tls, th_tls)
+
+        # 1b. TLS EOF abrupto sem close_notify preserva cabeçalhos e corpo já recebidos
+        from Core.analise_web_superficie import _requisicao_http_bruta
+
+        lsock_eof = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lsock_eof.bind(("127.0.0.1", 0))
+        lsock_eof.listen(2)
+        porta_eof = int(lsock_eof.getsockname()[1])
+
+        def _srv_tls_eof() -> None:
+            with lsock_eof:
+                conn_e, _ = lsock_eof.accept()
+                with ctx_srv.wrap_socket(conn_e, server_side=True) as sconn_e:
+                    sconn_e.recv(1024)
+                    sconn_e.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nEOF_NO_CL")
+                    sconn_e.shutdown(socket.SHUT_RDWR)
+
+        th_eof = threading.Thread(target=_srv_tls_eof, daemon=True)
+        th_eof.start()
+        st_eof, _, body_eof = _requisicao_http_bruta("127.0.0.1", porta_eof, "/", usar_tls=True, timeout_s=1.5)
+        th_eof.join(timeout=2.0)
+        self.assertEqual(st_eof, 200)
+        self.assertEqual(body_eof, b"EOF_NO_CL")
+
+        # 2. HTTP/1.1 Keep-Alive (não fecha socket após Content-Length) + Transfer-Encoding: chunked
+
+        lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(4)
+        porta_raw = int(lsock.getsockname()[1])
+        parar_raw = threading.Event()
+        conns_raw: List[socket.socket] = []
+
+        def _srv_raw() -> None:
+            lsock.settimeout(0.2)
+            while not parar_raw.is_set():
+                try:
+                    conn, _ = lsock.accept()
+                except (TimeoutError, OSError):
+                    continue
+                req = conn.recv(2048)
+                if b"GET /chunked" in req:
+                    resp = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Content-Type: text/plain\r\n\r\n"
+                        b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                    )
+                else:
+                    body = b"<html><body>keep-alive-ok</body></html>"
+                    resp = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/html\r\n"
+                        b"Connection: keep-alive\r\n"
+                        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                        + body
+                    )
+                conn.sendall(resp)
+                conns_raw.append(conn)  # Mantém aberto intencionalmente até teardown
+
+        th_raw = threading.Thread(target=_srv_raw, daemon=True)
+        th_raw.start()
+        try:
+            t0 = time.monotonic()
+            st_ka, _, body_ka = _requisicao_http_bruta("127.0.0.1", porta_raw, "/", usar_tls=False, timeout_s=1.5)
+            dt_ka = time.monotonic() - t0
+            self.assertEqual(st_ka, 200)
+            self.assertIn(b"keep-alive-ok", body_ka)
+            self.assertLess(dt_ka, 0.8)
+
+            st_ch, _, body_ch = _requisicao_http_bruta("127.0.0.1", porta_raw, "/chunked", usar_tls=False, timeout_s=1.5)
+            self.assertEqual(st_ch, 200)
+            self.assertEqual(body_ch, b"hello world")
+        finally:
+            parar_raw.set()
+            th_raw.join(timeout=2.0)
+            for c_raw in conns_raw:
+                c_raw.close()
+            lsock.close()
+
+        # 3. Subcomandos CLI reais (meta sync-recon, policy config-set, dossie run, meta train-recon, meta export-dataset)
+        class _HandlerWebCLI(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+            def do_GET(self) -> None:
+                if self.path == "/":
+                    b = b"<html><title>CLI</title><body>OK</body></html>"
+                elif self.path == "/.git/HEAD":
+                    b = b"ref: refs/heads/main\n"
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        srv_cli_w, porta_cli_w, th_cli_w = self._iniciar_servidor_http(_HandlerWebCLI)
+        srv_cli_o, porta_cli_o, th_cli_o, est_cli = self._iniciar_ollama_loopback(porta_alvo_web=porta_cli_w)
+        cli_db = os.path.join(self.tmpdir.name, "cli_sub.db")
+        endp_cli = f"http://127.0.0.1:{porta_cli_o}"
+        try:
+            p_sync = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "main.py"), "meta", "sync-recon", "--db", cli_db, "--json"],
+                capture_output=True, text=True, encoding="utf-8", timeout=20.0,
+            )
+            self.assertEqual(p_sync.returncode, 0, msg=p_sync.stderr)
+            d_sync = json.loads(p_sync.stdout)
+            self.assertEqual(d_sync["total_especialidades"], 4)
+
+            p_cfg = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "main.py"), "policy", "config-set",
+                    "--db", cli_db, "--web-max-rotas-crawl", "10", "--web-profundidade-crawl", "1", "--json",
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=20.0,
+            )
+            self.assertEqual(p_cfg.returncode, 0, msg=p_cfg.stderr)
+            d_cfg = json.loads(p_cfg.stdout)
+            self.assertEqual(d_cfg["web_max_rotas_crawl"], 10)
+            self.assertEqual(d_cfg["web_profundidade_crawl"], 1)
+
+            p_run = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "main.py"), "dossie", "run", "127.0.0.1",
+                    "--web-rapido", "--db", cli_db, "--endpoint", endp_cli, "--json",
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=30.0,
+            )
+            self.assertEqual(p_run.returncode, 0, msg=p_run.stderr)
+            d_run = json.loads(p_run.stdout)
+            self.assertTrue(d_run["executado_autonomamente"])
+
+            est_cli["turnos"] = 0
+            p_tr = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "main.py"), "meta", "train-recon",
+                    "--missao", "mapeamento_web", "--alvo", "127.0.0.1",
+                    "--db", cli_db, "--endpoint", endp_cli, "--modo-llm", "ollama", "--json",
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=30.0,
+            )
+            self.assertEqual(p_tr.returncode, 0, msg=p_tr.stderr)
+            d_tr = json.loads(p_tr.stdout)
+            self.assertTrue(d_tr["sucesso"])
+
+            out_ds = os.path.join(self.tmpdir.name, "cli_chatml.jsonl")
+            p_ds = subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "main.py"), "meta", "export-dataset",
+                    "--db", cli_db, "--saida", out_ds, "--formato", "chatml", "--json",
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=20.0,
+            )
+            self.assertEqual(p_ds.returncode, 0, msg=p_ds.stderr)
+            self.assertGreaterEqual(json.loads(p_ds.stdout)["registros_exportados"], 10)
+        finally:
+            self._encerrar_servidor_http(srv_cli_o, th_cli_o)
+            self._encerrar_servidor_http(srv_cli_w, th_cli_w)
 
 
 if __name__ == "__main__":

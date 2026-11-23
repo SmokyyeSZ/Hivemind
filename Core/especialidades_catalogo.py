@@ -170,12 +170,12 @@ CATALOGO_LIVROS_ACERVO: Tuple[EspecialidadeLivroSpec, ...] = (
         tamanho_bytes=27880052,
         paginas=914,
         macro_fase="Macro-Fase 1 — Análise e Reconhecimento",
-        ciclo_alvo="Ciclo 010",
+        ciclo_alvo="Ciclo 011",
         status=STATUS_PLANEJADO,
         dominio="forense_memoria",
         resumo_escopo=(
-            "Inspeção forense de RAM e processos em Linux/Windows (detecção de "
-            "process hollowing, hooks em userland, handles anômalos e sockets ocultos)."
+            "Inspeção forense de RAM e processos em Linux/Windows (anomalias live "
+            "/proc/<pid>/maps rwx/(deleted), comm≠cmdline, drivers e sockets ocultos)."
         ),
         capitulos_foco=(
             "Aquisição Volátil & Perfis de Kernel",
@@ -257,6 +257,7 @@ CATALOGO_LIVROS_ACERVO: Tuple[EspecialidadeLivroSpec, ...] = (
             "Sockets brutos, captura/scapy, proxies TCP, automação web, ctypes/Win32 "
             "e módulos avançados de atuação programática."
         ),
+        observacao="Capítulos read-only (Cap. 2-3, 5, 11) servem de referência auxiliar nos Ciclos 009 e 011.",
     ),
     EspecialidadeLivroSpec(
         id_livro="LIVRO-10-BLACK-HAT-PYTHON-2E-COPIA",
@@ -289,6 +290,7 @@ CATALOGO_LIVROS_ACERVO: Tuple[EspecialidadeLivroSpec, ...] = (
             "Cadeias táticas de validação de exploração, pós-exploração e "
             "movimentação controlada em laboratório."
         ),
+        observacao="Capítulos read-only de OSINT/inventário (Cap. 5-7, 13) apoiam os Ciclos 009 e 010.",
     ),
     EspecialidadeLivroSpec(
         id_livro="LIVRO-12-EVADING-EDR",
@@ -298,14 +300,18 @@ CATALOGO_LIVROS_ACERVO: Tuple[EspecialidadeLivroSpec, ...] = (
         sha256="c26610089499d1f366abbc12851b5cc636feb9f7c6e309b3baabb85a362a8b34",
         tamanho_bytes=13830270,
         paginas=315,
-        macro_fase="Macro-Fase 2 — Estratégias, Automação e Ofensiva",
-        ciclo_alvo="Fase 2",
-        status=STATUS_FASE_2_ESTRATEGIAS,
-        dominio="evasao_edr_telemetria",
+        macro_fase="Macro-Fase 1 — Análise e Reconhecimento",
+        ciclo_alvo="Ciclo 012",
+        status=STATUS_PLANEJADO,
+        dominio="telemetria_defesa",
         resumo_escopo=(
-            "Telemetria ETW, hooks de userland em ntdll, callbacks de kernel e "
-            "validação de cobertura/resiliência contra sensores EDR."
+            "Auditoria defensiva somente-leitura de cobertura de sensores EDR: "
+            "minifiltros (fltmc), ELAM, WFP, ETW-TI/Sysmon, AMSI e mitigações ativas."
         ),
+        capitulos_foco=(
+            "Cap. 1-12: Telemetria ETW-TI, Minifiltros, Callbacks & Visibilidade Defensiva",
+        ),
+        observacao="Aplicação em visibilidade defensiva no Ciclo 012; medição Purple Team em VM na Macro-Fase 2/3.",
     ),
     EspecialidadeLivroSpec(
         id_livro="LIVRO-13-EVASIVE-MALWARE-APPENDIX-A",
@@ -315,11 +321,15 @@ CATALOGO_LIVROS_ACERVO: Tuple[EspecialidadeLivroSpec, ...] = (
         sha256="c7aafe10df2512a4cfdd5a7fd7796b8cc57a9c3779a357a292c5af1bd4bc8a73",
         tamanho_bytes=2074616,
         paginas=42,
-        macro_fase="Macro-Fase 2 — Estratégias, Automação e Ofensiva",
-        ciclo_alvo="Fase 2",
-        status=STATUS_FASE_2_ESTRATEGIAS,
-        dominio="evasao_edr_telemetria",
-        resumo_escopo="Referência complementar de técnicas evasivas e detecção heurística.",
+        macro_fase="Macro-Fase 1 — Análise e Reconhecimento",
+        ciclo_alvo="Ciclo 012",
+        status=STATUS_PLANEJADO,
+        dominio="telemetria_defesa",
+        resumo_escopo=(
+            "Checklist de arquitetura isolada de laboratório/VMs e higiene "
+            "pré-voo para ambientes controlados."
+        ),
+        capitulos_foco=("Appendix A: Arquitetura Isolada de Laboratório & VMs",),
     ),
     EspecialidadeLivroSpec(
         id_livro="LIVRO-14-RED-TEAM-OPERATIONS-PT1",
@@ -333,7 +343,7 @@ CATALOGO_LIVROS_ACERVO: Tuple[EspecialidadeLivroSpec, ...] = (
         ciclo_alvo="Fase 2",
         status=STATUS_FASE_2_ESTRATEGIAS,
         dominio="desenvolvimento_red_team",
-        resumo_escopo="Fundamentos de emulação adversarial e desenvolvimento Red Team.",
+        resumo_escopo="Glossário RoE, taxonomia TTP e fundamentos estruturais para Macro-Fases 2 e 3.",
     ),
     EspecialidadeLivroSpec(
         id_livro="LIVRO-15-FROM-DAY-ZERO-TO-ZERO-DAY",
@@ -343,25 +353,33 @@ CATALOGO_LIVROS_ACERVO: Tuple[EspecialidadeLivroSpec, ...] = (
         sha256="19f1bfab0d14bf20dcd3ffdb623c0985418a53bb6332a4f530bc0b630e74696b",
         tamanho_bytes=3350757,
         paginas=38,
-        macro_fase="Macro-Fase 2 — Estratégias, Automação e Ofensiva",
-        ciclo_alvo="Fase 2",
-        status=STATUS_FASE_2_ESTRATEGIAS,
-        dominio="pesquisa_vulnerabilidades",
-        resumo_escopo="Metodologia de descoberta de variantes e análise sink-to-source.",
+        macro_fase="Macro-Fase 1 — Análise e Reconhecimento",
+        ciclo_alvo="Ciclo 012",
+        status=STATUS_PLANEJADO,
+        dominio="auditoria_configs",
+        resumo_escopo=(
+            "Metodologia source-to-sink aplicada à auditoria estática somente-leitura "
+            "de configurações e scripts de serviço."
+        ),
+        capitulos_foco=("Sample Chapter: Metodologia Source-to-Sink em Revisão Estática",),
     ),
     EspecialidadeLivroSpec(
         id_livro="LIVRO-16-SAMPLE-9780135462409",
         arquivo_pdf="9780135462409_Sample.pdf",
-        titulo="Reference Sample (ISBN 978-0-13-546240-9)",
-        autores="Acervo Complementar",
+        titulo="Windows Internals, Part 2 (7th Edition) — Sample",
+        autores="Andrea Allievi, Alex Ionescu, Mark E. Russinovich, David A. Solomon",
         sha256="80ba718a18476b3420c85fac1ea0523cfd155ad47b6237eae559fea383619c6f",
         tamanho_bytes=1938926,
         paginas=77,
-        macro_fase="Macro-Fase 2 — Estratégias, Automação e Ofensiva",
-        ciclo_alvo="Fase 2",
-        status=STATUS_FASE_2_ESTRATEGIAS,
-        dominio="referencia_editorial",
-        resumo_escopo="Capítulo de amostra técnica complementar do acervo local.",
+        macro_fase="Macro-Fase 1 — Análise e Reconhecimento",
+        ciclo_alvo="Ciclo 010",
+        status=STATUS_PLANEJADO,
+        dominio="arquitetura_windows",
+        resumo_escopo=(
+            "Capítulo de amostra (ISBN 978-0-13-546240-9) cobrindo segurança interna "
+            "Windows Server, VBS/HVCI, Credential Guard e mitigações."
+        ),
+        capitulos_foco=("Part 2 Cap. 9: Windows Security, VBS/HVCI & Credential Guard",),
     ),
     EspecialidadeLivroSpec(
         id_livro="LIVRO-17-HACKER-PLAYBOOK-3",

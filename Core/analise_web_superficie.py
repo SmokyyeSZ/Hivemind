@@ -18,6 +18,7 @@ import ssl
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zlib
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
@@ -105,6 +106,7 @@ ROTAS_CRITICAS_WAHH2E: Tuple[str, ...] = (
     "/redoc",
     # Observabilidade, healthchecks e diagnósticos/debug
     "/metrics",
+    "/prometheus",
     "/health",
     "/healthz",
     "/readyz",
@@ -148,6 +150,7 @@ _ROTAS_API_DOCS: FrozenSet[str] = frozenset({
 
 _ROTAS_METRICS: FrozenSet[str] = frozenset({
     "/metrics",
+    "/prometheus",
     "/server-status",
     "/server-info",
 })
@@ -378,6 +381,8 @@ class _ExtratorHTMLSuperficie(html.parser.HTMLParser):
             if nome_meta in ("generator", "framework") and attr_map.get("content", "").strip():
                 self.generators.append(attr_map["content"].strip()[:80])
         elif tag_l == "form":
+            if self._form_atual is not None:
+                self.forms.append(self._form_atual)
             self._form_atual = {
                 "action": attr_map.get("action", "").strip() or "",
                 "metodo": (attr_map.get("method", "GET").strip() or "GET").upper(),
@@ -400,6 +405,12 @@ class _ExtratorHTMLSuperficie(html.parser.HTMLParser):
         if tag_l == "title":
             self._em_title = False
         elif tag_l == "form" and self._form_atual is not None:
+            self.forms.append(self._form_atual)
+            self._form_atual = None
+
+    def close(self) -> None:
+        super().close()
+        if self._form_atual is not None:
             self.forms.append(self._form_atual)
             self._form_atual = None
 
@@ -470,6 +481,115 @@ def _decodificar_chunked(payload: bytes) -> bytes:
     return bytes(saida[:_MAX_BODY_BYTES])
 
 
+def _chunked_completo(payload: bytes) -> bool:
+    """Verifica se o payload chunked já contém o chunk terminal `0\\r\\n...\\r\\n`."""
+    pos = 0
+    total = len(payload)
+    while pos < total:
+        fim_linha = payload.find(b"\r\n", pos)
+        if fim_linha == -1:
+            return False
+        tam_txt = payload[pos:fim_linha].split(b";", 1)[0].strip()
+        try:
+            tam = int(tam_txt, 16)
+        except ValueError:
+            return False
+        pos = fim_linha + 2
+        if tam < 0:
+            return False
+        if tam == 0:
+            if pos + 2 <= total and payload[pos:pos + 2] == b"\r\n":
+                return True
+            return payload.find(b"\r\n\r\n", fim_linha) != -1
+        if pos + tam + 2 > total:
+            return False
+        pos += tam + 2
+    return False
+
+
+def _analisar_metadados_cabecalho_bruto(cab_raw: bytes) -> Tuple[int, Optional[int], bool]:
+    """Extrai `(status_code, content_length, eh_chunked)` de cabeçalhos já recebidos."""
+    linhas = cab_raw.decode("iso-8859-1", errors="replace").splitlines()
+    status_code = 0
+    if linhas:
+        m_st = re.match(r"HTTP/\d(?:\.\d)?\s+(\d{3})", linhas[0].strip())
+        if m_st:
+            status_code = int(m_st.group(1))
+    content_length: Optional[int] = None
+    eh_chunked = False
+    for ln in linhas[1:]:
+        if ":" not in ln:
+            continue
+        k, v = ln.split(":", 1)
+        kl = k.strip().lower()
+        vl = v.strip().lower()
+        if kl == "transfer-encoding" and "chunked" in vl:
+            eh_chunked = True
+        elif kl == "content-length":
+            try:
+                content_length = max(0, int(vl))
+            except ValueError:
+                pass
+    return status_code, content_length, eh_chunked
+
+
+def _ler_resposta_http_stream(conn: Any, limite_leitura: int) -> bytes:
+    """Lê resposta HTTP/1.x encerrando imediatamente após Content-Length, chunk final ou EOF."""
+    buf = bytearray()
+    cab_fim_idx = -1
+    sep_len = 4
+    status_code = 0
+    content_length: Optional[int] = None
+    eh_chunked = False
+
+    while len(buf) < limite_leitura:
+        try:
+            bloco = conn.recv(8192)
+        except (TimeoutError, ssl.SSLEOFError):
+            if cab_fim_idx != -1:
+                break
+            raise
+        if not bloco:
+            break
+        buf.extend(bloco)
+
+        if cab_fim_idx == -1:
+            idx_crlf = buf.find(b"\r\n\r\n")
+            idx_lf = buf.find(b"\n\n")
+            if idx_crlf != -1 and (idx_lf == -1 or idx_crlf <= idx_lf):
+                cab_fim_idx = idx_crlf
+                sep_len = 4
+            elif idx_lf != -1:
+                cab_fim_idx = idx_lf
+                sep_len = 2
+
+            if cab_fim_idx != -1:
+                status_code, content_length, eh_chunked = _analisar_metadados_cabecalho_bruto(
+                    bytes(buf[:cab_fim_idx])
+                )
+                if status_code in (204, 304) or content_length == 0:
+                    break
+
+        if cab_fim_idx != -1:
+            corpo_atual = bytes(buf[cab_fim_idx + sep_len:])
+            if content_length is not None and len(corpo_atual) >= min(content_length, _MAX_BODY_BYTES):
+                break
+            if eh_chunked and _chunked_completo(corpo_atual):
+                break
+
+    return bytes(buf)
+
+
+def _sanitizar_caminho_requisicao(caminho: str) -> str:
+    """Garante caminho HTTP seguro livre de CRLF, NUL e espaços crus."""
+    limpo = str(caminho or "/").replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+    if not limpo:
+        return "/"
+    if not limpo.startswith("/"):
+        limpo = "/" + limpo
+    return limpo.replace(" ", "%20")[:512]
+
+
 def _requisicao_http_bruta(
     host: str,
     porta: int,
@@ -480,7 +600,7 @@ def _requisicao_http_bruta(
     hostname_sni: Optional[str] = None,
 ) -> Tuple[int, List[Tuple[str, str]], bytes]:
     """Executa uma requisição GET HTTP/1.1 com Connection: close e cleanup determinístico."""
-    caminho_norm = caminho if caminho.startswith("/") else f"/{caminho}"
+    caminho_norm = _sanitizar_caminho_requisicao(caminho)
     host_hdr = (hostname_sni or host).strip()
     if ":" in host_hdr and not host_hdr.startswith("["):
         host_hdr = f"[{host_hdr}]"
@@ -496,19 +616,12 @@ def _requisicao_http_bruta(
         "Connection: close\r\n\r\n"
     ).encode("ascii", errors="ignore")
 
-    chunks: List[bytes] = []
-    lidos = 0
     limite_leitura = _MAX_BODY_BYTES + 32_768
 
     if not usar_tls:
         with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as conn:
             conn.sendall(req_bytes)
-            while lidos < limite_leitura:
-                bloco = conn.recv(8192)
-                if not bloco:
-                    break
-                chunks.append(bloco)
-                lidos += len(bloco)
+            bruto = _ler_resposta_http_stream(conn, limite_leitura)
     else:
         sni = (hostname_sni or host).strip().strip("[]") or None
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -517,14 +630,8 @@ def _requisicao_http_bruta(
         with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as raw_sock:
             with ctx.wrap_socket(raw_sock, server_hostname=sni) as sconn:
                 sconn.sendall(req_bytes)
-                while lidos < limite_leitura:
-                    bloco = sconn.recv(8192)
-                    if not bloco:
-                        break
-                    chunks.append(bloco)
-                    lidos += len(bloco)
+                bruto = _ler_resposta_http_stream(sconn, limite_leitura)
 
-    bruto = b"".join(chunks)
     if not bruto:
         return 0, [], b""
 
@@ -550,6 +657,7 @@ def _requisicao_http_bruta(
 
     headers: List[Tuple[str, str]] = []
     eh_chunked = False
+    eh_gzip = False
     content_length: Optional[int] = None
     for ln in linhas_cab[1:]:
         if ":" not in ln:
@@ -558,9 +666,13 @@ def _requisicao_http_bruta(
         k_s = k.strip()
         v_s = v.strip()
         headers.append((k_s, v_s))
-        if k_s.lower() == "transfer-encoding" and "chunked" in v_s.lower():
+        kl = k_s.lower()
+        vl = v_s.lower()
+        if kl == "transfer-encoding" and "chunked" in vl:
             eh_chunked = True
-        elif k_s.lower() == "content-length":
+        elif kl == "content-encoding" and "gzip" in vl:
+            eh_gzip = True
+        elif kl == "content-length":
             try:
                 content_length = max(0, int(v_s))
             except ValueError:
@@ -573,17 +685,39 @@ def _requisicao_http_bruta(
     else:
         corpo = corpo[:_MAX_BODY_BYTES]
 
+    if eh_gzip and corpo:
+        try:
+            corpo = zlib.decompress(corpo, 16 + zlib.MAX_WBITS)[:_MAX_BODY_BYTES]
+        except zlib.error:
+            logger.debug("[ANALISE-WEB] Falha ao descomprimir corpo gzip em %s", caminho_norm)
+
     return status_code, headers, corpo
 
 
+_ESQUEMAS_NAO_NAVEGAVEIS: Tuple[str, ...] = (
+    "#",
+    "javascript:",
+    "mailto:",
+    "tel:",
+    "data:",
+    "vbscript:",
+    "about:",
+    "blob:",
+)
+
+
 def _normalizar_caminho_relativo(url_ou_caminho: str, base_caminho: str = "/") -> Optional[str]:
-    """Normaliza um path relativo ignorando âncoras vazias, javascript: e mailto:."""
+    """Normaliza um path relativo ignorando âncoras, pseudo-esquemas e controles CRLF."""
     bruto = url_ou_caminho.strip()
-    if not bruto or bruto.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+    if not bruto or any(ch in bruto for ch in ("\r", "\n", "\x00")):
+        return None
+    if bruto.lower().startswith(_ESQUEMAS_NAO_NAVEGAVEIS):
         return None
     base_url = f"http://escopo.local{base_caminho if base_caminho.startswith('/') else '/' + base_caminho}"
     resolvida = urllib.parse.urljoin(base_url, bruto)
     parsed = urllib.parse.urlparse(resolvida)
+    if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+        return None
     if parsed.netloc and parsed.netloc.lower() != "escopo.local":
         return None
     caminho = parsed.path or "/"
@@ -591,7 +725,7 @@ def _normalizar_caminho_relativo(url_ou_caminho: str, base_caminho: str = "/") -
         caminho = "/" + caminho
     if parsed.query:
         caminho = f"{caminho}?{parsed.query}"
-    return caminho[:256]
+    return caminho.replace(" ", "%20")[:256]
 
 
 def _avaliar_link_same_origin(
@@ -604,24 +738,33 @@ def _avaliar_link_same_origin(
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     Classifica uma URL/link em ``(caminho_mesma_origem, url_externa_ignorada)``.
-    Nunca permite sair do host/porta pinados pelo Target Scope Pinning.
+    Nunca permite sair do esquema/host/porta pinados pelo Target Scope Pinning.
     """
     bruto = referencia.strip()
-    if not bruto or bruto.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+    if not bruto or any(ch in bruto for ch in ("\r", "\n", "\x00")):
+        return None, None
+    if bruto.lower().startswith(_ESQUEMAS_NAO_NAVEGAVEIS):
         return None, None
 
     if bruto.startswith("//") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", bruto):
         esquema_base = "https" if usar_tls else "http"
         abs_url = f"{esquema_base}:{bruto}" if bruto.startswith("//") else bruto
         parsed = urllib.parse.urlparse(abs_url)
+        esquema_link = (parsed.scheme or "").strip().lower()
         host_link = (parsed.hostname or "").strip().lower()
-        porta_link = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if host_link != host_alvo.strip().strip("[]").lower() or int(porta_link) != int(porta_alvo):
+        porta_link = parsed.port or (443 if esquema_link == "https" else 80)
+        if (
+            esquema_link != esquema_base
+            or host_link != host_alvo.strip().strip("[]").lower()
+            or int(porta_link) != int(porta_alvo)
+        ):
             return None, abs_url[:200]
         caminho = parsed.path or "/"
+        if not caminho.startswith("/"):
+            caminho = "/" + caminho
         if parsed.query:
             caminho = f"{caminho}?{parsed.query}"
-        return caminho[:256], None
+        return caminho.replace(" ", "%20")[:256], None
 
     return _normalizar_caminho_relativo(bruto, base_caminho=base_caminho), None
 
@@ -868,34 +1011,37 @@ def _avaliar_politica_web(
     alvo: str,
     porta: int,
     escopo_pinado: FrozenSet[str],
-) -> Tuple[bool, str]:
+    consumir_cota: bool = False,
+) -> Tuple[bool, str, float, int]:
     """Valida Target Scope Pinning e consulta PolicyEngine para ferramenta web_sonda."""
     if escopo_pinado:
         alvo_norm = str(alvo or "").strip().strip("[]").lower()
         escopo_norm = {str(s).strip().strip("[]").lower() for s in escopo_pinado if str(s).strip()}
         if alvo_norm and escopo_norm and alvo_norm not in escopo_norm:
-            return False, f"Alvo '{alvo}' fora do escopo pinado autorizado ({sorted(escopo_norm)})."
+            return False, f"Alvo '{alvo}' fora do escopo pinado autorizado ({sorted(escopo_norm)}).", 0.0, 0
 
     if policy_engine is None:
-        return True, ""
+        return True, "", 0.0, 0
     try:
         decisao = policy_engine.avaliar(
             alvo_recurso=alvo,
             ferramenta="web_sonda",
             porta=int(porta),
             modo="rede",
-            consumir_cota=False,
+            consumir_cota=consumir_cota,
         )
     except Exception as exc:
         logger.warning(f"[ANALISE-WEB] Erro ao avaliar PolicyEngine: {exc}")
-        return True, ""
+        return True, "", 0.0, 0
 
     efeito_raw = getattr(decisao, "efeito_aplicado", getattr(decisao, "efeito", None))
     efeito = str(getattr(efeito_raw, "value", efeito_raw or "ALLOW")).upper()
     permitido = bool(getattr(decisao, "permitido", True))
+    timeout_eff = float(getattr(decisao, "timeout_efetivo_s", 0.0) or 0.0)
+    rate_eff = int(getattr(decisao, "rate_limit_efetivo", 0) or 0)
     if not permitido or efeito == "DENY":
-        return False, str(getattr(decisao, "motivo", "Bloqueado pelo PolicyEngine"))
-    return True, ""
+        return False, str(getattr(decisao, "motivo", "Bloqueado pelo PolicyEngine")), timeout_eff, rate_eff
+    return True, "", timeout_eff, rate_eff
 
 
 def _carregar_limites_dinamicos(
@@ -966,11 +1112,12 @@ def analisar_superficie_web_alvo(
     else:
         modo_norm = MODO_WEB_COMPLETA
 
-    permitido, motivo_veto = _avaliar_politica_web(
+    permitido, motivo_veto, timeout_pol, rate_pol = _avaliar_politica_web(
         policy_engine,
         alvo=host,
         porta=int(porta),
         escopo_pinado=escopo_pinado,
+        consumir_cota=False,
     )
     if not permitido:
         return ResumoSuperficieWeb(
@@ -990,6 +1137,7 @@ def analisar_superficie_web_alvo(
         max_rotas_override=max_rotas_override,
         profundidade_override=profundidade_override,
     )
+    timeout_eff = min(float(timeout_s), timeout_pol) if timeout_pol > 0.0 else float(timeout_s)
 
     base_rotas = list(ROTAS_RAPIDAS_WAHH2E if modo_norm == MODO_WEB_RAPIDA else ROTAS_CRITICAS_WAHH2E)
     # Prioriza rotas customizadas (--web-wordlist) logo após descoberta base ('/', '/robots.txt', '/sitemap.xml')
@@ -997,13 +1145,14 @@ def analisar_superficie_web_alvo(
     cauda = [r for r in base_rotas if r not in ("/", "/robots.txt", "/sitemap.xml")]
     extras_norm: List[str] = []
     for extra in rotas_extras:
-        limpa = str(extra).strip()
+        limpa = str(extra).replace("\r", "").replace("\n", "").replace("\x00", "").strip()
         if not limpa or limpa.startswith("#"):
             continue
         if not limpa.startswith("/"):
             limpa = "/" + limpa
+        limpa = limpa.replace(" ", "%20")[:256]
         if limpa not in cabeca and limpa not in extras_norm:
-            extras_norm.append(limpa[:256])
+            extras_norm.append(limpa)
     sementes = cabeca + extras_norm + [r for r in cauda if r not in extras_norm]
 
     fila: Deque[Tuple[str, int]] = deque((r, 0) for r in sementes)
@@ -1029,23 +1178,32 @@ def analisar_superficie_web_alvo(
     sni_alvo = hostname_sni or host
     assinatura_404_soft: Optional[Tuple[int, str]] = None
 
-    # Sonda baseline soft-404 apenas quando há folga orçamentária para evitar distorcer tetos baixos configurados
-    if max_rotas >= 20:
-        try:
-            st_404, hdr_404, corpo_404 = _requisicao_http_bruta(
-                host,
-                int(porta),
-                "/.hivemind-soft404-baseline-9f3a",
-                usar_tls=usar_tls,
-                timeout_s=timeout_s,
-                hostname_sni=sni_alvo,
-            )
-            if st_404 == 200 and len(corpo_404) > 0:
-                ct_404 = next((v for k, v in hdr_404 if k.lower() == "content-type"), "")
-                if "html" in ct_404.lower():
-                    assinatura_404_soft = (len(corpo_404), corpo_404[:256].decode("utf-8", errors="replace"))
-        except OSError:
-            pass
+    # Sonda baseline soft-404 (inclui --web-rapido com 16 rotas; preserva tetos muito baixos e rate-limit restrito)
+    if max_rotas >= 8 and (rate_pol == 0 or rate_pol >= 10):
+        perm_404, _, to_404, _ = _avaliar_politica_web(
+            policy_engine,
+            alvo=host,
+            porta=int(porta),
+            escopo_pinado=escopo_pinado,
+            consumir_cota=True,
+        )
+        if perm_404:
+            try:
+                req_to_404 = min(timeout_eff, to_404) if to_404 > 0.0 else timeout_eff
+                st_404, hdr_404, corpo_404 = _requisicao_http_bruta(
+                    host,
+                    int(porta),
+                    "/.hivemind-soft404-baseline-9f3a",
+                    usar_tls=usar_tls,
+                    timeout_s=req_to_404,
+                    hostname_sni=sni_alvo,
+                )
+                if st_404 == 200 and len(corpo_404) > 0:
+                    ct_404 = next((v for k, v in hdr_404 if k.lower() == "content-type"), "")
+                    if "html" in ct_404.lower():
+                        assinatura_404_soft = (len(corpo_404), corpo_404[:256].decode("utf-8", errors="replace"))
+            except (OSError, ssl.SSLError) as exc:
+                logger.debug(f"[ANALISE-WEB] Baseline soft-404 indisponível em {host}:{porta}: {exc}")
 
     while fila and rotas_testadas < max_rotas:
         caminho, profundidade = fila.popleft()
@@ -1053,7 +1211,29 @@ def analisar_superficie_web_alvo(
             continue
         visitadas.add(caminho)
 
-        # Se um policy engine possuir regras por caminho/porta dinâmica, valida por segurança antes da sonda
+        perm_req, mot_req, to_req, _ = _avaliar_politica_web(
+            policy_engine,
+            alvo=host,
+            porta=int(porta),
+            escopo_pinado=escopo_pinado,
+            consumir_cota=True,
+        )
+        if not perm_req:
+            if rotas_testadas == 0:
+                return ResumoSuperficieWeb(
+                    alvo=host,
+                    porta=int(porta),
+                    usar_tls=bool(usar_tls),
+                    modo_execucao=MODO_WEB_BLOQUEADO,
+                    rotas_testadas=0,
+                    bloqueado_por_politica=True,
+                    motivo_bloqueio=mot_req,
+                    achados_web=(f"[WEB-BLOQUEADO-POLITICA] {mot_req}",),
+                )
+            erros.append(f"[WEB-RATE-LIMIT-POLITICA] Coleta interrompida após {rotas_testadas} rota(s): {mot_req}")
+            break
+
+        req_timeout = min(timeout_eff, to_req) if to_req > 0.0 else timeout_eff
         t0_req = time.monotonic()
         try:
             status_http, headers, corpo_bytes = _requisicao_http_bruta(
@@ -1061,7 +1241,7 @@ def analisar_superficie_web_alvo(
                 int(porta),
                 caminho,
                 usar_tls=usar_tls,
-                timeout_s=timeout_s,
+                timeout_s=req_timeout,
                 hostname_sni=sni_alvo,
             )
         except (OSError, ssl.SSLError) as exc:

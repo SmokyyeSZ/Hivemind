@@ -64,6 +64,10 @@ SKILLS_ANALISE_WEB: Tuple[Dict[str, Any], ...] = (
                 "políticas CORS wildcard com Allow-Credentials antes da síntese."
             ),
             "modo": "CONCLUIDO",
+            "resposta_final": (
+                "Auditoria HTTP identificou cookie de sessao sem HttpOnly, Secure e SameSite "
+                "na porta 443."
+            ),
             "achados_web": [
                 "[HTTP-COOKIE-SEM-HTTPONLY]",
                 "[HTTP-COOKIE-SEM-SECURE]",
@@ -90,6 +94,10 @@ SKILLS_ANALISE_WEB: Tuple[Dict[str, Any], ...] = (
                 "e aplicar pesos determinísticos na correlação de risco."
             ),
             "modo": "CONCLUIDO",
+            "resposta_final": (
+                "Confirmada exposicao critica de VCS/env (/.git/HEAD, /.env), OpenAPI "
+                "(/swagger.json), metricas (/metrics) e painel /admin."
+            ),
             "alertas": [
                 "[WEB-VCS-OU-ENV-EXPOSTO]",
                 "[WEB-API-DOCS-EXPOSTA]",
@@ -118,6 +126,10 @@ SKILLS_ANALISE_WEB: Tuple[Dict[str, Any], ...] = (
                 "proxy reverso ou bind público sem isolamento de loopback."
             ),
             "modo": "CONCLUIDO",
+            "resposta_final": (
+                "Superficie web externa (/metrics, /admin) correlacionada diretamente aos "
+                "processos internos nginx e prometheus_exporter."
+            ),
             "correlacoes_ei": [
                 "Rota externa /metrics correlacionada a processo interno prometheus_exporter",
                 "Rota /admin exposta sobre stack web nginx/uvicorn",
