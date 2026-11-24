@@ -213,7 +213,8 @@ class TelemetriaStream:
                 cmd = linha.strip()
                 if cmd:
                     self.injetar_sinal_operador(cmd)
-            except Exception:
+            except Exception as exc_stdin:
+                logger.debug("Canal stdin de telemetria encerrado: %s", exc_stdin)
                 break
 
     def encerrar(self) -> None:

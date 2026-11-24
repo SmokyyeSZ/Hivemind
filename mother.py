@@ -2043,7 +2043,7 @@ class MotherMind:
             "justificativa": resposta.justificativa,
             "acoes": resposta.acoes_recomendadas,
         })
-        categoria = contexto_campanha.get("categoria", CategoriaIntel.EXPLOIT.value)
+        categoria = contexto_campanha.get("categoria", CategoriaIntel.CONHECIMENTO.value)
         data_hora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         with self.db_gateway.transacao_escrita():

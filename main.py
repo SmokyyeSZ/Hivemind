@@ -646,8 +646,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
 def _parse_csv_tokens(valor: Optional[str]) -> tuple[str, ...]:
     if valor is None:
         return tuple()
-    itens = [p.strip() for p in str(valor).split(",") if p.strip()]
-    return tuple(itens) if itens else ("*",)
+    return tuple(p.strip() for p in str(valor).split(",") if p.strip())
 
 
 def _parse_csv_portas(valor: Optional[str]) -> tuple[int, ...]:
@@ -1292,8 +1291,16 @@ def _parsear_ssh_cli(
     ssh_raw: Optional[str],
     porta_ssh: int,
     chave: Optional[str],
+    senha_ssh: Optional[str] = None,
+    senha_arquivo: Optional[str] = None,
 ) -> Optional[ConfigConexaoSSH]:
+    if chave and (senha_ssh is not None or senha_arquivo is not None):
+        raise ValueError("Informe --chave OU --senha/--senha-arquivo, não ambos.")
+    if senha_ssh is not None and senha_arquivo is not None:
+        raise ValueError("Flags --senha e --senha-arquivo são mutuamente exclusivas.")
     if not ssh_raw or not str(ssh_raw).strip():
+        if senha_ssh is not None or senha_arquivo is not None or (chave and str(chave).strip()):
+            raise ValueError("Informe --ssh [usuario@]host ao especificar --chave, --senha ou --senha-arquivo.")
         return None
     bruto = str(ssh_raw).strip()
     if "@" in bruto:
@@ -1310,6 +1317,8 @@ def _parsear_ssh_cli(
             usuario=usr_s,
             porta=porta_eff,
             chave_privada=chave,
+            senha_ssh=senha_ssh,
+            senha_arquivo=senha_arquivo,
         )
     )
 
@@ -1623,6 +1632,8 @@ def _executar_dossie_acao(
                 getattr(args, "ssh", None),
                 int(getattr(args, "porta_ssh", 22)),
                 getattr(args, "chave", None),
+                senha_ssh=getattr(args, "senha", None),
+                senha_arquivo=getattr(args, "senha_arquivo", None),
             )
         except ValueError as exc:
             return _emitir_erro_estruturado(
@@ -2220,6 +2231,8 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     )
     p_drun.add_argument("--porta-ssh", type=int, default=22, help="Porta SSH (1..65535).")
     p_drun.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
+    p_drun.add_argument("--senha", default=None, help="Senha SSH para SSH_ASKPASS (temporária, não persistida).")
+    p_drun.add_argument("--senha-arquivo", dest="senha_arquivo", default=None, help="Arquivo com senha SSH (permissão 0600).")
     p_drun.add_argument("--passos", type=int, default=10, help="Limite de passos ReAct (<= 12).")
     p_drun.add_argument("--web-rapido", action="store_true", help="Executa apenas rotas críticas prioritárias na superfície web.")
     p_drun.add_argument("--sem-web", action="store_true", help="Desativa mapeamento de superfície web WAHH 2e.")

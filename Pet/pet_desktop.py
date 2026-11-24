@@ -50,7 +50,7 @@ def main() -> None:
     )
     parser.add_argument("--foto", required=True, help="Caminho do arquivo de imagem pixel art (JPG/PNG)")
     parser.add_argument("--nome", required=True, help="Nome de batismo do Pet Sentinela")
-    parser.add_argument("--modelo", default="llama3", help="Modelo de linguagem ativo no Ollama (default: llama3)")
+    parser.add_argument("--modelo", default="mothermind", help="Modelo de linguagem ativo no Ollama (default: mothermind)")
     parser.add_argument(
         "--endpoint",
         default="http://127.0.0.1:11434",
@@ -88,16 +88,20 @@ def main() -> None:
         timeout_segundos=5.0,
     )
     try:
-        ollama_online = probe_adapter.verificar_ollama_disponivel()
+        pront_ollama = probe_adapter.verificar_prontidao_boot()
     finally:
         probe_adapter.fechar()
 
-    if not ollama_online:
+    if not pront_ollama.disponivel:
         sys.stderr.write(
-            f"[-] ERRO CRÍTICO (Fail-Fast): Motor IA local (Ollama) indisponível em '{args.endpoint}'.\n"
-            "Inicie o serviço com 'ollama serve' antes de abrir o Pet Desktop.\n"
+            f"[-] ERRO CRÍTICO (Fail-Fast): {pront_ollama.mensagem_diagnostico}\n"
+            "Inicie o serviço com 'ollama serve' e confira modelos em 'ollama list' antes de abrir o Pet Desktop.\n"
         )
         sys.exit(4)
+
+    modelo_ativo = pront_ollama.modelo_ativo or args.modelo
+    if pront_ollama.substituicao_automatica:
+        sys.stderr.write(f"[!] [OLLAMA-BOOT] {pront_ollama.mensagem_diagnostico}\n")
 
     # 2. Inicialização do Qt Application
     from PyQt6.QtWidgets import QApplication
@@ -138,7 +142,7 @@ def main() -> None:
 
     chat_window = ChatWindow(
         nome_pet=args.nome,
-        modelo=args.modelo,
+        modelo=modelo_ativo,
         endpoint_url=args.endpoint,
     )
 

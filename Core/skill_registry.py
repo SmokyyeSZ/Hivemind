@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 from datetime import datetime
@@ -346,6 +347,9 @@ class SkillRegistry:
                     "completion": out_str,
                 })
 
+        dir_pai = os.path.dirname(os.path.abspath(caminho_saida))
+        if dir_pai:
+            os.makedirs(dir_pai, exist_ok=True)
         with open(caminho_saida, "w", encoding="utf-8") as f:
             if formato == "alpaca":
                 json.dump(registros_formatados, f, ensure_ascii=False, indent=2)

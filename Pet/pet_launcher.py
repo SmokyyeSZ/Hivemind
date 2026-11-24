@@ -34,7 +34,7 @@ def main() -> None:
     )
     parser.add_argument("--foto", required=True, help="Caminho do arquivo de imagem do pet (JPG/PNG)")
     parser.add_argument("--nome", required=True, help="Nome de batismo do Pet Simbionte")
-    parser.add_argument("--modelo", default="llama3", help="Nome do modelo local no Ollama (default: llama3)")
+    parser.add_argument("--modelo", default="mothermind", help="Nome do modelo local no Ollama (default: mothermind)")
     parser.add_argument(
         "--endpoint",
         default="http://127.0.0.1:11434",
@@ -96,16 +96,21 @@ def main() -> None:
         db_path=caminho_db,
     )
     try:
-        # 4. Verificação de Conectividade do Daemon Local
-        if not adapter.verificar_ollama_disponivel():
+        # 4. Verificação de Prontidão Real (/api/tags + seleção automática de modelo)
+        pront_ollama = adapter.verificar_prontidao_boot()
+        if not pront_ollama.disponivel:
             sys.stderr.write(
-                f"[-] ERRO: Daemon Ollama não respondeu em '{args.endpoint}/'.\n"
-                "Certifique-se de que o Ollama está em execução no host.\n"
+                f"[-] ERRO (Fail-Fast): {pront_ollama.mensagem_diagnostico}\n"
+                "Certifique-se de que o Ollama está em execução no host e possui modelos instalados.\n"
                 "Comandos de validação:\n"
                 "  ollama list\n"
                 f"  ollama run {args.modelo}\n"
             )
             sys.exit(4)
+        if pront_ollama.modelo_ativo:
+            adapter.modelo = pront_ollama.modelo_ativo
+        if pront_ollama.substituicao_automatica:
+            sys.stderr.write(f"[!] [OLLAMA-BOOT] {pront_ollama.mensagem_diagnostico}\n")
 
         # 5. Pipeline de Renderização Pixel Art
         try:

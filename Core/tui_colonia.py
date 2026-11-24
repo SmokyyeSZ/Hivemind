@@ -43,6 +43,8 @@ import sys
 import textwrap
 import threading
 import time
+import urllib.parse
+import urllib.request
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 import unicodedata
 
@@ -851,6 +853,10 @@ class TerminalRawGuard:
         if self._restaurado:
             return
         self._restaurado = True
+        try:
+            atexit.unregister(self.restaurar)
+        except Exception as exc_unreg:
+            logger.debug("[TUI-GUARD] Falha ao desregistrar atexit: %s", exc_unreg)
 
         if self._ativo:
             seqs = ["\033[?2026l\033[?1006l\033[?1000l\033[?7h\033[0m\033[?25h"]
@@ -928,14 +934,35 @@ class ObservadorSQLiteHibrido:
             estado_banco="AGUARDANDO_BANCO"
         )
 
+    def _eh_db_memoria(self) -> bool:
+        p = str(self.db_path or "").strip()
+        return (
+            not p
+            or p == ":memory:"
+            or p.startswith("file::memory:")
+            or (p.startswith("file:") and "mode=memory" in p)
+        )
+
+    def _resolver_caminho_stat(self) -> Optional[str]:
+        if self._eh_db_memoria():
+            return None
+        p = str(self.db_path).strip()
+        if not p.startswith("file:"):
+            return p
+        parsed = urllib.parse.urlparse(p)
+        if parsed.netloc not in ("", "localhost") or not parsed.path or parsed.path == ":memory:":
+            return None
+        return urllib.request.url2pathname(parsed.path) or None
+
     def _ler_assinatura_stat(self) -> Optional[Tuple[int, int, int, int]]:
-        if not self.db_path or self.db_path == ":memory:":
+        caminho_db = self._resolver_caminho_stat()
+        if not caminho_db:
             return None
         try:
-            st_db = os.stat(self.db_path)
+            st_db = os.stat(caminho_db)
         except FileNotFoundError:
             return None
-        wal_path = f"{self.db_path}-wal"
+        wal_path = f"{caminho_db}-wal"
         try:
             st_wal = os.stat(wal_path)
             wal_sig = (int(st_wal.st_mtime_ns), int(st_wal.st_size))
@@ -944,7 +971,13 @@ class ObservadorSQLiteHibrido:
         return (int(st_db.st_mtime_ns), int(st_db.st_size), wal_sig[0], wal_sig[1])
 
     def _consultar_ro_efemero(self) -> SnapshotBancoExterno:
-        uri_ro = Path(os.path.abspath(self.db_path)).as_uri() + "?mode=ro"
+        if self._eh_db_memoria():
+            return SnapshotBancoExterno(estado_banco="AGUARDANDO_BANCO")
+        p = str(self.db_path).strip()
+        if p.startswith("file:"):
+            uri_ro = p if "mode=ro" in p else f"{p}{'&' if '?' in p else '?'}mode=ro"
+        else:
+            uri_ro = Path(os.path.abspath(p)).as_uri() + "?mode=ro"
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(uri_ro, uri=True, timeout=0.15, isolation_level=None)
@@ -1209,6 +1242,7 @@ class CockpitColoniaTUI:
         self._vt_controles_pendentes: List[str] = []
         self._guard_ativo: Optional[TerminalRawGuard] = None
         self._descoberta_path_iniciada: bool = False
+        self._thread_discovery: Optional[threading.Thread] = None
 
         self._historico_mother: Deque[Tuple[str, str]] = deque(maxlen=400)
         self._deliberacao_ativa: Optional[Any] = None
@@ -1349,6 +1383,7 @@ class CockpitColoniaTUI:
             name="HivemindPathDiscovery",
             daemon=True,
         )
+        self._thread_discovery = t_disc
         t_disc.start()
 
     def _coletar_telemetria_atual(self) -> Tuple[Optional[Any], SnapshotBancoExterno, List[Any]]:
@@ -1515,11 +1550,26 @@ class CockpitColoniaTUI:
 
     @staticmethod
     def _mascarar_segredos_prompt(texto: str) -> str:
-        mascarado = re.sub(r"(--senha-ssh|--senha)\s*=\s*([^\s\"',;]+)", r"\1=***", texto, flags=re.IGNORECASE)
-        mascarado = re.sub(r"(--senha-ssh|--senha)\s+([^\s\"',;]+)", r"\1 ***", mascarado, flags=re.IGNORECASE)
-        mascarado = re.sub(r"\b(senha|password)\s*[:=]\s*([^\s\"',;]+)", r"\1 ***", mascarado, flags=re.IGNORECASE)
         mascarado = re.sub(
-            r"\b(senha|password)\s+(?!(?:arquivo|ssh|para|em|no|na|obrigatoria|nao|não|sem)\b)([^\s\"',;]+)",
+            r'(--senha-ssh|--senha)\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\',;]+)',
+            r"\1=***",
+            texto,
+            flags=re.IGNORECASE,
+        )
+        mascarado = re.sub(
+            r'(--senha-ssh|--senha)\s*(?::\s*|\s+)(?:"[^"]*"|\'[^\']*\'|[^\s"\',;]+)',
+            r"\1 ***",
+            mascarado,
+            flags=re.IGNORECASE,
+        )
+        mascarado = re.sub(
+            r'\b(senha|password|passphrase|passwd)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s"\',;]+)',
+            r"\1 ***",
+            mascarado,
+            flags=re.IGNORECASE,
+        )
+        mascarado = re.sub(
+            r'\b(senha|password|passphrase|passwd)\s+(?!(?:arquivo|ssh|para|em|no|na|obrigatoria|nao|não|sem|correta|errada)\b)(?:"[^"]*"|\'[^\']*\'|[^\s"\',;]+)',
             r"\1 ***",
             mascarado,
             flags=re.IGNORECASE,
@@ -2138,5 +2188,8 @@ class CockpitColoniaTUI:
                         time.sleep(min(0.02, sobra))
             finally:
                 self._guard_ativo = None
+                t_disc = self._thread_discovery
+                if t_disc is not None and t_disc.is_alive():
+                    t_disc.join(timeout=0.5)
 
         return 0

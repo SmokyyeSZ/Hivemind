@@ -148,6 +148,9 @@ REGRA 4 ANTI-ALUCINAÇÃO E POSTURA EPISTÊMICA:
 3. Você especificará com precisão matemática na "justificativa" a causa raiz exata da lacuna informacional, solicitando telemetria adicional do operador humano.
 Sua soberania reside na precisão factual e na intransigência contra dados falsificados."""
 '''
+    dir_pai = os.path.dirname(os.path.abspath(caminho_modelfile))
+    if dir_pai:
+        os.makedirs(dir_pai, exist_ok=True)
     with open(caminho_modelfile, "w", encoding="utf-8") as f:
         f.write(conteudo)
 
@@ -222,8 +225,11 @@ def main() -> None:
     # 2. Verificação do modelo base
     print(f"\n[2/7] Verificando presença do modelo base '{base_model}'...")
     modelos = obter_modelos_instalados(endpoint)
-    base_raiz = base_model.split(":", 1)[0]
-    base_ok = any(base_model in m or base_raiz in m for m in modelos)
+    base_norm = base_model if ":" in base_model else f"{base_model}:latest"
+    base_ok = any(
+        (m if ":" in m else f"{m}:latest") == base_norm
+        for m in modelos
+    )
     if not base_ok:
         sys.stderr.write(
             f"  [-] FALHA: '{base_model}' não encontrado em {endpoint}. Modelos presentes: {modelos}\n"
@@ -264,7 +270,11 @@ def main() -> None:
     print(f"\n[5/7] Validando presença de '{modelo_destino}' no catálogo local...")
     time.sleep(1.0)
     modelos_atualizados = obter_modelos_instalados(endpoint)
-    mother_ok = any(modelo_destino in m for m in modelos_atualizados)
+    dest_norm = modelo_destino if ":" in modelo_destino else f"{modelo_destino}:latest"
+    mother_ok = any(
+        (m if ":" in m else f"{m}:latest") == dest_norm
+        for m in modelos_atualizados
+    )
     if not mother_ok:
         sys.stderr.write(f"  [-] FALHA: '{modelo_destino}' não consta na lista pós-criação.\n")
         sys.exit(1)

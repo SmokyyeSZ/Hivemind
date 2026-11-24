@@ -149,8 +149,15 @@ _TERMOS_CONFIRMACAO_NAT = frozenset({
 })
 _RE_POSTURA_BLUE = re.compile(
     r"(?:^\s*/defesa\b|\bmodo\s+(?:defesa|blue|azul)\b|\bpostura\s+(?:defesa|blue|defensiv[ao])\b|"
-    r"\b(?:ativar|entrar\s+em|mudar\s+para)\s+(?:modo\s+)?(?:defesa|blue)\b|"
+    r"\b(?:ativar|ative|entrar\s+em|mudar\s+para|mude\s+para|trocar\s+para|voltar\s+(?:ao|para))\s+"
+    r"(?:o\s+|a\s+)?(?:modo\s+|postura\s+)?(?:de\s+)?(?:defesa|blue|defensiv[ao])\b|"
     r"\b(?:hardening\s+defensivo|blindar\s+servidor|proteger\s+servidor|anti[- ]rastreio)\b)",
+    re.IGNORECASE,
+)
+_RE_POSTURA_RED = re.compile(
+    r"(?:^\s*/(?:ataque|red)\b|\bmodo\s+(?:ataque|ofensiv[ao]|red)\b|\bpostura\s+(?:ataque|ofensiv[ao]|red)\b|"
+    r"\b(?:ativar|ative|entrar\s+em|mudar\s+para|mude\s+para|trocar\s+para|voltar\s+(?:ao|para))\s+"
+    r"(?:o\s+|a\s+)?(?:modo\s+|postura\s+)?(?:de\s+)?(?:ataque|ofensiv[ao]|red)\b)",
     re.IGNORECASE,
 )
 
@@ -193,15 +200,23 @@ def _sanitizar_estrutura_log(obj: Any, extras_sensiveis: Sequence[str] = ()) -> 
     return obj
 
 
-def _detectar_postura_missao(texto: str, postura_forcada: Optional[str] = None) -> str:
-    """Mantém postura RED por padrão; alterna para BLUE somente sob solicitação explícita."""
+def _detectar_postura_missao(
+    texto: str,
+    postura_forcada: Optional[str] = None,
+    postura_padrao: str = "RED",
+) -> str:
+    """Mantém postura RED por padrão (ou postura de sessão ativa); alterna sob solicitação explícita."""
     if postura_forcada is not None:
         pf = str(postura_forcada).strip().upper()
         if pf in ("RED", "BLUE"):
             return pf
-    if _RE_POSTURA_BLUE.search(str(texto or "")):
+    txt = str(texto or "")
+    if _RE_POSTURA_BLUE.search(txt):
         return "BLUE"
-    return "RED"
+    if _RE_POSTURA_RED.search(txt):
+        return "RED"
+    padrao_norm = str(postura_padrao or "RED").strip().upper()
+    return "BLUE" if padrao_norm == "BLUE" else "RED"
 
 
 class TipoRotaInteracao(str, Enum):
@@ -344,8 +359,7 @@ def _tokenizar_entrada(linha: str) -> List[str]:
 def _parse_csv_tokens(valor: Optional[str]) -> Tuple[str, ...]:
     if valor is None:
         return tuple()
-    itens = [p.strip() for p in str(valor).split(",") if p.strip()]
-    return tuple(itens) if itens else ("*",)
+    return tuple(p.strip() for p in str(valor).split(",") if p.strip())
 
 
 def _parse_csv_portas(valor: Optional[str]) -> Tuple[int, ...]:
@@ -404,6 +418,17 @@ class ProcessadorSoberanoMotherMind:
         self._deliberacao_pendente: Optional[DeliberacaoPendente] = None
         self._historico_dialogo: deque[Tuple[str, str]] = deque(maxlen=6)
         self._segredos_transientes: List[str] = []
+        self._postura_sessao: str = "RED"
+
+    def obter_postura_sessao(self) -> str:
+        with self._lock:
+            return self._postura_sessao
+
+    def definir_postura_sessao(self, postura: str) -> str:
+        norm = "BLUE" if str(postura or "RED").strip().upper() == "BLUE" else "RED"
+        with self._lock:
+            self._postura_sessao = norm
+            return self._postura_sessao
 
     def obter_deliberacao_pendente(self) -> Optional[DeliberacaoPendente]:
         with self._lock:
@@ -3553,7 +3578,7 @@ class ProcessadorSoberanoMotherMind:
             colonia_exec = OrquestradorColoniaViva(
                 mother=self.mother,
                 harness=harness,
-                telemetria=getattr(self.mother, "telemetria", None),
+                telemetria=getattr(self.mother, "telemetria_stream", None) or getattr(self.mother, "telemetria", None),
             )
             colonia_exec.iniciar()
             colonia_instanciada_aqui = True
@@ -3612,7 +3637,11 @@ class ProcessadorSoberanoMotherMind:
         with self._lock:
             segs_turno = tuple(self._segredos_transientes)
         texto_seguro = _sanitizar_segredos_log(texto_operador, extras_sensiveis=segs_turno)
-        postura_eff = _detectar_postura_missao(texto_seguro, postura_forcada=postura_missao)
+        postura_eff = _detectar_postura_missao(
+            texto_seguro,
+            postura_forcada=postura_missao,
+            postura_padrao=self.obter_postura_sessao(),
+        )
 
         _, linhas_ctx = self._coletar_resumo_estado_real()
         adapter = getattr(self.mother, "llm_adapter", None)
@@ -3645,7 +3674,7 @@ class ProcessadorSoberanoMotherMind:
                 if item_pin not in ("local",):
                     alvo_missao = item_pin
                     break
-        if not alvo_missao:
+        if not alvo_missao and ("local" in escopo_pinado or ssh_config is not None):
             alvo_missao = "127.0.0.1"
 
         linhas_mem = self._coletar_memoria_recente_e_dossie(
@@ -3699,6 +3728,9 @@ class ProcessadorSoberanoMotherMind:
         else:
             modo_web_eff = MODO_WEB_COMPLETA
 
+        if not alvo_missao and ssh_config is None:
+            auditoria_ativa = False
+
         if auditoria_ativa and int(k_max) <= 4:
             k_base = 10
         else:
@@ -3707,7 +3739,9 @@ class ProcessadorSoberanoMotherMind:
         escopo_auditoria_escalado = False
         motor_tag = self._rotulo_motor_llm(adapter)
 
-        interno_viavel = (ssh_config is not None) or ConectorInternoServidor._eh_alvo_local(alvo_missao)
+        interno_viavel = (ssh_config is not None) or (
+            bool(alvo_missao) and ConectorInternoServidor._eh_alvo_local(alvo_missao)
+        )
         if not interno_viavel and auditoria_ativa and callback_progresso is not None:
             callback_progresso(
                 RespostaSoberana(
@@ -3743,7 +3777,8 @@ class ProcessadorSoberanoMotherMind:
                     alvo=alvo_missao,
                     modo_ssh=(ssh_config is not None),
                 )
-            except Exception:
+            except Exception as exc_dicas:
+                logger.debug("[CONSOLE-SOBERANO] Dicas de recon suprimidas: %s", exc_dicas)
                 dicas_recon = ()
 
         msg_inicial = self._construir_mensagem_inicial_react(
@@ -3782,6 +3817,7 @@ class ProcessadorSoberanoMotherMind:
         houve_erro_externo = False
         postura_interna_coletada: Optional[PosturaInternaSnapshot] = None
         nudges_auditoria = 0
+        nudges_interna = 0
 
         passo_idx = 1
         while passo_idx <= k_lim:
@@ -3825,6 +3861,7 @@ class ProcessadorSoberanoMotherMind:
                 and passos_executados == 0
                 and not escopo_auditoria_escalado
                 and passo.tipo_missao == "AUDITORIA_COMPLETA_SERVIDOR"
+                and (bool(alvo_missao) or ssh_config is not None)
             ):
                 auditoria_ativa = True
                 k_lim = min(12, max(k_lim, 10))
@@ -3833,10 +3870,69 @@ class ProcessadorSoberanoMotherMind:
             if passo.modo in ("RESPOSTA_DIRETA", "CONCLUIDO"):
                 if (
                     auditoria_ativa
+                    and alvo_missao
+                    and not houve_sonda_externa
+                    and not (passo.modo == "CONCLUIDO" and passo.fase_missao == "FASE_EXTERNA")
+                ):
+                    if nudges_auditoria < 1 and passo_idx < k_lim:
+                        nudges_auditoria += 1
+                        mensagens.append(
+                            {"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:600]}
+                        )
+                        mensagens.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"DIRETRIZ SOBERANA DE FASE: A missao e uma auditoria completa de '{alvo_missao}'. "
+                                    "Voce ainda nao executou a FASE_EXTERNA (nmap/curl/tcp_sonda). Proponha agora "
+                                    "modo='EXECUTAR_ONDA' ou 'EXECUTAR_PASSO' com fase_missao='FASE_EXTERNA' "
+                                    f"no alvo autorizado '{alvo_missao}'."
+                                ),
+                            }
+                        )
+                        passo_idx += 1
+                        continue
+                    for porta_def in (80, 443, 22):
+                        pre_def = self.executar_pre_testes_passivos(
+                            ferramenta="tcp_sonda",
+                            argv=("tcp_sonda", alvo_missao, str(porta_def)),
+                            alvo_recurso=alvo_missao,
+                            porta=porta_def,
+                            dominio=DominioOperacional.REDE_SONDA,
+                        )
+                        if not self._avaliar_motivos_retencao(pre_def, "tcp_sonda"):
+                            res_def = self._despachar_execucao_real(
+                                ferramenta="tcp_sonda",
+                                argv_cmd=("tcp_sonda", alvo_missao, str(porta_def)),
+                                alvo_recurso=alvo_missao,
+                                porta=porta_def,
+                                dominio=DominioOperacional.REDE_SONDA,
+                                postura=postura_eff,
+                                missao_desc=f"FASE_EXTERNA {alvo_missao}:{porta_def}",
+                            )
+                            passos_executados += 1
+                            houve_sonda_externa = True
+                            ultimo_res = res_def
+                            self._acumular_endpoints_externos(
+                                mapa_endpoints_ext,
+                                "tcp_sonda",
+                                res_def.stdout,
+                                porta_def,
+                            )
+                            evidencias_linhas.append(
+                                f"[FASE EXTERNA] tcp_sonda -> {alvo_missao}:{porta_def} rc={res_def.returncode}"
+                            )
+                    if not (interno_viavel and postura_interna_coletada is None and passo_idx < k_lim):
+                        break
+
+                if (
+                    auditoria_ativa
                     and interno_viavel
                     and postura_interna_coletada is None
+                    and nudges_interna < 1
                     and passo_idx < k_lim
                 ):
+                    nudges_interna += 1
                     mensagens.append(
                         {"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:600]}
                     )
@@ -4080,8 +4176,38 @@ class ProcessadorSoberanoMotherMind:
                 )
 
             if passo.ferramenta.strip().lower() == "conector_interno":
+                alvo_int = str(
+                    passo.alvo_recurso
+                    or alvo_missao
+                    or (ssh_config.host if ssh_config is not None else "")
+                ).strip()
+                if not alvo_int and ssh_config is None:
+                    veto_vazio = (
+                        "[SCOPE-VETO] conector_interno bloqueado sem alvo explícito "
+                        "(informe IP/host, 'local' ou --ssh usuario@alvo)."
+                    )
+                    self._auditar_soberania(
+                        "MOTHER_SCOPE_VETO",
+                        {
+                            "entrada": texto_operador,
+                            "passo": passo_idx,
+                            "ferramenta": passo.ferramenta,
+                            "alvo_proposto": passo.alvo_recurso,
+                            "escopo_pinado": sorted(escopo_pinado),
+                            "motivo": veto_vazio,
+                        },
+                    )
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.ACAO_ATIVA,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=True,
+                        modo_motor="SCOPE_VETO",
+                        resumo_texto=veto_vazio,
+                        linhas_detalhe=tuple(evidencias_linhas),
+                        pre_testes=ultimo_pre,
+                        resultado_execucao=ultimo_res,
+                    )
                 auditoria_ativa = True
-                alvo_int = passo.alvo_recurso or alvo_missao
                 postura_interna_coletada, linhas_int = self._executar_fase_interna_controlada(
                     alvo_canonico=alvo_int,
                     ssh_config=ssh_config,
@@ -4733,6 +4859,9 @@ class ProcessadorSoberanoMotherMind:
         """
         txt = str(texto or "").strip()
         low = txt.lower()
+        low_ascii = "".join(
+            ch for ch in unicodedata.normalize("NFKD", low) if not unicodedata.combining(ch)
+        )
         escopo_detectado = self._extrair_escopo_pinado(txt)
         tem_flags_ssh = bool(re.search(r"(?:--ssh\b|--porta-ssh\b|--chave\b|--senha\b|--senha-arquivo\b)", txt, re.IGNORECASE))
         m_ssh_at = re.search(r"\b[A-Za-z0-9._-]+@[0-9A-Za-z._:-]+\b", txt)
@@ -4741,8 +4870,8 @@ class ProcessadorSoberanoMotherMind:
             re.match(
                 r"^(?:como\b|o\s+que\b|quais\b|qual\b|por\s+que\b|para\s+que\b|"
                 r"explique\b|explica\b|me\s+(?:fala|diga|explica|explic[ae])\b|"
-                r"voce\s+(?:consegue|pode)|voc[eê]\s+(?:consegue|pode)|ele\s+(?:consegue|ja|j[aá]))",
-                low,
+                r"voce\s+(?:consegue|pode)|ele\s+(?:consegue|ja))",
+                low_ascii,
             )
             or (txt.endswith("?") and not escopo_detectado and not tem_flags_ssh and not m_ssh_at)
         )
@@ -4757,31 +4886,32 @@ class ProcessadorSoberanoMotherMind:
             "analise completa",
             "varredura completa",
             "varredura web",
+            "varredura rapida",
             "superficie web",
-            "superfície web",
             "mapear rotas",
+            "mapeamento completo",
             "analise web",
-            "análise web",
             "analise rapida",
-            "análise rápida",
+            "analise profunda",
             "reconhecimento completo",
             "auditar servidor",
             "auditoria completa",
+            "auditoria rapida",
             "auditoria externa e interna",
         )
-        tem_acao_explicitamente_completa = any(tr in low for tr in termos_recon_acao)
+        tem_acao_explicitamente_completa = any(tr in low_ascii for tr in termos_recon_acao)
         tem_termo_recon_com_alvo = (
-            any(tok in low for tok in ("reconhecimento", "auditoria", "auditar", "mapeamento"))
+            any(tok in low_ascii for tok in ("reconhecimento", "auditoria", "auditar", "mapeamento"))
             and bool(escopo_detectado)
         )
         tem_intencao_recon = tem_acao_explicitamente_completa or tem_termo_recon_com_alvo
 
         tem_acao_ssh = bool(
             re.search(
-                r"\b(?:conectar|conecte|acessar|acesse|entrar|entre|logar|auditar|analisar|mapear|escanear|coletar|faca|fa[cç]a|execute|executar|rodar)\b",
-                low,
+                r"\b(?:conectar|conecte|acessar|acesse|entrar|entre|logar|auditar|analisar|mapear|escanear|coletar|faca|execute|executar|rodar)\b",
+                low_ascii,
             )
-        ) and bool(re.search(r"\bssh\b", low))
+        ) and bool(re.search(r"\bssh\b", low_ascii))
         tem_via_ssh_alvo = bool(
             re.search(
                 r"\b(?:via\s+ssh|por\s+ssh|usando\s+ssh|ssh)\s+(?:[A-Za-z0-9._-]+@)?[0-9A-Za-z._:-]+",
@@ -4789,7 +4919,7 @@ class ProcessadorSoberanoMotherMind:
                 re.IGNORECASE,
             )
         )
-        tem_ssh = tem_flags_ssh or bool(m_ssh_at and "ssh" in low) or ("via ssh" in low) or tem_acao_ssh or (tem_via_ssh_alvo and not txt.endswith("?"))
+        tem_ssh = tem_flags_ssh or bool(m_ssh_at and "ssh" in low_ascii) or ("via ssh" in low_ascii) or tem_acao_ssh or (tem_via_ssh_alvo and not txt.endswith("?"))
 
         if not tem_ssh and not tem_intencao_recon:
             return None, False, [], None
@@ -4845,14 +4975,13 @@ class ProcessadorSoberanoMotherMind:
             senha_arquivo_ssh = arq_raw.strip().strip("\"'") or None
 
         senha_ssh: Optional[str] = None
-        if senha_arquivo_ssh is None:
-            m_pw_sel = m_pw_flag or m_pw_nat
-            if m_pw_sel:
-                pw_raw = m_pw_sel.group(1) or m_pw_sel.group(2) or m_pw_sel.group(3) or ""
-                pw_limpa = pw_raw.strip().strip("\"'")
-                if pw_limpa:
-                    senha_ssh = pw_limpa
-                    self._registrar_segredo_transiente(senha_ssh)
+        m_pw_sel = m_pw_flag or m_pw_nat
+        if m_pw_sel:
+            pw_raw = m_pw_sel.group(1) or m_pw_sel.group(2) or m_pw_sel.group(3) or ""
+            pw_limpa = pw_raw.strip().strip("\"'")
+            if pw_limpa:
+                senha_ssh = pw_limpa
+                self._registrar_segredo_transiente(senha_ssh)
 
         if tem_ssh and not alvo_ssh:
             for cand in escopo_detectado:
@@ -4869,6 +4998,11 @@ class ProcessadorSoberanoMotherMind:
         if chave_ssh and (senha_ssh is not None or senha_arquivo_ssh is not None):
             return None, False, [], (
                 "[ANALISAR-SSH-ERRO] Informe --chave OU --senha/--senha-arquivo, não ambos."
+            )
+
+        if senha_ssh is not None and senha_arquivo_ssh is not None:
+            return None, False, [], (
+                "[ANALISAR-SSH-ERRO] Informe --senha OU --senha-arquivo, não ambos."
             )
 
         ssh_cfg: Optional[ConfigConexaoSSH] = None
@@ -5466,7 +5600,7 @@ class ProcessadorSoberanoMotherMind:
         estrita ou o início de uma frase em linguagem natural destinada ao ReAct/LLM.
         """
         h = str(head or "").strip().lower()
-        if h in ("analisar", "analyze"):
+        if h in ("analisar", "analyze", "defesa", "defense", "blue", "ataque", "attack", "red"):
             if not rest:
                 return True
             stopwords_nl = frozenset({
@@ -5476,15 +5610,29 @@ class ProcessadorSoberanoMotherMind:
                 "servico", "servicos", "tudo", "algo", "isso", "aquilo",
                 "logs", "firewall", "sistema", "rede", "seguranca", "ssh",
                 "por", "para", "com", "via", "de", "do", "da", "em",
-                "no", "na", "quais", "como", "completamente", "totalmente",
+                "no", "na", "quais", "qual", "como", "completamente", "totalmente",
+                "e", "ou", "vs", "versus", "team", "explica", "explique", "sobre",
+                "interna", "externa", "ativa", "passiva", "defensiva", "ofensiva",
             })
             alvo_tok = str(rest[0]).strip()
-            alvo_low = alvo_tok.lower().rstrip("?!.,;:")
+            alvo_limpo = alvo_tok.rstrip("?!.,;:")
+            alvo_low = alvo_limpo.lower()
+            parece_alvo_rede = bool(
+                alvo_limpo
+                and (
+                    alvo_low == "localhost"
+                    or "." in alvo_limpo
+                    or ":" in alvo_limpo
+                    or "@" in alvo_limpo
+                    or "/" in alvo_limpo
+                )
+            )
             if (
                 not alvo_tok
                 or alvo_tok.startswith("-")
                 or alvo_tok.endswith("?")
                 or alvo_low in stopwords_nl
+                or not parece_alvo_rede
             ):
                 return False
 
@@ -5664,7 +5812,7 @@ class ProcessadorSoberanoMotherMind:
                     "Swarm/DB: /swarm <start|pause|resume|stop|scale N|status|run> | /db <checkpoint|snapshot|integrity>",
                     "Governanca: /policy <list|create|get|update|enable|disable|delete|clear-all|config-get|config-set>",
                     "Ferramentas: /tools | /tool <list|info|forget|learn|add|run> | /exec ... | Linguagem natural (LLM ReAct)",
-                    "Analise Servidor: /analisar <alvo> [--ssh [u@]h] [--chave p | --senha s | --senha-arquivo f] [--web-rapido|--sem-web] | /defesa <alvo> | /dossie [list|<id>]",
+                    "Analise Servidor: /analisar <alvo> [--ssh [u@]h] [--chave p | --senha s | --senha-arquivo f] [--web-rapido|--sem-web] | /defesa [<alvo>] | /ataque [<alvo>] | /dossie [list|<id>]",
                     "Obs. --ssh: alvos externos exigem apenas IP/dominio; coleta interna remota usa --ssh/--senha via SSH_ASKPASS efêmero.",
                 ),
             )
@@ -5779,19 +5927,51 @@ class ProcessadorSoberanoMotherMind:
         if head in ("analisar", "analyze") and (
             tem_barra or self._eh_comando_cli_sem_barra(head, rest)
         ):
-            return self._processar_analisar(rest, callback_progresso=callback_progresso, postura_missao="RED")
+            return self._processar_analisar(
+                rest,
+                callback_progresso=callback_progresso,
+                postura_missao=self.obter_postura_sessao(),
+            )
 
-        if head in ("defesa", "defense", "blue"):
+        if head in ("defesa", "defense", "blue") and (
+            tem_barra or self._eh_comando_cli_sem_barra(head, rest)
+        ):
+            postura_nova = self.definir_postura_sessao("BLUE")
             if not rest:
+                self._auditar_soberania("MOTHER_POSTURE_CHANGE", {"postura": postura_nova, "entrada": bruto})
+                self._emitir_telemetria(NivelTelemetria.MOTHER, "[POSTURA] Modo BLUE (Defensivo/Hardening) ativo.")
                 return RespostaSoberana(
                     rota=TipoRotaInteracao.CONTROLE_LOCAL,
                     executado_autonomamente=True,
                     requer_escolha_operador=False,
                     modo_motor="CONTROLE_LOCAL",
-                    resumo_texto="[DEFESA] Uso: /defesa <alvo> [--ssh [usuario@]host] [--chave <p> | --senha <s>].",
+                    resumo_texto=(
+                        "[POSTURA] Modo BLUE (Defensivo/Hardening) ativado na sessao. "
+                        "Use /defesa <alvo> ou /analisar <alvo> para auditar agora, ou /ataque para voltar ao modo RED."
+                    ),
                     linhas_detalhe=(),
                 )
             return self._processar_analisar(rest, callback_progresso=callback_progresso, postura_missao="BLUE")
+
+        if head in ("ataque", "attack", "red") and (
+            tem_barra or self._eh_comando_cli_sem_barra(head, rest)
+        ):
+            postura_nova = self.definir_postura_sessao("RED")
+            if not rest:
+                self._auditar_soberania("MOTHER_POSTURE_CHANGE", {"postura": postura_nova, "entrada": bruto})
+                self._emitir_telemetria(NivelTelemetria.MOTHER, "[POSTURA] Modo RED (Ofensivo estrategico) ativo.")
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor="CONTROLE_LOCAL",
+                    resumo_texto=(
+                        "[POSTURA] Modo RED (Ofensivo estrategico) ativado na sessao. "
+                        "Use /analisar <alvo> para auditar ou /defesa para alternar para defesa."
+                    ),
+                    linhas_detalhe=(),
+                )
+            return self._processar_analisar(rest, callback_progresso=callback_progresso, postura_missao="RED")
 
         if head in ("dossie", "dossies") and (
             tem_barra or self._eh_comando_cli_sem_barra(head, rest)
@@ -5809,6 +5989,14 @@ class ProcessadorSoberanoMotherMind:
             )
 
         # 4. Linguagem natural livre -> Planejador Cognitivo Multi-Passo ReAct (LLM ativo, zero simbolismo)
+        pediu_blue = bool(_RE_POSTURA_BLUE.search(bruto))
+        pediu_red = bool(_RE_POSTURA_RED.search(bruto))
+        if pediu_blue and not pediu_red:
+            self.definir_postura_sessao("BLUE")
+        elif pediu_red and not pediu_blue:
+            self.definir_postura_sessao("RED")
+        postura_nat = self.obter_postura_sessao()
+
         ssh_cfg_nat, aud_nat, esc_nat, err_nat = self._extrair_parametros_recon_natural(bruto)
         if err_nat is not None:
             return RespostaSoberana(
@@ -5828,6 +6016,7 @@ class ProcessadorSoberanoMotherMind:
             escopo_extra=esc_nat,
             ssh_config=ssh_cfg_nat,
             auditoria_completa_servidor=aud_nat,
+            postura_missao=postura_nat,
         )
 
 

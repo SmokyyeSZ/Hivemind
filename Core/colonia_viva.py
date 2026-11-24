@@ -14,10 +14,17 @@ from dataclasses import dataclass, field
 from enum import Enum
 import logging
 import os
+from pathlib import Path
 import queue
+import shutil
+import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import urllib.parse
+import urllib.request
+import weakref
 
 try:
     from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
@@ -182,9 +189,38 @@ class OrquestradorColoniaViva:
         self._telemetria: Optional[TelemetriaStream] = telemetria or getattr(
             mother, "telemetria_stream", None
         )
-        self._genoma_mgr: GerenciadorGenomaSpores = genoma_mgr or getattr(
-            mother, "genoma_spores_mgr", None
-        ) or GerenciadorGenomaSpores()
+        self._temp_genoma_dir: Optional[str] = None
+        self._temp_genoma_finalizer: Optional[weakref.finalize] = None
+        mgr_existente = genoma_mgr or getattr(mother, "genoma_spores_mgr", None)
+        if mgr_existente is not None:
+            self._genoma_mgr: GerenciadorGenomaSpores = mgr_existente
+        else:
+            db_path_m = str(getattr(mother, "db_path", "") or "").strip()
+            eh_uri_m = db_path_m.startswith("file:")
+            eh_memoria_m = (
+                not db_path_m
+                or db_path_m == ":memory:"
+                or db_path_m.startswith("file::memory:")
+                or (eh_uri_m and "mode=memory" in db_path_m)
+            )
+            caminho_db_m = ""
+            if not eh_memoria_m:
+                if eh_uri_m:
+                    parsed_m = urllib.parse.urlparse(db_path_m)
+                    if parsed_m.netloc in ("", "localhost") and parsed_m.path not in ("", ":memory:"):
+                        caminho_db_m = urllib.request.url2pathname(parsed_m.path)
+                else:
+                    caminho_db_m = db_path_m
+            if caminho_db_m:
+                base_gen = Path(caminho_db_m).resolve().parent / "Spores_Genoma"
+                self._genoma_mgr = GerenciadorGenomaSpores(diretorio_base=base_gen)
+            else:
+                tmp_gen = tempfile.mkdtemp(prefix="hm_genoma_")
+                self._temp_genoma_dir = tmp_gen
+                self._temp_genoma_finalizer = weakref.finalize(
+                    self, shutil.rmtree, tmp_gen, True
+                )
+                self._genoma_mgr = GerenciadorGenomaSpores(diretorio_base=tmp_gen)
         self._cooldown_reciclagem_s: float = max(0.01, float(cooldown_reciclagem_s))
         self._fallback_yuki: Optional[HemisferioYuki] = None
         self._fallback_nythral: Optional[HemisferioNythral] = None
@@ -291,6 +327,18 @@ class OrquestradorColoniaViva:
         return casta, peso, postura
 
     def _obter_motores_sintese(self) -> Tuple[HemisferioYuki, HemisferioNythral, bytes, int, Dict[str, float]]:
+        epi: Dict[str, float] = {}
+        extrair_fn = getattr(self._mother, "extrair_epigenetica", None)
+        if callable(extrair_fn):
+            try:
+                bruto_epi = extrair_fn()
+                if isinstance(bruto_epi, dict):
+                    for k, v in bruto_epi.items():
+                        if isinstance(v, (int, float)):
+                            epi[str(k)] = float(v)
+            except (sqlite3.Error, RuntimeError, ValueError) as exc:
+                logger.warning("[COLONIA] Falha ao extrair epigenética do banco: %s", exc)
+
         lock_m = getattr(self._mother, "_state_lock", None)
 
         def _extrair() -> Tuple[HemisferioYuki, HemisferioNythral, bytes, int, Dict[str, float]]:
@@ -306,12 +354,12 @@ class OrquestradorColoniaViva:
                 nythral = self._fallback_nythral
             chave = getattr(self._mother, "_chave_feromonio", None) or self._fallback_chave
             geracao = int(getattr(self._mother, "geracao_atual", 1) or 1)
-            mem_raw = getattr(self._mother, "memoria", None) or {}
-            epi: Dict[str, float] = {}
-            if isinstance(mem_raw, dict):
-                for k, v in mem_raw.items():
-                    if isinstance(v, (int, float)):
-                        epi[str(k)] = float(v)
+            if not epi:
+                mem_raw = getattr(self._mother, "memoria", None) or {}
+                if isinstance(mem_raw, dict):
+                    for k, v in mem_raw.items():
+                        if isinstance(v, (int, float)):
+                            epi[str(k)] = float(v)
             return yuki, nythral, chave, geracao, epi
 
         if lock_m is not None:
@@ -827,10 +875,16 @@ class OrquestradorColoniaViva:
                 with lock_m:
                     bateu_rec = yuki.absorver_experiencia(casta, chassis)
                     if bateu_rec and hasattr(self._mother, "salvar_sinapses_yuki"):
+                        opcodes_atuais = getattr(yuki, "ultimo_binario_sintetizado", None)
+                        if opcodes_atuais is None and hasattr(self._mother, "carregar_sinapses_yuki"):
+                            prev_sin = self._mother.carregar_sinapses_yuki(casta)
+                            if prev_sin is not None and len(prev_sin) >= 3:
+                                opcodes_atuais = prev_sin[2]
                         self._mother.salvar_sinapses_yuki(
                             perfil=casta,
                             recorde=float(yuki.recorde_recompensa.get(casta, chassis.recompensa_acumulada)),
                             pesos=[linha[:] for linha in chassis.cerebro.pesos],
+                            opcodes_sintetizados=opcodes_atuais,
                         )
             else:
                 yuki.absorver_experiencia(casta, chassis)
@@ -1274,6 +1328,9 @@ class OrquestradorColoniaViva:
         """Encerra ordenadamente pool, actor loop e subprocessos ativos sem vazamento de threads."""
         with self._lock:
             if self._estado == EstadoColonia.PARADA and not any(t.is_alive() for _, t in self._workers):
+                if self._temp_genoma_finalizer is not None and self._temp_genoma_finalizer.alive:
+                    self._temp_genoma_finalizer()
+                    self._temp_genoma_dir = None
                 return
             self._estado = EstadoColonia.ENCERRANDO
             self._stop_event.set()
@@ -1335,6 +1392,10 @@ class OrquestradorColoniaViva:
             with lock_mother:
                 if getattr(self._mother, "_colonia_viva", None) is self:
                     self._mother._colonia_viva = None
+
+        if self._temp_genoma_finalizer is not None and self._temp_genoma_finalizer.alive:
+            self._temp_genoma_finalizer()
+            self._temp_genoma_dir = None
 
     def obter_telemetria(self) -> TelemetriaColonia:
         """Retorna telemetria thread-safe do pool, slots, fila, paranoia real e circuit breakers abertos."""

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import threading
 from datetime import datetime
@@ -223,6 +224,10 @@ class TrainingPipeline:
                     "prompt": f"<tipo>{tipo_chamada}</tipo>\n<contexto>\n{ctx_raw}\n</contexto>",
                     "completion": resp_raw,
                 })
+
+        dir_pai = os.path.dirname(os.path.abspath(caminho_saida))
+        if dir_pai:
+            os.makedirs(dir_pai, exist_ok=True)
 
         with open(caminho_saida, "w", encoding="utf-8") as f:
             if formato == "alpaca":

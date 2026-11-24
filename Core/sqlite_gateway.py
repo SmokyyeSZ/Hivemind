@@ -20,7 +20,9 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
-from typing import Callable, Iterator, Tuple, TypeVar
+from typing import Callable, Iterator, Optional, Tuple, TypeVar
+import urllib.parse
+import urllib.request
 
 logger = logging.getLogger("Hivemind.SQLiteGateway")
 
@@ -43,16 +45,28 @@ class GerenciadorSQLiteWAL:
     def __init__(self, db_path: str = "hivemind.db", timeout_s: float = 5.0) -> None:
         self.db_path = db_path
         self.timeout_s = float(timeout_s)
+        eh_uri = db_path.startswith("file:")
         self.modo = (
             ModoBancoSQLite.MEMORIA
-            if (db_path == ":memory:" or db_path.startswith("file::memory:"))
+            if (
+                db_path == ":memory:"
+                or db_path.startswith("file::memory:")
+                or (eh_uri and "mode=memory" in db_path)
+            )
             else ModoBancoSQLite.DISCO_WAL
         )
+        if self.modo == ModoBancoSQLite.DISCO_WAL:
+            caminho_disco = self._extrair_caminho_disco(db_path)
+            if caminho_disco:
+                dir_pai = os.path.dirname(os.path.abspath(caminho_disco))
+                if dir_pai:
+                    os.makedirs(dir_pai, exist_ok=True)
         self.lock = threading.RLock()
         self.conexao = sqlite3.connect(
             db_path,
             timeout=self.timeout_s,
             check_same_thread=False,
+            uri=eh_uri,
         )
         try:
             self.cursor = self.conexao.cursor()
@@ -92,6 +106,27 @@ class GerenciadorSQLiteWAL:
                 if iniciou_transacao and self.conexao.in_transaction:
                     self.conexao.commit()
 
+    @staticmethod
+    def _extrair_caminho_disco(db_path: str) -> Optional[str]:
+        if not db_path.startswith("file:"):
+            return db_path
+        parsed = urllib.parse.urlparse(db_path)
+        if parsed.netloc not in ("", "localhost"):
+            return None
+        caminho_url = urllib.request.url2pathname(parsed.path or "")
+        if not caminho_url or caminho_url == ":memory:":
+            return None
+        return caminho_url
+
+    @staticmethod
+    def _uri_somente_leitura(db_path: str) -> str:
+        if db_path.startswith("file:"):
+            if "mode=ro" in db_path:
+                return db_path
+            sep = "&" if "?" in db_path else "?"
+            return f"{db_path}{sep}mode=ro"
+        return Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+
     def executar_leitura(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         """
         Executa consulta somente leitura:
@@ -102,7 +137,7 @@ class GerenciadorSQLiteWAL:
             with self.lock:
                 return fn(self.conexao)
 
-        uri_ro = Path(os.path.abspath(self.db_path)).as_uri() + "?mode=ro"
+        uri_ro = self._uri_somente_leitura(self.db_path)
         conn_ro = sqlite3.connect(
             uri_ro,
             uri=True,

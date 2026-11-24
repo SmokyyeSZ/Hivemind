@@ -229,3 +229,22 @@ Registro permanente de decisões arquiteturais, rotas **rejeitadas** pelo Filtro
   5. **MotherMind Conversacional RED-First (`Core/console_soberano.py`):** Postura padrão `RED` com alternância explícita via `/defesa` (`BLUE`), memória conversacional de curto prazo + último `DossieServidorAlvo` em `mensagens[0]` mantendo `_construir_system_prompt_react` 100% byte-estático (KV Cache preservado), confirmações naturais (`sim`, `pode seguir`) e supressão de menus `1..3` em perguntas estratégicas e auditorias ativas.
 - **Alternativas Rejeitadas:** Rodar LLM por Spore individual (custo/latência proibitivos vs `MicroCerebroSpore` matemático `<1ms`); embutir segredo SSH em CLI/SQLite WAL ou `/tmp` (violação de segurança operacional e regras POSIX/Linux Hardened); manter abstenção determinística ou `if/else` fingindo raciocínio sem LLM.
 - **Métricas / Evidência Empírica Real (Arch Linux / Python / SQLite WAL):** `compileall -q .` limpo, **`Ran 254 tests in 90.138s — OK (skipped=76)`** sob `python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s tests -p "test*.py" -v` (`0` falhas, `0` erros, `0 ResourceWarning`; skips exclusivamente Win32/MMU/`PyQt6`; todos os testes nativos `[LINUX-BANCADA]` e `tests/test_ciclo_009_colonia_viva_e_ssh_lab.py` passando), `main.py ui --once --cols 120 --rows 35 --db hivemind.db` com `rc=0` e mascaramento de segredos no Q3, `db checkpoint` `(0, 0, 0)` e `db integrity` `"ok"`.
+
+---
+
+## ADR-016 — Hardening Global do Código: Resiliência de Escopo, Sanitização Multicamada, Paridade URI e Confiabilidade de Testes Zero-Mocks
+- **Data:** 2026-11-24 | **Status:** Aceito e Selado
+- **Contexto:** Auditoria profunda do repositório identificou vulnerabilidades operacionais e inconsistências de regra:
+  1. Possibilidade de ativação de auditoria sem alvo via `tipo_missao` ou `conector_interno` sem escopo explícito;
+  2. Captura indevida de frases de linguagem natural iniciadas por termos de postura (`red`, `blue`, `defesa`, `ataque`, `analisar`) pelo despachador CLI sem barra;
+  3. Falso timeout de 1s no `TerminalToolHarness` POSIX após fechamento dos descritores de saída (`stdout`/`stderr`);
+  4. Falhas em caminhos de arquivos URI (`file:`, `file::memory:`) no SQLite Gateway, TUI observer e Spores Genoma;
+  5. Ausência de criação automática de diretórios pais em exportações de datasets (`TrainingPipeline`, `SkillRegistry`) e Modelfiles;
+  6. Fragilidade no tratamento de exceções em `Core/intelligence_gatherer.py` (`except ValueError: pass`), corrigida com `logger.debug`;
+  7. Falha de isolamento de diretório temporário no encerramento de `OrquestradorColoniaViva` sob `EstadoColonia.PARADA`.
+- **Decisão Arquitetural:**
+  1. **Governança de Escopo e Postura (`Core/console_soberano.py`):** Inclusão de `SCOPE_VETO` para ferramentas sem alvo, preservação de zero turnos forçados no Ciclo 007 (`CONCLUIDO + FASE_EXTERNA`), e validação estrita de formato de alvo em comandos sem barra antes do roteamento;
+  2. **Higiene e Tolerância POSIX (`Core/terminal_harness.py`):** Substituição do timeout fixo pós-EOF por polling com limite em `deadline` real e checagem de interrupção;
+  3. **Universalidade de Banco e Limpeza de Recursos (`Core/sqlite_gateway.py`, `Core/colonia_viva.py`, `Core/tui_colonia.py`):** Suporte completo e sanitizado a esquemas de URI `file:` e `file::memory:`, com desalocação garantida de diretórios temporários no `parar()`;
+  4. **Conformidade AST e Integridade Global (`Core/training_pipeline.py`, `Core/intelligence_gatherer.py`):** Importação correta de módulos de sistema (`os`), substituição de supressões silenciosas por registro de diagnóstico e criação de 11 novos testes de regressão em `tests/test_auditoria_fixes_ciclo_atual.py`.
+- **Métricas / Evidência Empírica Real:** Arch Linux / Python `3.14` AMD64 / SQLite WAL: `compileall -q .` limpo, **`Ran 265 tests in 124.505s — OK (skipped=76)`** sob `python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s tests -p "test*.py" -v` (`0` falhas, `0` erros, `0 ResourceWarning`; skips exclusivamente de testes Win32/MMU/`PyQt6`), e `tests/test_auditoria_forense_zero_mocks_global.py` com **`9/9 OK`**.

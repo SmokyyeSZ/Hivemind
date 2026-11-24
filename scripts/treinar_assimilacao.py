@@ -178,17 +178,20 @@ def executar_treinamento_assimilacao(
         timeout_segundos=10.0,
     )
     try:
-        ollama_online = probe_adapter.verificar_ollama_disponivel()
+        pront_ollama = probe_adapter.verificar_prontidao_boot()
     finally:
         probe_adapter.fechar()
 
-    if not ollama_online:
+    if not pront_ollama.disponivel:
         logger.error(
-            "[FASE B] ERRO CRÍTICO (Fail-Fast): Daemon Ollama indisponível em %s. "
+            "[FASE B] ERRO CRÍTICO (Fail-Fast): %s. "
             "Fallback determinístico offline é estritamente proibido.",
-            endpoint_url,
+            pront_ollama.mensagem_diagnostico,
         )
         sys.exit(4)
+    modelo_ativo = pront_ollama.modelo_ativo or "mothermind"
+    if pront_ollama.substituicao_automatica:
+        logger.warning("[FASE B] %s", pront_ollama.mensagem_diagnostico)
 
     gw = GerenciadorSQLiteWAL(db_path)
     adapter: OllamaAdapter | None = None
@@ -221,7 +224,7 @@ def executar_treinamento_assimilacao(
         print("\n[FASE B] Iniciando geração controlada de 20 cenários sintéticos com 'mothermind'...")
         adapter = OllamaAdapter(
             endpoint_url=endpoint_url,
-            modelo="mothermind",
+            modelo=modelo_ativo,
             timeout_segundos=45.0,
             db_path=db_path,
             db_gateway=gw,
@@ -248,7 +251,7 @@ def executar_treinamento_assimilacao(
             contexto["alvo_id"] = alvo
 
             # 2. Submete à inferência do Meta-Córtex
-            resposta_obj = adapter.inferir_impasse(contexto, timeout_segundos=15.0)
+            resposta_obj = adapter.inferir_impasse(contexto)
 
             # Extrai dicionário da resposta
             try:

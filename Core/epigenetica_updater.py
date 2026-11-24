@@ -439,7 +439,8 @@ class EpigeneticaUpdater:
         ass, risco, obs, s_h, f_s, cusum_a, eh_est, classe_c, atual_ts = row
         try:
             detalhes = json.loads(obs) if obs else {}
-        except Exception:
+        except Exception as exc_json:
+            logger.debug("Falha ao decodificar JSON epigenético (%r): %s", ass, exc_json)
             detalhes = {"observacoes_brutas": obs}
 
         detalhes["padrao_assinatura"] = ass

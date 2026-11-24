@@ -13,6 +13,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import datetime
+import ipaddress
 import logging
 import os
 import re
@@ -20,6 +21,7 @@ import shutil
 import socket
 import sys
 from typing import Any, Dict, Optional, Sequence, Tuple
+import urllib.parse
 
 try:
     from Core.epigenetica_updater import anticorpo_casa_alvo
@@ -860,6 +862,34 @@ class IntelligenceGatherer:
 
         return max(0.0, min(0.75, round(paranoia, 3)))
 
+    @staticmethod
+    def _extrair_host_porta_recurso(
+        recurso: str, porta: Optional[int]
+    ) -> Tuple[str, int]:
+        rec = str(recurso or "").strip()
+        porta_def = int(porta) if porta is not None else 80
+        if "://" in rec:
+            parsed = urllib.parse.urlparse(rec)
+            host_u = (parsed.hostname or "").strip()
+            porta_u = parsed.port or porta or (443 if parsed.scheme.lower() == "https" else 80)
+            if host_u:
+                return host_u, int(porta_u)
+        if rec.startswith("["):
+            parsed_b = urllib.parse.urlparse(f"//{rec}")
+            host_b = (parsed_b.hostname or "").strip()
+            if host_b:
+                return host_b, int(parsed_b.port or porta_def)
+        try:
+            ipaddress.ip_address(rec)
+            return rec, porta_def
+        except ValueError as exc:
+            logger.debug("Alvo de rede '%s' não é endereço IP direto: %s", rec, exc)
+        if rec.count(":") == 1:
+            h_cand, p_cand = rec.split(":", 1)
+            if h_cand and p_cand.isdigit():
+                return h_cand.strip(), int(porta or int(p_cand))
+        return rec.split(":", 1)[0], porta_def
+
     def analisar_recurso_portatil(
         self,
         alvo_recurso: str,
@@ -888,11 +918,11 @@ class IntelligenceGatherer:
                 erro_msg = f"Binário '{ferramenta}' não localizado no PATH."
             tipo_det = "cli"
         elif tipo_recurso == "rede" and recurso not in ("local", "localhost"):
-            host_puro = recurso.split(":", 1)[0]
+            host_puro, porta_efetiva = self._extrair_host_porta_recurso(recurso, porta)
             try:
                 socket.getaddrinfo(
                     host_puro,
-                    porta or 80,
+                    porta_efetiva,
                     family=socket.AF_INET,
                     type=socket.SOCK_STREAM,
                 )

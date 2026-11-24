@@ -914,6 +914,15 @@ class TerminalToolHarness:
                             err_chunks.append(pedaco)
                             tot_err += len(pedaco)
 
+            if not timed_out:
+                while proc.poll() is None:
+                    if self._abortando.is_set() or time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
+                if not timed_out:
+                    rc = proc.returncode
+
             if timed_out:
                 try:
                     os.killpg(pgid, signal.SIGTERM)
@@ -936,8 +945,6 @@ class TerminalToolHarness:
                 except subprocess.TimeoutExpired:
                     arvore_limpa = False
                 rc = None
-            else:
-                rc = proc.wait(timeout=1.0)
 
             return (
                 rc,

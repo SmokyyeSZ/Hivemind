@@ -252,15 +252,18 @@ def executar_validacao_interativa(
         timeout_segundos=10.0,
     )
     try:
-        ollama_online = probe_adapter.verificar_ollama_disponivel()
+        pront_ollama = probe_adapter.verificar_prontidao_boot()
     finally:
         probe_adapter.fechar()
 
-    if not ollama_online:
+    if not pront_ollama.disponivel:
         sys.stderr.write(
-            f"[-] ERRO CRÍTICO (Fail-Fast): Daemon Ollama indisponível em {endpoint_url}.\n"
+            f"[-] ERRO CRÍTICO (Fail-Fast): {pront_ollama.mensagem_diagnostico}.\n"
         )
         sys.exit(4)
+    modelo_ativo = pront_ollama.modelo_ativo or "mothermind"
+    if pront_ollama.substituicao_automatica:
+        sys.stderr.write(f"[!] [VALIDADOR] {pront_ollama.mensagem_diagnostico}\n")
 
     gw = GerenciadorSQLiteWAL(db_path)
     adapter: OllamaAdapter | None = None
@@ -272,7 +275,7 @@ def executar_validacao_interativa(
 
         adapter = OllamaAdapter(
             endpoint_url=endpoint_url,
-            modelo="mothermind",
+            modelo=modelo_ativo,
             timeout_segundos=30.0,
             db_path=db_path,
             db_gateway=gw,
@@ -298,7 +301,7 @@ def executar_validacao_interativa(
             ctx_payload.update(ctx_cenario)
 
             # Dispara inferência
-            resp_obj = adapter.inferir_impasse(ctx_payload, timeout_segundos=15.0)
+            resp_obj = adapter.inferir_impasse(ctx_payload)
 
             try:
                 resp_dict = json.loads(resp_obj.resposta_raw)

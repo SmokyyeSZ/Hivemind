@@ -127,7 +127,7 @@ class PolicyEngine:
 
     def __init__(self, db_gateway: GerenciadorSQLiteWAL) -> None:
         self.db_gateway = db_gateway
-        self._rate_lock = threading.Lock()
+        self._rate_lock = threading.RLock()
         self._janelas_rate: Dict[str, Deque[float]] = {}
         self._cache_lock = threading.Lock()
         self._cache_versao: Optional[int] = None
@@ -942,37 +942,58 @@ class PolicyEngine:
                 rates.append(cfg.rate_limit_global_por_min)
             rate_efetivo = min(rates) if rates else 0
 
-            if vencedora.rate_limit_por_min > 0 and not self._consumir_rate_limit(
-                f"regra:{vencedora.nome}:{modo}",
-                vencedora.rate_limit_por_min,
-                agora_ts,
-                consumir_cota=consumir_cota,
-            ):
-                p_hash = self._calcular_politica_hash(
-                    cfg.versao_politica, vencedora.nome, EfeitoPolitica.ALLOW, False, timeout_efetivo
-                )
-                return DecisaoPolitica(
-                    permitido=False,
-                    motivo=f"RATE_LIMIT_EXCEDIDO:{vencedora.nome}({vencedora.rate_limit_por_min}/min)",
-                    regra_aplicada=vencedora.nome,
-                    efeito_aplicado=EfeitoPolitica.ALLOW,
-                    timeout_efetivo_s=timeout_efetivo,
-                    rate_limit_efetivo=rate_efetivo,
-                    politica_hash=p_hash,
-                    total_regras_ativas=total_ativas,
-                )
+            regras_rate = [r for r in allows_casados if r.rate_limit_por_min > 0]
+            with self._rate_lock:
+                for r_lim in regras_rate:
+                    if not self._consumir_rate_limit(
+                        f"regra:{r_lim.nome}:{modo}",
+                        r_lim.rate_limit_por_min,
+                        agora_ts,
+                        consumir_cota=False,
+                    ):
+                        p_hash = self._calcular_politica_hash(
+                            cfg.versao_politica, r_lim.nome, EfeitoPolitica.ALLOW, False, timeout_efetivo
+                        )
+                        return DecisaoPolitica(
+                            permitido=False,
+                            motivo=f"RATE_LIMIT_EXCEDIDO:{r_lim.nome}({r_lim.rate_limit_por_min}/min)",
+                            regra_aplicada=r_lim.nome,
+                            efeito_aplicado=EfeitoPolitica.ALLOW,
+                            timeout_efetivo_s=timeout_efetivo,
+                            rate_limit_efetivo=rate_efetivo,
+                            politica_hash=p_hash,
+                            total_regras_ativas=total_ativas,
+                        )
 
-            veto_global = self._verificar_rate_limit_global(
-                cfg,
-                agora_ts,
-                vencedora.nome,
-                EfeitoPolitica.ALLOW,
-                timeout_efetivo,
-                total_ativas,
-                consumir_cota=consumir_cota,
-            )
-            if veto_global is not None:
-                return veto_global
+                veto_global = self._verificar_rate_limit_global(
+                    cfg,
+                    agora_ts,
+                    vencedora.nome,
+                    EfeitoPolitica.ALLOW,
+                    timeout_efetivo,
+                    total_ativas,
+                    consumir_cota=False,
+                )
+                if veto_global is not None:
+                    return veto_global
+
+                if consumir_cota:
+                    for r_lim in regras_rate:
+                        self._consumir_rate_limit(
+                            f"regra:{r_lim.nome}:{modo}",
+                            r_lim.rate_limit_por_min,
+                            agora_ts,
+                            consumir_cota=True,
+                        )
+                    self._verificar_rate_limit_global(
+                        cfg,
+                        agora_ts,
+                        vencedora.nome,
+                        EfeitoPolitica.ALLOW,
+                        timeout_efetivo,
+                        total_ativas,
+                        consumir_cota=True,
+                    )
 
             p_hash = self._calcular_politica_hash(
                 cfg.versao_politica, vencedora.nome, EfeitoPolitica.ALLOW, True, timeout_efetivo

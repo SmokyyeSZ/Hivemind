@@ -36,6 +36,8 @@ class MicroCerebroSpore:
         return ativacoes
 
     def decidir_skill(self, sensores: List[float], exploracao: float = 0.15) -> int:
+        if self.num_skills <= 0:
+            raise ValueError("MicroCerebroSpore requer num_skills >= 1 para decidir skill.")
         if random.random() < exploracao:
             return random.randint(0, self.num_skills - 1)
 

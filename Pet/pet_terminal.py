@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import logging
 import math
 import os
 import sys
@@ -29,6 +30,8 @@ if RAIZ_REPOSITORIO not in sys.path:
     sys.path.insert(0, RAIZ_REPOSITORIO)
 
 from Core.ollama_adapter import OllamaAdapter
+
+logger = logging.getLogger("Hivemind.PetTerminal")
 
 
 def habilitar_ansi_windows() -> bool:
@@ -46,7 +49,8 @@ def habilitar_ansi_windows() -> bool:
         # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
         novo_modo = mode.value | 0x0004
         return bool(kernel32.SetConsoleMode(h_out, novo_modo))
-    except Exception:
+    except Exception as exc_ansi:
+        logger.debug("Falha ao habilitar ANSI no terminal Windows: %s", exc_ansi)
         return False
 
 
@@ -146,6 +150,29 @@ class RenderizadorPixelArt:
         sys.stdout.flush()
 
 
+def trocar_modelo_adapter_validado(adapter: OllamaAdapter, novo_modelo: str) -> Tuple[bool, str]:
+    """Valida o modelo solicitado em /api/tags e preserva o anterior em caso de falha ou ausência."""
+    candidato = str(novo_modelo or "").strip()
+    if not candidato:
+        return False, "Informe o nome do modelo após /modelo."
+    modelo_anterior = adapter.modelo
+    try:
+        adapter.modelo = candidato
+        diag = adapter.verificar_prontidao_boot()
+    except Exception as exc:
+        adapter.modelo = modelo_anterior
+        return False, f"Falha ao validar modelo '{candidato}': {exc}"
+    if not diag.disponivel:
+        adapter.modelo = modelo_anterior
+        return False, f"Ollama indisponível ou sem modelos ao validar '{candidato}': {diag.mensagem_diagnostico}"
+    if diag.substituicao_automatica:
+        adapter.modelo = modelo_anterior
+        disp = ", ".join(diag.modelos_instalados) or "nenhum"
+        return False, f"Modelo '{candidato}' não encontrado em /api/tags. Disponíveis: {disp}"
+    adapter.modelo = diag.modelo_ativo or candidato
+    return True, f"Modelo alterado para: {adapter.modelo}"
+
+
 class PetTerminal:
     """
     Interface de Terminal Interativa (TUI) em Duas Colunas:
@@ -217,6 +244,10 @@ class PetTerminal:
         sys.stdout.write("\033[1;30m" + "─" * 120 + "\033[0m\n")
         sys.stdout.flush()
 
+    def trocar_modelo(self, novo_modelo: str) -> Tuple[bool, str]:
+        """Valida o modelo solicitado em /api/tags e preserva o anterior em caso de falha ou ausência."""
+        return trocar_modelo_adapter_validado(self.adapter, novo_modelo)
+
     def iniciar(self) -> None:
         """Loop interativo com garantia estrita de limpeza de terminal no encerramento."""
         if not verificar_suporte_truecolor():
@@ -226,12 +257,15 @@ class PetTerminal:
             )
             sys.exit(1)
 
-        if not self.adapter.verificar_ollama_disponivel():
+        pront_ollama = self.adapter.verificar_prontidao_boot()
+        if not pront_ollama.disponivel:
             sys.stderr.write(
-                f"[-] ERRO: O daemon Ollama não está ativo em '{self.adapter.endpoint_url}'.\n"
+                f"[-] ERRO: {pront_ollama.mensagem_diagnostico}\n"
                 "Inicie o Ollama localmente (ex: 'ollama serve' ou 'ollama run <modelo>') antes de executar.\n"
             )
             sys.exit(4)
+        if pront_ollama.modelo_ativo:
+            self.adapter.modelo = pront_ollama.modelo_ativo
 
         linha_atual_chat = 4
 
@@ -267,14 +301,18 @@ class PetTerminal:
                     linha_atual_chat = 4
                     self._desenhar_moldura()
                     continue
-                elif entrada.lower().startswith("/modelo "):
+                elif entrada.split(maxsplit=1)[0].lower() == "/modelo":
                     partes = entrada.split(maxsplit=1)
-                    if len(partes) > 1:
-                        self.adapter.modelo = partes[1].strip()
+                    alvo_mod = partes[1].strip() if len(partes) > 1 else ""
+                    ok_troca, msg_troca = self.trocar_modelo(alvo_mod)
+                    if ok_troca:
                         self._desenhar_moldura()
                         self._posicionar(linha_atual_chat, self.coluna_chat)
-                        sys.stdout.write(f"\033[1;34m[*] Modelo alterado para: {self.adapter.modelo}\033[0m")
-                        linha_atual_chat += 2
+                        sys.stdout.write(f"\033[1;34m[*] {msg_troca}\033[0m")
+                    else:
+                        self._posicionar(linha_atual_chat, self.coluna_chat)
+                        sys.stdout.write(f"\033[1;31m[-] {msg_troca[:75]}\033[0m")
+                    linha_atual_chat += 2
                     continue
                 elif entrada.lower() == "/status":
                     self._posicionar(linha_atual_chat, self.coluna_chat)
@@ -312,6 +350,8 @@ class PetTerminal:
                 sys.stdout.write("\033[2K")
 
                 if erro:
+                    if self.historico and self.historico[-1].get("role") == "user":
+                        self.historico.pop()
                     self._posicionar(linha_atual_chat, self.coluna_chat)
                     sys.stdout.write(f"\033[1;31m[-] Erro de Inferência: {erro[:65]}\033[0m")
                     linha_atual_chat += 2

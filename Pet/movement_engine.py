@@ -20,6 +20,7 @@ import logging
 import os
 import random
 import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Set, Tuple
@@ -35,11 +36,18 @@ try:
     import win32gui
     TEM_WIN32 = True
 except ImportError:
-    logger.warning(
-        "[%s] Dependência 'win32con/win32gui (pywin32)' indisponível. "
-        "Operando em modo degradado — funcionalidade reduzida.",
-        __name__,
-    )
+    if sys.platform == "win32":
+        logger.warning(
+            "[%s] Dependência 'win32con/win32gui (pywin32)' indisponível no Windows. "
+            "Automação de janelas Win32 desativada.",
+            __name__,
+        )
+    else:
+        logger.debug(
+            "[%s] pywin32 indisponível em plataforma não-Windows (%s); automação de janelas Win32 desativada.",
+            __name__,
+            sys.platform,
+        )
     win32con = None  # type: ignore
     win32gui = None  # type: ignore
     TEM_WIN32 = False

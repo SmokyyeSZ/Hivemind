@@ -18,7 +18,7 @@ import json
 import logging
 import socket
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -155,7 +155,7 @@ class ChatWindow(QWidget):
     def __init__(
         self,
         nome_pet: str = "Cordy",
-        modelo: str = "llama3",
+        modelo: str = "mothermind",
         endpoint_url: str = "http://127.0.0.1:11434",
     ) -> None:
         super().__init__()
@@ -167,6 +167,26 @@ class ChatWindow(QWidget):
 
         self._configurar_interface()
         self._verificar_ollama_inicial()  # HIVEMIND-PET-FIX-BUG4: Verificação prévia de disponibilidade
+
+    @staticmethod
+    def _modelo_casado_tags(modelo_req: str, modelos_disponiveis: Sequence[str]) -> bool:
+        req = str(modelo_req or "").strip().lower()
+        if not req:
+            return False
+        req_base = req.split(":", 1)[0]
+        if ":" in req:
+            return any(
+                (m_low if ":" in m_low else f"{m_low}:latest") == req
+                for m_low in (str(x or "").strip().lower() for x in modelos_disponiveis)
+                if m_low
+            )
+        return any(
+            m_low == req
+            or m_low == f"{req}:latest"
+            or m_low.split(":", 1)[0] == req_base
+            for m_low in (str(x or "").strip().lower() for x in modelos_disponiveis)
+            if m_low
+        )
 
     # HIVEMIND-PET-FIX-BUG4: Verificação de conectividade e modelo local no Ollama
     def _verificar_ollama_inicial(self) -> None:
@@ -203,14 +223,18 @@ class ChatWindow(QWidget):
 
         # Verifica lista de modelos via /api/tags
         try:
-            dados_tags = {}
+            dados_tags: Dict[str, Any] = {}
+            tags_http_ok = False
+            status_tags: Optional[int] = None
             if TEM_REQUESTS and requests is not None:
                 with requests.Session() as sessao:
                     if loopback:
                         sessao.trust_env = False
                     with sessao.get(f"{url_base}/api/tags", timeout=3.0) as r_tags:
+                        status_tags = r_tags.status_code
                         if r_tags.status_code == 200:
                             dados_tags = r_tags.json()
+                            tags_http_ok = True
             else:
                 opener = (
                     urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -218,16 +242,33 @@ class ChatWindow(QWidget):
                     else urllib.request.build_opener()
                 )
                 with opener.open(f"{url_base}/api/tags", timeout=3.0) as r_tags:
-                    dados_tags = json.loads(r_tags.read().decode("utf-8"))
+                    status_tags = getattr(r_tags, "status", 200)
+                    if status_tags == 200:
+                        dados_tags = json.loads(r_tags.read().decode("utf-8"))
+                        tags_http_ok = True
 
-            modelos_disponiveis = [m.get("name", "") for m in dados_tags.get("models", [])]
-            modelo_encontrado = any(
-                self.modelo == m
-                or m.startswith(f"{self.modelo}:")
-                or m.split(":")[0] == self.modelo.split(":")[0]
-                for m in modelos_disponiveis
-            )
-            if not modelo_encontrado and modelos_disponiveis:
+            if not tags_http_ok:
+                self._adicionar_mensagem_ui(
+                    "SISTEMA",
+                    f"Falha HTTP {status_tags} ao consultar /api/tags no Ollama.",
+                    cor="#ffaa00",
+                )
+                return
+
+            modelos_disponiveis = [
+                str(m.get("name") or m.get("model") or "").strip()
+                for m in dados_tags.get("models", [])
+                if isinstance(m, dict)
+            ]
+            modelos_disponiveis = [m for m in modelos_disponiveis if m]
+            modelo_encontrado = self._modelo_casado_tags(self.modelo, modelos_disponiveis)
+            if not modelos_disponiveis:
+                self._adicionar_mensagem_ui(
+                    "SISTEMA",
+                    f"Ollama em /api/tags sem modelos instalados (modelo '{self.modelo}' indisponível).",
+                    cor="#ffaa00",
+                )
+            elif not modelo_encontrado:
                 self._adicionar_mensagem_ui(
                     "SISTEMA",
                     f"Modelo '{self.modelo}' não encontrado. Modelos disponíveis: {', '.join(modelos_disponiveis)}",
@@ -349,6 +390,8 @@ class ChatWindow(QWidget):
         self.input_msg.setFocus()
 
     def _on_erro_inferencia(self, mensagem_erro: str) -> None:
+        if self.historico and self.historico[-1].get("role") == "user":
+            self.historico.pop()
         self._adicionar_mensagem_ui("SISTEMA", mensagem_erro, cor="#ffaa00")
         self.btn_enviar.setEnabled(True)
         self.input_msg.setEnabled(True)

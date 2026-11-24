@@ -750,6 +750,10 @@ class HemisferioNythral:
         Sintetiza um Exército de Spores com espectro graduado de mutação sináptica
         (governado pelo Bandit UCB1 do Nythral) e executa todos simultaneamente em threads paralelas.
         """
+        if tamanho_exercito <= 0:
+            raise ValueError("tamanho_exercito deve ser >= 1.")
+        if not alvos_cluster:
+            raise ValueError("alvos_cluster não pode ser vazio.")
         inicio = time.perf_counter()
         exercito: List[SporeChassis] = []
         braco_mutacao = self.selecionar_regime_mutacao_ucb1() if usar_ucb1 else 0.02

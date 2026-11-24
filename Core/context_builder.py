@@ -84,6 +84,11 @@ class ContextBuilder:
         """
         def _ler_analogas(conn: sqlite3.Connection) -> List[Any]:
             cur = conn.cursor()
+            existe = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='historico_llm_inferencia'"
+            ).fetchone()
+            if not existe:
+                return []
             cur.execute("""
                 SELECT tipo_chamada, resposta_raw, confianca, timestamp
                 FROM historico_llm_inferencia

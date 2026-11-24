@@ -115,7 +115,21 @@ class BaseLLMAdapter(abc.ABC):
                 limpo = {}
                 for k, v in obj.items():
                     k_lower = str(k).lower()
-                    if any(termo in k_lower for termo in ("chave", "feromonio", "token", "secret", "hmac")):
+                    if any(
+                        termo in k_lower
+                        for termo in (
+                            "chave",
+                            "feromonio",
+                            "token",
+                            "secret",
+                            "hmac",
+                            "senha",
+                            "password",
+                            "passwd",
+                            "passphrase",
+                            "askpass",
+                        )
+                    ):
                         limpo[k] = "[SANITIZED_CRYPTOGRAPHIC_KEY]"
                     elif any(termo in k_lower for termo in ("opcodes_hex", "bytecode", "shellcode")):
                         limpo[k] = "[SANITIZED_BINARY_PAYLOAD]"
@@ -251,9 +265,23 @@ class LlamaCppAdapter(BaseLLMAdapter):
         for tentativa in range(1, tentativas + 1):
             try:
                 resposta_raw, tokens, latencia = self._executar_inferencia_bruta(prompt, timeout)
-                match_json = re.search(r"\{.*\}", resposta_raw, re.DOTALL)
-                if match_json:
-                    parsed = json.loads(match_json.group(0))
+                parsed: Optional[Dict[str, Any]] = None
+                decoder = json.JSONDecoder()
+                pos = 0
+                while True:
+                    idx = resposta_raw.find("{", pos)
+                    if idx < 0:
+                        break
+                    try:
+                        cand, _ = decoder.raw_decode(resposta_raw, idx)
+                        if isinstance(cand, dict):
+                            parsed = cand
+                            break
+                        pos = idx + 1
+                    except json.JSONDecodeError as exc_dec:
+                        logger.debug("[HIVEMIND-LLM] Descartando candidato JSON em offset %d: %s", idx, exc_dec)
+                        pos = idx + 1
+                if parsed is not None:
                     return RespostaLLMEstruturada(
                         decisao=str(parsed.get("decisao", "INDEFINIDO")),
                         justificativa=str(parsed.get("justificativa", "Sem justificativa fornecida")),

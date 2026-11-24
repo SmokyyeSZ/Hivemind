@@ -1142,11 +1142,10 @@ class OllamaAdapter(BaseLLMAdapter):
 
         conteudo_raw = dados.get("message", {}).get("content", "").strip()
 
-        # Parse seguro de JSON
-        match_json = re.search(r"\{.*\}", conteudo_raw, re.DOTALL)
-        if match_json:
+        # Parse seguro de JSON balanceado (evita captura gulosa entre objetos múltiplos)
+        parsed = self._extrair_objeto_json(conteudo_raw)
+        if parsed is not None:
             try:
-                parsed = json.loads(match_json.group(0))
                 resp_sucesso = RespostaLLMEstruturada(
                     decisao=str(parsed.get("decisao", "INDEFINIDO")),
                     justificativa=str(parsed.get("justificativa", "Sem justificativa fornecida")),
@@ -1161,8 +1160,8 @@ class OllamaAdapter(BaseLLMAdapter):
                     tipo, ctx_hash, conteudo_raw, resp_sucesso.confianca_estimada, tokens, latencia
                 )
                 return resp_sucesso
-            except Exception as exc:
-                logger.warning(f"[OLLAMA] Falha no parse JSON retornado: {exc}")
+            except (TypeError, ValueError) as exc:
+                logger.warning(f"[OLLAMA] Campos inválidos no JSON retornado: {exc}")
 
         # Fallback de formatação
         resp_invalida = RespostaLLMEstruturada(
@@ -1340,16 +1339,21 @@ class OllamaAdapter(BaseLLMAdapter):
             if isinstance(obj, dict):
                 return obj
         except json.JSONDecodeError as exc:
-            logger.debug("Parse JSON direto falhou, tentando extrair bloco regex: %s", exc)
-        m = re.search(r"\{.*\}", txt, re.DOTALL)
-        if m:
+            logger.debug("Parse JSON direto falhou, tentando decodificação balanceada: %s", exc)
+        decoder = json.JSONDecoder()
+        pos = 0
+        while True:
+            idx = txt.find("{", pos)
+            if idx < 0:
+                return None
             try:
-                obj = json.loads(m.group(0))
+                obj, _ = decoder.raw_decode(txt, idx)
                 if isinstance(obj, dict):
                     return obj
-            except json.JSONDecodeError:
-                return None
-        return None
+                pos = idx + 1
+            except json.JSONDecodeError as exc_dec:
+                logger.debug("Descartando candidato JSON em offset %d: %s", idx, exc_dec)
+                pos = idx + 1
 
     def planejar_passo_cognitivo(
         self,
