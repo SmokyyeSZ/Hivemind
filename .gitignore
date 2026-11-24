@@ -232,3 +232,6 @@ dataset_mothermind_*.jsonl
 
 # Obsidian Vault local metadata
 .obsidian/
+
+# Spore disk genomes (runtime artifacts)
+Spores_Genoma/

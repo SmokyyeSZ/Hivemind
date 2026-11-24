@@ -26,13 +26,14 @@ import logging
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import ssl
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
@@ -515,6 +516,220 @@ _SONDAS_INTERNAS_ALLOWLIST: Dict[str, SondaInternaSpec] = {
         requer_root_opcional=False,
         tecnica_mitre="T1547.006",
     ),
+    "nginx_conf": SondaInternaSpec(
+        probe_id="nginx_conf",
+        argv=("cat", "/etc/nginx/nginx.conf"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1082",
+    ),
+    "nginx_versao": SondaInternaSpec(
+        probe_id="nginx_versao",
+        argv=("nginx", "-V"),
+        plataforma="posix",
+        criticidade="BAIXA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1082",
+    ),
+    "nginx_sites": SondaInternaSpec(
+        probe_id="nginx_sites",
+        argv=("ls", "-la", "/etc/nginx/sites-enabled", "/etc/nginx/conf.d"),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1082",
+    ),
+    "nginx_sites_conf": SondaInternaSpec(
+        probe_id="nginx_sites_conf",
+        argv=(
+            "grep",
+            "-Rn",
+            "-e",
+            "server_name",
+            "-e",
+            "listen",
+            "-e",
+            "proxy_pass",
+            "-e",
+            "root",
+            "-e",
+            "alias",
+            "-e",
+            "autoindex",
+            "-e",
+            "ssl_protocols",
+            "-e",
+            "server_tokens",
+            "/etc/nginx/sites-enabled",
+            "/etc/nginx/conf.d",
+        ),
+        plataforma="posix",
+        criticidade="MEDIA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1082",
+    ),
+    "pkg_versoes_core": SondaInternaSpec(
+        probe_id="pkg_versoes_core",
+        argv=(
+            "dpkg-query",
+            "-W",
+            "sudo",
+            "openssh-server",
+            "openssh-client",
+            "nginx",
+            "apache2",
+            "python3",
+            "polkitd",
+            "policykit-1",
+            "docker.io",
+            "docker-ce",
+            "mariadb-server",
+            "mysql-server",
+            "postgresql",
+        ),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1518",
+    ),
+    "pkg_versoes_pacman": SondaInternaSpec(
+        probe_id="pkg_versoes_pacman",
+        argv=(
+            "pacman",
+            "-Q",
+            "sudo",
+            "openssh",
+            "nginx",
+            "apache",
+            "python",
+            "polkit",
+            "docker",
+            "mariadb",
+            "postgresql",
+        ),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1518",
+    ),
+    "pkg_versoes_rpm": SondaInternaSpec(
+        probe_id="pkg_versoes_rpm",
+        argv=(
+            "rpm",
+            "-q",
+            "sudo",
+            "openssh-server",
+            "nginx",
+            "httpd",
+            "python3",
+            "polkit",
+            "docker",
+            "mariadb-server",
+            "postgresql-server",
+        ),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1518",
+    ),
+    "writable_priv_paths": SondaInternaSpec(
+        probe_id="writable_priv_paths",
+        argv=(
+            "find",
+            "/etc/cron.d",
+            "/etc/cron.daily",
+            "/etc/cron.hourly",
+            "/etc/cron.weekly",
+            "/etc/systemd/system",
+            "/usr/local/bin",
+            "/opt",
+            "-maxdepth",
+            "3",
+            "-xdev",
+            "-type",
+            "f",
+            "-perm",
+            "-0002",
+        ),
+        plataforma="posix",
+        criticidade="CRITICA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1574",
+    ),
+    "sudoers_d_perm": SondaInternaSpec(
+        probe_id="sudoers_d_perm",
+        argv=("ls", "-la", "/etc/sudoers.d"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1548.003",
+    ),
+    "sudoers_d_conteudo": SondaInternaSpec(
+        probe_id="sudoers_d_conteudo",
+        argv=("grep", "-rn", ".", "/etc/sudoers.d"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1548.003",
+    ),
+    "web_root_configs": SondaInternaSpec(
+        probe_id="web_root_configs",
+        argv=("ls", "-la", "/var/www", "/var/www/html"),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=2.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1552.001",
+    ),
+    "web_root_find": SondaInternaSpec(
+        probe_id="web_root_find",
+        argv=(
+            "find",
+            "/var/www",
+            "/var/www/html",
+            "/srv/http",
+            "/srv/www",
+            "-maxdepth",
+            "3",
+            "-xdev",
+            "-name",
+            ".env",
+            "-o",
+            "-name",
+            ".git",
+            "-o",
+            "-name",
+            ".htpasswd",
+            "-o",
+            "-name",
+            "wp-config.php",
+            "-o",
+            "-name",
+            "config.php",
+            "-o",
+            "-name",
+            "settings.py",
+            "-o",
+            "-name",
+            "database.yml",
+        ),
+        plataforma="posix",
+        criticidade="ALTA",
+        timeout_s=3.0,
+        requer_root_opcional=False,
+        tecnica_mitre="T1552.001",
+    ),
 }
 
 _MAPA_COMANDO_REMOTO_PROBE: Dict[str, str] = {
@@ -541,6 +756,18 @@ _SONDAS_OPCIONAIS_BENIGNAS: frozenset[str] = frozenset({
     "caps_bins",
     "packet_sockets",
     "kernel_modules",
+    "nginx_conf",
+    "nginx_versao",
+    "nginx_sites",
+    "nginx_sites_conf",
+    "pkg_versoes_core",
+    "pkg_versoes_pacman",
+    "pkg_versoes_rpm",
+    "writable_priv_paths",
+    "sudoers_d_perm",
+    "sudoers_d_conteudo",
+    "web_root_configs",
+    "web_root_find",
 })
 
 _SONDAS_PADRAO_POSIX: Tuple[str, ...] = (
@@ -583,6 +810,18 @@ _SONDAS_PADRAO_POSIX: Tuple[str, ...] = (
     "net_promisc",
     "packet_sockets",
     "kernel_modules",
+    "nginx_conf",
+    "nginx_versao",
+    "nginx_sites",
+    "nginx_sites_conf",
+    "pkg_versoes_core",
+    "pkg_versoes_pacman",
+    "pkg_versoes_rpm",
+    "writable_priv_paths",
+    "sudoers_d_perm",
+    "sudoers_d_conteudo",
+    "web_root_configs",
+    "web_root_find",
 )
 
 _SONDAS_PADRAO_WIN32: Tuple[str, ...] = (
@@ -594,7 +833,7 @@ _SONDAS_PADRAO_WIN32: Tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class ConfigConexaoSSH:
-    """Parâmetros imutáveis para coleta interna autenticada via OpenSSH BatchMode."""
+    """Parâmetros imutáveis para coleta interna autenticada via OpenSSH (chave BatchMode ou SSH_ASKPASS)."""
 
     host: str
     usuario: str = ""
@@ -604,6 +843,23 @@ class ConfigConexaoSSH:
     connect_timeout_s: int = 5
     usar_control_master: bool = True
     known_hosts_file: Optional[str] = None
+    senha_ssh: Optional[str] = field(default=None, repr=False, compare=False)
+    senha_arquivo: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializa metadados não-sensíveis da conexão, omitindo integralmente `senha_ssh`."""
+        return {
+            "host": self.host,
+            "usuario": self.usuario,
+            "porta": int(self.porta),
+            "chave_privada": self.chave_privada,
+            "hostkey_policy": self.hostkey_policy,
+            "connect_timeout_s": int(self.connect_timeout_s),
+            "usar_control_master": bool(self.usar_control_master),
+            "known_hosts_file": self.known_hosts_file,
+            "senha_arquivo": self.senha_arquivo,
+            "usa_autenticacao_senha": bool(self.senha_ssh is not None or self.senha_arquivo is not None),
+        }
 
 
 @dataclass(frozen=True)
@@ -732,6 +988,9 @@ class PosturaInternaSnapshot:
     contas_privilegiadas: Tuple[str, ...] = ()
     montagens_seguranca: Tuple[str, ...] = ()
     integridade_host: Tuple[str, ...] = ()
+    pacotes_versoes: Tuple[str, ...] = ()
+    nginx_config_resumo: Tuple[str, ...] = ()
+    configs_e_perms_locais: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -762,6 +1021,9 @@ class PosturaInternaSnapshot:
             "contas_privilegiadas": list(self.contas_privilegiadas),
             "montagens_seguranca": list(self.montagens_seguranca),
             "integridade_host": list(self.integridade_host),
+            "pacotes_versoes": list(self.pacotes_versoes),
+            "nginx_config_resumo": list(self.nginx_config_resumo),
+            "configs_e_perms_locais": list(self.configs_e_perms_locais),
         }
 
     @classmethod
@@ -794,6 +1056,9 @@ class PosturaInternaSnapshot:
             contas_privilegiadas=tuple(str(x) for x in raw.get("contas_privilegiadas", ())),
             montagens_seguranca=tuple(str(x) for x in raw.get("montagens_seguranca", ())),
             integridade_host=tuple(str(x) for x in raw.get("integridade_host", ())),
+            pacotes_versoes=tuple(str(x) for x in raw.get("pacotes_versoes", ())),
+            nginx_config_resumo=tuple(str(x) for x in raw.get("nginx_config_resumo", ())),
+            configs_e_perms_locais=tuple(str(x) for x in raw.get("configs_e_perms_locais", ())),
         )
 
 
@@ -1000,7 +1265,7 @@ def _validar_caminho_local_ssh(
     if _conter_metacaractere_caminho_proibido(expandido) is not None:
         raise ValueError(f"{rotulo_erro} expandido inseguro: {cand!r}")
     if exigir_arquivo and not os.path.isfile(expandido):
-        raise ValueError(f"Arquivo de chave privada SSH não encontrado: {cand!r}")
+        raise ValueError(f"{rotulo_erro} não encontrado: {cand!r}")
     return os.path.abspath(expandido) if exigir_arquivo else expandido
 
 
@@ -1009,7 +1274,8 @@ def validar_spec_conexao_ssh(cfg: ConfigConexaoSSH) -> ConfigConexaoSSH:
     Valida estritamente todos os parâmetros de `ConfigConexaoSSH` antes de compor `argv`.
 
     Rejeita metacaracteres de shell, NUL, `-` inicial (option injection em host/usuário/chave),
-    portas fora de `1..65535`, políticas de hostkey fora da whitelist e chaves inexistentes.
+    portas fora de `1..65535`, políticas de hostkey fora da whitelist, arquivos inexistentes
+    e senhas contendo bytes NUL ou quebras de linha.
     """
     if not isinstance(cfg, ConfigConexaoSSH):
         raise ValueError("ConfigConexaoSSH inválida.")
@@ -1055,7 +1321,7 @@ def validar_spec_conexao_ssh(cfg: ConfigConexaoSSH) -> ConfigConexaoSSH:
 
     chave_limpa = _validar_caminho_local_ssh(
         cfg.chave_privada,
-        "Caminho de chave privada SSH",
+        "Arquivo de chave privada SSH",
         exigir_arquivo=True,
     )
     kh_limpo = _validar_caminho_local_ssh(
@@ -1063,6 +1329,32 @@ def validar_spec_conexao_ssh(cfg: ConfigConexaoSSH) -> ConfigConexaoSSH:
         "Caminho known_hosts_file",
         exigir_arquivo=False,
     )
+    senha_arq_limpo = _validar_caminho_local_ssh(
+        cfg.senha_arquivo,
+        "Arquivo de senha SSH",
+        exigir_arquivo=True,
+    )
+    if senha_arq_limpo is not None and sys.platform != "win32":
+        try:
+            modo_arq = os.stat(senha_arq_limpo).st_mode & 0o777
+            if modo_arq not in (0o400, 0o600):
+                logger.warning(
+                    "[SSH-CRED] Arquivo de senha SSH '%s' possui permissões permissivas (%s); "
+                    "recomenda-se chmod 0600 ou 0400.",
+                    senha_arq_limpo,
+                    oct(modo_arq),
+                )
+        except OSError as exc_st:
+            logger.debug("[SSH-CRED] Falha ao inspecionar permissões de '%s': %s", senha_arq_limpo, exc_st)
+
+    senha_limpa: Optional[str] = cfg.senha_ssh
+    if senha_limpa is not None:
+        if not isinstance(senha_limpa, str):
+            raise ValueError("senha_ssh deve ser str ou None.")
+        if not senha_limpa:
+            raise ValueError("senha_ssh não pode ser string vazia (use None quando ausente).")
+        if any(ch in senha_limpa for ch in ("\x00", "\r", "\n")):
+            raise ValueError("senha_ssh contém caractere de controle proibido (NUL/CR/LF).")
 
     return ConfigConexaoSSH(
         host=host_limpo,
@@ -1073,6 +1365,8 @@ def validar_spec_conexao_ssh(cfg: ConfigConexaoSSH) -> ConfigConexaoSSH:
         connect_timeout_s=cfg.connect_timeout_s,
         usar_control_master=bool(cfg.usar_control_master),
         known_hosts_file=kh_limpo,
+        senha_ssh=senha_limpa,
+        senha_arquivo=senha_arq_limpo,
     )
 
 
@@ -2069,7 +2363,7 @@ def diagnosticar_erro_ssh_amigavel(
     if any(k in low for k in ("permission denied", "publickey", "too many authentication", "authentication")):
         return (
             f"[DICA-SSH] Autenticação rejeitada para '{alvo_ref}'. Confira usuário, permissões 0600 da chave "
-            f"ou tente: --ssh usuario@{alvo_ref} --chave ~/.ssh/id_ed25519"
+            f"ou tente: --ssh usuario@{alvo_ref} --chave ~/.ssh/id_ed25519 ou --senha-arquivo <caminho>"
         )
     if "host key verification" in low or "remote host identification has changed" in low:
         return (
@@ -2333,6 +2627,77 @@ def _mesclar_sockets_com_enriquecimento(
     return tuple(escolhidos[k] for k in sorted(escolhidos))
 
 
+_LIMITES_VERSAO_CRITICA_PKG: Dict[str, Tuple[Tuple[int, ...], str]] = {
+    "sudo": ((1, 9, 14), "sudo < 1.9.14"),
+    "openssh": ((9, 8), "OpenSSH < 9.8"),
+    "nginx": ((1, 24), "nginx < 1.24"),
+    "apache": ((2, 4, 58), "Apache HTTPD < 2.4.58"),
+    "python": ((3, 10), "Python < 3.10"),
+    "polkit": ((0, 120), "Polkit < 0.120"),
+    "docker": ((24, 0), "Docker < 24.0"),
+    "mariadb": ((10, 11), "MariaDB < 10.11"),
+    "mysql": ((8, 0, 35), "MySQL < 8.0.35"),
+    "postgresql": ((14, 0), "PostgreSQL < 14.0"),
+}
+
+_MAPA_ALIAS_PACOTE_CORE: Dict[str, str] = {
+    "sudo": "sudo",
+    "openssh": "openssh",
+    "openssh-server": "openssh",
+    "openssh-client": "openssh",
+    "nginx": "nginx",
+    "nginx-core": "nginx",
+    "nginx-full": "nginx",
+    "apache": "apache",
+    "apache2": "apache",
+    "httpd": "apache",
+    "python": "python",
+    "python3": "python",
+    "polkit": "polkit",
+    "polkitd": "polkit",
+    "policykit-1": "polkit",
+    "docker": "docker",
+    "docker.io": "docker",
+    "docker-ce": "docker",
+    "mariadb": "mariadb",
+    "mariadb-server": "mariadb",
+    "mysql": "mysql",
+    "mysql-server": "mysql",
+    "postgresql": "postgresql",
+    "postgresql-server": "postgresql",
+}
+
+
+def _extrair_versao_numerica(ver_raw: str) -> Tuple[int, ...]:
+    s = str(ver_raw or "").strip()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    base = s.split("-", 1)[0].split("+", 1)[0].split("~", 1)[0]
+    nums = [int(n) for n in re.findall(r"\d+", base)[:4]]
+    return tuple(nums)
+
+
+def _versao_pacote_abaixo_de(ver_raw: str, limite: Tuple[int, ...]) -> bool:
+    atual = _extrair_versao_numerica(ver_raw)
+    if not atual:
+        return False
+    tam = max(len(atual), len(limite))
+    a_pad = atual + (0,) * (tam - len(atual))
+    l_pad = limite + (0,) * (tam - len(limite))
+    return a_pad < l_pad
+
+
+def _tem_linhas_pacotes_validos(stdout_txt: str) -> bool:
+    for ln in str(stdout_txt or "").splitlines():
+        s = ln.strip().lower()
+        if not s:
+            continue
+        if s.startswith(("error:", "erro:", "dpkg-query:", "no packages", "package ")):
+            continue
+        return True
+    return False
+
+
 class ConectorInternoServidor:
     """Coletor dual-mode (`LOCAL_OS` e `SSH_BATCHMODE`) governado por allowlist e `PolicyEngine`."""
 
@@ -2351,13 +2716,17 @@ class ConectorInternoServidor:
         control_path: Optional[str] = None,
         ssh_bin: str = "ssh",
     ) -> Tuple[str, ...]:
-        """Monta `argv` estático OpenSSH BatchMode estritamente a partir de `_SONDAS_INTERNAS_ALLOWLIST`."""
+        """Monta `argv` estático OpenSSH (BatchMode ou SSH_ASKPASS) a partir de `_SONDAS_INTERNAS_ALLOWLIST`."""
         if probe_id not in _SONDAS_INTERNAS_ALLOWLIST:
             raise ValueError(f"Sonda interna '{probe_id}' fora da allowlist _SONDAS_INTERNAS_ALLOWLIST.")
 
         cfg_v = validar_spec_conexao_ssh(cfg)
         spec = _SONDAS_INTERNAS_ALLOWLIST[probe_id]
         cmd_remoto = " ".join(spec.argv)
+        usa_askpass = bool(
+            (cfg_v.senha_ssh is not None or cfg_v.senha_arquivo is not None)
+            and not cfg_v.chave_privada
+        )
 
         argv: List[str] = [
             str(ssh_bin or "ssh").strip(),
@@ -2365,15 +2734,29 @@ class ConectorInternoServidor:
             "-T",
             "-o",
             "LogLevel=ERROR",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "NumberOfPasswordPrompts=0",
+        ]
+        if usa_askpass:
+            argv.extend([
+                "-o",
+                "PubkeyAuthentication=no",
+                "-o",
+                "PreferredAuthentications=password,keyboard-interactive",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+            ])
+        else:
+            argv.extend([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "NumberOfPasswordPrompts=0",
+            ])
+        argv.extend([
             "-o",
             f"ConnectTimeout={cfg_v.connect_timeout_s}",
             "-o",
             f"StrictHostKeyChecking={cfg_v.hostkey_policy}",
-        ]
+        ])
         if cfg_v.known_hosts_file:
             argv.extend(["-o", f"UserKnownHostsFile={cfg_v.known_hosts_file}"])
         if cfg_v.chave_privada:
@@ -2401,6 +2784,95 @@ class ConectorInternoServidor:
         argv.append(cmd_remoto)
 
         return validar_argv_ssh_seguro(argv, exigir_sonda_allowlist=True)
+
+    @staticmethod
+    def _resolver_senha_ssh(cfg: ConfigConexaoSSH) -> Optional[str]:
+        if cfg.chave_privada:
+            return None
+        if cfg.senha_ssh is not None:
+            return cfg.senha_ssh
+        if cfg.senha_arquivo is None:
+            return None
+        with open(cfg.senha_arquivo, "r", encoding="utf-8") as f_pw:
+            raw_pw = f_pw.read()
+        if raw_pw.endswith("\r\n"):
+            raw_pw = raw_pw[:-2]
+        elif raw_pw.endswith(("\n", "\r")):
+            raw_pw = raw_pw[:-1]
+        if not raw_pw:
+            raise ValueError("Arquivo de senha SSH está vazio.")
+        if any(ch in raw_pw for ch in ("\x00", "\r", "\n")):
+            raise ValueError("Arquivo de senha SSH contém múltiplas linhas ou caractere de controle proibido.")
+        return raw_pw
+
+    @staticmethod
+    def _criar_askpass_efemero(senha: str) -> Tuple[str, str]:
+        """
+        Cria diretório privado `0o700` em `$XDG_RUNTIME_DIR` ou `tempfile.gettempdir()`
+        contendo arquivo `secret` (`0o600`) e script `SSH_ASKPASS` (`0o700`), sem `/tmp` fixo.
+        """
+        candidatos_base: List[str] = []
+        for cand in (os.environ.get("XDG_RUNTIME_DIR", "").strip(), tempfile.gettempdir()):
+            if cand and os.path.isdir(cand) and cand not in candidatos_base:
+                candidatos_base.append(cand)
+        if not candidatos_base:
+            candidatos_base.append(tempfile.gettempdir())
+
+        ultimo_erro: Optional[OSError] = None
+        for base_dir in candidatos_base:
+            ask_dir: Optional[str] = None
+            try:
+                ask_dir = tempfile.mkdtemp(prefix="hm_ask_", dir=base_dir)
+                os.chmod(ask_dir, 0o700)
+                pw_path = os.path.join(ask_dir, "secret")
+                fd_pw = os.open(pw_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd_pw, "w", encoding="utf-8", newline="\n") as f_pw:
+                    f_pw.write(f"{senha}\n")
+                if sys.platform != "win32":
+                    os.chmod(pw_path, 0o600)
+                    script_path = os.path.join(ask_dir, "askpass.sh")
+                    fd_sc = os.open(script_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+                    with os.fdopen(fd_sc, "w", encoding="utf-8", newline="\n") as f_sc:
+                        f_sc.write(f"#!/bin/sh\nexec cat {shlex.quote(pw_path)}\n")
+                    os.chmod(script_path, 0o700)
+                else:
+                    py_helper = os.path.join(ask_dir, "askpass.py")
+                    with open(py_helper, "w", encoding="utf-8", newline="\n") as f_py:
+                        f_py.write(
+                            "import sys\n"
+                            f"with open({pw_path!r}, 'r', encoding='utf-8') as f:\n"
+                            "    sys.stdout.write(f.readline())\n"
+                        )
+                    script_path = os.path.join(ask_dir, "askpass.cmd")
+                    with open(script_path, "w", encoding="utf-8", newline="\r\n") as f_cmd:
+                        f_cmd.write(f'@echo off\r\n"{sys.executable}" "{py_helper}"\r\n')
+                return ask_dir, script_path
+            except OSError as exc:
+                ultimo_erro = exc
+                if ask_dir is not None:
+                    shutil.rmtree(ask_dir, ignore_errors=True)
+        if ultimo_erro is not None:
+            raise ultimo_erro
+        raise OSError("Não foi possível criar diretório efêmero para SSH_ASKPASS.")
+
+    @staticmethod
+    def _limpar_askpass_efemero(ask_dir: Optional[str]) -> None:
+        if not ask_dir:
+            return
+        pw_path = os.path.join(ask_dir, "secret")
+        if os.path.isfile(pw_path):
+            try:
+                tam = max(64, os.path.getsize(pw_path))
+                with open(pw_path, "r+b") as f_wipe:
+                    f_wipe.write(b"\x00" * tam)
+                    f_wipe.flush()
+                    os.fsync(f_wipe.fileno())
+            except OSError as exc_w:
+                logger.debug("[SSH-ASKPASS] Falha ao sobrescrever segredo efêmero '%s': %s", pw_path, exc_w)
+        try:
+            shutil.rmtree(ask_dir)
+        except OSError as exc_rm:
+            logger.warning("[SSH-ASKPASS] Falha ao remover diretório efêmero '%s': %s", ask_dir, exc_rm)
 
     @staticmethod
     def _criar_dir_privado_socket_ssh() -> Tuple[Optional[str], Optional[str]]:
@@ -2529,12 +3001,37 @@ class ConectorInternoServidor:
                 "cannot connect to the docker",
                 "is disabled",
                 "no profiles are loaded",
+                "no packages found",
+                "was not found",
+                "is not installed",
+                "arquivo ou diretório inexistente",
+                "permissão negada",
+                "não foi encontrado",
             )
         ):
             return True
         if res.causa == CausaErroTerminal.BINARY_NOT_FOUND:
             return True
         if probe_id in ("ld_so_preload", "exports_nfs", "cron_user", "mac_selinux", "mac_apparmor"):
+            return True
+        if (
+            probe_id in (
+                "nginx_conf",
+                "nginx_versao",
+                "nginx_sites",
+                "nginx_sites_conf",
+                "pkg_versoes_core",
+                "pkg_versoes_pacman",
+                "pkg_versoes_rpm",
+                "writable_priv_paths",
+                "sudoers_d_perm",
+                "sudoers_d_conteudo",
+                "web_root_configs",
+                "web_root_find",
+            )
+            and res.returncode in (1, 2)
+            and not ConectorInternoServidor._eh_erro_transporte_ssh(probe_id, res)
+        ):
             return True
         return False
 
@@ -2710,6 +3207,256 @@ class ConectorInternoServidor:
             if mods_nomes:
                 integridade_host.append(f"[lsmod] {len(mods_nomes)} módulo(s): {', '.join(mods_nomes[:12])}")
 
+        pacotes_versoes: List[str] = []
+        pacotes_vistos: set[str] = set()
+        for pkg_probe_id in ("pkg_versoes_core", "pkg_versoes_pacman", "pkg_versoes_rpm"):
+            if pkg_probe_id not in saidas:
+                continue
+            res_pkg = saidas[pkg_probe_id]
+            if res_pkg.returncode not in (0, 1, 2) or ConectorInternoServidor._eh_erro_transporte_ssh(pkg_probe_id, res_pkg):
+                continue
+            for ln in res_pkg.stdout.splitlines():
+                ln_s = ln.strip()
+                if not ln_s:
+                    continue
+                low_ln = ln_s.lower()
+                if (
+                    low_ln.startswith(("error:", "erro:", "dpkg-query:", "no packages"))
+                    or "is not installed" in low_ln
+                    or "was not found" in low_ln
+                    or "não foi encontrado" in low_ln
+                ):
+                    continue
+                pkg_nome = ""
+                pkg_ver = ""
+                if pkg_probe_id == "pkg_versoes_rpm":
+                    m_rpm = re.match(r"^([A-Za-z0-9_.+-]+)-(\d[^-\s]*-[^\s]+)$", ln_s)
+                    if m_rpm:
+                        pkg_nome = m_rpm.group(1).strip()
+                        pkg_ver = m_rpm.group(2).strip()
+                else:
+                    partes_p = ln_s.split(None, 1)
+                    if len(partes_p) == 2:
+                        pkg_nome = partes_p[0].strip()
+                        pkg_ver = partes_p[1].strip()
+                if not pkg_nome or not pkg_ver:
+                    continue
+                pkg_key = f"{pkg_nome}:{pkg_ver}"
+                if pkg_key in pacotes_vistos:
+                    continue
+                pacotes_vistos.add(pkg_key)
+                pkg_norm = _MAPA_ALIAS_PACOTE_CORE.get(pkg_nome.lower())
+                if pkg_norm and pkg_norm in _LIMITES_VERSAO_CRITICA_PKG:
+                    lim_ver, motivo_ver = _LIMITES_VERSAO_CRITICA_PKG[pkg_norm]
+                    if _versao_pacote_abaixo_de(pkg_ver, lim_ver):
+                        pacotes_versoes.append(f"[VERSAO-CRITICA] {pkg_nome}={pkg_ver} ({motivo_ver})")
+                        continue
+                pacotes_versoes.append(f"[pkg] {pkg_nome}={pkg_ver}")
+
+        nginx_config_resumo: List[str] = []
+        nginx_vistos: set[str] = set()
+
+        def _add_nginx(item_nx: str) -> None:
+            if item_nx not in nginx_vistos:
+                nginx_vistos.add(item_nx)
+                nginx_config_resumo.append(item_nx)
+
+        if "nginx_versao" in saidas:
+            res_nv = saidas["nginx_versao"]
+            if not ConectorInternoServidor._eh_erro_transporte_ssh("nginx_versao", res_nv):
+                for ln in f"{res_nv.stderr or ''}\n{res_nv.stdout or ''}".splitlines():
+                    ln_s = ln.strip()
+                    if "nginx version:" in ln_s.lower():
+                        _add_nginx(f"[NGINX-CONFIG] {ln_s[:160]}")
+
+        if "nginx_sites" in saidas:
+            res_ns = saidas["nginx_sites"]
+            if res_ns.returncode in (0, 1, 2) and not ConectorInternoServidor._eh_erro_transporte_ssh("nginx_sites", res_ns):
+                dir_nx = ""
+                for ln in res_ns.stdout.splitlines():
+                    ln_s = ln.strip()
+                    if not ln_s or ln_s.startswith("total "):
+                        continue
+                    if ln_s.endswith(":"):
+                        dir_nx = ln_s[:-1]
+                        continue
+                    toks_nx = ln_s.split()
+                    if len(toks_nx) >= 8 and toks_nx[-1] not in (".", ".."):
+                        _add_nginx(f"[NGINX-CONFIG] site({dir_nx or '/etc/nginx'}): {ln_s[:140]}")
+
+        for nx_probe_id in ("nginx_conf", "nginx_sites_conf"):
+            if nx_probe_id not in saidas:
+                continue
+            res_nc = saidas[nx_probe_id]
+            if res_nc.returncode not in (0, 1, 2) or ConectorInternoServidor._eh_erro_transporte_ssh(nx_probe_id, res_nc):
+                continue
+            ultima_location_sem_barra = False
+            for ln in res_nc.stdout.splitlines():
+                ln_s = ln.strip()
+                if not ln_s:
+                    continue
+                if "nginx version:" in ln_s.lower():
+                    _add_nginx(f"[NGINX-CONFIG] {ln_s[:160]}")
+                    continue
+                conteudo_nx = ln_s
+                prefixo_nx = ""
+                m_grep = re.match(r"^(/[^:]+:\d+:)(.*)$", ln_s)
+                if m_grep:
+                    prefixo_nx = m_grep.group(1) + " "
+                    conteudo_nx = m_grep.group(2).strip()
+                conteudo_sem_com = re.split(r"(?:^|\s)#", conteudo_nx, maxsplit=1)[0].strip()
+                if not conteudo_sem_com:
+                    continue
+                low_c = conteudo_sem_com.lower()
+                if low_c.startswith("location "):
+                    loc_cab, sep_loc, loc_resto = conteudo_sem_com.partition("{")
+                    loc_parts = loc_cab.strip().split()
+                    loc_alvo = loc_parts[-1] if len(loc_parts) >= 2 else ""
+                    ultima_location_sem_barra = bool(loc_alvo.startswith("/") and not loc_alvo.endswith("/"))
+                    if not sep_loc or not loc_resto.strip():
+                        continue
+                    conteudo_sem_com = loc_resto.rstrip("}").strip()
+                    low_c = conteudo_sem_com.lower()
+                    if not conteudo_sem_com:
+                        continue
+                if "}" in conteudo_sem_com and "{" not in conteudo_sem_com:
+                    ultima_location_sem_barra = False
+                    conteudo_sem_com = conteudo_sem_com.replace("}", "").strip()
+                    low_c = conteudo_sem_com.lower()
+                    if not conteudo_sem_com:
+                        continue
+                if re.search(r"\bautoindex\s+on\b", low_c):
+                    _add_nginx(f"[NGINX-CONFIG] misconfig: {prefixo_nx}{conteudo_sem_com[:140]}")
+                elif re.search(r"\bserver_tokens\s+on\b", low_c):
+                    _add_nginx(f"[NGINX-CONFIG] misconfig: {prefixo_nx}{conteudo_sem_com[:140]}")
+                elif low_c.startswith("ssl_protocols"):
+                    if re.search(r"\b(?:sslv2|sslv3|tlsv1(?:\.0|\.1)?)\b(?![.0-9])", low_c):
+                        _add_nginx(f"[NGINX-CONFIG] misconfig: ssl_protocols obsoleto ({prefixo_nx}{conteudo_sem_com[:120]})")
+                    else:
+                        _add_nginx(f"[NGINX-CONFIG] {prefixo_nx}{conteudo_sem_com[:140]}")
+                elif re.match(r"^alias\b", low_c):
+                    alias_val = conteudo_sem_com.split(None, 1)[1].rstrip(";").strip() if len(conteudo_sem_com.split()) >= 2 else ""
+                    if (ultima_location_sem_barra and alias_val.endswith("/")) or (
+                        nx_probe_id == "nginx_sites_conf" and alias_val and not alias_val.endswith("/")
+                    ):
+                        _add_nginx(f"[NGINX-CONFIG] misconfig alias-traversal: {prefixo_nx}{conteudo_sem_com[:140]}")
+                    else:
+                        _add_nginx(f"[NGINX-CONFIG] {prefixo_nx}{conteudo_sem_com[:140]}")
+                elif any(
+                    re.match(rf"^{dir_k}\b", low_c)
+                    for dir_k in ("server_name", "listen", "proxy_pass", "root")
+                ):
+                    _add_nginx(f"[NGINX-CONFIG] {prefixo_nx}{conteudo_sem_com[:140]}")
+
+        configs_e_perms_locais: List[str] = []
+        configs_vistos: set[str] = set()
+
+        def _add_cfg_perm(item_cp: str) -> None:
+            if item_cp not in configs_vistos:
+                configs_vistos.add(item_cp)
+                configs_e_perms_locais.append(item_cp)
+
+        if "writable_priv_paths" in saidas:
+            res_wp = saidas["writable_priv_paths"]
+            if res_wp.returncode in (0, 1, 2) and not ConectorInternoServidor._eh_erro_transporte_ssh("writable_priv_paths", res_wp):
+                for ln in res_wp.stdout.splitlines():
+                    ln_s = ln.strip()
+                    if not ln_s:
+                        continue
+                    if ln_s.startswith("/"):
+                        _add_cfg_perm(f"[WRITABLE-PRIVESC] {ln_s[:160]}")
+                    else:
+                        toks_wp = ln_s.split()
+                        if toks_wp and toks_wp[-1].startswith("/"):
+                            _add_cfg_perm(f"[WRITABLE-PRIVESC] {toks_wp[-1][:160]}")
+
+        if "sudoers_d_perm" in saidas:
+            res_sp = saidas["sudoers_d_perm"]
+            if res_sp.returncode in (0, 1, 2) and not ConectorInternoServidor._eh_erro_transporte_ssh("sudoers_d_perm", res_sp):
+                for ln in res_sp.stdout.splitlines():
+                    ln_s = ln.strip()
+                    if not ln_s or ln_s.startswith("total "):
+                        continue
+                    toks_sp = ln_s.split()
+                    if len(toks_sp) >= 8 and re.match(r"^[d\-lbcps][rwxstST\-]{9}", toks_sp[0]):
+                        perm_ls = toks_sp[0]
+                        nome_sp = toks_sp[-1]
+                        if nome_sp == "..":
+                            continue
+                        if nome_sp == ".":
+                            if perm_ls[7:10] != "---" or perm_ls[5] == "w":
+                                _add_cfg_perm(f"[SUDOERS-PERM] dir /etc/sudoers.d permissivo: {ln_s[:140]}")
+                        elif nome_sp != "README":
+                            if perm_ls[7] == "r" or perm_ls[5] == "w" or perm_ls[8] == "w":
+                                _add_cfg_perm(f"[SUDOERS-PERM] arquivo legível/gravável: {ln_s[:140]}")
+
+        if "sudoers_d_conteudo" in saidas:
+            res_sc = saidas["sudoers_d_conteudo"]
+            if res_sc.returncode in (0, 1, 2) and not ConectorInternoServidor._eh_erro_transporte_ssh("sudoers_d_conteudo", res_sc):
+                for ln in res_sc.stdout.splitlines():
+                    ln_s = ln.strip()
+                    if not ln_s:
+                        continue
+                    m_gs = re.match(r"^([^:]+:\d+:)(.*)$", ln_s)
+                    corpo_gs = m_gs.group(2).strip() if m_gs else ln_s
+                    arq_gs = m_gs.group(1) if m_gs else ""
+                    if "readme" in arq_gs.lower() or not corpo_gs or corpo_gs.startswith("#"):
+                        continue
+                    _add_cfg_perm(f"[SUDOERS-PERM] regra legível: {ln_s[:140]}")
+
+        web_nomes_sensiveis = frozenset({
+            ".env",
+            ".git",
+            ".htpasswd",
+            ".htaccess",
+            "wp-config.php",
+            "config.php",
+            "config.py",
+            "config.json",
+            "config.yml",
+            "settings.py",
+            "database.yml",
+            "docker-compose.yml",
+        })
+        web_paths_vistos: set[str] = set()
+        if "web_root_configs" in saidas:
+            res_wc = saidas["web_root_configs"]
+            if res_wc.returncode in (0, 1, 2) and not ConectorInternoServidor._eh_erro_transporte_ssh("web_root_configs", res_wc):
+                dir_web = "/var/www"
+                for ln in res_wc.stdout.splitlines():
+                    ln_s = ln.strip()
+                    if not ln_s or ln_s.startswith("total "):
+                        continue
+                    if ln_s.endswith(":"):
+                        dir_web = ln_s[:-1]
+                        continue
+                    toks_w = ln_s.split()
+                    if len(toks_w) >= 8 and re.match(r"^[d\-lbcps][rwxstST\-]{9}", toks_w[0]):
+                        perm_w = toks_w[0]
+                        nome_w = toks_w[8] if (len(toks_w) > 9 and "->" in toks_w) else toks_w[-1]
+                        if nome_w in (".", ".."):
+                            continue
+                        nome_wl = nome_w.lower()
+                        eh_sens = (
+                            nome_wl in web_nomes_sensiveis
+                            or nome_wl.startswith(".env.")
+                            or nome_wl.endswith((".sql", ".bak", ".old", ".swp"))
+                            or (len(perm_w) >= 10 and perm_w[8] == "w")
+                        )
+                        if eh_sens:
+                            caminho_w = f"{dir_web.rstrip('/')}/{nome_w}"
+                            web_paths_vistos.add(caminho_w)
+                            _add_cfg_perm(f"[WEB-CONFIG-LEGIVEL] {caminho_w} ({perm_w})")
+
+        if "web_root_find" in saidas:
+            res_wf = saidas["web_root_find"]
+            if res_wf.returncode in (0, 1, 2) and not ConectorInternoServidor._eh_erro_transporte_ssh("web_root_find", res_wf):
+                for ln in res_wf.stdout.splitlines():
+                    ln_s = ln.strip()
+                    if ln_s.startswith("/") and ln_s not in web_paths_vistos:
+                        web_paths_vistos.add(ln_s)
+                        _add_cfg_perm(f"[WEB-CONFIG-LEGIVEL] {ln_s[:160]}")
+
         return {
             "cron_extra": tuple(cron_dir_itens),
             "containers_podman": tuple(containers_podman),
@@ -2719,6 +3466,9 @@ class ConectorInternoServidor:
             "contas_privilegiadas": tuple(contas_privilegiadas[:35]),
             "montagens_seguranca": tuple(montagens_seguranca[:25]),
             "integridade_host": tuple(integridade_host[:30]),
+            "pacotes_versoes": tuple(pacotes_versoes[:30]),
+            "nginx_config_resumo": tuple(nginx_config_resumo[:30]),
+            "configs_e_perms_locais": tuple(configs_e_perms_locais[:35]),
         }
 
     def coletar_postura_interna(
@@ -2817,8 +3567,21 @@ class ConectorInternoServidor:
         status_curto: Optional[str] = None
         sucessos = 0
         ssh_perms_locais: List[str] = []
+        ask_dir: Optional[str] = None
+        env_ssh: Optional[Dict[str, str]] = None
 
         try:
+            if cfg_validada is not None:
+                senha_efetiva = self._resolver_senha_ssh(cfg_validada)
+                if senha_efetiva is not None:
+                    ask_dir, ask_script = self._criar_askpass_efemero(senha_efetiva)
+                    env_ssh = {
+                        "SSH_ASKPASS": ask_script,
+                        "SSH_ASKPASS_REQUIRE": "force",
+                        "DISPLAY": "hivemind:0",
+                    }
+                    senha_efetiva = None
+
             for probe_id in sondas_exec:
                 if (
                     probe_ids is None
@@ -2842,6 +3605,20 @@ class ConectorInternoServidor:
                     and "sshd_config_eff" in saidas
                     and saidas["sshd_config_eff"].returncode == 0
                     and saidas["sshd_config_eff"].stdout.strip()
+                ):
+                    continue
+                if (
+                    probe_ids is None
+                    and probe_id in ("pkg_versoes_pacman", "pkg_versoes_rpm")
+                    and "pkg_versoes_core" in saidas
+                    and _tem_linhas_pacotes_validos(saidas["pkg_versoes_core"].stdout)
+                ):
+                    continue
+                if (
+                    probe_ids is None
+                    and probe_id == "pkg_versoes_rpm"
+                    and "pkg_versoes_pacman" in saidas
+                    and _tem_linhas_pacotes_validos(saidas["pkg_versoes_pacman"].stdout)
                 ):
                     continue
                 spec = _SONDAS_INTERNAS_ALLOWLIST[probe_id]
@@ -2883,6 +3660,7 @@ class ConectorInternoServidor:
                 res = self.harness.executar_comando(
                     argv_exec,
                     timeout_s=timeout_exec,
+                    env_extra=env_ssh if cfg_validada is not None else None,
                     alvo_recurso=alvo_sessao,
                     verificar_politica=False,
                 )
@@ -2907,7 +3685,31 @@ class ConectorInternoServidor:
                     )
                     break
 
-                if res.stdout.strip() and probe_id in ("sysctl_hardening", "cron_dir"):
+                if (
+                    res.stdout.strip()
+                    and res.returncode in (0, 1, 2)
+                    and probe_id in (
+                        "sysctl_hardening",
+                        "cron_dir",
+                        "pkg_versoes_core",
+                        "pkg_versoes_pacman",
+                        "pkg_versoes_rpm",
+                        "writable_priv_paths",
+                        "nginx_conf",
+                        "nginx_sites",
+                        "nginx_sites_conf",
+                        "sudoers_d_perm",
+                        "sudoers_d_conteudo",
+                        "web_root_configs",
+                        "web_root_find",
+                    )
+                ):
+                    sucessos += 1
+                    continue
+
+                if probe_id == "nginx_versao" and (
+                    res.stdout.strip() or "nginx version:" in (res.stderr or "").lower()
+                ):
                     sucessos += 1
                     continue
 
@@ -2951,6 +3753,7 @@ class ConectorInternoServidor:
                     shutil.rmtree(ctrl_dir)
                 except OSError as exc_rm:
                     logger.warning("[SSH-CTRL] Falha ao remover diretório '%s': %s", ctrl_dir, exc_rm)
+            self._limpar_askpass_efemero(ask_dir)
 
         lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -3115,6 +3918,9 @@ class ConectorInternoServidor:
         contas_privilegiadas = extras_posix["contas_privilegiadas"]
         montagens_seguranca = extras_posix["montagens_seguranca"]
         integridade_host = extras_posix["integridade_host"]
+        pacotes_versoes = extras_posix["pacotes_versoes"]
+        nginx_config_resumo = extras_posix["nginx_config_resumo"]
+        configs_e_perms_locais = extras_posix["configs_e_perms_locais"]
 
         sockets_finais = _mesclar_sockets_com_enriquecimento(sockets_coletados, mapa_ps_posix)
 
@@ -3155,6 +3961,9 @@ class ConectorInternoServidor:
             contas_privilegiadas=tuple(contas_privilegiadas),
             montagens_seguranca=tuple(montagens_seguranca),
             integridade_host=tuple(integridade_host),
+            pacotes_versoes=tuple(pacotes_versoes),
+            nginx_config_resumo=tuple(nginx_config_resumo),
+            configs_e_perms_locais=tuple(configs_e_perms_locais),
         )
 
 
@@ -3745,6 +4554,38 @@ class CorrelatorExternoInterno:
             alertas.append(al_pk)
             fatores.append(("packet_socket_ativo", 0.15 if eh_eth_p_all else 0.06, al_pk))
 
+        # 3e. Versões críticas de pacotes, má-configurações Nginx e permissões/configs locais (Ciclo 009)
+        for idx_pkg, item_pkg in enumerate(postura.pacotes_versoes):
+            if "[VERSAO-CRITICA]" in item_pkg:
+                alertas.append(item_pkg)
+                fatores.append((f"versao_critica:{idx_pkg}", 0.14, item_pkg))
+
+        for idx_nx, item_nx in enumerate(postura.nginx_config_resumo):
+            if "[NGINX-CONFIG]" not in item_nx:
+                continue
+            nx_low = item_nx.lower()
+            if (
+                "misconfig:" in nx_low
+                or "autoindex on" in nx_low
+                or "server_tokens on" in nx_low
+                or "ssl_protocols obsoleto" in nx_low
+                or "alias-traversal" in nx_low
+                or re.search(r"\b(?:sslv2|sslv3|tlsv1(?:\.0|\.1)?)\b(?![.0-9])", nx_low) is not None
+            ):
+                alertas.append(item_nx)
+                fatores.append((f"nginx_misconfig:{idx_nx}", 0.08, item_nx))
+
+        for idx_cfg, item_cfg in enumerate(postura.configs_e_perms_locais):
+            if "[WRITABLE-PRIVESC]" in item_cfg:
+                alertas.append(item_cfg)
+                fatores.append((f"writable_privesc:{idx_cfg}", 0.25, item_cfg))
+            elif "[SUDOERS-PERM]" in item_cfg:
+                alertas.append(item_cfg)
+                fatores.append((f"sudoers_perm:{idx_cfg}", 0.20, item_cfg))
+            elif "[WEB-CONFIG-LEGIVEL]" in item_cfg:
+                alertas.append(item_cfg)
+                fatores.append((f"web_config_legivel:{idx_cfg}", 0.18, item_cfg))
+
         if postura.status_coleta in ("PERMISSION_DENIED", "INDISPONIVEL", "SEM_CREDENCIAL_SSH"):
             alertas.append(
                 f"[POSTURA-INTERNA-{postura.status_coleta}] Análise interna indisponível/negada; "
@@ -3870,6 +4711,7 @@ def formatar_dossie_obsidian_md(
         f"- **Containers / SUID:** `{len(post.containers_resumo)} containers`, `{len(post.suid_e_caps)} SUID/caps`",
         f"- **Hardening SSH / Sysctl / MAC:** `{len(post.sshd_config_resumo)} diretivas sshd`, `{len(post.sysctl_hardening)} parâmetros sysctl`, `{len(post.mac_status)} sinais MAC`",
         f"- **Contas / Montagens / Integridade:** `{len(post.contas_privilegiadas)} contas/perms`, `{len(post.montagens_seguranca)} montagens/NFS`, `{len(post.integridade_host)} sinais de integridade`",
+        f"- **Pacotes / Nginx / Configs Locais:** `{len(post.pacotes_versoes)} pacote(s)`, `{len(post.nginx_config_resumo)} item(ns) nginx`, `{len(post.configs_e_perms_locais)} achado(s) config/perm`",
         f"- **Latência Coleta Interna:** `{post.latencia_total_ms:.1f} ms`",
         "",
         "## 2. Correlação Externa × Interna (`E × I`)",

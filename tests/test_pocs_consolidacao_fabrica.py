@@ -452,6 +452,7 @@ class TestPoCsConsolidacaoFabrica(unittest.TestCase):
             "especialista_multissuperficie": 6,
             "assimilador": 4,
             "operador_dpi": 4,
+            "defensor_blue": 4,
         }
         for perfil in PERFIS_CASTA_CANONICOS:
             skills = nythral.montar_skill(perfil)

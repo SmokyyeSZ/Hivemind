@@ -1,12 +1,21 @@
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import json
+import math
 import sys
 import time
 
-from Skills.skill_base import SkillBase
+from Skills.skill_base import PapelSemanticoSkill, SkillBase
 from .cerebro_neural import MicroCerebroSpore
 from .spore_base import SporeBase
-from .spore_moldes import CategoriaIntel, NoVirtual, PacotesSpore
+from .spore_moldes import (
+    CategoriaIntel,
+    NoVirtual,
+    PacotesSpore,
+    PerfilChassiSpec,
+    obter_spec_chassi,
+    resolver_peso_chassi,
+)
 
 
 class SporeChassis(SporeBase):
@@ -17,6 +26,11 @@ class SporeChassis(SporeBase):
         geracao: int = 1,
         epigenetica: Optional[Dict[str, float]] = None,
         pesos_herdados: Optional[List[List[float]]] = None,
+        casta: str = "batedor",
+        peso_chassi: Optional[str] = None,
+        postura: str = "RED",
+        genoma_mgr: Optional[Any] = None,
+        arquivo_genoma: Optional[Path] = None,
     ) -> None:
         super().__init__(chave_feromonio, geracao, epigenetica)
         self.skills = skills
@@ -26,6 +40,18 @@ class SporeChassis(SporeBase):
 
         if pesos_herdados is not None:
             self.cerebro.pesos = [linha[:] for linha in pesos_herdados]
+
+        self.casta: str = str(casta or "batedor").strip() or "batedor"
+        self.peso_chassi: str = resolver_peso_chassi(peso_chassi or self.casta)
+        self.spec_chassi: PerfilChassiSpec = obter_spec_chassi(self.peso_chassi)
+        self.postura: str = str(postura or "RED").strip().upper() or "RED"
+        self.genoma_mgr: Optional[Any] = genoma_mgr
+        self.arquivo_genoma: Optional[Path] = (
+            Path(arquivo_genoma) if arquivo_genoma is not None else None
+        )
+        self.pesos_iniciais: List[List[float]] = [
+            linha[:] for linha in self.cerebro.pesos
+        ]
 
     def ler_sensores(self, alvo: NoVirtual) -> List[float]:
         alerta_latencia = (
@@ -543,10 +569,16 @@ class SporeChassis(SporeBase):
                 break
 
             sensores = self.ler_sensores(alvo)
+            if not all(math.isfinite(float(s)) for s in sensores):
+                raise ValueError(f"Vetor de sensores não finito em agir(): {sensores!r}")
             idx_skill = self.cerebro.decidir_skill(sensores, exploracao=exploracao)
             skill = self.skills[idx_skill]
 
             resultado = skill.executar(alvo, self.estado)
+            if not math.isfinite(float(resultado.recompensa)):
+                raise ValueError(
+                    f"Recompensa não finita retornada por {skill.nome}: {resultado.recompensa!r}"
+                )
             self.recompensa_acumulada += resultado.recompensa
             self.cerebro.aprender(sensores, idx_skill, resultado.recompensa)
             self.historico_passos.append({
@@ -582,3 +614,490 @@ class SporeChassis(SporeBase):
                     pacotes.append(pkt)
                 break
         return pacotes
+
+    def forjar_genoma_em_disco(
+        self,
+        alvo: str = "",
+        missao: str = "",
+        genoma_mgr: Optional[Any] = None,
+    ) -> Optional[Path]:
+        """Materializa o genoma vivo deste chassi no gerenciador de disco."""
+        mgr = genoma_mgr or self.genoma_mgr
+        if mgr is None:
+            return None
+        self.genoma_mgr = mgr
+        self.arquivo_genoma = mgr.forjar_arquivo_genoma(
+            dna=self.dna,
+            geracao=self.geracao,
+            casta=self.casta,
+            peso_chassi=self.peso_chassi,
+            postura=self.postura,
+            alvo=alvo,
+            missao=missao,
+            pesos_neurais=self.cerebro.pesos,
+            epigenetica=self.epigenetica,
+            estado_cognitivo=self.estado,
+            status_ciclo="FORJANDO",
+        )
+        return self.arquivo_genoma
+
+    def _montar_vetor_sensores_campo(self, alerta_externo: float = 0.0) -> List[float]:
+        """Projeta o estado cognitivo + ruído + alerta externo no vetor 4D do MicroCerebroSpore."""
+        energia_v = float(self.estado.energia)
+        paranoia_v = float(self.estado.paranoia)
+        confianca_v = float(self.estado.confianca)
+        ruido_v = float(self.estado.ruido)
+        alerta_v = float(alerta_externo)
+        if not (
+            math.isfinite(energia_v)
+            and math.isfinite(paranoia_v)
+            and math.isfinite(confianca_v)
+            and math.isfinite(ruido_v)
+            and math.isfinite(alerta_v)
+        ):
+            raise ValueError(
+                "Valores não finitos ao montar vetor de sensores de campo."
+            )
+        sinal_alerta = max(
+            -0.5,
+            min(2.0, (ruido_v * 2.0) + alerta_v - 0.5),
+        )
+        return [
+            energia_v * 0.5,
+            paranoia_v - 0.40,
+            (confianca_v - 0.75) * 5.0,
+            sinal_alerta,
+        ]
+
+    def _calcular_delta_sinaptico(self) -> List[List[float]]:
+        if not self.cerebro.pesos or not self.pesos_iniciais:
+            return []
+        return [
+            [
+                round(
+                    float(self.cerebro.pesos[s][i]) - float(self.pesos_iniciais[s][i]),
+                    6,
+                )
+                for i in range(
+                    min(len(self.cerebro.pesos[s]), len(self.pesos_iniciais[s]))
+                )
+            ]
+            for s in range(min(len(self.cerebro.pesos), len(self.pesos_iniciais)))
+        ]
+
+    def executar_ciclo_autonomo_campo(
+        self,
+        *,
+        alvo: str,
+        missao: str,
+        executor_etapa: Callable[[Dict[str, Any]], Dict[str, Any]],
+        sensores_iniciais: Optional[Mapping[str, Any]] = None,
+        on_micro_step: Optional[Callable[[Dict[str, Any]], None]] = None,
+        evento_parada: Optional[Any] = None,
+        max_passos: Optional[int] = None,
+        exploracao: float = 0.08,
+    ) -> Dict[str, Any]:
+        """
+        Executa o ciclo autônomo de campo usando exclusivamente a Micro-IA matemática
+        (`MicroCerebroSpore.decidir_skill` / `aprender` em <1ms, zero mini-LLM por Spore),
+        atualizando EstadoCognitivo, genoma em disco e histórico compatível com a Yuki.
+        """
+        if max_passos is not None and int(max_passos) < 1:
+            raise ValueError("max_passos deve ser >= 1")
+
+        sens_ini = dict(sensores_iniciais or {})
+        alerta_externo = float(sens_ini.get("alerta_externo", 0.0))
+        if not math.isfinite(alerta_externo):
+            raise ValueError(
+                f"alerta_externo inicial deve ser finito (recebido {alerta_externo!r})."
+            )
+
+        if self.genoma_mgr is not None and self.arquivo_genoma is None:
+            self.forjar_genoma_em_disco(alvo=alvo, missao=missao)
+
+        self.estado.energia = min(
+            float(self.estado.energia), float(self.spec_chassi.orcamento_energia)
+        )
+        if "paranoia" in sens_ini:
+            self.estado.paranoia = float(sens_ini["paranoia"])
+        if "confianca" in sens_ini:
+            self.estado.confianca = float(sens_ini["confianca"])
+        if "ruido" in sens_ini:
+            self.estado.ruido = float(sens_ini["ruido"])
+        self.estado.clamp()
+
+        total_passos = (
+            int(max_passos)
+            if max_passos is not None
+            else max(1, int(self.spec_chassi.max_retries) + 1)
+        )
+        status_ciclo = "EM_CAMPO"
+        micro_decisoes: List[Dict[str, Any]] = []
+        ultimo_resultado: Dict[str, Any] = {}
+        delta_sinaptico_final: Optional[List[List[float]]] = None
+
+        if self.genoma_mgr is not None and self.arquivo_genoma is not None:
+            self.genoma_mgr.atualizar_genoma_vivo(
+                self.arquivo_genoma,
+                status_ciclo="EM_CAMPO",
+                estado_cognitivo=self.estado,
+                metadados={
+                    "alvo": str(alvo),
+                    "missao": str(missao),
+                    "peso_chassi": self.peso_chassi,
+                },
+            )
+
+        try:
+            for passo in range(1, total_passos + 1):
+                if evento_parada is not None and evento_parada.is_set():
+                    status_ciclo = "RECUO"
+                    break
+
+                if not self.vivo or self.estado.energia <= 0.05:
+                    status_ciclo = "RECUO" if self.vivo else "KILL_SWITCH"
+                    break
+
+                if self.estado.paranoia >= self.spec_chassi.limiar_paranoia_kill:
+                    delta_sinaptico_final = self._calcular_delta_sinaptico()
+                    self.cerebro.limpar_ram()
+                    alvo_kill = NoVirtual(
+                        hostname=str(alvo or "alvo_campo"),
+                        tipo="Campo",
+                        protocolo_nativo=self.postura,
+                        latencia_ms=0,
+                        sensibilidade_edr=0.95,
+                        assinatura_comportamental=f"CAMPO_{self.casta.upper()}",
+                    )
+                    self.kill_switch(
+                        alvo_kill,
+                        "Limiar crítico de paranoia atingido antes da etapa",
+                        silencioso=True,
+                    )
+                    status_ciclo = "KILL_SWITCH"
+                    break
+
+                sensores = self._montar_vetor_sensores_campo(
+                    alerta_externo=alerta_externo
+                )
+                if not all(math.isfinite(float(s)) for s in sensores):
+                    raise ValueError(f"Vetor de sensores não finito: {sensores!r}")
+                if self.skills and self.cerebro.num_skills > 0:
+                    idx_skill = self.cerebro.decidir_skill(
+                        sensores, exploracao=exploracao
+                    )
+                    skill: Optional[SkillBase] = self.skills[idx_skill]
+                    nome_skill = skill.nome
+                    papel = getattr(
+                        skill, "papel_semantico", PapelSemanticoSkill.RECON
+                    )
+                else:
+                    idx_skill = 0
+                    skill = None
+                    nome_skill = "sondar_passivo"
+                    papel = PapelSemanticoSkill.RECON
+
+                if self.estado.paranoia >= self.spec_chassi.limiar_paranoia_recuo:
+                    diretiva = "RECUAR"
+                elif papel == PapelSemanticoSkill.DEFENSIVA:
+                    diretiva = "MODO_CAUTELOSO"
+                elif papel in (
+                    PapelSemanticoSkill.MIMETISMO,
+                    PapelSemanticoSkill.RECON,
+                ):
+                    diretiva = (
+                        "MODO_CAUTELOSO"
+                        if self.estado.paranoia
+                        >= (self.spec_chassi.limiar_paranoia_recuo * 0.75)
+                        else "MODO_COMPLETO"
+                    )
+                else:
+                    diretiva = (
+                        "MODO_COMPLETO"
+                        if self.estado.confianca >= 0.45
+                        else "MODO_CAUTELOSO"
+                    )
+
+                if diretiva == "RECUAR":
+                    micro_recuo = {
+                        "passo": passo,
+                        "skill": nome_skill,
+                        "papel": papel.value
+                        if hasattr(papel, "value")
+                        else str(papel),
+                        "diretiva": "RECUAR",
+                        "sucesso": False,
+                        "recompensa": 0.0,
+                        "energia": self.estado.energia,
+                        "paranoia": self.estado.paranoia,
+                        "confianca": self.estado.confianca,
+                        "ruido": self.estado.ruido,
+                        "resumo": "Recuo preventivo por paranoia acima do limiar do chassi",
+                    }
+                    micro_decisoes.append(micro_recuo)
+                    if self.genoma_mgr is not None and self.arquivo_genoma is not None:
+                        self.genoma_mgr.atualizar_genoma_vivo(
+                            self.arquivo_genoma,
+                            status_ciclo="RECUO",
+                            estado_cognitivo=self.estado,
+                            micro_decisao=micro_recuo,
+                        )
+                    if on_micro_step is not None:
+                        on_micro_step(dict(micro_recuo))
+                    status_ciclo = "RECUO"
+                    break
+
+                contexto_etapa = {
+                    "passo": passo,
+                    "max_passos": total_passos,
+                    "dna": self.dna,
+                    "dna_curto": self.dna[:8],
+                    "casta": self.casta,
+                    "peso_chassi": self.peso_chassi,
+                    "postura": self.postura,
+                    "alvo": alvo,
+                    "missao": missao,
+                    "skill": nome_skill,
+                    "papel_semantico": papel.value
+                    if hasattr(papel, "value")
+                    else str(papel),
+                    "diretiva": diretiva,
+                    "sensores": sensores[:],
+                    "estado_cognitivo": self.estado.to_dict(),
+                    "spec_chassi": {
+                        "peso": self.spec_chassi.peso,
+                        "fator_ruido_base": self.spec_chassi.fator_ruido_base,
+                        "orcamento_energia": self.spec_chassi.orcamento_energia,
+                        "limiar_paranoia_recuo": self.spec_chassi.limiar_paranoia_recuo,
+                        "limiar_paranoia_kill": self.spec_chassi.limiar_paranoia_kill,
+                        "delay_min_s": self.spec_chassi.delay_min_s,
+                        "delay_max_s": self.spec_chassi.delay_max_s,
+                        "max_retries": self.spec_chassi.max_retries,
+                    },
+                }
+
+                resp_etapa = dict(executor_etapa(contexto_etapa) or {})
+                ultimo_resultado = resp_etapa
+
+                sucesso = bool(resp_etapa.get("sucesso", False))
+                concluido = bool(resp_etapa.get("concluido", sucesso))
+                abortar = bool(resp_etapa.get("abortar", False))
+                recompensa = float(
+                    resp_etapa.get("recompensa", 10.0 if sucesso else -5.0)
+                )
+                delta_paranoia = float(
+                    resp_etapa.get("delta_paranoia", -0.04 if sucesso else 0.14)
+                )
+                ruido_skill = (
+                    float(getattr(skill, "nivel_ruido", self.spec_chassi.fator_ruido_base))
+                    if skill is not None
+                    else float(self.spec_chassi.fator_ruido_base)
+                )
+                custo_skill = (
+                    float(getattr(skill, "custo_energia", self.spec_chassi.custo_energia_passo))
+                    if skill is not None
+                    else float(self.spec_chassi.custo_energia_passo)
+                )
+                delta_ruido = float(
+                    resp_etapa.get(
+                        "delta_ruido",
+                        max(float(self.spec_chassi.fator_ruido_base), ruido_skill)
+                        * (0.5 if sucesso else 1.25),
+                    )
+                )
+                delta_energia = float(
+                    resp_etapa.get(
+                        "delta_energia",
+                        -max(float(self.spec_chassi.custo_energia_passo), custo_skill),
+                    )
+                )
+                alerta_externo = float(resp_etapa.get("alerta_externo", alerta_externo))
+
+                prob_seg = resp_etapa.get("prob_seguro")
+                prob_arm = resp_etapa.get("prob_armadilha")
+                if prob_seg is None or prob_arm is None:
+                    prob_seg_eff = 0.72 if sucesso else 0.30
+                    prob_arm_eff = 1.0 - prob_seg_eff
+                else:
+                    prob_seg_eff = float(prob_seg)
+                    prob_arm_eff = float(prob_arm)
+
+                if not (
+                    math.isfinite(recompensa)
+                    and math.isfinite(delta_paranoia)
+                    and math.isfinite(delta_ruido)
+                    and math.isfinite(delta_energia)
+                    and math.isfinite(alerta_externo)
+                    and math.isfinite(prob_seg_eff)
+                    and math.isfinite(prob_arm_eff)
+                    and all(math.isfinite(float(s)) for s in sensores)
+                ):
+                    raise ValueError(
+                        "Parâmetros numéricos não finitos na etapa de campo "
+                        f"(recompensa={recompensa!r}, sensores={sensores!r})."
+                    )
+
+                self.atualizar_estado_cognitivo(
+                    delta_energia=delta_energia,
+                    delta_paranoia=delta_paranoia,
+                    delta_ruido=delta_ruido,
+                    prob_seguro=prob_seg_eff,
+                    prob_armadilha=prob_arm_eff,
+                )
+                self.recompensa_acumulada += recompensa
+                if self.skills and self.cerebro.num_skills > 0:
+                    self.cerebro.aprender(sensores, idx_skill, recompensa)
+
+                self.historico_passos.append(
+                    {
+                        "skill": nome_skill,
+                        "sucesso": sucesso,
+                        "recompensa": recompensa,
+                        "sensores": sensores[:],
+                    }
+                )
+
+                micro_decisao = {
+                    "passo": passo,
+                    "skill": nome_skill,
+                    "papel": papel.value if hasattr(papel, "value") else str(papel),
+                    "diretiva": diretiva,
+                    "sucesso": sucesso,
+                    "recompensa": round(recompensa, 4),
+                    "energia": self.estado.energia,
+                    "paranoia": self.estado.paranoia,
+                    "confianca": self.estado.confianca,
+                    "ruido": self.estado.ruido,
+                    "resumo": str(resp_etapa.get("resumo", ""))[:200],
+                }
+                micro_decisoes.append(micro_decisao)
+
+                kill_disparado = bool(resp_etapa.get("kill_switch", False)) or (
+                    self.estado.paranoia >= self.spec_chassi.limiar_paranoia_kill
+                )
+                if kill_disparado:
+                    delta_sinaptico_final = self._calcular_delta_sinaptico()
+                    self.cerebro.limpar_ram()
+                    alvo_kill = NoVirtual(
+                        hostname=str(alvo or "alvo_campo"),
+                        tipo="Campo",
+                        protocolo_nativo=self.postura,
+                        latencia_ms=0,
+                        sensibilidade_edr=0.95,
+                        assinatura_comportamental=f"CAMPO_{self.casta.upper()}",
+                    )
+                    self.kill_switch(
+                        alvo_kill,
+                        str(
+                            resp_etapa.get("resumo")
+                            or "Paranoia crítica detectada em campo"
+                        ),
+                        silencioso=True,
+                    )
+                    micro_decisao["energia"] = self.estado.energia
+                    micro_decisao["paranoia"] = self.estado.paranoia
+                    micro_decisao["confianca"] = self.estado.confianca
+                    micro_decisao["ruido"] = self.estado.ruido
+                    status_ciclo = "KILL_SWITCH"
+                    if self.genoma_mgr is not None and self.arquivo_genoma is not None:
+                        self.genoma_mgr.atualizar_genoma_vivo(
+                            self.arquivo_genoma,
+                            status_ciclo="KILL_SWITCH",
+                            estado_cognitivo=self.estado,
+                            micro_decisao=micro_decisao,
+                            pesos_neurais=self.cerebro.pesos,
+                        )
+                    if on_micro_step is not None:
+                        on_micro_step(dict(micro_decisao))
+                    break
+
+                if self.genoma_mgr is not None and self.arquivo_genoma is not None:
+                    self.genoma_mgr.atualizar_genoma_vivo(
+                        self.arquivo_genoma,
+                        status_ciclo="EM_CAMPO",
+                        estado_cognitivo=self.estado,
+                        micro_decisao=micro_decisao,
+                        pesos_neurais=self.cerebro.pesos,
+                    )
+                if on_micro_step is not None:
+                    on_micro_step(dict(micro_decisao))
+
+                if abortar:
+                    status_ciclo = "RECUO"
+                    break
+                if concluido:
+                    status_ciclo = "CONCLUIDO"
+                    break
+
+                if passo < total_passos:
+                    if "delay_s" in resp_etapa:
+                        delay_bruto = float(resp_etapa["delay_s"])
+                        if not math.isfinite(delay_bruto):
+                            raise ValueError(
+                                f"delay_s deve ser finito (recebido {delay_bruto!r})."
+                            )
+                        delay_s = max(0.0, delay_bruto)
+                    elif not sucesso:
+                        delay_s = float(self.spec_chassi.delay_min_s)
+                    else:
+                        delay_s = 0.0
+                    delay_s = min(delay_s, float(self.spec_chassi.delay_max_s))
+                    if delay_s > 0.0:
+                        if evento_parada is not None:
+                            if evento_parada.wait(timeout=delay_s):
+                                status_ciclo = "RECUO"
+                                break
+                        else:
+                            time.sleep(delay_s)
+
+            if status_ciclo == "EM_CAMPO":
+                status_ciclo = (
+                    "CONCLUIDO"
+                    if ultimo_resultado and bool(ultimo_resultado.get("sucesso", False))
+                    else "RECUO"
+                )
+
+            if delta_sinaptico_final is None:
+                delta_sinaptico_final = self._calcular_delta_sinaptico()
+
+            if self.genoma_mgr is not None and self.arquivo_genoma is not None:
+                self.genoma_mgr.finalizar_genoma(
+                    self.arquivo_genoma,
+                    status_ciclo=status_ciclo,
+                    estado_cognitivo=self.estado,
+                    recompensa=self.recompensa_acumulada,
+                    delta_sinaptico=delta_sinaptico_final,
+                    resumo=str(ultimo_resultado.get("resumo", status_ciclo))[:240],
+                    pesos_neurais=self.cerebro.pesos,
+                )
+
+            return {
+                "dna": self.dna,
+                "dna_curto": self.dna[:8],
+                "casta": self.casta,
+                "peso_chassi": self.peso_chassi,
+                "postura": self.postura,
+                "status_ciclo": status_ciclo,
+                "resultado": ultimo_resultado,
+                "recompensa": round(self.recompensa_acumulada, 4),
+                "delta_sinaptico": delta_sinaptico_final,
+                "estado_cognitivo": self.estado.to_dict(),
+                "arquivo_genoma": str(self.arquivo_genoma)
+                if self.arquivo_genoma is not None
+                else None,
+                "micro_decisoes": micro_decisoes,
+            }
+        except Exception as exc:
+            if delta_sinaptico_final is None:
+                delta_sinaptico_final = self._calcular_delta_sinaptico()
+            if self.genoma_mgr is not None and self.arquivo_genoma is not None:
+                self.genoma_mgr.finalizar_genoma(
+                    self.arquivo_genoma,
+                    status_ciclo="RECUO",
+                    estado_cognitivo=self.estado,
+                    recompensa=self.recompensa_acumulada,
+                    delta_sinaptico=delta_sinaptico_final,
+                    resumo=f"{type(exc).__name__}: {exc}"[:240],
+                    pesos_neurais=self.cerebro.pesos,
+                )
+            raise

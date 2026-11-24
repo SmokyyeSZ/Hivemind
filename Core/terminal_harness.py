@@ -36,7 +36,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
@@ -554,12 +554,34 @@ class TerminalToolHarness:
             return os.path.abspath(encontrado)
         return None
 
+    @staticmethod
+    def _sanitizar_env_extra(env_extra: Optional[Mapping[str, str]]) -> Optional[Dict[str, str]]:
+        """Valida estritamente variáveis extras de ambiente contra tipos inválidos, NUL e '='."""
+        if env_extra is None:
+            return None
+        if not isinstance(env_extra, Mapping):
+            raise ValueError("env_extra deve ser Mapping[str, str] ou None.")
+        limpo: Dict[str, str] = {}
+        for k, v in env_extra.items():
+            if not isinstance(k, str):
+                raise ValueError(f"Chave de env_extra deve ser str, recebido {type(k).__name__}.")
+            if not k or not k.strip():
+                raise ValueError("Chave de env_extra não pode ser vazia ou conter apenas espaços.")
+            if any(ch in k for ch in ("\x00", "=", "\r", "\n")):
+                raise ValueError(f"Chave de env_extra contém caractere proibido: {k!r}")
+            if not isinstance(v, str):
+                raise ValueError(f"Valor de env_extra para '{k}' deve ser str, recebido {type(v).__name__}.")
+            if "\x00" in v:
+                raise ValueError(f"Valor de env_extra para '{k}' contém byte NUL proibido.")
+            limpo[k] = v
+        return limpo
+
     def _executar_win32_job(
         self,
         argv_efetivo: Sequence[str],
         timeout_s: float,
         cwd: Optional[str],
-        env_extra: Optional[Dict[str, str]],
+        env_extra: Optional[Mapping[str, str]],
     ) -> Tuple[Optional[int], str, str, bool, bool]:
         h_job = 0
         h_proc = 0
@@ -596,9 +618,22 @@ class TerminalToolHarness:
             | _CREATE_NO_WINDOW
             | _EXTENDED_STARTUPINFO_PRESENT
         )
-        if env_extra:
-            env_map = dict(os.environ)
-            env_map.update({str(k): str(v) for k, v in env_extra.items()})
+        env_limpo = self._sanitizar_env_extra(env_extra)
+        if env_limpo:
+            env_map: Dict[str, str] = {}
+            chaves_upper: Dict[str, str] = {}
+            for ek, ev in os.environ.items():
+                ek_up = ek.upper()
+                if ek_up in chaves_upper:
+                    env_map.pop(chaves_upper[ek_up], None)
+                chaves_upper[ek_up] = ek
+                env_map[ek] = ev
+            for k, v in env_limpo.items():
+                k_up = k.upper()
+                if k_up in chaves_upper and chaves_upper[k_up] != k:
+                    env_map.pop(chaves_upper[k_up], None)
+                chaves_upper[k_up] = k
+                env_map[k] = v
             env_str = "".join(f"{k}={v}\0" for k, v in sorted(env_map.items())) + "\0"
             env_buf = ctypes.create_unicode_buffer(env_str)
             creation_flags |= _CREATE_UNICODE_ENVIRONMENT
@@ -803,8 +838,9 @@ class TerminalToolHarness:
         argv_efetivo: Sequence[str],
         timeout_s: float,
         cwd: Optional[str],
-        env_extra: Optional[Dict[str, str]],
+        env_extra: Optional[Mapping[str, str]],
     ) -> Tuple[Optional[int], str, str, bool, bool]:
+        env_limpo = self._sanitizar_env_extra(env_extra)
         cmd_posix = list(argv_efetivo)
         if os.path.basename(cmd_posix[0]) == "sudo" and "-n" not in cmd_posix and "--non-interactive" not in cmd_posix:
             cmd_posix.insert(1, "-n")
@@ -818,8 +854,8 @@ class TerminalToolHarness:
             env_map.pop("LC_ALL", None)
         env_map["LC_MESSAGES"] = "C"
         env_map["LANGUAGE"] = "C"
-        if env_extra:
-            env_map.update({str(k): str(v) for k, v in env_extra.items()})
+        if env_limpo:
+            env_map.update(env_limpo)
 
         proc = subprocess.Popen(
             cmd_posix,
@@ -919,6 +955,15 @@ class TerminalToolHarness:
                 except (KeyError, ValueError, OSError) as exc:
                     logger.debug("Falha esperada ao desregistrar descritor do selector: %s", exc)
             sel.close()
+            if proc.poll() is None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, OSError) as exc:
+                    logger.debug("Falha ao encerrar pgid %s no cleanup POSIX: %s", pgid, exc)
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired as exc:
+                    logger.debug("Timeout aguardando encerramento do processo %s no cleanup POSIX: %s", pgid, exc)
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
@@ -931,7 +976,7 @@ class TerminalToolHarness:
         argv: Sequence[str],
         timeout_s: float = 15.0,
         cwd: Optional[str] = None,
-        env_extra: Optional[Dict[str, str]] = None,
+        env_extra: Optional[Mapping[str, str]] = None,
         alvo_recurso: str = "local",
         verificar_politica: bool = True,
     ) -> ResultadoExecucaoTerminal:
@@ -942,6 +987,7 @@ class TerminalToolHarness:
         if not isinstance(argv, (list, tuple)) or not argv:
             raise ValueError("argv deve ser lista ou tupla não-vazia.")
 
+        env_sanitizado = self._sanitizar_env_extra(env_extra)
         argv_str = [str(a) for a in argv]
         binario_orig = argv_str[0]
 
@@ -988,11 +1034,11 @@ class TerminalToolHarness:
         try:
             if sys.platform == "win32":
                 rc, stdout_txt, stderr_txt, timed_out, arvore_limpa = self._executar_win32_job(
-                    argv_efetivo, timeout_s, cwd, env_extra
+                    argv_efetivo, timeout_s, cwd, env_sanitizado
                 )
             else:
                 rc, stdout_txt, stderr_txt, timed_out, arvore_limpa = self._executar_posix_selector(
-                    argv_efetivo, timeout_s, cwd, env_extra
+                    argv_efetivo, timeout_s, cwd, env_sanitizado
                 )
         except Exception as exc:
             exc_capturada = exc

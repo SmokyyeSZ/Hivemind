@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 import zlib
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Deque, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger("Hivemind.AnaliseWeb")
 
@@ -1097,6 +1097,8 @@ def analisar_superficie_web_alvo(
     timeout_s: float = 2.5,
     max_rotas_override: Optional[int] = None,
     profundidade_override: Optional[int] = None,
+    callback_progresso: Optional[Callable[[Dict[str, Any]], None]] = None,
+    controlador_campo: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> ResumoSuperficieWeb:
     """
     Executa mapeamento de superfície web WAHH 2e em modo somente-leitura.
@@ -1183,6 +1185,12 @@ def analisar_superficie_web_alvo(
     sitemap_ok = False
     security_ok = False
     rotas_testadas = 0
+    http_403_total = 0
+    http_429_total = 0
+    http_503_total = 0
+    timeouts_total = 0
+    recusas_total = 0
+    waf_detectado = False
     sni_alvo = hostname_sni or host
     assinatura_404_soft: Optional[Tuple[int, str]] = None
 
@@ -1253,16 +1261,60 @@ def analisar_superficie_web_alvo(
                 hostname_sni=sni_alvo,
             )
         except (OSError, ssl.SSLError) as exc:
-            erros.append(f"{caminho}: {str(exc)[:100]}")
+            err_str = str(exc)
+            erros.append(f"{caminho}: {err_str[:100]}")
+            if isinstance(exc, socket.timeout) or "timed out" in err_str.lower() or "timeout" in err_str.lower():
+                timeouts_total += 1
+            else:
+                recusas_total += 1
+            snap_err_campo = {
+                "host": host,
+                "porta": int(porta),
+                "caminho": caminho,
+                "status_http": 0,
+                "rotas_testadas": rotas_testadas,
+                "max_rotas": max_rotas,
+                "descobertas": len(descobertas),
+                "sensiveis": len(rotas_sensiveis),
+                "http_403_count": http_403_total,
+                "http_429_count": http_429_total,
+                "http_503_count": http_503_total,
+                "timeouts_rede": timeouts_total,
+                "recusas_rede": recusas_total,
+                "waf_detectado": waf_detectado,
+                "latencia_ms": round((time.monotonic() - t0_req) * 1000.0, 2),
+                "relevante": False,
+                "erro": err_str[:100],
+            }
+            if callback_progresso is not None:
+                callback_progresso(dict(snap_err_campo))
+            if controlador_campo is not None:
+                acao_err = str(controlador_campo(dict(snap_err_campo)) or "MODO_COMPLETO").upper()
+                if acao_err == "RECUAR":
+                    erros.append(f"[WEB-RECUO-CAMPO] Operador recuou após erro em {caminho} ({rotas_testadas} testadas).")
+                    break
+                if acao_err == "MODO_CAUTELOSO":
+                    time.sleep(0.10)
             if rotas_testadas == 0:
                 # Se a própria primeira conexão TCP/TLS falhar, não insistir em 60 timeouts sequenciais
                 break
             continue
-        _ = t0_req
+        lat_req_ms = round((time.monotonic() - t0_req) * 1000.0, 2)
         rotas_testadas += 1
 
         if status_http == 0:
             continue
+
+        if status_http == 403:
+            http_403_total += 1
+        elif status_http == 429:
+            http_429_total += 1
+        elif status_http == 503:
+            http_503_total += 1
+
+        hdrs_low = " ".join(f"{k}:{v}".lower() for k, v in headers)
+        if any(mk in hdrs_low for mk in ("cloudflare", "cf-ray", "mod_security", "x-sucuri", "awswaf", "incapsula", "akamai")):
+            waf_detectado = True
 
         content_type = next((v for k, v in headers if k.lower() == "content-type"), "")
         location = next((v for k, v in headers if k.lower() == "location"), "")
@@ -1459,6 +1511,45 @@ def analisar_superficie_web_alvo(
                 achados.append(f"[WEB-ADMIN-EXPOSTO] {motivo} na porta {int(porta)}/tcp.")
             elif categoria == "debug_diagnostico":
                 achados.append(f"[WEB-DEBUG-TRACE-EXPOSTO] {motivo} na porta {int(porta)}/tcp.")
+
+        notificar_passo = (
+            rotas_testadas == 1
+            or (rotas_testadas % 5 == 0)
+            or status_http in (403, 429, 503)
+            or relevante
+            or not fila
+            or rotas_testadas >= max_rotas
+        )
+        if notificar_passo and (callback_progresso is not None or controlador_campo is not None):
+            snap_campo = {
+                "host": host,
+                "porta": int(porta),
+                "caminho": caminho,
+                "status_http": int(status_http),
+                "rotas_testadas": rotas_testadas,
+                "max_rotas": max_rotas,
+                "descobertas": len(descobertas),
+                "sensiveis": len(rotas_sensiveis),
+                "http_403_count": http_403_total,
+                "http_429_count": http_429_total,
+                "http_503_count": http_503_total,
+                "timeouts_rede": timeouts_total,
+                "recusas_rede": recusas_total,
+                "waf_detectado": waf_detectado,
+                "latencia_ms": lat_req_ms,
+                "relevante": bool(relevante),
+            }
+            if callback_progresso is not None:
+                callback_progresso(dict(snap_campo))
+            if controlador_campo is not None:
+                acao_ctrl = str(controlador_campo(dict(snap_campo)) or "MODO_COMPLETO").upper()
+                if acao_ctrl == "RECUAR":
+                    erros.append(
+                        f"[WEB-RECUO-CAMPO] Recuo tático acionado em {caminho} após {rotas_testadas} rota(s)."
+                    )
+                    break
+                if acao_ctrl == "MODO_CAUTELOSO":
+                    time.sleep(0.08)
 
     # Consolida achados agregados de corpo/formulários/comentários
     if debug_traces and not any(a.startswith("[WEB-DEBUG-TRACE-EXPOSTO]") for a in achados):

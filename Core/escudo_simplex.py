@@ -31,6 +31,11 @@ except ImportError:
     from epigenetica_updater import anticorpo_casa_alvo
 
 try:
+    from Core.intelligence_gatherer import IntelligenceGatherer, SinaisCampoAlvo
+except ImportError:
+    from intelligence_gatherer import IntelligenceGatherer, SinaisCampoAlvo  # type: ignore
+
+try:
     from Skills.skill_base import PapelSemanticoSkill
 except ImportError:
     from skill_base import PapelSemanticoSkill  # type: ignore
@@ -59,6 +64,22 @@ class ModoOperacaoSpore(Enum):
     BLUE_CONTER_REVERTER = "BLUE_CONTER_REVERTER"
     CLI_EXECUCAO = "CLI_EXECUCAO"
     REDE_SONDA = "REDE_SONDA"
+
+
+@dataclass(frozen=True)
+class EstadoCampoSPRT:
+    """Estado bayesiano sequencial (SPRT) e de contramedida vivo por recurso/alvo."""
+
+    chave_recurso: str
+    log_odds: float = 2.0
+    probabilidade_posterior: float = 0.8808
+    probabilidade_armadilha: float = 0.1192
+    paranoia: float = 0.0
+    ruido: float = 0.0
+    estado_hac: str = "NORMAL"
+    evidencias_processadas: int = 0
+    ultimo_fator: str = "INICIAL"
+    atualizado_monotonic_ns: int = field(default_factory=time.monotonic_ns)
 
 
 @dataclass(frozen=True)
@@ -794,6 +815,98 @@ class EscudoSimplexRTA:
         self.tau_divergencia_js: float = float(tau_divergencia_js)
         self.limiar_bayesiano: float = float(limiar_bayesiano)
         self.ttl_token_ms: int = max(500, int(ttl_token_ms))
+        self._estados_campo_sprt: Dict[str, EstadoCampoSPRT] = {}
+
+    def obter_estado_campo_sprt(self, chave_recurso: str) -> Optional[EstadoCampoSPRT]:
+        """Retorna o estado SPRT incremental de campo para o recurso, se houver."""
+        return self._estados_campo_sprt.get(str(chave_recurso or "").strip())
+
+    def avaliar_sinais_campo_sprt(
+        self,
+        chave_recurso: str,
+        sinais: SinaisCampoAlvo,
+        estado_atual: Optional[EstadoCampoSPRT] = None,
+    ) -> EstadoCampoSPRT:
+        """
+        Atualiza sequencialmente Log-Odds SPRT, paranoia, ruído e histerese HAC
+        com base em sinais reais observados em campo (`403`, `429`, `WAF`, `DROP`,
+        `SSH_REJECT`, `LSM`, latência ou `sucesso_limpo`).
+        """
+        chave = str(chave_recurso or sinais.chave_recurso or "global").strip() or "global"
+        prev = estado_atual or self._estados_campo_sprt.get(chave) or EstadoCampoSPRT(chave_recurso=chave)
+
+        p_nova, r_novo, meta = IntelligenceGatherer.calcular_delta_paranoia_ruido_campo(
+            sinais,
+            paranoia_atual=prev.paranoia,
+            ruido_atual=prev.ruido,
+        )
+
+        # Razão de Verossimilhança Log-Odds SPRT (LLR): evidência limpa favorece H0 (seguro),
+        # resistência/WAF/429/DROP/bloqueios deslocam o log-odds para H1 (defesa hostil/armadilha).
+        llr = 0.0
+        c429 = max(int(sinais.http_429_count), 1 if int(sinais.http_status) == 429 else 0)
+        c403 = max(int(sinais.http_403_count), 1 if int(sinais.http_status) == 403 else 0)
+        c503 = max(int(sinais.http_503_count), 1 if int(sinais.http_status) == 503 else 0)
+
+        if c429 > 0:
+            llr -= min(1.80, 0.75 * c429)
+        if sinais.waf_detectado:
+            llr -= 0.90
+        if c403 > 0:
+            llr -= min(0.95, 0.25 * c403)
+        if c503 > 0:
+            llr -= min(0.75, 0.35 * c503)
+        if int(sinais.portas_filtradas) > 0:
+            llr -= min(0.85, 0.18 * int(sinais.portas_filtradas))
+        if int(sinais.timeouts_rede) > 0:
+            llr -= min(1.10, 0.45 * int(sinais.timeouts_rede))
+        if int(sinais.recusas_rede) > 0:
+            llr -= min(0.75, 0.30 * int(sinais.recusas_rede))
+        if sinais.ssh_rejeitado:
+            llr -= 0.80
+        if sinais.sudo_negado:
+            llr -= 0.35
+        if sinais.auditd_ou_fail2ban:
+            llr -= 0.40
+
+        if llr == 0.0 and sinais.sucesso_limpo:
+            llr += 0.22
+
+        # Limite de decaimento/evidência cumulativa SPRT dentro de banda estável [-4.5, +4.0]
+        novo_log_odds = max(-4.5, min(4.0, round(prev.log_odds * 0.97 + llr, 6)))
+        prob_seguro = round(1.0 / (1.0 + math.exp(-max(-50.0, min(50.0, novo_log_odds)))), 6)
+        prob_armadilha = round(max(0.0, min(1.0, 1.0 - prob_seguro)), 6)
+
+        if p_nova >= 0.75 or c429 >= 3 or prob_seguro < 0.35:
+            self.modo_contingencia_hac = True
+            self.ciclos_estaveis_consecutivos = 0
+            estado_hac = "HAC"
+        elif self.modo_contingencia_hac and p_nova < 0.35 and sinais.sucesso_limpo and prob_seguro >= self.limiar_bayesiano:
+            self.ciclos_estaveis_consecutivos += 1
+            if self.ciclos_estaveis_consecutivos >= self.k_estavel_requerido:
+                self.modo_contingencia_hac = False
+                self.ciclos_estaveis_consecutivos = 0
+                estado_hac = "NORMAL"
+            else:
+                estado_hac = "HAC"
+        else:
+            estado_hac = "HAC" if self.modo_contingencia_hac else ("CAUTELA" if p_nova >= 0.40 else "NORMAL")
+
+        fatores = meta.get("fatores") or ("ESTAVEL",)
+        novo_est = EstadoCampoSPRT(
+            chave_recurso=chave,
+            log_odds=novo_log_odds,
+            probabilidade_posterior=prob_seguro,
+            probabilidade_armadilha=prob_armadilha,
+            paranoia=p_nova,
+            ruido=r_novo,
+            estado_hac=estado_hac,
+            evidencias_processadas=prev.evidencias_processadas + 1,
+            ultimo_fator=",".join(str(f) for f in fatores)[:96],
+            atualizado_monotonic_ns=time.monotonic_ns(),
+        )
+        self._estados_campo_sprt[chave] = novo_est
+        return novo_est
 
     def registrar_fechamento_ciclo(self, sucesso: bool, delirio_detectado: bool) -> None:
         """Atualiza histerese reverse-switching ao encerrar um ciclo operacional."""
@@ -916,8 +1029,15 @@ class EscudoSimplexRTA:
         if prontidao_ferramenta is False:
             l_total -= 1.35
 
-        # 3. Paranoia / integridade da coleta portátil
+        # 3. Paranoia / integridade da coleta portátil e evidência dinâmica de campo
         paranoia_val = float(getattr(intel, "nivel_paranoia_inicial", 0.0) or 0.0) if intel is not None else 0.0
+        est_campo = self._estados_campo_sprt.get((alvo_recurso or "").strip())
+        if est_campo is None and ":" in (alvo_recurso or ""):
+            est_campo = self._estados_campo_sprt.get(alvo_recurso.split(":", 1)[0].strip())
+        if est_campo is not None:
+            paranoia_val = max(paranoia_val, float(est_campo.paranoia))
+            if est_campo.evidencias_processadas > 0 and est_campo.paranoia >= 0.25:
+                l_total -= min(1.10, 0.75 * float(est_campo.paranoia))
         l_total += 0.45 if paranoia_val < 0.50 else -0.45 * paranoia_val
 
         # 4. Evidência epigenética isolada ao recurso/ferramenta (ignora TRANSIENT_LOCAL não-estrutural)

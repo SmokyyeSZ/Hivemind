@@ -68,6 +68,33 @@ class IntelReport:
     diagnosticos_stubs: Dict[str, DiagnosticoStub] = field(default_factory=dict)  # HIVEMIND-NTDLL-INTROSPECTION
 
 
+@dataclass(frozen=True)
+class SinaisCampoAlvo:
+    """Sinais reais de contramedida/atrito coletados em campo (HTTP/Rede/SSH/LSM)."""
+
+    chave_recurso: str
+    http_status: int = 0
+    http_403_count: int = 0
+    http_429_count: int = 0
+    http_503_count: int = 0
+    waf_detectado: bool = False
+    portas_filtradas: int = 0
+    portas_abertas: int = 0
+    timeouts_rede: int = 0
+    recusas_rede: int = 0
+    ssh_rejeitado: bool = False
+    sudo_negado: bool = False
+    apparmor_ativo: bool = False
+    selinux_enforcing: bool = False
+    yama_hardened: bool = False
+    auditd_ou_fail2ban: bool = False
+    latencia_ms: float = 0.0
+    latencia_baseline_ms: float = 0.0
+    erros_sucessivos: int = 0
+    sucesso_limpo: bool = False
+    detalhe: str = ""
+
+
 # Estruturas e constantes Win32 para verificação de mitigações
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -940,3 +967,114 @@ class IntelligenceGatherer:
             timestamp=timestamp,
             erro_reconhecimento=erro_msg,
         )
+
+    @staticmethod
+    def calcular_delta_paranoia_ruido_campo(
+        sinais: SinaisCampoAlvo,
+        paranoia_atual: float = 0.0,
+        ruido_atual: float = 0.0,
+    ) -> Tuple[float, float, Dict[str, Any]]:
+        """
+        Calcula atualização real de paranoia e ruído a partir de telemetria
+        adversarial/defensiva observada em campo (HTTP 403/429/WAF, portas DROP,
+        SSH/sudo negados, AppArmor/SELinux/Yama/auditd e latência anômala).
+        """
+        delta_p = 0.0
+        delta_r = 0.0
+        fatores: list[str] = []
+
+        c429 = max(int(sinais.http_429_count), 1 if int(sinais.http_status) == 429 else 0)
+        if c429 > 0:
+            inc_p = min(0.30, 0.14 * c429)
+            inc_r = min(0.35, 0.18 * c429)
+            delta_p += inc_p
+            delta_r += inc_r
+            fatores.append(f"HTTP_429x{c429}")
+
+        if sinais.waf_detectado:
+            delta_p += 0.18
+            delta_r += 0.15
+            fatores.append("WAF")
+
+        c403 = max(int(sinais.http_403_count), 1 if int(sinais.http_status) == 403 else 0)
+        if c403 > 0:
+            delta_p += min(0.18, 0.05 * c403)
+            delta_r += min(0.16, 0.04 * c403)
+            fatores.append(f"HTTP_403x{c403}")
+
+        c503 = max(int(sinais.http_503_count), 1 if int(sinais.http_status) == 503 else 0)
+        if c503 > 0:
+            delta_p += min(0.12, 0.06 * c503)
+            delta_r += min(0.14, 0.07 * c503)
+            fatores.append(f"HTTP_503x{c503}")
+
+        if int(sinais.portas_filtradas) > 0:
+            pf = int(sinais.portas_filtradas)
+            delta_p += min(0.20, 0.04 * pf)
+            delta_r += min(0.15, 0.03 * pf)
+            fatores.append(f"FILT_DROPx{pf}")
+
+        if int(sinais.timeouts_rede) > 0:
+            tm = int(sinais.timeouts_rede)
+            delta_p += min(0.24, 0.10 * tm)
+            delta_r += min(0.16, 0.08 * tm)
+            fatores.append(f"TIMEOUTx{tm}")
+
+        if int(sinais.recusas_rede) > 0:
+            rc = int(sinais.recusas_rede)
+            delta_p += min(0.15, 0.07 * rc)
+            delta_r += min(0.12, 0.06 * rc)
+            fatores.append(f"NET_REFUSEDx{rc}")
+
+        if sinais.ssh_rejeitado:
+            delta_p += 0.16
+            delta_r += 0.18
+            fatores.append("SSH_REJECT")
+
+        if sinais.sudo_negado:
+            delta_p += 0.08
+            delta_r += 0.10
+            fatores.append("SUDO_DENIED")
+
+        lsms = (
+            (1 if sinais.apparmor_ativo else 0)
+            + (1 if sinais.selinux_enforcing else 0)
+            + (1 if sinais.yama_hardened else 0)
+        )
+        piso_lsm = min(0.12, 0.04 * lsms) if lsms > 0 else 0.0
+        if lsms > 0:
+            fatores.append(f"LSMx{lsms}")
+        if sinais.auditd_ou_fail2ban:
+            delta_p += 0.10
+            delta_r += 0.08
+            fatores.append("AUDITD_F2B")
+
+        lat = float(sinais.latencia_ms or 0.0)
+        base = float(sinais.latencia_baseline_ms or 0.0)
+        if (base > 0.0 and lat > max(250.0, base * 3.0)) or (base <= 0.0 and lat > 800.0):
+            delta_p += 0.08
+            delta_r += 0.08
+            fatores.append("LAT_ANOM")
+
+        if int(sinais.erros_sucessivos) >= 2:
+            delta_p += min(0.20, 0.04 * int(sinais.erros_sucessivos))
+            fatores.append(f"ERR_SEQx{int(sinais.erros_sucessivos)}")
+
+        p0 = max(0.0, min(0.95, float(paranoia_atual or 0.0)))
+        r0 = max(0.0, min(1.0, float(ruido_atual or 0.0)))
+
+        if delta_p == 0.0 and delta_r == 0.0 and sinais.sucesso_limpo:
+            p_novo = max(piso_lsm, round(p0 * 0.88 - 0.015, 4))
+            r_novo = max(0.0, round(r0 * 0.85 - 0.02, 4))
+            fatores.append("OK_LIMPO")
+        else:
+            p_novo = max(piso_lsm, min(0.95, round(p0 * 0.96 + delta_p, 4)))
+            r_novo = max(0.0, min(1.0, round(r0 * 0.94 + delta_r, 4)))
+
+        meta = {
+            "delta_paranoia": round(p_novo - p0, 4),
+            "delta_ruido": round(r_novo - r0, 4),
+            "fatores": tuple(fatores),
+            "portas_abertas": int(sinais.portas_abertas),
+        }
+        return p_novo, r_novo, meta

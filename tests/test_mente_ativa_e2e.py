@@ -715,6 +715,18 @@ class TestMenteAtivaE2E(unittest.TestCase):
             self.assertEqual(argv_u, (util, "-a"))
             self.assertNotIn("127.0.0.1", argv_u)
 
+        # 3c-extra. Normalização resiliente de flags de rede nmap (evita -T órfão e -sS sem root)
+        argv_nmap_orfao = ProcessadorSoberanoMotherMind._montar_argv_ferramenta(
+            ficha=None,
+            binario="/usr/bin/nmap",
+            args_in=["-sS", "-sT", "-T", "-Pn", "-p", "22,80,443"],
+            alvo_recurso="10.0.99.150",
+        )
+        self.assertIn("-sT", argv_nmap_orfao)
+        self.assertNotIn("-sS", argv_nmap_orfao)
+        self.assertIn("-T4", argv_nmap_orfao)
+        self.assertEqual(argv_nmap_orfao[-1], "10.0.99.150")
+
         # 3d. Idempotência de autodescobrir_ferramentas_path() e leitura rápida < 10ms
         db_h = os.path.join(self._tmp_dir, "harness_path.db")
         gw = GerenciadorSQLiteWAL(db_h)

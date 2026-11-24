@@ -2859,6 +2859,10 @@ class MotherMind:
                 decisao_politica=dec_pol,
                 circuit_breaker_aberto=circuit_breaker_aberto,
             )
+            est_pre = self.escudo_rta.obter_estado_campo_sprt(alvo_epi)
+            paranoia_pre = float(getattr(intel, "nivel_paranoia_inicial", 0.0))
+            if est_pre is not None:
+                paranoia_pre = max(paranoia_pre, float(est_pre.paranoia))
             tel_escudo = TelemetriaDecisaoEscudo(
                 chave_recurso=alvo_epi,
                 estado_rta=str(decisao.estado_rta),
@@ -2866,7 +2870,7 @@ class MotherMind:
                 probabilidade_posterior=float(decisao.probabilidade_posterior),
                 log_odds_sprt=float(decisao.log_odds_sprt),
                 divergencia_js=float(decisao.divergencia_js),
-                paranoia=float(getattr(intel, "nivel_paranoia_inicial", 0.0)),
+                paranoia=paranoia_pre,
                 modo_contingencia_hac=bool(self.escudo_rta.modo_contingencia_hac),
                 motivos_veto=tuple(str(m) for m in decisao.motivos_veto),
                 atualizado_monotonic_ns=time.monotonic_ns(),
@@ -3040,6 +3044,29 @@ class MotherMind:
                 logger.warning("[MOTHERMIND] Falha ao registrar epigenética de ferramenta: %s", exc)
 
         sucesso_exec = resultado.causa == CausaErroTerminal.SUCESSO
+        from Core.intelligence_gatherer import SinaisCampoAlvo
+        out_mix = f"{resultado.stdout or ''}\n{resultado.stderr or ''}"
+        out_low = out_mix.lower()
+        c_filt = len(re.findall(r"\bfiltered\b", out_low)) if ferr_nome == "nmap" else 0
+        c_abert = len(re.findall(r"/tcp\s+open\b", out_low)) if ferr_nome == "nmap" else 0
+        h403 = len(re.findall(r"http/\d(?:\.\d)?\s+403\b", out_low))
+        h429 = len(re.findall(r"http/\d(?:\.\d)?\s+429\b", out_low))
+        h503 = len(re.findall(r"http/\d(?:\.\d)?\s+503\b", out_low))
+        sinais_pos = SinaisCampoAlvo(
+            chave_recurso=alvo_epi,
+            http_403_count=h403,
+            http_429_count=h429,
+            http_503_count=h503,
+            waf_detectado=("cloudflare" in out_low or "mod_security" in out_low or "waf" in out_low),
+            portas_filtradas=c_filt,
+            portas_abertas=c_abert,
+            timeouts_rede=1 if resultado.causa == CausaErroTerminal.TIMEOUT_OR_STALL else 0,
+            recusas_rede=1 if resultado.causa == CausaErroTerminal.NET_REFUSED_OR_DROP else 0,
+            ssh_rejeitado=(resultado.causa == CausaErroTerminal.PERMISSION_DENIED and ferr_nome == "ssh"),
+            latencia_ms=float(resultado.duracao_ms or 0.0),
+            sucesso_limpo=(sucesso_exec and c_filt == 0 and h403 == 0 and h429 == 0 and h503 == 0),
+            detalhe=ferr_nome or "cli",
+        )
         with self._state_lock:
             nythral_ativo.registrar_resultado_vetor_operacional(
                 acao_dom, sucesso_exec, resultado.duracao_ms
@@ -3048,24 +3075,7 @@ class MotherMind:
                 sucesso=sucesso_exec,
                 delirio_detectado=False,
             )
-            hac_pos = bool(self.escudo_rta.modo_contingencia_hac)
-            if alvo_epi in self._ultimas_decisoes_escudo:
-                prev_esc = self._ultimas_decisoes_escudo[alvo_epi]
-                if prev_esc.modo_contingencia_hac != hac_pos:
-                    atual_esc = TelemetriaDecisaoEscudo(
-                        chave_recurso=prev_esc.chave_recurso,
-                        estado_rta=prev_esc.estado_rta,
-                        aprovado=prev_esc.aprovado,
-                        probabilidade_posterior=prev_esc.probabilidade_posterior,
-                        log_odds_sprt=prev_esc.log_odds_sprt,
-                        divergencia_js=prev_esc.divergencia_js,
-                        paranoia=prev_esc.paranoia,
-                        modo_contingencia_hac=hac_pos,
-                        motivos_veto=prev_esc.motivos_veto,
-                        atualizado_monotonic_ns=time.monotonic_ns(),
-                    )
-                    self._ultimas_decisoes_escudo[alvo_epi] = atual_esc
-                    self._ultima_decisao_escudo_global = atual_esc
+        self.registrar_telemetria_campo(alvo_epi, sinais_pos)
         stream_pos = self.telemetria_stream
         if stream_pos is not None:
             from Core.telemetria_stream import NivelTelemetria
@@ -3080,6 +3090,38 @@ class MotherMind:
         """Vincula ou desvincula a `TelemetriaStream` silenciosa para consumo pela TUI."""
         with self._state_lock:
             self.telemetria_stream = stream
+
+    def registrar_telemetria_campo(
+        self,
+        chave_recurso: str,
+        sinais: Any,
+    ) -> Any:
+        """
+        Atualiza SPRT sequencial, paranoia e ruído da colônia com base em sinais
+        reais coletados em campo pelos Spores, mantendo fallback seguro no painel/cabeçalho.
+        """
+        chave = str(chave_recurso or getattr(sinais, "chave_recurso", "global") or "global").strip() or "global"
+        with self._state_lock:
+            est_campo = self.escudo_rta.avaliar_sinais_campo_sprt(chave, sinais)
+            prev = self._ultimas_decisoes_escudo.get(chave) or self._ultima_decisao_escudo_global
+            estado_rta = str(prev.estado_rta) if prev is not None else (
+                "MODO_CONTINGENCIA_HAC" if est_campo.estado_hac == "HAC" else "CAMPO_ATIVO"
+            )
+            tel_escudo = TelemetriaDecisaoEscudo(
+                chave_recurso=chave,
+                estado_rta=estado_rta,
+                aprovado=bool(prev.aprovado) if prev is not None else (est_campo.probabilidade_posterior >= self.escudo_rta.limiar_bayesiano),
+                probabilidade_posterior=float(est_campo.probabilidade_posterior),
+                log_odds_sprt=float(est_campo.log_odds),
+                divergencia_js=float(prev.divergencia_js) if prev is not None else 0.0,
+                paranoia=float(est_campo.paranoia),
+                modo_contingencia_hac=bool(self.escudo_rta.modo_contingencia_hac),
+                motivos_veto=tuple(prev.motivos_veto) if prev is not None else tuple(),
+                atualizado_monotonic_ns=int(est_campo.atualizado_monotonic_ns),
+            )
+            self._ultimas_decisoes_escudo[chave] = tel_escudo
+            self._ultima_decisao_escudo_global = tel_escudo
+            return est_campo
 
     def obter_telemetria_escudo(
         self, chave_recurso: Optional[str] = None
@@ -3273,6 +3315,7 @@ class MotherMind:
         callback_progresso: Optional[Callable[[Any], None]] = None,
         modo_web: str = "COMPLETA",
         rotas_web_extras: Sequence[str] = (),
+        postura_missao: str = "RED",
     ) -> Any:
         """Fachada soberana para orquestração da análise completa Externa + Interna + Web de servidor."""
         proc = self._obter_processador_soberano(colonia=colonia)
@@ -3283,6 +3326,7 @@ class MotherMind:
             callback_progresso=callback_progresso,
             modo_web=modo_web,
             rotas_web_extras=rotas_web_extras,
+            postura_missao=postura_missao,
         )
 
     def fechar(self) -> None:

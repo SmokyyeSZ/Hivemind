@@ -26,7 +26,7 @@ from Spores.cortex_ia_local import (
     ResultadoSinteseBinaria,
 )
 from Spores.spore_chassis import SporeChassis
-from Spores.spore_moldes import NoVirtual, PacotesSpore
+from Spores.spore_moldes import NoVirtual, PacotesSpore, resolver_peso_chassi
 
 logger = logging.getLogger("Hivemind.YukiNythral")
 
@@ -39,6 +39,7 @@ PERFIS_CASTA_CANONICOS: Tuple[str, ...] = (
     "especialista_multissuperficie",
     "assimilador",
     "operador_dpi",
+    "defensor_blue",
 )
 
 
@@ -50,6 +51,10 @@ class HemisferioYuki:
         self.cortex_x86 = RedeNeuralSintetizadoraX86()
         self.ultimo_binario_sintetizado: Optional[bytes] = None
         self.historico_entropia: Dict[str, List[float]] = {}
+
+    def obter_peso_chassi_casta(self, casta: str) -> str:
+        """Retorna a classe de chassi canônica (LEVE/MEDIO/PESADO) para a casta."""
+        return resolver_peso_chassi(casta)
 
     def calcular_entropia_cognitiva(self, perfil: str, temperatura: float = 2.5) -> float:
         """
@@ -267,7 +272,7 @@ class HemisferioYuki:
             # Aprendizado Post-Mortem: para castas multi-porta, se o Spore acionou o Kill Switch
             # após detectar armadilha (`sens[1] > 0.0`), calibra o hiperplano de `dormir` vs demais skills
             if (
-                perfil in ("operador_dpi", "operador_ssh", "operador_web", "especialista_multissuperficie")
+                perfil in ("operador_dpi", "operador_ssh", "operador_web", "especialista_multissuperficie", "defensor_blue")
                 and perfil in self.cerebros_mestre
                 and len(self.cerebros_mestre[perfil]) == len(spore.skills)
             ):
@@ -647,6 +652,13 @@ class HemisferioNythral:
             ]
         if perfil in ("assimilador", "operador_dpi"):
             return [SkillDormir(), SkillSondar(), SkillMimetizar(), SkillAssimilar()]
+        if perfil == "defensor_blue":
+            return [
+                SkillDormir(),
+                SkillSondar(),
+                SkillInspecionarWebHTTP(),
+                SkillEnumerarHTTPReal(),
+            ]
 
         logger.debug("Perfil experimental legado '%s' resolvido via fallback de 4 skills.", perfil)
         return [SkillDormir(), SkillSondar(), SkillMimetizar(), SkillAssimilar()]
@@ -659,6 +671,10 @@ class HemisferioNythral:
         epigenetica: dict[str, float],
         yuki: HemisferioYuki,
         taxa_mutacao: float = 0.03,
+        postura: Optional[str] = None,
+        alvo: str = "",
+        missao: str = "",
+        genoma_mgr: Optional[Any] = None,
     ) -> SporeChassis:
         skills_missao = self.montar_skill(perfil)
         pesos = yuki.fornecer_pesos_evolutivos(perfil, taxa_mutacao=taxa_mutacao)
@@ -670,13 +686,26 @@ class HemisferioNythral:
                     f"Matriz de pesos incompatível com perfil '{perfil}': "
                     f"esperado {len(skills_missao)}x4, recebido {len(pesos)} linhas."
                 )
-        return SporeChassis(
+        peso_chassi = yuki.obter_peso_chassi_casta(perfil)
+        postura_eff = (
+            str(postura).strip().upper()
+            if postura is not None and str(postura).strip()
+            else ("BLUE" if perfil == "defensor_blue" else "RED")
+        )
+        chassis = SporeChassis(
             chave_feromonio=chave_feromonio,
             skills=skills_missao,
             geracao=geracao,
             epigenetica=epigenetica,
             pesos_herdados=pesos,
+            casta=perfil,
+            peso_chassi=peso_chassi,
+            postura=postura_eff,
+            genoma_mgr=genoma_mgr,
         )
+        if genoma_mgr is not None:
+            chassis.forjar_genoma_em_disco(alvo=alvo, missao=missao, genoma_mgr=genoma_mgr)
+        return chassis
 
     def gerar_chassi_spore(
         self,
@@ -686,6 +715,10 @@ class HemisferioNythral:
         epigenetica: dict[str, float],
         yuki: HemisferioYuki,
         taxa_mutacao: float = 0.03,
+        postura: Optional[str] = None,
+        alvo: str = "",
+        missao: str = "",
+        genoma_mgr: Optional[Any] = None,
     ) -> SporeChassis:
         """Alias explícito canônico para `sintentizar_spore` com validação dimensional."""
         return self.sintentizar_spore(
@@ -695,6 +728,10 @@ class HemisferioNythral:
             epigenetica=epigenetica,
             yuki=yuki,
             taxa_mutacao=taxa_mutacao,
+            postura=postura,
+            alvo=alvo,
+            missao=missao,
+            genoma_mgr=genoma_mgr,
         )
 
     def despachar_exercito_paralelo(
