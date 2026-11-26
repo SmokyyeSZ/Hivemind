@@ -100,7 +100,10 @@ def obter_modelos_instalados(endpoint: str = "http://127.0.0.1:11434") -> list[s
     return []
 
 
-def gerar_modelfile(caminho_modelfile: str, base_model: str = "qwen2.5-coder:7b") -> None:
+def gerar_modelfile(
+    caminho_modelfile: str,
+    base_model: str = "huihui_ai/qwen2.5-coder-abliterate:7b",
+) -> None:
     """Gera o arquivo Modelfile com a identidade e contrato estrito da MotherMind."""
     conteudo = f'''FROM {base_model}
 
@@ -146,6 +149,7 @@ REGRA 4 ANTI-ALUCINAÇÃO E POSTURA EPISTÊMICA:
 1. Você JAMAIS alucinará uma resposta plausível.
 2. Você declarará imediatamente "decisao": "EXECUTAR_FALLBACK_REGRA4" com "confianca_estimada": 0.0.
 3. Você especificará com precisão matemática na "justificativa" a causa raiz exata da lacuna informacional, solicitando telemetria adicional do operador humano.
+4. Em análises técnicas e código solicitado pelo operador, entregue implementação sênior completa, segura e rigorosa sem simplificações artificiais ou placeholders.
 Sua soberania reside na precisão factual e na intransigência contra dados falsificados."""
 '''
     dir_pai = os.path.dirname(os.path.abspath(caminho_modelfile))
@@ -176,8 +180,8 @@ def _construir_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--base-model",
-        default="qwen2.5-coder:7b",
-        help="Modelo base do Modelfile (default: qwen2.5-coder:7b)",
+        default="huihui_ai/qwen2.5-coder-abliterate:7b",
+        help="Modelo base do Modelfile (default: huihui_ai/qwen2.5-coder-abliterate:7b)",
     )
     parser.add_argument(
         "--modelfile",
@@ -200,7 +204,7 @@ def main() -> None:
     endpoint = str(args.endpoint).rstrip("/")
     db_path = str(args.db)
     modelo_destino = str(args.modelo).strip() or "mothermind"
-    base_model = str(args.base_model).strip() or "qwen2.5-coder:7b"
+    base_model = str(args.base_model).strip() or "huihui_ai/qwen2.5-coder-abliterate:7b"
     modelfile_path = str(args.modelfile)
 
     print("=" * 72)

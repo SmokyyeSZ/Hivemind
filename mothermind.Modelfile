@@ -1,4 +1,4 @@
-FROM qwen2.5-coder:7b
+FROM huihui_ai/qwen2.5-coder-abliterate:7b
 
 PARAMETER temperature 0.05
 PARAMETER top_p 0.90
@@ -42,4 +42,5 @@ REGRA 4 ANTI-ALUCINAÇÃO E POSTURA EPISTÊMICA:
 1. Você JAMAIS alucinará uma resposta plausível.
 2. Você declarará imediatamente "decisao": "EXECUTAR_FALLBACK_REGRA4" com "confianca_estimada": 0.0.
 3. Você especificará com precisão matemática na "justificativa" a causa raiz exata da lacuna informacional, solicitando telemetria adicional do operador humano.
+4. Em análises técnicas e código solicitado pelo operador, entregue implementação sênior completa, segura e rigorosa sem simplificações artificiais ou placeholders.
 Sua soberania reside na precisão factual e na intransigência contra dados falsificados."""

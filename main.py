@@ -181,6 +181,14 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
         if num_predict <= 0:
             raise ValueError(f"--num-predict deve ser maior que zero (recebido: {num_predict}).")
         keep_alive = str(getattr(args, "keep_alive", "30m") or "").strip() or "30m"
+        num_thread_raw = getattr(args, "num_thread", None)
+        num_thread = int(num_thread_raw) if num_thread_raw is not None else None
+        if num_thread is not None and num_thread < 0:
+            raise ValueError(f"--num-thread deve ser >= 0 (recebido: {num_thread}).")
+        timeout_prefill_raw = getattr(args, "timeout_prefill", None)
+        timeout_prefill = float(timeout_prefill_raw) if timeout_prefill_raw is not None else None
+        if timeout_prefill is not None and timeout_prefill <= 0.0:
+            raise ValueError(f"--timeout-prefill deve ser maior que zero (recebido: {timeout_prefill}).")
         return ConfiguracaoLLM(
             modo=ModoBackendLLM.OLLAMA,
             endpoint_url=getattr(args, "endpoint", "http://127.0.0.1:11434"),
@@ -191,6 +199,8 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
             keep_alive=keep_alive,
             num_ctx=num_ctx,
             num_predict=num_predict,
+            num_thread=num_thread,
+            timeout_prefill_s=timeout_prefill,
         )
     if modo_str == ModoBackendLLM.LLAMACPP.value:
         return ConfiguracaoLLM(
@@ -1718,6 +1728,82 @@ def _cmd_db(args: argparse.Namespace) -> int:
     return _executar_db_acao(str(args.db), args, gw_aberto=None)
 
 
+def _executar_warmup_shell(
+    adapter_shell: Any,
+    prefill_sh: Optional[Sequence[Dict[str, str]]],
+    *,
+    drenar_stdin: bool = True,
+) -> tuple[bool, str, float]:
+    """Executa prefill KV cache do shell sincronamente antes de liberar o prompt."""
+    import threading as _threading_sh
+
+    cb_evt_sh = _threading_sh.Event()
+    res_warm_sh: List[tuple[bool, str]] = []
+
+    def _cb_sh(ok: bool, msg: str) -> None:
+        res_warm_sh.append((bool(ok), str(msg)))
+        cb_evt_sh.set()
+
+    if hasattr(adapter_shell, "_resolver_timeout_warmup"):
+        base_warm_sh = float(adapter_shell._resolver_timeout_warmup(bool(prefill_sh)))
+    else:
+        raw_warm_sh = getattr(adapter_shell, "timeout_prefill_s", None)
+        if raw_warm_sh is None:
+            raw_warm_sh = getattr(adapter_shell, "timeout_segundos", 240.0)
+        base_warm_sh = float(raw_warm_sh if raw_warm_sh is not None else 240.0)
+    timeout_espera_sh = (
+        (base_warm_sh + 10.0)
+        if base_warm_sh >= 10.0
+        else max(base_warm_sh + 10.0, 10.0)
+    )
+    iniciado_sh = bool(
+        adapter_shell.aquecer_modelo_async(
+            prefill_messages=prefill_sh,
+            callback_conclusao=_cb_sh,
+        )
+    )
+    aguardou_sh = (
+        bool(adapter_shell.aguardar_warmup(timeout_s=timeout_espera_sh))
+        if hasattr(adapter_shell, "aguardar_warmup")
+        else True
+    )
+    if iniciado_sh and aguardou_sh:
+        cb_evt_sh.wait(timeout=1.0)
+    if drenar_stdin:
+        try:
+            import termios
+            try:
+                termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+            except (OSError, termios.error, AttributeError, ValueError) as exc_tc:
+                logger.debug("Falha ao drenar buffer de entrada shell: %s", exc_tc)
+        except ImportError as exc_imp:
+            logger.debug("Modulo termios indisponivel nesta plataforma: %s", exc_imp)
+    fechado_sh = bool(getattr(adapter_shell, "_fechado", False))
+    warmup_iniciado_sh = bool(getattr(adapter_shell, "_warmup_iniciado", True))
+    estado_warm_sh = getattr(adapter_shell, "_warmup_sucesso", True)
+    if res_warm_sh:
+        warm_ok_sh = res_warm_sh[0][0] and not fechado_sh
+        info_sh = res_warm_sh[0][1]
+    else:
+        warm_ok_sh = (
+            aguardou_sh
+            and not fechado_sh
+            and warmup_iniciado_sh
+            and (estado_warm_sh is True)
+        )
+        if warm_ok_sh:
+            info_sh = "KV cache aquecido"
+        elif fechado_sh:
+            info_sh = "Adaptador LLM fechado antes do aquecimento."
+        elif not aguardou_sh:
+            info_sh = "Timeout aguardando prefill de KV cache."
+        elif not iniciado_sh and not warmup_iniciado_sh:
+            info_sh = "Aquecimento nao foi iniciado."
+        else:
+            info_sh = "Falha no prefill KV cache."
+    return warm_ok_sh, info_sh, timeout_espera_sh
+
+
 def _cmd_shell(args: argparse.Namespace) -> int:
     usar_json = bool(args.json)
     db_path = str(args.db)
@@ -1748,13 +1834,46 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         return cod_boot
 
     try:
-        adapter_shell = getattr(mother, "llm_adapter", None)
-        if adapter_shell is not None and hasattr(adapter_shell, "aquecer_modelo_async"):
-            adapter_shell.aquecer_modelo_async()
         if args.max_spores is not None and mother.policy_engine is not None:
             mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
         orq = OrquestradorColoniaViva(mother)
         orq.iniciar()
+        adapter_shell = getattr(mother, "llm_adapter", None)
+        shell_interativo = bool((not usar_json) and sys.stdin.isatty())
+        if shell_interativo and adapter_shell is not None and hasattr(adapter_shell, "aquecer_modelo_async"):
+            _emitir_saida(
+                "[HIVEMIND-SHELL] Preparando MotherMind (catalogando ferramentas e aquecendo KV cache)...",
+                usar_json=False,
+            )
+            harness_sh = getattr(mother, "terminal_harness", None)
+            if harness_sh is not None and hasattr(harness_sh, "autodescobrir_ferramentas_path"):
+                try:
+                    harness_sh.autodescobrir_ferramentas_path(aprender_help=True, timeout_help_s=1.5)
+                except (sqlite3.Error, OSError, RuntimeError) as exc:
+                    sys.stderr.write(f"[HIVEMIND-SHELL] Aviso na descoberta de PATH: {exc}\n")
+            prefill_sh = None
+            try:
+                proc_sh = ProcessadorSoberanoMotherMind(mother=mother, colonia=orq)
+                sys_sh = proc_sh.obter_system_prompt_react_estatico()
+                if sys_sh:
+                    prefill_sh = [{"role": "system", "content": sys_sh}]
+            except Exception as exc_sh:
+                sys.stderr.write(f"[HIVEMIND-SHELL] Aviso no prefill ReAct: {exc_sh}\n")
+            warm_ok_sh, info_sh, _ = _executar_warmup_shell(
+                adapter_shell,
+                prefill_sh,
+                drenar_stdin=True,
+            )
+            _emitir_saida(
+                (
+                    f"[HIVEMIND-SHELL] Preparo concluido ({info_sh}). Prompt liberado!"
+                    if warm_ok_sh
+                    else f"[HIVEMIND-SHELL][AVISO] {info_sh} Prompt liberado!"
+                ),
+                usar_json=False,
+            )
+        elif adapter_shell is not None and hasattr(adapter_shell, "aquecer_modelo_async"):
+            adapter_shell.aquecer_modelo_async()
         _emitir_saida(
             {"shell": "PRONTO", "db": db_path, "max_spores": orq.obter_telemetria().max_spores}
             if usar_json
@@ -2023,6 +2142,8 @@ def _adicionar_flags_llm(
     dflt_num_ctx = 6144 if usar_default_global else argparse.SUPPRESS
     dflt_num_predict = 320 if usar_default_global else argparse.SUPPRESS
     dflt_keep_alive = "30m" if usar_default_global else argparse.SUPPRESS
+    dflt_num_thread = None if usar_default_global else argparse.SUPPRESS
+    dflt_timeout_prefill = None if usar_default_global else argparse.SUPPRESS
     p.add_argument(
         "--modo-llm",
         default=dflt_modo,
@@ -2035,7 +2156,13 @@ def _adicionar_flags_llm(
         "--timeout-llm",
         type=float,
         default=dflt_timeout,
-        help="Timeout HTTP (s) por tentativa do motor Ollama (padrão: 120.0).",
+        help="Timeout HTTP/inatividade (s) por tentativa do motor Ollama (padrão: 120.0).",
+    )
+    p.add_argument(
+        "--timeout-prefill",
+        type=float,
+        default=dflt_timeout_prefill,
+        help="Timeout (s) para prefill até 1o chunk em stream Ollama (padrão: max(timeout-llm, 240.0)).",
     )
     p.add_argument("--gguf", default=dflt_gguf, help="Caminho para modelo GGUF local (seleciona llamacpp).")
     p.add_argument(
@@ -2049,6 +2176,12 @@ def _adicionar_flags_llm(
         type=int,
         default=dflt_num_predict,
         help="Limite de geração num_predict por chamada ao Ollama (padrão: 320).",
+    )
+    p.add_argument(
+        "--num-thread",
+        type=int,
+        default=dflt_num_thread,
+        help="Número de threads CPU num_thread do Ollama (padrão: núcleos físicos auto; 0 = auto Ollama).",
     )
     p.add_argument(
         "--keep-alive",

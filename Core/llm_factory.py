@@ -63,6 +63,9 @@ class ConfiguracaoLLM:
     num_ctx: Optional[int] = 6144
     num_predict: Optional[int] = 320
     desativar_thinking: bool = True
+    num_thread: Optional[int] = None
+    timeout_prefill_s: Optional[float] = None
+    timeout_stream_total_max_s: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.modo, ModoBackendLLM):
@@ -79,6 +82,30 @@ class ConfiguracaoLLM:
             if isinstance(self.num_predict, bool) or int(self.num_predict) <= 0:
                 raise ValueError(f"num_predict deve ser inteiro > 0 (recebido: {self.num_predict!r}).")
             object.__setattr__(self, "num_predict", int(self.num_predict))
+        if self.num_thread is not None:
+            if isinstance(self.num_thread, bool) or int(self.num_thread) < 0:
+                raise ValueError(
+                    f"num_thread deve ser inteiro >= 0 (recebido: {self.num_thread!r})."
+                )
+            object.__setattr__(self, "num_thread", int(self.num_thread))
+        if self.timeout_prefill_s is not None:
+            if isinstance(self.timeout_prefill_s, bool) or float(self.timeout_prefill_s) <= 0.0:
+                raise ValueError(
+                    f"timeout_prefill_s deve ser > 0 (recebido: {self.timeout_prefill_s!r})."
+                )
+            object.__setattr__(self, "timeout_prefill_s", float(self.timeout_prefill_s))
+        if self.timeout_stream_total_max_s is not None:
+            if (
+                isinstance(self.timeout_stream_total_max_s, bool)
+                or float(self.timeout_stream_total_max_s) <= 0.0
+            ):
+                raise ValueError(
+                    "timeout_stream_total_max_s deve ser > 0 "
+                    f"(recebido: {self.timeout_stream_total_max_s!r})."
+                )
+            object.__setattr__(
+                self, "timeout_stream_total_max_s", float(self.timeout_stream_total_max_s)
+            )
         keep_norm = str(self.keep_alive or "").strip() or "30m"
         object.__setattr__(self, "keep_alive", keep_norm)
         object.__setattr__(self, "desativar_thinking", bool(self.desativar_thinking))
@@ -152,6 +179,9 @@ class FabricaAdaptadorLLM:
                 num_ctx=config.num_ctx,
                 num_predict=config.num_predict,
                 desativar_thinking=config.desativar_thinking,
+                num_thread=config.num_thread,
+                timeout_prefill_s=config.timeout_prefill_s,
+                timeout_stream_total_max_s=config.timeout_stream_total_max_s,
             )
             if config.exigir_disponibilidade:
                 if config.validar_tags_boot:

@@ -1243,6 +1243,11 @@ class CockpitColoniaTUI:
         self._guard_ativo: Optional[TerminalRawGuard] = None
         self._descoberta_path_iniciada: bool = False
         self._thread_discovery: Optional[threading.Thread] = None
+        self._preparacao_boot_lock = threading.Lock()
+        self._preparacao_boot_ativa: bool = False
+        self._preparacao_boot_concluida: bool = False
+        self._preparacao_boot_thread: Optional[threading.Thread] = None
+        self._avisos_boot_pendentes: Deque[Tuple[str, str]] = deque(maxlen=32)
 
         self._historico_mother: Deque[Tuple[str, str]] = deque(maxlen=400)
         self._deliberacao_ativa: Optional[Any] = None
@@ -1386,7 +1391,199 @@ class CockpitColoniaTUI:
         self._thread_discovery = t_disc
         t_disc.start()
 
+    def esta_preparando_boot(self) -> bool:
+        """Indica se o preparo inicial de ferramentas + KV cache ainda bloqueia o prompt."""
+        with self._preparacao_boot_lock:
+            return self._preparacao_boot_ativa
+
+    def _enfileirar_aviso_boot(self, tag: str, mensagem: str) -> None:
+        with self._preparacao_boot_lock:
+            self._avisos_boot_pendentes.append((tag, mensagem))
+
+    def iniciar_preparacao_boot_async(self) -> bool:
+        """
+        Orquestra descoberta inicial do $PATH + prefill estático ReAct (KV cache) no boot,
+        bloqueando digitação/envio no prompt até avisar o operador que os preparos terminaram.
+        """
+        if self.somente_observador or self.mother is None:
+            return False
+        adapter_boot = getattr(self.mother, "llm_adapter", None)
+        if adapter_boot is None or not hasattr(adapter_boot, "aquecer_modelo_async"):
+            self._iniciar_autodescoberta_path_async()
+            return False
+
+        with self._preparacao_boot_lock:
+            if self._preparacao_boot_ativa or self._preparacao_boot_concluida:
+                return False
+            self._preparacao_boot_ativa = True
+            self._avisos_boot_pendentes.append(
+                (
+                    "INFO",
+                    "[BOOT] Preparando MotherMind: catalogando ferramentas e aquecendo KV cache (prompt bloqueado ate concluir)...",
+                )
+            )
+
+        def _concluir_preparacao(ok: bool, msg: str) -> None:
+            with self._preparacao_boot_lock:
+                self._preparacao_boot_ativa = False
+                self._preparacao_boot_concluida = True
+                if ok:
+                    self._avisos_boot_pendentes.append(
+                        ("MOTHER", f"[PRONTO] {msg} Prompt liberado — pode digitar e enviar.")
+                    )
+                else:
+                    self._avisos_boot_pendentes.append(
+                        ("ALERT", f"[BOOT-AVISO] {msg} Prompt liberado.")
+                    )
+
+        def _worker_preparacao() -> None:
+            try:
+                self._iniciar_autodescoberta_path_async()
+                t_disc = self._thread_discovery
+                if t_disc is not None and t_disc.is_alive():
+                    t_disc.join(timeout=8.0)
+
+                prefill_msgs: Optional[List[Dict[str, str]]] = None
+                proc = getattr(self.console_worker, "_processador", None) if self.console_worker is not None else None
+                if proc is not None and hasattr(proc, "obter_system_prompt_react_estatico"):
+                    try:
+                        sys_estatico = str(proc.obter_system_prompt_react_estatico() or "").strip()
+                        if sys_estatico:
+                            prefill_msgs = [{"role": "system", "content": sys_estatico}]
+                    except Exception as exc_sys:
+                        logger.debug("[TUI-BOOT] Falha ao gerar prefixo ReAct para prefill: %s", exc_sys)
+
+                concluido_cb = threading.Event()
+                resultado_cb: List[Tuple[bool, str]] = []
+
+                def _cb_done(ok: bool, msg: str) -> None:
+                    resultado_cb.append((ok, msg))
+                    concluido_cb.set()
+
+                if hasattr(adapter_boot, "_resolver_timeout_warmup"):
+                    base_warm_s = float(adapter_boot._resolver_timeout_warmup(bool(prefill_msgs)))
+                else:
+                    raw_warm_s = getattr(adapter_boot, "timeout_prefill_s", None)
+                    if raw_warm_s is None:
+                        raw_warm_s = getattr(adapter_boot, "timeout_segundos", 240.0)
+                    base_warm_s = float(raw_warm_s if raw_warm_s is not None else 240.0)
+                timeout_espera_warm = (
+                    (base_warm_s + 10.0)
+                    if base_warm_s >= 10.0
+                    else max(base_warm_s + 10.0, 10.0)
+                )
+
+                iniciado = False
+                try:
+                    sig_warm = None
+                    try:
+                        import inspect as _insp
+                        sig_warm = _insp.signature(adapter_boot.aquecer_modelo_async)
+                    except (TypeError, ValueError):
+                        sig_warm = None
+                    aceita_prefill = (
+                        sig_warm is not None
+                        and (
+                            "prefill_messages" in sig_warm.parameters
+                            or any(p.kind == 4 for p in sig_warm.parameters.values())
+                        )
+                    )
+                    if aceita_prefill:
+                        iniciado = bool(
+                            adapter_boot.aquecer_modelo_async(
+                                prefill_messages=prefill_msgs,
+                                callback_conclusao=_cb_done,
+                            )
+                        )
+                    else:
+                        iniciado = bool(adapter_boot.aquecer_modelo_async())
+                        if iniciado:
+                            aguardou_sem_prefill = (
+                                bool(adapter_boot.aguardar_warmup(timeout_s=timeout_espera_warm))
+                                if hasattr(adapter_boot, "aguardar_warmup")
+                                else True
+                            )
+                            estado_sem_prefill = getattr(adapter_boot, "_warmup_sucesso", True)
+                            warm_ok_sem_prefill = (
+                                aguardou_sem_prefill
+                                and (estado_sem_prefill is True)
+                                and not bool(getattr(adapter_boot, "_fechado", False))
+                            )
+                            _cb_done(
+                                warm_ok_sem_prefill,
+                                (
+                                    f"Modelo '{getattr(adapter_boot, 'modelo', 'mothermind')}' aquecido."
+                                    if warm_ok_sem_prefill
+                                    else f"Falha no aquecimento de '{getattr(adapter_boot, 'modelo', 'mothermind')}'."
+                                ),
+                            )
+                except Exception as exc_warm:
+                    _concluir_preparacao(False, f"Falha ao iniciar aquecimento: {exc_warm}")
+                    return
+
+                if iniciado:
+                    concluido_cb.wait(timeout=timeout_espera_warm)
+                    if resultado_cb:
+                        _concluir_preparacao(resultado_cb[0][0], resultado_cb[0][1])
+                    else:
+                        _concluir_preparacao(False, "Timeout aguardando prefill de KV cache.")
+                else:
+                    aguardou_ok = True
+                    if hasattr(adapter_boot, "esta_em_warmup") and adapter_boot.esta_em_warmup():
+                        if hasattr(adapter_boot, "aguardar_warmup"):
+                            aguardou_ok = bool(adapter_boot.aguardar_warmup(timeout_s=timeout_espera_warm))
+                        else:
+                            aguardou_ok = False
+                    nome_mod_warm = getattr(adapter_boot, "modelo", "mothermind")
+                    fechado_boot = bool(getattr(adapter_boot, "_fechado", False))
+                    warmup_iniciado_boot = bool(getattr(adapter_boot, "_warmup_iniciado", True))
+                    estado_warm = getattr(adapter_boot, "_warmup_sucesso", True)
+                    warm_ok = (
+                        aguardou_ok
+                        and not fechado_boot
+                        and warmup_iniciado_boot
+                        and (estado_warm is True)
+                    )
+                    if warm_ok:
+                        _concluir_preparacao(
+                            True,
+                            f"Modelo '{nome_mod_warm}' ja aquecido.",
+                        )
+                    elif fechado_boot:
+                        _concluir_preparacao(
+                            False,
+                            f"Adaptador LLM '{nome_mod_warm}' fechado antes do aquecimento; prompt liberado com cautela.",
+                        )
+                    elif not aguardou_ok:
+                        _concluir_preparacao(
+                            False,
+                            f"Timeout aguardando aquecimento em andamento de '{nome_mod_warm}'.",
+                        )
+                    else:
+                        _concluir_preparacao(
+                            False,
+                            f"Aquecimento de '{nome_mod_warm}' falhou ou nao foi iniciado; prompt liberado com cautela.",
+                        )
+            except Exception as exc:
+                _concluir_preparacao(False, f"Erro no preparo de boot: {exc}")
+
+        t_prep = threading.Thread(
+            target=_worker_preparacao,
+            name="HivemindBootWarmup",
+            daemon=True,
+        )
+        self._preparacao_boot_thread = t_prep
+        t_prep.start()
+        return True
+
     def _coletar_telemetria_atual(self) -> Tuple[Optional[Any], SnapshotBancoExterno, List[Any]]:
+        avisos_novos: List[Tuple[str, str]] = []
+        with self._preparacao_boot_lock:
+            while self._avisos_boot_pendentes:
+                avisos_novos.append(self._avisos_boot_pendentes.popleft())
+        for tag_av, msg_av in avisos_novos:
+            self._historico_mother.append((tag_av, msg_av))
+            self._scroll_q4 = 0
         tel_col = self.colonia.obter_telemetria() if self.colonia is not None else None
         _, snap_db = self.observador_db.poll()
         eventos_stream = (
@@ -1447,19 +1644,42 @@ class CockpitColoniaTUI:
 
         return tel_col, snap_db, eventos_stream
 
+    def _remover_streaming_heartbeat_q4(self) -> None:
+        if any(tag == "STREAM_HB" for tag, _ in self._historico_mother):
+            itens = [(t, m) for (t, m) in self._historico_mother if t != "STREAM_HB"]
+            self._historico_mother.clear()
+            self._historico_mother.extend(itens)
+
     def _incorporar_resposta_mother(self, resp: Any) -> None:
         eh_parcial = bool(getattr(resp, "eh_parcial", False))
+        resumo_txt = str(getattr(resp, "resumo_texto", "") or "")
+        detalhes = tuple(getattr(resp, "linhas_detalhe", ()) or ())
         if getattr(resp, "encerrar_ui", False):
             self._encerrar_solicitado = True
+        if eh_parcial and not detalhes and (
+            "raciocinando (" in resumo_txt or "elaborando resposta (" in resumo_txt
+        ):
+            substituiu = False
+            for idx in range(len(self._historico_mother) - 1, -1, -1):
+                if self._historico_mother[idx][0] == "STREAM_HB":
+                    self._historico_mother[idx] = ("STREAM_HB", resumo_txt)
+                    substituiu = True
+                    break
+            if not substituiu:
+                self._historico_mother.append(("STREAM_HB", resumo_txt))
+            self._scroll_q4 = 0
+            return
+        if not eh_parcial:
+            self._remover_streaming_heartbeat_q4()
         if getattr(resp, "requer_escolha_operador", False):
             self._deliberacao_ativa = getattr(resp, "deliberacao_pendente", None)
-            self._historico_mother.append(("ALERT", str(getattr(resp, "resumo_texto", ""))))
+            self._historico_mother.append(("ALERT", resumo_txt))
         else:
             if not eh_parcial:
                 self._deliberacao_ativa = None
             tag_msg = "INFO" if eh_parcial else "MOTHER"
-            self._historico_mother.append((tag_msg, str(getattr(resp, "resumo_texto", ""))))
-        for linha in getattr(resp, "linhas_detalhe", ()) or ():
+            self._historico_mother.append((tag_msg, resumo_txt))
+        for linha in detalhes:
             self._historico_mother.append(("DETAIL", str(linha)))
         self._scroll_q4 = 0
 
@@ -1483,9 +1703,11 @@ class CockpitColoniaTUI:
             elif val == "F3":
                 self._alternar_mouse()
             elif val == "BACKSPACE":
-                self._buffer_prompt = self._buffer_prompt[:-1]
+                if not self.esta_preparando_boot():
+                    self._buffer_prompt = self._buffer_prompt[:-1]
             elif val == "CTRL_U":
-                self._buffer_prompt = ""
+                if not self.esta_preparando_boot():
+                    self._buffer_prompt = ""
             elif val == "CTRL_L":
                 if self._grid is not None:
                     self._grid.invalidar_front()
@@ -1500,14 +1722,14 @@ class CockpitColoniaTUI:
                 else:
                     self._scroll_q3 = max(0, self._scroll_q3 - 5)
             elif val == "UP":
-                if self._historico_comandos:
+                if not self.esta_preparando_boot() and self._historico_comandos:
                     if self._idx_hist_cmd < 0:
                         self._idx_hist_cmd = len(self._historico_comandos) - 1
                     elif self._idx_hist_cmd > 0:
                         self._idx_hist_cmd -= 1
                     self._buffer_prompt = self._historico_comandos[self._idx_hist_cmd]
             elif val == "DOWN":
-                if self._historico_comandos and self._idx_hist_cmd >= 0:
+                if not self.esta_preparando_boot() and self._historico_comandos and self._idx_hist_cmd >= 0:
                     if self._idx_hist_cmd < len(self._historico_comandos) - 1:
                         self._idx_hist_cmd += 1
                         self._buffer_prompt = self._historico_comandos[self._idx_hist_cmd]
@@ -1515,11 +1737,14 @@ class CockpitColoniaTUI:
                         self._idx_hist_cmd = -1
                         self._buffer_prompt = ""
             elif val == "ENTER":
-                self._submeter_prompt_atual()
+                if not self.esta_preparando_boot():
+                    self._submeter_prompt_atual()
             elif val == "TAB":
                 if not self._q4_expandido:
                     self._quadrante_foco = (self._quadrante_foco % 4) + 1
         elif ev.tipo == "CHAR":
+            if self.esta_preparando_boot():
+                return
             if ev.valor == "?" and not self._buffer_prompt:
                 self._mostrar_ajuda = not self._mostrar_ajuda
             else:
@@ -1577,6 +1802,8 @@ class CockpitColoniaTUI:
         return mascarado
 
     def _submeter_prompt_atual(self) -> None:
+        if self.esta_preparando_boot():
+            return
         cmd = self._buffer_prompt.strip()
         self._buffer_prompt = ""
         self._idx_hist_cmd = -1
@@ -1956,6 +2183,7 @@ class CockpitColoniaTUI:
         # Linha de prompt fixa no rodapé interno do quadrante 4
         y_prompt = y + h - 2
         proc_ativo = bool(self.console_worker is not None and self.console_worker.esta_processando())
+        prep_boot = self.esta_preparando_boot()
         if proc_ativo:
             adapter = getattr(self.mother, "llm_adapter", None) if self.mother is not None else None
             prog = (
@@ -1973,17 +2201,23 @@ class CockpitColoniaTUI:
                 )
             else:
                 prefixo = "mother[...]> "
+        elif prep_boot:
+            prefixo = "mother[preparando KV cache... aguarde]> "
         else:
             prefixo = "mother> "
-        texto_prompt = f"{prefixo}{self._buffer_prompt}_"
+        texto_prompt = prefixo if (prep_boot and not proc_ativo) else f"{prefixo}{self._buffer_prompt}_"
         if len(texto_prompt) > iw:
-            texto_prompt = prefixo + self._buffer_prompt[-(max(1, iw - len(prefixo) - 1)) :] + "_"
+            texto_prompt = (
+                prefixo[-iw:]
+                if (prep_boot and not proc_ativo)
+                else (prefixo + self._buffer_prompt[-(max(1, iw - len(prefixo) - 1)) :] + "_")
+            )
         grid.preencher_retangulo(x + 1, y_prompt, iw, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.TEXT_BRIGHT)
         grid.escrever_texto(
             x + 1,
             y_prompt,
             texto_prompt,
-            fg=PaletaTriade.TEXT_BRIGHT,
+            fg=PaletaTriade.TEXT_MUTED if (prep_boot and not proc_ativo) else PaletaTriade.TEXT_BRIGHT,
             bg=PaletaTriade.YUKI_BAR,
             max_largura=iw,
             negrito=True,
@@ -2002,6 +2236,8 @@ class CockpitColoniaTUI:
                 cor = PaletaTriade.TEXT_BRIGHT
             elif tag == "DETAIL":
                 cor = PaletaTriade.MOTHER_BRIGHT if "(Recomendado)" in txt else PaletaTriade.TEXT_MUTED
+            elif tag == "STREAM_HB":
+                cor = PaletaTriade.TEXT_MUTED
             elif tag == "INFO":
                 cor = PaletaTriade.YUKI_TEXT
             for sub_ln in quebrar_texto_multilinha(txt, iw):
@@ -2161,10 +2397,7 @@ class CockpitColoniaTUI:
 
         periodo = 1.0 / self.fps
         if not self.somente_observador:
-            self._iniciar_autodescoberta_path_async()
-            adapter_boot = getattr(self.mother, "llm_adapter", None) if self.mother is not None else None
-            if adapter_boot is not None and hasattr(adapter_boot, "aquecer_modelo_async"):
-                adapter_boot.aquecer_modelo_async()
+            self.iniciar_preparacao_boot_async()
         with TerminalRawGuard(
             habilitar_mouse=self.habilitar_mouse,
             ativar_alt_screen=True,
@@ -2199,5 +2432,8 @@ class CockpitColoniaTUI:
                 t_disc = self._thread_discovery
                 if t_disc is not None and t_disc.is_alive():
                     t_disc.join(timeout=0.5)
+                t_prep = self._preparacao_boot_thread
+                if t_prep is not None and t_prep.is_alive():
+                    t_prep.join(timeout=0.5)
 
         return 0

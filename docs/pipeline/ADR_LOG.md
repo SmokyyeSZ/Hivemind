@@ -273,3 +273,38 @@ Registro permanente de decisões arquiteturais, rotas **rejeitadas** pelo Filtro
   - Suíte completa `python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s /home/just-a-spore/Estudos/Hivemind/Hivemind/tests -t /home/just-a-spore/Estudos/Hivemind/Hivemind -p test*.py -v` → **`Ran 273 tests in 143.780s — OK (skipped=76)`** (0 falhas, 0 erros, 0 `ResourceWarning`; `76` skips específicos de Win32 MMU / PyQt6).
   - Boot headless real contra Ollama `127.0.0.1:11434`: `main.py ui --once --cols 120 --rows 35 --db .../hivemind.db` → `exit 0` (`MotherMind pronta (LLM ativo).`, Q2 `S00..S09`, Q3 `[DB#18..DB#21]`, `DB:OK | HAC:OK`).
   - Banco WAL: `main.py db checkpoint` → `{"busy": 0, "log_frames": 0, "checkpointed_frames": 0}` e `main.py db integrity` → `{"integrity_check": "ok"}`.
+
+
+---
+
+## ADR-018 — Watchdog de Inatividade em Streaming Ollama, Threads Físicos (`--num-thread`), Trava/Prefill KV no Boot, Compactação de Prompt ReAct, Opção A e Colapso `STREAM_HB` no Q4
+- **Data:** 2026-11-26 | **Status:** ACEITA
+- **Contexto:** Diagnóstico empírico em bancada Arch Linux (Ryzen 5 7520U, CPU-only, `Ollama` em `127.0.0.1:11434`) identificou 5 gargalos operacionais no loop interativo da `MotherMind`:
+  1. Timeout total fixo (`120s`) em `stream=True` encerrava streams ativos em CPU sem watchdog de inatividade e disparava retry cego no prefill;
+  2. Ausência de alinhamento de `num_thread` aos núcleos físicos (`4` no Ryzen 5 7520U) entre warmup/prefill e inferências `/api/chat`;
+  3. Digitação prematura durante aquecimento inicial do modelo e falta de prefill KV do prefixo estático ReAct no boot de `ui`/`shell`;
+  4. Prompt `system` ReAct extenso (`~5933` chars) agravado por aliases duplicados (`r2`/`radare2`) e ruído de exemplos numéricos (`-p80`, `-p1234`) capturados por `parsear_help` L4;
+  5. Poluição do Q4 por múltiplas linhas `raciocinando (...t)` e submissão de perguntas conceituais/código puro no chat pelo caminho JSON multi-passo ReAct em vez de streaming direto com Regra 4.
+- **Decisão Arquitetural:**
+  1. **Watchdog de Streaming e Desbloqueio Limpo (`Core/ollama_adapter.py`, `Core/llm_factory.py`, `main.py`):** Timeout por inatividade entre chunks (`timeout_segundos`), prazo inicial de prefill (`timeout_prefill_s`, padrão `max(timeout, 240.0)`) e teto global (`timeout_stream_total_max_s`, padrão `max(timeout*8.0, 900.0)`) para `stream=True` longo (`>=10s` ou overrides); fechamento ativo de socket/resposta + descarte de sessão do pool (`reutilizar=False`) + `t.join(0.5)` evitando `ResourceWarning`; supressão de retry cego pós-timeout em stream longo. Preserva prazo estrito em `stream=False` / timeouts curtos (`<10s`).
+  2. **Alinhamento Físico de CPU (`Core/ollama_adapter.py`, `Core/llm_factory.py`, `main.py`):** `detectar_nucleos_fisicos_cpu()` via `sysfs` Linux (`/proc/cpuinfo` fallback) e `resolver_num_thread_efetivo()` expondo `--num-thread` (`0` delega ao Ollama), enviado identicamente em warmup/prefill e todas chamadas `/api/chat`.
+  3. **Rebuild do Modelo & Setup (`mothermind.Modelfile`, `scripts/setup_mothermind.py`):** `mothermind:latest` recriado de `huihui_ai/qwen2.5-coder-abliterate:7b` mantendo `PARAMETER num_ctx 6144` e postura sênior.
+  4. **Trava de Boot + Prefill KV (`Core/ollama_adapter.py`, `Core/tui_colonia.py`, `main.py`):** Descoberta de `$PATH` seguida de `aquecer_modelo_async(prefill_messages=..., callback_conclusao=...)` (`num_predict=1` com prefixo estático ReAct); TUI/TTY `shell` bloqueiam digitação e envio enquanto preparam e notificam explicitamente o operador ao liberar o prompt (mantendo `--once`/`--headless-frames` e pipes não-TTY livres).
+  5. **Compactação ReAct & Higiene de Catálogo (`Core/terminal_harness.py`, `Core/console_soberano.py`):** L4 suprime exemplos colados tipo `-p80`/`-p1234` preservando L1-L3 (`-T0..-T5`); `_serializar_catalogo_compacto()` deduplica aliases por `realpath` preservando ferramentas essenciais e compacta `_construir_system_prompt_react` (`<= 3600` chars) preservando Regra 4 e schemas; refino em `_eh_pedido_tecnico_ou_codigo` para não inflar `"crie um spore..."`.
+  6. **Opção A & Q4 (`Core/console_soberano.py`, `Core/tui_colonia.py`):** `_eh_consulta_explicativa_ou_codigo_puro()` roteia consultas conceituais e código explicativo no chat (sem alvo/IP, sem ferramenta e sem gravação em disco) diretamente para `_consultar_llm_local_readonly` em streaming mantendo `Postura da Missao`, `num_predict` seletivo e auditoria Regra 4; Q4 colapsa heartbeats parciais em 1 linha `STREAM_HB` removida na resposta final.
+- **Estado de Verificação:**
+  - `ollama create mothermind -f mothermind.Modelfile` → `success` (`mothermind:latest` de `huihui_ai/qwen2.5-coder-abliterate:7b`; `detectar_nucleos_fisicos_cpu()` = `4` de `8` lógicos no Ryzen 5 7520U).
+  - Execução integral pré-correções (`python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s tests -t . -p "test*.py" -v`) revelou **2 falhas e 2 erros** em 278 testes (`skipped=76`, `0 ResourceWarning`, AST `9/9 OK`):
+    1. Regressão em `tests/test_ciclo_009_colonia_viva_e_ssh_lab.py::test_04`: `_consultar_llm_local_readonly` emitia `"MEMORIA_E_DOSSIE_RECENTE:"` em vez de `"MEMORIA DE CONVERSA & DOSSIE RECENTE:"`;
+    2. Falha no filtro de negação de persistência em `_eh_consulta_explicativa_ou_codigo_puro` (`Core/console_soberano.py`), que fatiava `pref` antes do verbo `"salvar"` e omitia `"em disco"`, fazendo `"sem salvar em disco"` cair no ReAct JSON;
+    3. Chamadas inexistentes nos novos testes em `tests/test_otimizacao_llm_e_kv_cache.py` (`adp_stall.obter_telemetria_cb()` em vez de `obter_estado_circuit_breaker()` e `h._registrar_ficha_direta()` em vez de scripts executáveis reais via `h.registrar_ferramenta()`).
+  - Correções aplicadas em `Core/console_soberano.py` e `tests/test_otimizacao_llm_e_kv_cache.py` (incluindo regressões extras de cláusula negativa na Opção A).
+  - **Revalidação integral pós-correções (100% verde):**
+    - `python3 -m compileall -q` → `exit 0`.
+    - Direcionada: `tests/test_otimizacao_llm_e_kv_cache.py` (`17/17 OK`, `21.347s`, `0 ResourceWarning`).
+    - Suíte integral (`python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s tests -t . -p "test*.py" -v`) → **`Ran 280 tests in 182.084s — OK (skipped=76)`** (`0` falhas, `0` erros, `0 ResourceWarning`; skips exclusivos de MMU Win32 em Linux).
+    - Catálogo real do host Arch (`32` ferramentas): `len(proc.obter_system_prompt_react_estatico())` = **`3588` chars** (`<= 3600`); roteamento Opção A no host confirmou `net_optA=False`, `code_optA=True`, `dossie_optA=True`.
+    - CLI & banco WAL: `main.py ui --once --cols 120 --rows 35 --db hivemind.db` → `exit 0`; `main.py db --json checkpoint` → `busy=0, log_frames=0, checkpointed_frames=0`; `main.py db --json integrity` → `integrity_check="ok"`.
+    - Bancada PTY ao vivo (`Ollama` `127.0.0.1:11434`, `mothermind:latest`):
+      - TUI PTY: boot lock visível (`0.50s`) bloqueando digitação prematura, `[PRONTO]` em `37.59s` a frio / `3.56s` com KV quente (`343ms` prefill); Opção A conceitual em **`12.53s`** (`477/478` tokens em KV cache, `251.79ms` prompt, `5.51 tok/s`, `1` heartbeat Q4 removido ao concluir); ReAct com ferramenta real `ip` reaproveitou **`1379/1927` tokens em KV cache** com `load_ms=2.69` (zero reload de runner com `num_thread=4`), `1` heartbeat Q4 e `tui_rc=0`.
+      - Shell PTY (`main.py shell`): entrada prematura descartada via `tcflush`/trava, desbloqueio `[HIVEMIND-SHELL]` em `3.40s` (`238ms` prefill KV), `status` -> `EXECUTANDO`, `quit` -> `shell_rc=0`.

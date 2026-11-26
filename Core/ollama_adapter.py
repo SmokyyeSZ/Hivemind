@@ -21,6 +21,7 @@ import logging
 import os
 import queue
 import re
+import socket
 import sqlite3
 import sys
 import threading
@@ -32,6 +33,7 @@ import weakref
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 # Garante acesso à raiz do repositório para importação de llm_adapter
@@ -143,6 +145,103 @@ def _encerrar_sessoes_finalizer(sessoes: List[Any], lock: threading.Lock) -> Non
                 logger.debug("Finalizer HTTP ignorou erro ao fechar Session: %s", exc)
 
 
+def detectar_nucleos_fisicos_cpu() -> Optional[int]:
+    """
+    Detecta de forma não-invasiva a quantidade de núcleos físicos de CPU no host.
+    No Linux consulta `/sys/devices/system/cpu/cpu*/topology` (fallback `/proc/cpuinfo`);
+    evita `os.cpu_count()` bruto em sistemas SMT quando topologia física estiver disponível.
+    """
+    try:
+        sys_cpu = Path("/sys/devices/system/cpu")
+        if sys_cpu.is_dir():
+            pares_fisicos = set()
+            for entrada in sys_cpu.iterdir():
+                if not re.fullmatch(r"cpu\d+", entrada.name):
+                    continue
+                online_path = entrada / "online"
+                if online_path.is_file():
+                    try:
+                        if online_path.read_text(encoding="utf-8", errors="ignore").strip() == "0":
+                            continue
+                    except OSError as exc:
+                        logger.debug("[CPU-TOPO] Leitura de %s ignorada: %s", online_path, exc)
+                core_id_path = entrada / "topology" / "core_id"
+                if not core_id_path.is_file():
+                    continue
+                core_id = core_id_path.read_text(encoding="utf-8", errors="ignore").strip()
+                pkg_path = entrada / "topology" / "physical_package_id"
+                pkg_id = (
+                    pkg_path.read_text(encoding="utf-8", errors="ignore").strip()
+                    if pkg_path.is_file()
+                    else "0"
+                )
+                if core_id:
+                    pares_fisicos.add((pkg_id or "0", core_id))
+            if pares_fisicos:
+                return max(1, len(pares_fisicos))
+    except OSError as exc:
+        logger.debug("[CPU-TOPO] Falha ao inspecionar sysfs CPU: %s", exc)
+
+    try:
+        proc_cpuinfo = Path("/proc/cpuinfo")
+        if proc_cpuinfo.is_file():
+            texto = proc_cpuinfo.read_text(encoding="utf-8", errors="ignore")
+            pares_proc = set()
+            cores_por_pkg = 0
+            pkg_atual = "0"
+            core_atual = ""
+            for linha in texto.splitlines():
+                ls = linha.strip()
+                if not ls:
+                    if core_atual:
+                        pares_proc.add((pkg_atual, core_atual))
+                    pkg_atual = "0"
+                    core_atual = ""
+                    continue
+                if ":" not in ls:
+                    continue
+                chave, valor = (p.strip() for p in ls.split(":", 1))
+                ch_low = chave.lower()
+                if ch_low == "physical id":
+                    pkg_atual = valor or "0"
+                elif ch_low == "core id":
+                    core_atual = valor
+                elif ch_low == "cpu cores" and valor.isdigit():
+                    cores_por_pkg = max(cores_por_pkg, int(valor))
+            if core_atual:
+                pares_proc.add((pkg_atual, core_atual))
+            if pares_proc:
+                return max(1, len(pares_proc))
+            if cores_por_pkg > 0:
+                return cores_por_pkg
+    except OSError as exc:
+        logger.debug("[CPU-TOPO] Falha ao ler /proc/cpuinfo: %s", exc)
+
+    logicos = os.cpu_count()
+    if logicos is not None and logicos >= 1:
+        return max(1, logicos // 2) if logicos >= 2 else int(logicos)
+    return None
+
+
+def resolver_num_thread_efetivo(num_thread: Optional[int]) -> Optional[int]:
+    """
+    Normaliza `num_thread`:
+    - `None` -> autodetecção de núcleos físicos (`detectar_nucleos_fisicos_cpu()`);
+    - `0` -> retorna `None` (delega escolha de threads ao daemon Ollama);
+    - `N > 0` -> força `N`.
+    """
+    if num_thread is None:
+        return detectar_nucleos_fisicos_cpu()
+    if isinstance(num_thread, bool):
+        raise ValueError(f"num_thread deve ser inteiro >= 0 (recebido: {num_thread!r}).")
+    val = int(num_thread)
+    if val < 0:
+        raise ValueError(f"num_thread deve ser inteiro >= 0 (recebido: {num_thread!r}).")
+    if val == 0:
+        return None
+    return val
+
+
 class OllamaAdapter(BaseLLMAdapter):
     """
     Adaptador de inferência REST local para o daemon Ollama (http://127.0.0.1:11434).
@@ -176,11 +275,27 @@ class OllamaAdapter(BaseLLMAdapter):
         num_ctx: Optional[int] = 6144,
         num_predict: Optional[int] = 320,
         desativar_thinking: bool = True,
+        num_thread: Optional[int] = None,
+        timeout_prefill_s: Optional[float] = None,
+        timeout_stream_total_max_s: Optional[float] = None,
     ) -> None:
         if num_ctx is not None and (isinstance(num_ctx, bool) or int(num_ctx) <= 0):
             raise ValueError(f"num_ctx deve ser inteiro > 0 (recebido: {num_ctx!r}).")
         if num_predict is not None and (isinstance(num_predict, bool) or int(num_predict) <= 0):
             raise ValueError(f"num_predict deve ser inteiro > 0 (recebido: {num_predict!r}).")
+        if timeout_prefill_s is not None and (
+            isinstance(timeout_prefill_s, bool) or float(timeout_prefill_s) <= 0.0
+        ):
+            raise ValueError(
+                f"timeout_prefill_s deve ser float > 0 (recebido: {timeout_prefill_s!r})."
+            )
+        if timeout_stream_total_max_s is not None and (
+            isinstance(timeout_stream_total_max_s, bool) or float(timeout_stream_total_max_s) <= 0.0
+        ):
+            raise ValueError(
+                "timeout_stream_total_max_s deve ser float > 0 "
+                f"(recebido: {timeout_stream_total_max_s!r})."
+            )
 
         self.endpoint_url = endpoint_url.rstrip("/")
         self.modelo = modelo
@@ -199,6 +314,16 @@ class OllamaAdapter(BaseLLMAdapter):
         self.num_ctx: Optional[int] = int(num_ctx) if num_ctx is not None else None
         self.num_predict: Optional[int] = int(num_predict) if num_predict is not None else None
         self.desativar_thinking: bool = bool(desativar_thinking)
+        self.num_thread_configurado: Optional[int] = (
+            None if num_thread is None else int(num_thread)
+        )
+        self.num_thread: Optional[int] = resolver_num_thread_efetivo(num_thread)
+        self.timeout_prefill_s: Optional[float] = (
+            float(timeout_prefill_s) if timeout_prefill_s is not None else None
+        )
+        self.timeout_stream_total_max_s: Optional[float] = (
+            float(timeout_stream_total_max_s) if timeout_stream_total_max_s is not None else None
+        )
 
         self.lock = threading.Lock()
         self._cb_lock = threading.RLock()
@@ -217,6 +342,9 @@ class OllamaAdapter(BaseLLMAdapter):
         self._sessoes_abertas: List[Any] = []
         self._fechado: bool = False
         self._warmup_iniciado: bool = False
+        self._warmup_em_andamento: bool = False
+        self._warmup_sucesso: Optional[bool] = None
+        self._warmup_concluido_evt = threading.Event()
         self._progresso_lock = threading.Lock()
         self._progresso_ativo: Optional[Tuple[float, int]] = None
         self.ultima_metrica_inferencia: Optional[Dict[str, Any]] = None
@@ -339,6 +467,8 @@ class OllamaAdapter(BaseLLMAdapter):
             opts["num_ctx"] = int(self.num_ctx)
         if self.num_predict is not None:
             opts["num_predict"] = int(self.num_predict)
+        if self.num_thread is not None:
+            opts["num_thread"] = int(self.num_thread)
         if options_extra:
             opts.update(options_extra)
         if opts:
@@ -354,38 +484,109 @@ class OllamaAdapter(BaseLLMAdapter):
         with self._progresso_lock:
             return self._progresso_ativo
 
-    def aquecer_modelo_async(self) -> bool:
+    def esta_em_warmup(self) -> bool:
+        """Indica se o pré-carregamento / prefill de boot ainda está em andamento."""
+        with self.lock:
+            return self._warmup_em_andamento
+
+    def aguardar_warmup(self, timeout_s: Optional[float] = None) -> bool:
+        """Aguarda a conclusão do warmup/prefill de boot iniciado por `aquecer_modelo_async`."""
+        with self.lock:
+            if not self._warmup_iniciado:
+                return True
+        return self._warmup_concluido_evt.wait(timeout=timeout_s)
+
+    def _resolver_timeout_warmup(self, tem_prefill: bool) -> float:
         """
-        Dispara pré-carregamento assíncrono idempotente (`messages=[]`) em daemon thread
-        para absorver `load_duration` inicial sem impactar o Circuit Breaker.
+        Alinha timeout de warmup com o prefill do chat:
+        - com prefill e timeout_prefill_s explícito: usa timeout_prefill_s;
+        - com prefill e timeout_segundos >= 10.0: usa max(timeout_segundos, 240.0);
+        - com prefill e timeout_segundos < 10.0 (testes curtos): mantém timeout_segundos sem inflar;
+        - sem prefill (`messages=[]`): mantém min(timeout_segundos, 60.0).
+        """
+        to_base = float(self.timeout_segundos)
+        if not tem_prefill:
+            return min(to_base, 60.0)
+        if self.timeout_prefill_s is not None:
+            return float(self.timeout_prefill_s)
+        if to_base >= 10.0:
+            return max(to_base, 240.0)
+        return to_base
+
+    def aquecer_modelo_async(
+        self,
+        prefill_messages: Optional[Sequence[Dict[str, str]]] = None,
+        callback_conclusao: Optional[Callable[[bool, str], None]] = None,
+    ) -> bool:
+        """
+        Dispara pré-carregamento assíncrono idempotente (`messages=[]` por padrão ou
+        `prefill_messages` com `num_predict=1` para pré-popular KV cache do prefixo estático)
+        em daemon thread sem impactar o Circuit Breaker.
         """
         with self.lock:
             if self._fechado or self._warmup_iniciado:
                 return False
             self._warmup_iniciado = True
+            self._warmup_em_andamento = True
+            self._warmup_sucesso = None
+            self._warmup_concluido_evt.clear()
+
+        msgs_prefill = [dict(m) for m in prefill_messages] if prefill_messages else []
 
         def _worker_warmup() -> None:
             payload_warmup: Dict[str, Any] = {
                 "model": self.modelo,
-                "messages": [],
+                "messages": msgs_prefill,
                 "stream": False,
             }
             if self.keep_alive:
                 payload_warmup["keep_alive"] = self.keep_alive
+            if msgs_prefill and self.desativar_thinking:
+                payload_warmup["think"] = False
+            opts_warm: Dict[str, Any] = {}
             if self.num_ctx is not None:
-                payload_warmup["options"] = {"num_ctx": int(self.num_ctx)}
+                opts_warm["num_ctx"] = int(self.num_ctx)
+            if self.num_thread is not None:
+                opts_warm["num_thread"] = int(self.num_thread)
+            if msgs_prefill:
+                opts_warm["num_predict"] = 1
+            if opts_warm:
+                payload_warmup["options"] = opts_warm
+            timeout_warm = self._resolver_timeout_warmup(bool(msgs_prefill))
+            ok_warm = False
+            msg_warm = ""
             try:
                 dados, _, lat_ms, erro, _ = self._executar_requisicao_unica_threaded(
                     payload_warmup,
-                    min(self.timeout_segundos, 60.0),
+                    timeout_warm,
                     registrar_metricas=False,
                 )
                 if erro:
-                    logger.debug("[OLLAMA-WARMUP] Aquecimento não concluído (%s): %s", self.modelo, erro)
+                    msg_warm = f"Aquecimento/prefill não concluído ({self.modelo}): {erro}"
+                    logger.debug("[OLLAMA-WARMUP] %s", msg_warm)
                 elif dados is not None:
-                    logger.debug("[OLLAMA-WARMUP] Modelo '%s' pré-aquecido em %dms.", self.modelo, lat_ms)
+                    ok_warm = True
+                    msg_warm = (
+                        f"Modelo '{self.modelo}' pré-aquecido"
+                        + (" + KV cache do prompt ReAct populado" if msgs_prefill else "")
+                        + f" em {lat_ms}ms."
+                    )
+                    logger.debug("[OLLAMA-WARMUP] %s", msg_warm)
+                else:
+                    msg_warm = f"Aquecimento retornou resposta vazia ({self.modelo})."
             except Exception as exc:
-                logger.debug("[OLLAMA-WARMUP] Exceção ignorada no warmup assíncrono: %s", exc)
+                msg_warm = f"Exceção no warmup assíncrono ({self.modelo}): {exc}"
+                logger.debug("[OLLAMA-WARMUP] %s", msg_warm)
+            finally:
+                with self.lock:
+                    self._warmup_em_andamento = False
+                    self._warmup_sucesso = ok_warm
+                self._warmup_concluido_evt.set()
+                if callback_conclusao is not None:
+                    try:
+                        callback_conclusao(ok_warm, msg_warm)
+                    except Exception as cb_exc:
+                        logger.debug("[OLLAMA-WARMUP] Callback de conclusão ignorou erro: %s", cb_exc)
 
         t_warm = threading.Thread(
             target=_worker_warmup,
@@ -416,7 +617,13 @@ class OllamaAdapter(BaseLLMAdapter):
                 restante_cooldown_s=round(restante, 3),
             )
 
-    def _registrar_resultado_cb(self, sucesso: bool, erro: Optional[str], retentavel: bool) -> None:
+    def _registrar_resultado_cb(
+        self,
+        sucesso: bool,
+        erro: Optional[str],
+        retentavel: bool,
+        contar_falha_cb: Optional[bool] = None,
+    ) -> None:
         with self._cb_lock:
             if sucesso:
                 self._cb_estado = EstadoCircuitBreaker.FECHADO
@@ -425,7 +632,8 @@ class OllamaAdapter(BaseLLMAdapter):
                 return
 
             self._cb_ultimo_erro = str(erro or "")
-            if not retentavel:
+            deve_contar = bool(retentavel) if contar_falha_cb is None else bool(contar_falha_cb)
+            if not deve_contar:
                 if self._cb_estado == EstadoCircuitBreaker.SEMI_ABERTO:
                     self._cb_estado = EstadoCircuitBreaker.FECHADO
                     self._cb_falhas_consecutivas = 0
@@ -827,11 +1035,53 @@ class OllamaAdapter(BaseLLMAdapter):
         self._auditar_metrica_sqlite(metrica)
         return metrica
 
+    @staticmethod
+    def _extrair_socket_resposta(resp: Any) -> Optional[socket.socket]:
+        if resp is None:
+            return None
+        candidatos: List[Any] = []
+        raw = getattr(resp, "raw", None)
+        if raw is not None:
+            conn = getattr(raw, "_connection", None)
+            if conn is not None:
+                candidatos.append(getattr(conn, "sock", None))
+            fp_inner = getattr(raw, "_fp", None)
+            if fp_inner is not None:
+                candidatos.append(
+                    getattr(getattr(getattr(fp_inner, "fp", None), "raw", None), "_sock", None)
+                )
+        fp_urllib = getattr(resp, "fp", None)
+        if fp_urllib is not None:
+            candidatos.append(getattr(getattr(fp_urllib, "raw", None), "_sock", None))
+        for cand in candidatos:
+            sock_interna = getattr(cand, "socket", cand)
+            if isinstance(sock_interna, socket.socket):
+                return sock_interna
+        return None
+
+    @classmethod
+    def _desbloquear_resposta_ativa(cls, resp: Any) -> None:
+        if resp is None:
+            return
+        sock_obj = cls._extrair_socket_resposta(resp)
+        if sock_obj is not None:
+            try:
+                sock_obj.shutdown(socket.SHUT_RDWR)
+            except OSError as exc:
+                logger.debug("[OLLAMA-STREAM] shutdown do socket ativo ignorado: %s", exc)
+            return
+        if hasattr(resp, "close"):
+            try:
+                resp.close()
+            except Exception as exc:
+                logger.debug("[OLLAMA-STREAM] Fechamento de resposta ativa ignorado: %s", exc)
+
     def _ler_stream_ndjson(
         self,
         linhas_iter: Any,
         t0: float,
         callback_progresso: Optional[Callable[[float, int], None]],
+        on_chunk: Optional[Callable[[int], None]] = None,
     ) -> Dict[str, Any]:
         partes_conteudo: List[str] = []
         raw_linhas: List[str] = []
@@ -866,6 +1116,11 @@ class OllamaAdapter(BaseLLMAdapter):
                 eval_tokens_parciais += 1
             if chunk.get("done") is True and chunk.get("eval_count"):
                 eval_tokens_parciais = int(chunk.get("eval_count") or eval_tokens_parciais)
+            if on_chunk is not None:
+                try:
+                    on_chunk(eval_tokens_parciais)
+                except Exception as chk_exc:
+                    logger.debug("[OLLAMA-STREAM] Callback on_chunk ignorou erro: %s", chk_exc)
             elapsed_s = max(0.0, time.perf_counter() - t0)
             self._atualizar_progresso_ativo((elapsed_s, eval_tokens_parciais))
             if callback_progresso is not None:
@@ -899,12 +1154,87 @@ class OllamaAdapter(BaseLLMAdapter):
         callback_progresso: Optional[Callable[[float, int], None]] = None,
         registrar_metricas: bool = True,
     ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool]:
-        """Executa 1 tentativa POST /api/chat usando pool thread-local e suporte a stream NDJSON."""
+        """Executa 1 tentativa POST /api/chat usando pool thread-local e watchdog de stream NDJSON."""
+        dados, tokens, latencia, erro, retentavel, _ = self._executar_requisicao_unica_detalhada(
+            payload,
+            timeout,
+            callback_progresso=callback_progresso,
+            registrar_metricas=registrar_metricas,
+        )
+        return dados, tokens, latencia, erro, retentavel
+
+    def _executar_requisicao_unica_detalhada(
+        self,
+        payload: Dict[str, Any],
+        timeout: float,
+        callback_progresso: Optional[Callable[[float, int], None]] = None,
+        registrar_metricas: bool = True,
+    ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool, bool]:
+        """
+        Executa 1 tentativa POST /api/chat retornando `(dados, tokens, latencia_ms, erro, retentavel, contar_cb)`.
+        Separa política anti-retry de stream (stall/timeout não repete cegamente) da contabilidade
+        do Circuit Breaker (stalls/timeouts de servidor contam no CB; apenas 4xx != 429 fica fora do CB).
+        """
         resultado_q: queue.Queue = queue.Queue()
         url = f"{self.endpoint_url}/api/chat"
         loopback = self._eh_loopback(url)
         eh_stream = bool(payload.get("stream"))
         timed_out_evt = threading.Event()
+        concluido_evt = threading.Event()
+
+        modo_watchdog = bool(
+            eh_stream
+            and (
+                float(timeout) >= 10.0
+                or self.timeout_prefill_s is not None
+                or self.timeout_stream_total_max_s is not None
+            )
+        )
+        inatividade_s = float(timeout)
+        prefill_s = (
+            float(self.timeout_prefill_s)
+            if self.timeout_prefill_s is not None
+            else (max(inatividade_s, 240.0) if modo_watchdog else inatividade_s)
+        )
+        total_max_s = (
+            float(self.timeout_stream_total_max_s)
+            if self.timeout_stream_total_max_s is not None
+            else (max(inatividade_s * 8.0, 900.0) if modo_watchdog else inatividade_s)
+        )
+        timeout_http_requests: Any = (
+            (min(inatividade_s, 15.0), min(prefill_s, total_max_s)) if modo_watchdog else timeout
+        )
+        timeout_http_urllib: float = min(prefill_s, total_max_s) if modo_watchdog else timeout
+
+        stream_lock = threading.Lock()
+        t_inicio_mono = time.monotonic()
+        estado_stream: Dict[str, Any] = {
+            "resp": None,
+            "primeiro_chunk": False,
+            "ultimo_evento": t_inicio_mono,
+            "eval_tokens": 0,
+            "socket_ajustado": False,
+        }
+
+        def _on_chunk_stream(eval_tokens: int) -> None:
+            agora_chk = time.monotonic()
+            resp_ref: Any = None
+            ajustar_sock = False
+            with stream_lock:
+                estado_stream["primeiro_chunk"] = True
+                estado_stream["ultimo_evento"] = agora_chk
+                estado_stream["eval_tokens"] = int(eval_tokens)
+                if modo_watchdog and not estado_stream["socket_ajustado"]:
+                    estado_stream["socket_ajustado"] = True
+                    ajustar_sock = True
+                    resp_ref = estado_stream["resp"]
+            if ajustar_sock and resp_ref is not None:
+                sock_obj = self._extrair_socket_resposta(resp_ref)
+                if sock_obj is not None:
+                    try:
+                        sock_obj.settimeout(max(0.05, min(inatividade_s, total_max_s)))
+                    except OSError as exc:
+                        logger.debug("[OLLAMA-STREAM] Ajuste de settimeout ignorado: %s", exc)
 
         def _worker() -> None:
             t0 = time.perf_counter()
@@ -916,8 +1246,13 @@ class OllamaAdapter(BaseLLMAdapter):
                     if do_pool and sessao_pool is not None:
                         try:
                             with sessao_pool.post(
-                                url, json=payload, timeout=timeout, stream=eh_stream
+                                url,
+                                json=payload,
+                                timeout=timeout_http_requests,
+                                stream=eh_stream,
                             ) as resp:
+                                with stream_lock:
+                                    estado_stream["resp"] = resp
                                 status = int(resp.status_code)
                                 if status == 200:
                                     if eh_stream:
@@ -925,6 +1260,7 @@ class OllamaAdapter(BaseLLMAdapter):
                                             resp.iter_lines(chunk_size=1, decode_unicode=True),
                                             t0,
                                             callback_progresso,
+                                            on_chunk=_on_chunk_stream,
                                         )
                                     else:
                                         data = resp.json()
@@ -938,6 +1274,8 @@ class OllamaAdapter(BaseLLMAdapter):
                                         (None, t_total, f"HTTP Status {status}: {texto_err}", not nao_retentavel)
                                     )
                         finally:
+                            with stream_lock:
+                                estado_stream["resp"] = None
                             self._devolver_sessao_requests(
                                 sessao_pool, reutilizar=(not timed_out_evt.is_set())
                             )
@@ -945,28 +1283,38 @@ class OllamaAdapter(BaseLLMAdapter):
                         with requests.Session() as sessao_efemera:
                             if loopback:
                                 sessao_efemera.trust_env = False
-                            with sessao_efemera.post(
-                                url, json=payload, timeout=timeout, stream=eh_stream
-                            ) as resp:
-                                status = int(resp.status_code)
-                                if status == 200:
-                                    if eh_stream:
-                                        data = self._ler_stream_ndjson(
-                                            resp.iter_lines(chunk_size=1, decode_unicode=True),
-                                            t0,
-                                            callback_progresso,
-                                        )
+                            try:
+                                with sessao_efemera.post(
+                                    url,
+                                    json=payload,
+                                    timeout=timeout_http_requests,
+                                    stream=eh_stream,
+                                ) as resp:
+                                    with stream_lock:
+                                        estado_stream["resp"] = resp
+                                    status = int(resp.status_code)
+                                    if status == 200:
+                                        if eh_stream:
+                                            data = self._ler_stream_ndjson(
+                                                resp.iter_lines(chunk_size=1, decode_unicode=True),
+                                                t0,
+                                                callback_progresso,
+                                                on_chunk=_on_chunk_stream,
+                                            )
+                                        else:
+                                            data = resp.json()
+                                        t_total = int((time.perf_counter() - t0) * 1000)
+                                        resultado_q.put((data, t_total, None, False))
                                     else:
-                                        data = resp.json()
-                                    t_total = int((time.perf_counter() - t0) * 1000)
-                                    resultado_q.put((data, t_total, None, False))
-                                else:
-                                    t_total = int((time.perf_counter() - t0) * 1000)
-                                    nao_retentavel = 400 <= status < 500 and status != 429
-                                    texto_err = resp.text
-                                    resultado_q.put(
-                                        (None, t_total, f"HTTP Status {status}: {texto_err}", not nao_retentavel)
-                                    )
+                                        t_total = int((time.perf_counter() - t0) * 1000)
+                                        nao_retentavel = 400 <= status < 500 and status != 429
+                                        texto_err = resp.text
+                                        resultado_q.put(
+                                            (None, t_total, f"HTTP Status {status}: {texto_err}", not nao_retentavel)
+                                        )
+                            finally:
+                                with stream_lock:
+                                    estado_stream["resp"] = None
                 else:
                     corpo_bytes = json.dumps(payload).encode("utf-8")
                     req = urllib.request.Request(
@@ -981,19 +1329,32 @@ class OllamaAdapter(BaseLLMAdapter):
                         else urllib.request.build_opener()
                     )
                     try:
-                        with opener.open(req, timeout=timeout) as resp:
-                            status = int(getattr(resp, "status", 200))
-                            if status == 200:
-                                if eh_stream:
-                                    data = self._ler_stream_ndjson(resp, t0, callback_progresso)
+                        with opener.open(req, timeout=timeout_http_urllib) as resp:
+                            with stream_lock:
+                                estado_stream["resp"] = resp
+                            try:
+                                status = int(getattr(resp, "status", 200))
+                                if status == 200:
+                                    if eh_stream:
+                                        data = self._ler_stream_ndjson(
+                                            resp,
+                                            t0,
+                                            callback_progresso,
+                                            on_chunk=_on_chunk_stream,
+                                        )
+                                    else:
+                                        data = json.loads(resp.read().decode("utf-8"))
+                                    t_total = int((time.perf_counter() - t0) * 1000)
+                                    resultado_q.put((data, t_total, None, False))
                                 else:
-                                    data = json.loads(resp.read().decode("utf-8"))
-                                t_total = int((time.perf_counter() - t0) * 1000)
-                                resultado_q.put((data, t_total, None, False))
-                            else:
-                                t_total = int((time.perf_counter() - t0) * 1000)
-                                nao_retentavel = 400 <= status < 500 and status != 429
-                                resultado_q.put((None, t_total, f"HTTP Status {status}", not nao_retentavel))
+                                    t_total = int((time.perf_counter() - t0) * 1000)
+                                    nao_retentavel = 400 <= status < 500 and status != 429
+                                    resultado_q.put(
+                                        (None, t_total, f"HTTP Status {status}", not nao_retentavel)
+                                    )
+                            finally:
+                                with stream_lock:
+                                    estado_stream["resp"] = None
                     except urllib.error.HTTPError as exc:
                         try:
                             t_total = int((time.perf_counter() - t0) * 1000)
@@ -1015,27 +1376,92 @@ class OllamaAdapter(BaseLLMAdapter):
             finally:
                 if eh_stream:
                     self._atualizar_progresso_ativo(None)
+                concluido_evt.set()
 
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
-        t.join(timeout=timeout + 1.0)
 
-        if t.is_alive():
+        motivo_timeout: Optional[str] = None
+        if modo_watchdog:
+            while not concluido_evt.is_set():
+                agora_w = time.monotonic()
+                with stream_lock:
+                    primeiro_chunk = bool(estado_stream["primeiro_chunk"])
+                    ultimo_evento = float(estado_stream["ultimo_evento"])
+                restante_total = (t_inicio_mono + total_max_s) - agora_w
+                limite_fase = (
+                    (ultimo_evento + inatividade_s)
+                    if primeiro_chunk
+                    else (t_inicio_mono + prefill_s)
+                )
+                restante_fase = limite_fase - agora_w
+                restante = min(restante_total, restante_fase)
+                if restante <= 0.0:
+                    if restante_total <= 0.0:
+                        motivo_timeout = (
+                            f"Timeout global máximo do stream Ollama ({total_max_s:.1f}s)"
+                        )
+                    elif primeiro_chunk:
+                        motivo_timeout = (
+                            f"Timeout por inatividade no stream Ollama ({inatividade_s:.1f}s sem novos chunks)"
+                        )
+                    else:
+                        motivo_timeout = (
+                            f"Timeout durante prefill do stream Ollama ({prefill_s:.1f}s até primeiro chunk)"
+                        )
+                    break
+                passo_wait = (
+                    min(restante, 0.05 if inatividade_s < 5.0 else 0.5)
+                    if (not primeiro_chunk and inatividade_s < prefill_s)
+                    else restante
+                )
+                concluido_evt.wait(timeout=max(0.005, passo_wait))
+        else:
+            concluido_evt.wait(timeout=float(timeout) + 1.0)
+            if not concluido_evt.is_set():
+                motivo_timeout = "Timeout na thread de inferência Ollama"
+
+        if motivo_timeout is not None:
             timed_out_evt.set()
+            with stream_lock:
+                resp_ativa = estado_stream["resp"]
+                teve_progresso_stream = bool(estado_stream["primeiro_chunk"])
+            self._desbloquear_resposta_ativa(resp_ativa)
+            t.join(timeout=0.5)
             if eh_stream:
                 self._atualizar_progresso_ativo(None)
-            return None, 0, int(timeout * 1000), "Timeout na thread de inferência Ollama", True
+            decorrido_ms = int((time.monotonic() - t_inicio_mono) * 1000)
+            retentavel_timeout = not (
+                eh_stream and (modo_watchdog or teve_progresso_stream)
+            )
+            return None, 0, max(1, decorrido_ms), motivo_timeout, retentavel_timeout, True
+
+        t.join(timeout=0.5)
 
         try:
             dados, latencia, erro, retentavel = resultado_q.get_nowait()
+            contar_cb = bool(retentavel) if erro else False
             tokens = 0
             if dados and isinstance(dados, dict):
                 tokens = dados.get("eval_count", 0) or dados.get("prompt_eval_count", 0)
                 if registrar_metricas and not erro:
                     self._extrair_e_registrar_metricas(dados, latencia)
-            return dados, tokens, latencia, erro, retentavel
+            if erro and eh_stream:
+                with stream_lock:
+                    teve_prog = bool(estado_stream["primeiro_chunk"])
+                if modo_watchdog or teve_prog:
+                    low_err = erro.lower()
+                    if (
+                        "timed out" in low_err
+                        or "timeout" in low_err
+                        or "incompleto" in low_err
+                        or "incomplete" in low_err
+                    ):
+                        retentavel = False
+                        contar_cb = True
+            return dados, tokens, latencia, erro, retentavel, contar_cb
         except queue.Empty:
-            return None, 0, int(timeout * 1000), "Fila de resultado vazia", True
+            return None, 0, int(timeout * 1000), "Fila de resultado vazia", True, True
 
     def _executar_tentativas(
         self,
@@ -1043,23 +1469,27 @@ class OllamaAdapter(BaseLLMAdapter):
         timeout: float,
         tentativas: int,
         callback_progresso: Optional[Callable[[float, int], None]] = None,
-    ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool]:
-        ultimo_resultado: Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool] = (
+    ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool, bool]:
+        ultimo_resultado: Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool, bool] = (
             None,
             0,
             0,
             "Sem tentativas executadas",
             True,
+            True,
         )
+        eh_stream = bool(payload.get("stream"))
         total = max(1, tentativas)
         for idx in range(1, total + 1):
-            dados, tokens, latencia, erro, retentavel = self._executar_requisicao_unica_threaded(
+            dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_requisicao_unica_detalhada(
                 payload, timeout, callback_progresso=callback_progresso
             )
-            ultimo_resultado = (dados, tokens, latencia, erro, retentavel)
+            ultimo_resultado = (dados, tokens, latencia, erro, retentavel, contar_cb)
             if not erro and dados is not None:
                 return ultimo_resultado
             if not retentavel:
+                return ultimo_resultado
+            if eh_stream and float(timeout) >= 10.0 and erro and "timeout" in erro.lower():
                 return ultimo_resultado
             if idx < total:
                 time.sleep(min(0.05 * idx, 0.2))
@@ -1088,18 +1518,18 @@ class OllamaAdapter(BaseLLMAdapter):
                         return None, 0, 0, f"CIRCUIT_BREAKER_ABERTO: {self._cb_ultimo_erro}"
                     sondagem_agora = self._cb_estado == EstadoCircuitBreaker.SEMI_ABERTO
                 tentativas = 1 if sondagem_agora else self.max_tentativas
-                dados, tokens, latencia, erro, retentavel = self._executar_tentativas(
+                dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_tentativas(
                     payload, timeout, tentativas, callback_progresso=callback_progresso
                 )
                 sucesso = (erro is None) and (dados is not None)
-                self._registrar_resultado_cb(sucesso, erro, retentavel)
+                self._registrar_resultado_cb(sucesso, erro, retentavel, contar_falha_cb=contar_cb)
                 return dados, tokens, latencia, erro
 
-        dados, tokens, latencia, erro, retentavel = self._executar_tentativas(
+        dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_tentativas(
             payload, timeout, self.max_tentativas, callback_progresso=callback_progresso
         )
         sucesso = (erro is None) and (dados is not None)
-        self._registrar_resultado_cb(sucesso, erro, retentavel)
+        self._registrar_resultado_cb(sucesso, erro, retentavel, contar_falha_cb=contar_cb)
         return dados, tokens, latencia, erro
 
     def _processar_chamada_estruturada(

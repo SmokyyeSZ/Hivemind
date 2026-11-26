@@ -1144,12 +1144,15 @@ class TerminalToolHarness:
                 for val in range(ini, fim + 1):
                     _adicionar(f"{pref}{val}")
 
-        # L4: flags curtas e multi-caractere (excluindo tokens numéricos isolados)
+        # L4: flags curtas e multi-caractere (excluindo tokens numéricos e valores colados como -p80/-p1234)
         for m_short in re.finditer(
             r"(?<![A-Za-z0-9_/-])(-[A-Za-z][A-Za-z0-9_-]{0,15})(?![A-Za-z0-9_-])",
             texto,
         ):
-            _adicionar(m_short.group(1))
+            cand = m_short.group(1)
+            if re.fullmatch(r"-[A-Za-z]\d+(?:[-.:]\d+)*", cand):
+                continue
+            _adicionar(cand)
 
         # L5: agrupamento estilo getopt exclusivamente em blocos "usage:" (ex.: ssh [-46Aa...])
         em_bloco_usage = False
