@@ -405,11 +405,15 @@ class TestPoCsMenteAtiva(unittest.TestCase):
         _RE_SUFIXO_LINEAR.fullmatch("1,2,3x")
         adv_10 = ("1," * 5000) + "x"
         adv_50 = ("1," * 25000) + "x"
+        # Warmup real multi-KB para despertar CPU governor (schedutil) e caches L1 antes da janela amostral
+        for _ in range(8):
+            _RE_SUFIXO_LINEAR.fullmatch(adv_10)
+            _RE_SUFIXO_LINEAR.fullmatch(adv_50)
         amostras_10: List[float] = []
         amostras_50: List[float] = []
         res_10 = None
         res_50 = None
-        for _ in range(3):
+        for _ in range(12):
             t0 = time.perf_counter()
             res_10 = _RE_SUFIXO_LINEAR.fullmatch(adv_10)
             amostras_10.append((time.perf_counter() - t0) * 1000.0)

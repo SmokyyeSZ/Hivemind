@@ -830,6 +830,72 @@ _SONDAS_PADRAO_WIN32: Tuple[str, ...] = (
     "win_netstat",
 )
 
+_ALIASES_SONDAS_PADRAO: frozenset[str] = frozenset({
+    "POSIX",
+    "ALL",
+    "*",
+    "PADRAO",
+    "PADRÃO",
+    "STANDARD",
+    "DEFAULT",
+    "LINUX",
+    "BASICA",
+    "BÁSICA",
+    "COMPLETA",
+    "FULL",
+    "LOCAL",
+    "SSH",
+})
+
+
+def _normalizar_probe_ids_internas(
+    probe_ids: Optional[Sequence[str]],
+) -> Optional[Tuple[str, ...]]:
+    """
+    Normaliza `probe_ids` vindos de JSON do LLM ou argumentos CLI:
+    - `None`, vazio ou aliases genéricos (`POSIX`, `ALL`, `*`, `PADRAO`, etc.)
+      resolvem para `None` (suíte padrão POSIX/Win32);
+    - mistura de alias genérico com IDs válidos remove o alias e preserva os IDs válidos únicos;
+    - tokens desconhecidos fora de `_SONDAS_INTERNAS_ALLOWLIST` lançam `ValueError`.
+    """
+    if probe_ids is None:
+        return None
+    if isinstance(probe_ids, str):
+        candidatos = [p.strip() for p in re.split(r"[\s,;]+", probe_ids) if p.strip()]
+    else:
+        candidatos = [str(p).strip() for p in probe_ids if str(p).strip()]
+    if not candidatos:
+        return None
+
+    explicitas: List[str] = []
+    vistas: set[str] = set()
+    viu_alias_win = False
+    allow_por_low = {k.lower(): k for k in _SONDAS_INTERNAS_ALLOWLIST}
+    for p_str in candidatos:
+        p_canon = allow_por_low.get(p_str.lower())
+        if p_canon is not None:
+            if p_canon not in vistas:
+                vistas.add(p_canon)
+                explicitas.append(p_canon)
+            continue
+        p_up = p_str.upper()
+        if p_up in _ALIASES_SONDAS_PADRAO:
+            continue
+        if p_up in ("WIN", "WIN32", "WINDOWS"):
+            viu_alias_win = True
+            continue
+        raise ValueError(
+            f"Sonda interna '{p_str}' fora da allowlist _SONDAS_INTERNAS_ALLOWLIST."
+        )
+    if explicitas:
+        return tuple(explicitas)
+    if viu_alias_win:
+        return tuple(_SONDAS_PADRAO_WIN32)
+    return None
+
+
+normalizar_probe_ids_internas = _normalizar_probe_ids_internas
+
 
 @dataclass(frozen=True)
 class ConfigConexaoSSH:
@@ -3537,15 +3603,9 @@ class ConectorInternoServidor:
                 ),
             )
 
-        if probe_ids is not None:
-            sondas_exec: List[str] = []
-            for pid in probe_ids:
-                p_str = str(pid).strip()
-                if p_str not in _SONDAS_INTERNAS_ALLOWLIST:
-                    raise ValueError(
-                        f"Sonda interna '{p_str}' fora da allowlist _SONDAS_INTERNAS_ALLOWLIST."
-                    )
-                sondas_exec.append(p_str)
+        probe_ids_norm = _normalizar_probe_ids_internas(probe_ids)
+        if probe_ids_norm is not None:
+            sondas_exec: List[str] = list(probe_ids_norm)
         elif cfg_validada is not None:
             sondas_exec = list(_SONDAS_PADRAO_POSIX)
         elif sys.platform == "win32":
@@ -3584,7 +3644,7 @@ class ConectorInternoServidor:
 
             for probe_id in sondas_exec:
                 if (
-                    probe_ids is None
+                    probe_ids_norm is None
                     and probe_id == "netstat_listen"
                     and "ss_listen" in saidas
                     and saidas["ss_listen"].returncode == 0
@@ -3592,7 +3652,7 @@ class ConectorInternoServidor:
                 ):
                     continue
                 if (
-                    probe_ids is None
+                    probe_ids_norm is None
                     and probe_id in ("firewall_iptables", "firewall_ufw")
                     and "firewall_nft" in saidas
                     and saidas["firewall_nft"].returncode == 0
@@ -3600,7 +3660,7 @@ class ConectorInternoServidor:
                 ):
                     continue
                 if (
-                    probe_ids is None
+                    probe_ids_norm is None
                     and probe_id == "sshd_config_file"
                     and "sshd_config_eff" in saidas
                     and saidas["sshd_config_eff"].returncode == 0
@@ -3608,14 +3668,14 @@ class ConectorInternoServidor:
                 ):
                     continue
                 if (
-                    probe_ids is None
+                    probe_ids_norm is None
                     and probe_id in ("pkg_versoes_pacman", "pkg_versoes_rpm")
                     and "pkg_versoes_core" in saidas
                     and _tem_linhas_pacotes_validos(saidas["pkg_versoes_core"].stdout)
                 ):
                     continue
                 if (
-                    probe_ids is None
+                    probe_ids_norm is None
                     and probe_id == "pkg_versoes_rpm"
                     and "pkg_versoes_pacman" in saidas
                     and _tem_linhas_pacotes_validos(saidas["pkg_versoes_pacman"].stdout)

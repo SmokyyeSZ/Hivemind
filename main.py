@@ -176,6 +176,10 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
         num_ctx = int(num_ctx_raw) if num_ctx_raw is not None else 6144
         if num_ctx <= 0:
             raise ValueError(f"--num-ctx deve ser maior que zero (recebido: {num_ctx}).")
+        num_predict_raw = getattr(args, "num_predict", 320)
+        num_predict = int(num_predict_raw) if num_predict_raw is not None else 320
+        if num_predict <= 0:
+            raise ValueError(f"--num-predict deve ser maior que zero (recebido: {num_predict}).")
         keep_alive = str(getattr(args, "keep_alive", "30m") or "").strip() or "30m"
         return ConfiguracaoLLM(
             modo=ModoBackendLLM.OLLAMA,
@@ -186,6 +190,7 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
             validar_tags_boot=True,
             keep_alive=keep_alive,
             num_ctx=num_ctx,
+            num_predict=num_predict,
         )
     if modo_str == ModoBackendLLM.LLAMACPP.value:
         return ConfiguracaoLLM(
@@ -2016,6 +2021,7 @@ def _adicionar_flags_llm(
     dflt_timeout = 120.0 if usar_default_global else argparse.SUPPRESS
     dflt_gguf = None if usar_default_global else argparse.SUPPRESS
     dflt_num_ctx = 6144 if usar_default_global else argparse.SUPPRESS
+    dflt_num_predict = 320 if usar_default_global else argparse.SUPPRESS
     dflt_keep_alive = "30m" if usar_default_global else argparse.SUPPRESS
     p.add_argument(
         "--modo-llm",
@@ -2037,6 +2043,12 @@ def _adicionar_flags_llm(
         type=int,
         default=dflt_num_ctx,
         help="Janela de contexto num_ctx do Ollama (padrão: 6144).",
+    )
+    p.add_argument(
+        "--num-predict",
+        type=int,
+        default=dflt_num_predict,
+        help="Limite de geração num_predict por chamada ao Ollama (padrão: 320).",
     )
     p.add_argument(
         "--keep-alive",

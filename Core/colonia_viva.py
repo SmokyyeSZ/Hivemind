@@ -183,7 +183,7 @@ class OrquestradorColoniaViva:
         harness: Optional[TerminalToolHarness] = None,
         telemetria: Optional[TelemetriaStream] = None,
         genoma_mgr: Optional[GerenciadorGenomaSpores] = None,
-        cooldown_reciclagem_s: float = 3.0,
+        cooldown_reciclagem_s: float = 60.0,
     ) -> None:
         self._mother = mother
         self._telemetria: Optional[TelemetriaStream] = telemetria or getattr(
@@ -917,7 +917,12 @@ class OrquestradorColoniaViva:
             hac_str = "HAC" if (dec_esc is not None and bool(getattr(dec_esc, "modo_contingencia_hac", False))) else "NORMAL"
             err_up = (res.stderr or "").upper()
             if res.causa == CausaErroTerminal.SUCESSO:
-                resumo_txt = f"OK ({res.duracao_ms:.1f}ms)"
+                if tarefa.ferramenta == "escritor_lab":
+                    linhas_lab = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+                    det_lab = " ".join(linhas_lab[1:3])[:90] if len(linhas_lab) > 1 else f"OK ({res.duracao_ms:.1f}ms)"
+                    resumo_txt = f"[ESCRITOR_LAB] {det_lab}"
+                else:
+                    resumo_txt = f"OK ({res.duracao_ms:.1f}ms)"
                 nivel_ev = NivelTelemetria.SUCESSO
                 fase_fim = "OK"
             elif "POLITICA_NEGADA" in err_up or "VETOED_FAIL_CLOSED" in err_up:

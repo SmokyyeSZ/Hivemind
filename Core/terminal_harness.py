@@ -23,6 +23,7 @@ import ctypes.wintypes as wintypes
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+import hashlib
 import json
 import logging
 import os
@@ -63,12 +64,16 @@ else:
 _FERRAMENTAS_SEM_ALVO_POSICIONAL: frozenset[str] = frozenset({
     "ss", "ip", "ps", "df", "free", "uname", "id", "whoami",
     "hostname", "netstat", "lsof", "uptime", "date", "env", "lsblk", "mount", "ssh",
+    "escritor_lab",
 })
 
 _CATALOGO_CANDIDATOS_PATH: Tuple[str, ...] = (
     "nmap", "curl", "ss", "ip", "netstat", "nc", "ncat", "dig", "whois", "ping",
     "tracepath", "traceroute", "tcpdump", "openssl", "ssh",
     "ps", "uname", "id", "df", "python3", "python",
+    "john", "hashcat", "gobuster", "ffuf", "sqlmap", "hydra", "medusa", "ncrack",
+    "nikto", "wfuzz", "masscan", "whatweb", "tshark", "gdb", "objdump", "radare2",
+    "r2", "strings", "file",
 )
 
 
@@ -303,11 +308,15 @@ class TerminalToolHarness:
         policy_engine: Optional[PolicyEngine] = None,
         llm_adapter: Optional[Any] = None,
         max_bytes_captura: int = 262144,
+        raiz_segura_lab: Optional[str | Path] = None,
     ) -> None:
         self.db_gateway = db_gateway
         self.policy_engine = policy_engine
         self.llm_adapter = llm_adapter
         self.max_bytes_captura = max(4096, int(max_bytes_captura))
+        self._raiz_segura_lab: Optional[Path] = (
+            Path(raiz_segura_lab).resolve() if raiz_segura_lab else None
+        )
 
         self._exec_lock = threading.Lock()
         self._jobs_win32_ativos: set[int] = set()
@@ -1372,6 +1381,12 @@ class TerminalToolHarness:
                 descobertas.append(ficha)
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                 logger.warning("[TOOL-DISCOVERY] Falha ao catalogar '%s': %s", nome, exc)
+        if candidatos is None:
+            try:
+                ficha_lab = self.registrar_ferramenta_interna_escritor_lab()
+                descobertas.append(ficha_lab)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                logger.warning("[TOOL-DISCOVERY] Falha ao registrar 'escritor_lab': %s", exc)
         return tuple(descobertas)
 
     def esquecer_ferramenta(self, nome: str) -> bool:
@@ -1735,3 +1750,360 @@ class TerminalToolHarness:
         if erro_llm_pep is not None and not adicionou_flag_help:
             return limpos, erro_llm_pep
         return limpos, None
+
+    def obter_diretorio_artefatos_lab(self) -> Path:
+        """Resolve `<raiz_segura>/Artefatos_Lab` sem jamais depender de diretório temporário global do SO."""
+        if self._raiz_segura_lab is not None:
+            return self._raiz_segura_lab / "Artefatos_Lab"
+        if self.db_gateway is not None:
+            db_p = str(getattr(self.db_gateway, "db_path", "") or "").strip()
+            if (
+                db_p
+                and db_p != ":memory:"
+                and not db_p.startswith("file::memory:")
+                and "mode=memory" not in db_p
+            ):
+                extrator = getattr(self.db_gateway, "_extrair_caminho_disco", None)
+                caminho_disco = extrator(db_p) if callable(extrator) else db_p
+                if caminho_disco:
+                    return Path(caminho_disco).resolve().parent / "Artefatos_Lab"
+        return Path(__file__).resolve().parent.parent / "Artefatos_Lab"
+
+    def registrar_ferramenta_interna_escritor_lab(self) -> FichaFerramentaCLI:
+        """Registra a ferramenta interna controlada `escritor_lab` no `tool_registry`."""
+        nome_tool = "escritor_lab"
+        dir_lab = str(self.obter_diretorio_artefatos_lab())
+        flags_desc = ("--caminho", "--conteudo", "--modo")
+        escolhas = {"--modo": ("criar", "sobrescrever", "anexar")}
+        descricao = (
+            "Escritor controlado em Python puro confinado a Artefatos_Lab/ com checagem "
+            "prévia no PolicyEngine, escrita atômica e cálculo de SHA-256 real."
+        )
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        usos_cur = 0
+        suc_cur = 0
+        if self.db_gateway is not None:
+            escolhas_ser = {k: list(v) for k, v in escolhas.items()}
+            with self.db_gateway.transacao_escrita() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO tool_registry (
+                        nome, binario, caminho_resolvido, descricao,
+                        flags_descobertas_json, escolhas_json, help_bruto,
+                        prefixo_args_json, aceita_alvo_posicional, usos, sucessos, atualizado_em
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                    ON CONFLICT(nome) DO UPDATE SET
+                        binario = excluded.binario,
+                        caminho_resolvido = excluded.caminho_resolvido,
+                        descricao = excluded.descricao,
+                        flags_descobertas_json = excluded.flags_descobertas_json,
+                        escolhas_json = excluded.escolhas_json,
+                        help_bruto = excluded.help_bruto,
+                        prefixo_args_json = excluded.prefixo_args_json,
+                        aceita_alvo_posicional = excluded.aceita_alvo_posicional,
+                        atualizado_em = excluded.atualizado_em
+                    """,
+                    (
+                        nome_tool,
+                        "builtin:escritor_lab",
+                        dir_lab,
+                        descricao,
+                        json.dumps(list(flags_desc)),
+                        json.dumps(escolhas_ser, ensure_ascii=False),
+                        descricao,
+                        "[]",
+                        0,
+                        agora,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT usos, sucessos FROM tool_registry WHERE nome = ?", (nome_tool,)
+                ).fetchone()
+                if row:
+                    usos_cur, suc_cur = int(row[0]), int(row[1])
+        return FichaFerramentaCLI(
+            nome=nome_tool,
+            binario="builtin:escritor_lab",
+            caminho_resolvido=dir_lab,
+            flags_descobertas=flags_desc,
+            escolhas_por_flag=escolhas,
+            exemplos_uso=("escritor_lab --caminho analise.py --modo sobrescrever",),
+            usos=usos_cur,
+            sucessos=suc_cur,
+            prefixo_args=(),
+            aceita_alvo_posicional=False,
+        )
+
+    @staticmethod
+    def _validar_caminho_lexico_lab(caminho_relativo: str) -> Path:
+        """Valida sintaxe e confinamento léxico de `caminho_relativo` sem tocar o disco."""
+        raw = str(caminho_relativo or "").strip()
+        if not raw:
+            raise ValueError("Caminho vazio não permitido em escritor_lab.")
+        if any(ch in raw for ch in ("\x00", "\r", "\n")):
+            raise ValueError("Caracteres de controle proibidos no caminho do artefato.")
+        norm = raw.replace("\\", "/")
+        if norm.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", norm):
+            raise PermissionError(
+                f"Caminho absoluto/fora do laboratório vetado em escritor_lab: {caminho_relativo!r}"
+            )
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm.startswith("Artefatos_Lab/") and len(norm) > len("Artefatos_Lab/"):
+            norm = norm[len("Artefatos_Lab/"):]
+        rel_path = Path(norm)
+        if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+            raise PermissionError(
+                f"Travessia de diretório ('..') vetada em escritor_lab: {caminho_relativo!r}"
+            )
+        return rel_path
+
+    def resolver_destino_artefatos_lab(self, caminho_relativo: str) -> Path:
+        """Valida e resolve caminho relativo estritamente confinado a `Artefatos_Lab/`."""
+        rel_path = self._validar_caminho_lexico_lab(caminho_relativo)
+
+        raiz_art = self.obter_diretorio_artefatos_lab()
+        os.makedirs(raiz_art, mode=0o750, exist_ok=True)
+        if raiz_art.is_symlink():
+            raise PermissionError(f"Raiz Artefatos_Lab não pode ser symlink: {raiz_art}")
+        raiz_res = raiz_art.resolve()
+
+        cur = raiz_art
+        for parte in rel_path.parts[:-1]:
+            if not parte or parte in (".", ".."):
+                raise PermissionError(f"Segmento de caminho inválido: {parte!r}")
+            cur = cur / parte
+            if cur.is_symlink():
+                raise PermissionError(f"Symlink não permitido no caminho de destino: {cur}")
+
+        destino = cur / rel_path.parts[-1]
+        if destino.is_symlink():
+            raise PermissionError(f"Destino não pode ser symlink: {destino}")
+        if destino.exists() and destino.is_dir():
+            raise ValueError(f"Destino é um diretório existente: {destino}")
+
+        destino_res = destino.resolve()
+        if destino_res == raiz_res or not destino_res.is_relative_to(raiz_res):
+            raise PermissionError(
+                f"Destino resolvido escapou de Artefatos_Lab: {destino_res}"
+            )
+        return destino_res
+
+    def executar_escritor_lab(
+        self,
+        caminho: str,
+        conteudo: str,
+        modo: str = "sobrescrever",
+        alvo_recurso: str = "local",
+        verificar_politica: bool = True,
+    ) -> ResultadoExecucaoTerminal:
+        """
+        Escreve arquivo real no laboratório (`Artefatos_Lab/`) em Python puro após validar
+        o `PolicyEngine`, confinamento de diretório e integridade por SHA-256.
+        """
+        t0 = time.perf_counter()
+        modo_norm = str(modo or "sobrescrever").strip().lower()
+        alias_modo = {
+            "criar": "criar",
+            "create": "criar",
+            "exclusivo": "criar",
+            "sobrescrever": "sobrescrever",
+            "overwrite": "sobrescrever",
+            "write": "sobrescrever",
+            "anexar": "anexar",
+            "append": "anexar",
+        }
+        modo_efetivo = alias_modo.get(modo_norm)
+        cmd_log = ("escritor_lab", "--caminho", str(caminho or ""), "--modo", modo_norm or "sobrescrever")
+
+        if modo_efetivo is None:
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=2,
+                stdout="",
+                stderr=f"Modo inválido para escritor_lab: {modo!r}. Use criar, sobrescrever ou anexar.",
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.CLI_SYNTAX_ERROR,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+
+        try:
+            self._validar_caminho_lexico_lab(caminho)
+        except PermissionError as exc:
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=1,
+                stdout="",
+                stderr=f"[SCOPE-VETO] {exc}",
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+        except ValueError as exc:
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=2,
+                stdout="",
+                stderr=str(exc),
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.CLI_SYNTAX_ERROR,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+
+        if verificar_politica and self.policy_engine is not None:
+            dec = self.policy_engine.avaliar(
+                alvo_recurso=str(alvo_recurso or "local").strip() or "local",
+                ferramenta="escritor_lab",
+                modo="cli",
+                consumir_cota=True,
+            )
+            if not dec.permitido:
+                return ResultadoExecucaoTerminal(
+                    comando=cmd_log,
+                    binario="escritor_lab",
+                    returncode=1,
+                    stdout="",
+                    stderr=f"[POLICY-VETO] Execução de escritor_lab vetada pelo PolicyEngine: {dec.motivo}",
+                    duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    timed_out=False,
+                    causa=CausaErroTerminal.PERMISSION_DENIED,
+                    classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                    flags_invalidas_detectadas=(),
+                    arvore_encerrada_limpa=True,
+                )
+
+        try:
+            destino = self.resolver_destino_artefatos_lab(caminho)
+        except PermissionError as exc:
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=1,
+                stdout="",
+                stderr=f"[SCOPE-VETO] {exc}",
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+        except ValueError as exc:
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=2,
+                stdout="",
+                stderr=str(exc),
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.CLI_SYNTAX_ERROR,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+
+        if modo_efetivo == "criar" and destino.exists():
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=1,
+                stdout="",
+                stderr=f"Arquivo já existe em modo criar: {destino}",
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+
+        try:
+            os.makedirs(destino.parent, mode=0o750, exist_ok=True)
+            novo_texto = str(conteudo if conteudo is not None else "")
+            if modo_efetivo == "anexar" and destino.exists():
+                anterior = destino.read_text(encoding="utf-8", errors="replace")
+                corpo_final = (anterior + novo_texto).encode("utf-8")
+            else:
+                corpo_final = novo_texto.encode("utf-8")
+
+            staging = destino.parent / f".{destino.name}.{os.getpid()}.{threading.get_ident()}.staging"
+            try:
+                fd = os.open(str(staging), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+                try:
+                    view = memoryview(corpo_final)
+                    escrito = 0
+                    while escrito < len(corpo_final):
+                        n = os.write(fd, view[escrito:])
+                        if n <= 0:
+                            raise OSError("Escrita interrompida em escritor_lab.")
+                        escrito += n
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if sys.platform != "win32":
+                    os.chmod(str(staging), 0o640)
+                os.replace(str(staging), str(destino))
+            finally:
+                if staging.exists():
+                    try:
+                        os.unlink(str(staging))
+                    except OSError as exc_unlink:
+                        logger.debug("Falha ao remover staging %s: %s", staging, exc_unlink)
+
+            if not os.path.isfile(str(destino)):
+                raise RuntimeError(f"Verificação pós-escrita falhou: {destino}")
+
+            dados_verificados = Path(destino).read_bytes()
+            sha256_hex = hashlib.sha256(dados_verificados).hexdigest()
+            tamanho_bytes = len(dados_verificados)
+            raiz_res = self.obter_diretorio_artefatos_lab().resolve()
+            rel_txt = str(destino.relative_to(raiz_res)).replace("\\", "/")
+            stdout_txt = (
+                f"[ESCRITOR_LAB] Arquivo gravado e verificado em disco:\n"
+                f"caminho_relativo=Artefatos_Lab/{rel_txt}\n"
+                f"caminho_absoluto={destino}\n"
+                f"modo={modo_efetivo}\n"
+                f"bytes={tamanho_bytes}\n"
+                f"sha256={sha256_hex}"
+            )
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=0,
+                stdout=stdout_txt,
+                stderr="",
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.SUCESSO,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+        except OSError as exc:
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=1,
+                stdout="",
+                stderr=f"Erro de I/O em escritor_lab: {exc}",
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.RUNTIME_ERROR,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )

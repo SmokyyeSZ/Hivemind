@@ -2022,6 +2022,64 @@ class MotherMind:
             """, (spore_dna, geracao, cat_valida, alvo_id, nome, conteudo, confianca, data))
         return True
 
+    def listar_estrategias_recentes(
+        self,
+        alvo_filtro: Optional[str] = None,
+        limite: int = 8,
+        incluir_gerais: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Lista estratégias aprendidas recentes em WAL, opcionalmente isoladas por alvo."""
+        lim = max(1, min(50, int(limite)))
+        alvo_limpo = str(alvo_filtro or "").strip()
+
+        def _ler(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+            if alvo_limpo:
+                if incluir_gerais:
+                    rows = conn.execute(
+                        """
+                        SELECT id, spore_dna, geracao, categoria, alvo_id, nome, conteudo, confianca, data
+                        FROM estrategias
+                        WHERE alvo_id = ? OR alvo_id IN ('local', 'geral', 'colonia')
+                        ORDER BY id DESC LIMIT ?
+                        """,
+                        (alvo_limpo, lim),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT id, spore_dna, geracao, categoria, alvo_id, nome, conteudo, confianca, data
+                        FROM estrategias
+                        WHERE alvo_id = ?
+                        ORDER BY id DESC LIMIT ?
+                        """,
+                        (alvo_limpo, lim),
+                    ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, spore_dna, geracao, categoria, alvo_id, nome, conteudo, confianca, data
+                    FROM estrategias
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+            return [
+                {
+                    "id": int(r[0]),
+                    "spore_dna": str(r[1] or ""),
+                    "geracao": int(r[2] or 1),
+                    "categoria": str(r[3] or ""),
+                    "alvo_id": str(r[4] or ""),
+                    "nome": str(r[5] or ""),
+                    "conteudo": str(r[6] or ""),
+                    "confianca": float(r[7] if r[7] is not None else 0.0),
+                    "data": str(r[8] or ""),
+                }
+                for r in rows
+            ]
+
+        return self.db_gateway.executar_leitura(_ler)
+
     # HIVEMIND-LLM-PATCH: Geração de Estratégias Táticas Assistidas por LLM
     def sintetizar_estrategia_llm(self, contexto_campanha: Dict[str, Any]) -> Optional[int]:
         """

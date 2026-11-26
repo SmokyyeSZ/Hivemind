@@ -1801,20 +1801,28 @@ class CockpitColoniaTUI:
 
                 if badge == "OCIOSO" and not dna and not slot.ferramenta:
                     ln = f"S{slot.slot_id:02d} [OCIOSO] ocioso En={en:.2f} P={slot.confianca_sprt:.2f} 0ms"
+                    pode_sublinha = False
                 else:
                     origem_n = slot.ferramenta or str(getattr(slot, "casta", "") or "spore")
                     alvo_t = f"{origem_n}->{slot.alvo_recurso}" if slot.alvo_recurso else origem_n
                     dna_part = f"{dna} " if dna else ""
                     mic_part = f" {mic[:12]}" if (slot.estado == "EXECUTANDO" and mic) else ""
+                    slot_vivo_ou_retido = bool(slot.estado == "EXECUTANDO" or fase_viva in ("OK", "MORTO"))
+                    pode_sublinha = bool(arq_g and espaco_sub > 0 and (cy + 1) < y_lim and slot_vivo_ou_retido)
+                    gen_inline = (
+                        f" [Spores_Genoma/{os.path.basename(arq_g)[:16]}]"
+                        if (arq_g and slot_vivo_ou_retido and not pode_sublinha)
+                        else ""
+                    )
                     ln = (
-                        f"S{slot.slot_id:02d} [{badge}] {dna_part}{alvo_t}{mic_part} "
+                        f"S{slot.slot_id:02d} [{badge}] {dna_part}{alvo_t}{mic_part}{gen_inline} "
                         f"En:{en:.2f} Par:{par_s:.2f} P={slot.confianca_sprt:.2f} {slot.ultima_latencia_ms:.0f}ms"
                     )
                 grid.escrever_texto(
                     x + 1, cy, ln, fg=cor_st, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
                 )
                 cy += 1
-                if arq_g and espaco_sub > 0 and cy < y_lim and (slot.estado == "EXECUTANDO" or fase_viva in ("OK", "MORTO")):
+                if pode_sublinha:
                     gen_base = os.path.basename(arq_g)
                     sub_ln = f"  └─ Spores_Genoma/{gen_base} Rui:{rui_s:.2f} {mic[:20]}".strip()
                     grid.escrever_texto(
@@ -1876,6 +1884,12 @@ class CockpitColoniaTUI:
         ih = max(1, h - 2)
         itens: List[Tuple[Tuple[int, int, int], str]] = []
 
+        for au in reversed(snap_db.ultimos_audits):
+            acao = str(au.get("acao", "AUDIT"))
+            cor_au = PaletaTriade.MOTHER_BRIGHT if ("ABSTENTION" in acao or "DENY" in acao or "VETO" in acao) else PaletaTriade.TEXT_MUTED
+            det_au = self._mascarar_segredos_prompt(str(au.get("detalhe", "")))
+            itens.append((cor_au, f"[DB#{au.get('id', 0)}] {acao}: {det_au}"))
+
         for ev in eventos_stream:
             niv = str(getattr(getattr(ev, "nivel", None), "value", "INFO"))
             cor = PaletaTriade.YUKI_TEXT
@@ -1888,12 +1902,6 @@ class CockpitColoniaTUI:
             ts_short = str(getattr(ev, "timestamp", ""))[-8:]
             msg_ev = self._mascarar_segredos_prompt(str(getattr(ev, "mensagem", "")))
             itens.append((cor, f"[{ts_short}] {niv[:4]} {msg_ev}"))
-
-        for au in reversed(snap_db.ultimos_audits):
-            acao = str(au.get("acao", "AUDIT"))
-            cor_au = PaletaTriade.MOTHER_BRIGHT if ("ABSTENTION" in acao or "DENY" in acao or "VETO" in acao) else PaletaTriade.TEXT_MUTED
-            det_au = self._mascarar_segredos_prompt(str(au.get("detalhe", "")))
-            itens.append((cor_au, f"[DB#{au.get('id', 0)}] {acao}: {det_au}"))
 
         if not itens:
             itens.append((PaletaTriade.TEXT_MUTED, "Aguardando eventos da colônia ou mutações em hivemind.db..."))

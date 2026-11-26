@@ -1361,6 +1361,8 @@ class OllamaAdapter(BaseLLMAdapter):
         mensagens: Sequence[Dict[str, str]],
         timeout_s: Optional[float] = None,
         callback_progresso: Optional[Callable[[float, int], None]] = None,
+        num_predict_override: Optional[int] = None,
+        temperature_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Invoca `POST /api/chat` com `format='json'`, `temperature=0.1` e
@@ -1379,6 +1381,14 @@ class OllamaAdapter(BaseLLMAdapter):
         ctx_hash = hashlib.sha256(
             json.dumps(msgs_norm, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
+
+        opts_extra: Dict[str, Any] = {
+            "temperature": 0.1 if temperature_override is None else float(temperature_override)
+        }
+        if num_predict_override is not None:
+            if isinstance(num_predict_override, bool) or int(num_predict_override) <= 0:
+                raise ValueError(f"num_predict_override deve ser inteiro > 0 (recebido: {num_predict_override!r}).")
+            opts_extra["num_predict"] = int(num_predict_override)
 
         usar_stream = callback_progresso is not None
         ultimo_raw = ""
@@ -1404,7 +1414,7 @@ class OllamaAdapter(BaseLLMAdapter):
                 messages=msgs_envio,
                 stream=usar_stream,
                 fmt="json",
-                options_extra={"temperature": 0.1},
+                options_extra=opts_extra,
             )
             dados, tokens, latencia, erro = self._executar_requisicao_threaded(
                 payload, to, callback_progresso=callback_progresso
@@ -1435,6 +1445,8 @@ class OllamaAdapter(BaseLLMAdapter):
         contexto_estado: str = "",
         timeout_s: Optional[float] = None,
         callback_progresso: Optional[Callable[[float, int], None]] = None,
+        num_predict_override: Optional[int] = None,
+        temperature_override: Optional[float] = None,
     ) -> Tuple[str, int, int]:
         """
         Consulta natural ativa via `POST /api/chat` sobrescrevendo o `SYSTEM` do Modelfile.
@@ -1446,6 +1458,13 @@ class OllamaAdapter(BaseLLMAdapter):
             if contexto_estado.strip()
             else str(pergunta)
         )
+        opts_extra: Dict[str, Any] = {
+            "temperature": 0.2 if temperature_override is None else float(temperature_override)
+        }
+        if num_predict_override is not None:
+            if isinstance(num_predict_override, bool) or int(num_predict_override) <= 0:
+                raise ValueError(f"num_predict_override deve ser inteiro > 0 (recebido: {num_predict_override!r}).")
+            opts_extra["num_predict"] = int(num_predict_override)
         usar_stream = callback_progresso is not None
         payload = self._construir_payload_chat(
             messages=[
@@ -1453,7 +1472,7 @@ class OllamaAdapter(BaseLLMAdapter):
                 {"role": "user", "content": corpo_user},
             ],
             stream=usar_stream,
-            options_extra={"temperature": 0.2},
+            options_extra=opts_extra,
         )
         ctx_hash = hashlib.sha256(corpo_user.encode("utf-8")).hexdigest()
         dados, tokens, latencia, erro = self._executar_requisicao_threaded(

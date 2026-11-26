@@ -235,3 +235,6 @@ dataset_mothermind_*.jsonl
 
 # Spore disk genomes (runtime artifacts)
 Spores_Genoma/
+
+# Controlled lab artifacts generated at runtime via escritor_lab
+Artefatos_Lab/
