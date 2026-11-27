@@ -1,0 +1,396 @@
+"""
+Coordenador da Tríade ML (Yuki ML + Nythral ML -> MotherMind LLM).
+
+Orquestra o ciclo fechado em < 1 ms na CPU:
+1. Constrói `EstadoSituacionalAlvo` (14 features) e `ContextoFerramentaML` (10 features)
+   a partir da telemetria real da sessão/alvo;
+2. Consulta Yuki ML (Top-3 táticas Red Team + lista a evitar) e Nythral ML (melhor receita
+   de flags + timeout por ferramenta recomendada);
+3. Formata `[BRIEFING_TRIADE_ML]` ultracompacto (~55–85 tokens) para a MotherMind;
+4. Após cada execução real (CLI, onda de Spores ou coleta SSH), dispara aprendizado
+   simultâneo em Yuki ML (descoberta tática) e Nythral ML (eficiência/yield da ferramenta),
+   auditando tudo no `LoggerOperacionalSessao`.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from Core.ml_nythral_ferramentas import (
+        ContextoFerramentaML,
+        MotorMLFerramentasNythral,
+        RecomendacaoFerramentaNythral,
+    )
+    from Core.ml_yuki_taticas import (
+        EstadoSituacionalAlvo,
+        MotorMLTaticasYuki,
+        RecomendacaoTaticaYuki,
+    )
+except ImportError:
+    from ml_nythral_ferramentas import (  # type: ignore
+        ContextoFerramentaML,
+        MotorMLFerramentasNythral,
+        RecomendacaoFerramentaNythral,
+    )
+    from ml_yuki_taticas import (  # type: ignore
+        EstadoSituacionalAlvo,
+        MotorMLTaticasYuki,
+        RecomendacaoTaticaYuki,
+    )
+
+logger = logging.getLogger("Hivemind.CoordenadorTriadeML")
+
+
+def _eh_local_ou_privado(alvo: str) -> Tuple[bool, bool]:
+    s = str(alvo or "").strip().lower()
+    if not s or s in ("local", "localhost", "127.0.0.1", "::1"):
+        return True, False
+    try:
+        ip = ipaddress.ip_address(s.split("/", 1)[0])
+        if ip.is_loopback:
+            return True, False
+        return False, bool(ip.is_private)
+    except ValueError:
+        return False, s.endswith((".local", ".lan", ".internal", ".lab"))
+
+
+class CoordenadorTriadeML:
+    """Ponte operacional entre Yuki ML, Nythral ML e o planejador LLM da MotherMind."""
+
+    def __init__(self, mother: Any) -> None:
+        self.mother = mother
+
+    def _obter_yuki_ml(self) -> Optional[MotorMLTaticasYuki]:
+        yuki = getattr(self.mother, "yuki", None)
+        motor = getattr(yuki, "ml_taticas", None) if yuki is not None else None
+        return motor if isinstance(motor, MotorMLTaticasYuki) else None
+
+    def _obter_nythral_ml(self) -> Optional[MotorMLFerramentasNythral]:
+        nyth = getattr(self.mother, "nythral", None)
+        motor = getattr(nyth, "ml_ferramentas", None) if nyth is not None else None
+        return motor if isinstance(motor, MotorMLFerramentasNythral) else None
+
+    def construir_estado_e_contexto(
+        self,
+        alvo_missao: str = "",
+        mapa_endpoints_ext: Optional[Mapping[Tuple[str, int], Any]] = None,
+        resumo_firewall_ext: Optional[Mapping[str, Any]] = None,
+        postura_interna: Optional[Any] = None,
+        ssh_disponivel: bool = False,
+        postura_missao: str = "RED",
+        paranoia_atual: float = 0.0,
+        tatica_anterior: str = "",
+        taticas_executadas: Sequence[str] = (),
+        rate_limit_policy: int = 0,
+        timeout_max_policy: float = 0.0,
+    ) -> Tuple[EstadoSituacionalAlvo, ContextoFerramentaML]:
+        alvo_s = str(alvo_missao or "").strip()
+        eh_local, eh_priv = _eh_local_ou_privado(alvo_s)
+        eps = list((mapa_endpoints_ext or {}).values())
+        n_open = 0
+        n_filt_exp = 0
+        tem_http = False
+        tem_https = False
+        tem_ssh = False
+        tem_altos = False
+        waf_sinal = 0.0
+
+        for ep in eps:
+            est = str(getattr(ep, "estado_porta", "open") or "open").lower()
+            porta = int(getattr(ep, "porta", 0) or 0)
+            srv = str(getattr(ep, "servico", "") or "").lower()
+            if est == "filtered":
+                n_filt_exp += 1
+            else:
+                n_open += 1
+            if porta in (80, 8000, 8080, 8081, 3000, 5000) or ("http" in srv and "https" not in srv):
+                tem_http = True
+            if porta in (443, 8443, 9443) or "https" in srv or "ssl" in srv or "tls" in srv:
+                tem_https = True
+            if porta == 22 or "ssh" in srv:
+                tem_ssh = True
+            if porta > 1024:
+                tem_altos = True
+            sw = getattr(ep, "superficie_web_resumo", None)
+            if isinstance(sw, Mapping) and (sw.get("waf_detectado") or int(sw.get("http_403_count", 0) or 0) >= 3):
+                waf_sinal = 1.0
+
+        fw_info = resumo_firewall_ext or {}
+        n_filt_ocultas = int(fw_info.get("filtered_ocultas", 0) or 0)
+        fw_det = bool(fw_info.get("firewall_detectado", False)) or n_filt_exp > 0 or n_filt_ocultas > 0
+        portas_filt_norm = min(1.0, (n_filt_exp * 0.4) + (n_filt_ocultas / 1000.0)) if fw_det else 0.0
+
+        eh_root = False
+        try:
+            if hasattr(os, "geteuid"):
+                eh_root = (os.geteuid() == 0)
+        except OSError:
+            eh_root = False
+
+        harness = getattr(self.mother, "terminal_harness", None)
+        wl_path = ""
+        tem_wl = False
+        if harness is not None and hasattr(harness, "localizar_wordlist_web"):
+            try:
+                p_wl = harness.localizar_wordlist_web()
+                if p_wl is not None and Path(p_wl).is_file():
+                    wl_path = str(p_wl)
+                    tem_wl = True
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("[TRIADE-ML] Localização de wordlist ignorada: %s", exc)
+
+        postura_red_v = 1.0 if str(postura_missao or "RED").strip().upper() != "BLUE" else -1.0
+        fase_ext_feita = 1.0 if (eps or fw_det) else 0.0
+        fase_int_feita = (
+            1.0
+            if (postura_interna is not None and getattr(postura_interna, "status_coleta", "") in ("OK", "PARCIAL"))
+            else 0.0
+        )
+
+        estado = EstadoSituacionalAlvo(
+            tem_ip_alvo=1.0 if (alvo_s and alvo_s != "local") else 0.0,
+            alvo_local=1.0 if eh_local else 0.0,
+            portas_abertas_norm=min(1.0, n_open / 10.0),
+            portas_filtered_norm=portas_filt_norm,
+            tem_http=1.0 if tem_http else 0.0,
+            tem_https=1.0 if tem_https else 0.0,
+            tem_ssh=1.0 if tem_ssh else 0.0,
+            tem_cred_ssh=1.0 if ssh_disponivel else 0.0,
+            tem_servicos_altos=1.0 if tem_altos else 0.0,
+            waf_ou_403=waf_sinal,
+            paranoia_campo=max(0.0, min(1.0, float(paranoia_atual))),
+            postura_red=postura_red_v,
+            fase_ext_feita=fase_ext_feita,
+            fase_int_feita=fase_int_feita,
+            tem_wordlist=tem_wl,
+            tatica_anterior=str(tatica_anterior or ""),
+            taticas_ja_executadas=tuple(str(t) for t in taticas_executadas),
+        )
+        ctx = ContextoFerramentaML(
+            alvo_local=1.0 if eh_local else 0.0,
+            alvo_remoto_priv=1.0 if eh_priv else 0.0,
+            rtt_alto=0.0,
+            fw_filtrado=1.0 if fw_det else 0.0,
+            tem_http=1.0 if (tem_http or tem_https) else 0.0,
+            tem_ssh=1.0 if (tem_ssh or ssh_disponivel) else 0.0,
+            eh_root=1.0 if eh_root else 0.0,
+            paranoia=max(0.0, min(1.0, float(paranoia_atual))),
+            postura_red=1.0 if postura_red_v > 0.0 else 0.0,
+            tem_wordlist=tem_wl,
+            caminho_wordlist=wl_path,
+            rate_limit_policy=int(rate_limit_policy or 0),
+            timeout_max_policy=float(timeout_max_policy or 0.0),
+        )
+        return estado, ctx
+
+    def gerar_briefing_compacto(
+        self,
+        estado: EstadoSituacionalAlvo,
+        ctx: ContextoFerramentaML,
+        alvo_missao: str = "",
+        top_k: int = 3,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Gera bloco `[BRIEFING_TRIADE_ML]` compacto (~55–85 tokens) + payload estruturado."""
+        yuki_ml = self._obter_yuki_ml()
+        nyth_ml = self._obter_nythral_ml()
+        if yuki_ml is None and nyth_ml is None:
+            return "", {}
+
+        recs_yuki: List[RecomendacaoTaticaYuki] = []
+        evitar: List[str] = []
+        if yuki_ml is not None:
+            recs_yuki, evitar = yuki_ml.recomendar_taticas(estado, top_k=top_k)
+
+        ferramentas_alvo: List[str] = []
+        for ry in recs_yuki:
+            for f_nm in ry.ferramentas_preferidas:
+                if f_nm not in ferramentas_alvo:
+                    ferramentas_alvo.append(f_nm)
+        if not ferramentas_alvo:
+            ferramentas_alvo = ["nmap", "curl"]
+
+        recs_nyth: List[RecomendacaoFerramentaNythral] = []
+        if nyth_ml is not None:
+            for f_nm in ferramentas_alvo[:3]:
+                rn = nyth_ml.recomendar_receita(f_nm, ctx, alvo=alvo_missao)
+                if rn is not None:
+                    recs_nyth.append(rn)
+
+        yuki_partes = [
+            f"{r.tatica_id}({r.mitre_id},p={r.probabilidade:.2f}->{r.ferramentas_preferidas[0]})"
+            for r in recs_yuki
+        ]
+        nyth_partes = [
+            f"{r.ferramenta}:{' '.join(r.args_resolvidos) or '(padrao)'}(t={int(r.timeout_sugerido_s)}s,ok={r.taxa_sucesso:.2f})"
+            for r in recs_nyth
+        ]
+        evitar_txt = f" evitar=[{','.join(evitar[:3])}]" if evitar else ""
+        briefing_str = (
+            f"[BRIEFING_TRIADE_ML] yuki=[{'; '.join(yuki_partes)}]{evitar_txt} | "
+            f"nythral=[{'; '.join(nyth_partes)}]"
+        )
+        payload = {
+            "yuki": [
+                {
+                    "tatica_id": r.tatica_id,
+                    "mitre_id": r.mitre_id,
+                    "prob": r.probabilidade,
+                    "peso_mlp": r.peso_mlp_aplicado,
+                    "ferramentas": list(r.ferramentas_preferidas),
+                }
+                for r in recs_yuki
+            ],
+            "evitar": evitar[:4],
+            "nythral": [
+                {
+                    "ferramenta": r.ferramenta,
+                    "receita_id": r.receita_id,
+                    "args": list(r.args_resolvidos),
+                    "timeout_s": r.timeout_sugerido_s,
+                    "score_ucb": r.score_ucb,
+                }
+                for r in recs_nyth
+            ],
+        }
+        return briefing_str, payload
+
+    def sugerir_timeout_nythral(
+        self,
+        ferramenta: str,
+        ctx: ContextoFerramentaML,
+        alvo_missao: str = "",
+    ) -> Optional[float]:
+        nyth_ml = self._obter_nythral_ml()
+        if nyth_ml is None:
+            return None
+        rec = nyth_ml.recomendar_receita(ferramenta, ctx, alvo=alvo_missao)
+        return float(rec.timeout_sugerido_s) if rec is not None else None
+
+    @staticmethod
+    def inferir_tatica_de_ferramenta(
+        ferramenta: str,
+        args: Sequence[str] = (),
+        postura_missao: str = "RED",
+        fase_missao: str = "GERAL",
+    ) -> str:
+        nome = Path(str(ferramenta or "")).stem.lower()
+        args_s = [str(a).strip() for a in args if str(a).strip()]
+        if str(postura_missao or "RED").strip().upper() == "BLUE" and nome == "defensor_blue":
+            return "auditoria_defensiva_blue"
+        if nome == "conector_interno" or fase_missao == "FASE_INTERNA":
+            return "coleta_interna_ssh_postura"
+        if nome == "nmap":
+            if "-sn" in args_s:
+                return "descoberta_rede_cidr"
+            if any(a in ("-p-", "-p1-65535", "-p0-65535") for a in args_s) or (
+                "-p" in args_s and any(a in ("-", "1-65535", "0-65535") for a in args_s)
+            ):
+                return "recon_portas_ocultas_full"
+            if any(a in ("-sV", "-sC", "-A") for a in args_s):
+                return "enumeracao_servicos_versao"
+            return "recon_portas_inicial"
+        if nome in ("curl", "web_sonda"):
+            return "mapeamento_web_wahh2e"
+        if nome in ("ffuf", "gobuster"):
+            return "fuzzing_web_wordlist"
+        if nome in ("openssl", "tls_sonda"):
+            return "auditoria_tls_certificado"
+        if nome == "ip":
+            return "descoberta_rede_cidr"
+        if nome in ("ncat", "nc", "tcp_sonda", "probe"):
+            return "inspecao_protocolos_brutos"
+        return "recon_portas_inicial"
+
+    def registrar_feedback_execucao(
+        self,
+        estado: EstadoSituacionalAlvo,
+        ctx: ContextoFerramentaML,
+        ferramenta: str,
+        args_usados: Sequence[str],
+        rc: Optional[int],
+        causa: str,
+        duracao_ms: float,
+        novas_portas_open: int = 0,
+        novas_portas_filtered: int = 0,
+        novos_banners_ou_rotas: int = 0,
+        novos_sockets_internos: int = 0,
+        tatica_id: Optional[str] = None,
+        tatica_anterior: str = "",
+        timeout_s: float = 30.0,
+        bloqueio_prereq: bool = False,
+        logger_operacional: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Alimenta simultaneamente Yuki ML e Nythral ML após cada execução real."""
+        t_id = tatica_id or self.inferir_tatica_de_ferramenta(
+            ferramenta, args_usados, postura_missao="RED" if estado.postura_red > 0 else "BLUE"
+        )
+        evidencias_tot = (
+            max(0, int(novas_portas_open))
+            + max(0, int(novas_portas_filtered))
+            + max(0, int(novos_banners_ou_rotas))
+            + max(0, int(novos_sockets_internos))
+        )
+        sucesso_exec = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
+
+        res_nyth: Dict[str, Any] = {}
+        r_nyth: Optional[float] = None
+        nyth_ml = self._obter_nythral_ml()
+        if nyth_ml is not None:
+            res_nyth = nyth_ml.registrar_execucao_real(
+                ferramenta=ferramenta,
+                args_usados=args_usados,
+                ctx=ctx,
+                rc=rc,
+                causa=causa,
+                duracao_ms=duracao_ms,
+                evidencias_novas=evidencias_tot,
+                timeout_s=timeout_s,
+            )
+            r_nyth = float(res_nyth.get("recompensa", 0.0))
+
+        res_yuki: Dict[str, Any] = {}
+        r_yuki: Optional[float] = None
+        yuki_ml = self._obter_yuki_ml()
+        if yuki_ml is not None:
+            r_yuki = yuki_ml.calcular_recompensa_tatica(
+                novas_portas_open=novas_portas_open,
+                novas_portas_filtered=novas_portas_filtered,
+                novos_banners_ou_rotas=novos_banners_ou_rotas,
+                novos_sockets_internos=novos_sockets_internos,
+                sucesso_execucao=sucesso_exec,
+                redundante=(t_id in estado.taticas_ja_executadas and evidencias_tot == 0),
+                bloqueio_waf_ou_prereq=bloqueio_prereq,
+            )
+            res_yuki = yuki_ml.registrar_episodio(
+                estado=estado,
+                tatica_id=t_id,
+                recompensa=r_yuki,
+                tatica_anterior=tatica_anterior or estado.tatica_anterior or "INICIO",
+            )
+
+        detalhes = {
+            "ferramenta": ferramenta,
+            "tatica_id": t_id,
+            "evidencias_novas": evidencias_tot,
+            "receita_nythral": res_nyth.get("receita_id", ""),
+            "receita_promovida": bool(res_nyth.get("promovida", False)),
+            "receitas_arquivadas": list(res_nyth.get("arquivadas", ())),
+            "episodios_yuki": res_yuki.get("episodios_reais", 0),
+            "peso_mlp_yuki": res_yuki.get("peso_mlp", 0.0),
+        }
+        if logger_operacional is not None and hasattr(logger_operacional, "registrar_aprendizado_ml"):
+            logger_operacional.registrar_aprendizado_ml(r_yuki, r_nyth, detalhes)
+
+        return {
+            "tatica_id": t_id,
+            "r_yuki": r_yuki,
+            "r_nythral": r_nyth,
+            "yuki": res_yuki,
+            "nythral": res_nyth,
+            "detalhes": detalhes,
+        }

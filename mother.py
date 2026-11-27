@@ -266,6 +266,8 @@ class MotherMind:
                 db_lock=self._db_lock,
                 db_gateway=self.db_gateway,
             )
+            self.llm_adapter_planejador: Optional[BaseLLMAdapter] = None
+            self.aviso_dual_model: Optional[str] = None
             if llm_adapter is not None:
                 self.llm_adapter = llm_adapter
                 if hasattr(self.llm_adapter, "vincular_governanca"):
@@ -286,11 +288,35 @@ class MotherMind:
                     skill_registry=self.skill_registry,
                     db_path=None,
                 )
+                if getattr(cfg_llm, "modelo_planejador", None):
+                    from Core.llm_factory import aviso_dual_model_ollama
+
+                    self.llm_adapter_planejador = FabricaAdaptadorLLM.criar_planejador_dual_model(
+                        config=cfg_llm,
+                        db_gateway=self.db_gateway,
+                        context_builder=self.context_builder,
+                        training_pipeline=self.training_pipeline,
+                        skill_registry=self.skill_registry,
+                    )
+                    if self.llm_adapter_planejador is not None:
+                        self.aviso_dual_model = aviso_dual_model_ollama(
+                            cfg_llm.modelo, cfg_llm.modelo_planejador
+                        )
+                        if self.aviso_dual_model:
+                            logger.warning("%s", self.aviso_dual_model)
             self.terminal_harness = TerminalToolHarness(
                 db_gateway=self.db_gateway,
                 policy_engine=self.policy_engine,
                 llm_adapter=self.llm_adapter,
             )
+            self.logger_operacional: Optional[Any] = None
+            from Core.coordenador_triade_ml import CoordenadorTriadeML
+            from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
+            from Core.ml_yuki_taticas import MotorMLTaticasYuki
+
+            self.yuki.vincular_ml_taticas(MotorMLTaticasYuki(db_gateway=self.db_gateway))
+            self.nythral.vincular_ml_ferramentas(MotorMLFerramentasNythral(db_gateway=self.db_gateway))
+            self.coordenador_triade = CoordenadorTriadeML(self)
         except Exception:
             self.fechar()
             raise
@@ -3394,12 +3420,22 @@ class MotherMind:
                 return
             self._fechado = True
             adaptador = self.llm_adapter
+            adaptador_plan = getattr(self, "llm_adapter_planejador", None)
+            self.llm_adapter_planejador = None
             colonia = self._colonia_viva
             self._colonia_viva = None
             harness = self.terminal_harness
+            log_op = getattr(self, "logger_operacional", None)
+            self.logger_operacional = None
 
         erro_enc: Optional[BaseException] = None
         try:
+            if log_op is not None and hasattr(log_op, "fechar"):
+                try:
+                    log_op.fechar()
+                except Exception as exc:
+                    erro_enc = exc
+                    logger.warning("[MOTHERMIND] Falha ao fechar LoggerOperacionalSessao: %s", exc)
             if colonia is not None and hasattr(colonia, "parar"):
                 try:
                     colonia.parar(aguardar_s=5.0)
@@ -3412,6 +3448,12 @@ class MotherMind:
                 except Exception as exc:
                     erro_enc = exc
                     logger.warning("[MOTHERMIND] Falha ao abortar execuções ativas: %s", exc)
+            if adaptador_plan is not None and hasattr(adaptador_plan, "fechar"):
+                try:
+                    adaptador_plan.fechar()
+                except Exception as exc:
+                    erro_enc = exc
+                    logger.warning("[MOTHERMIND] Falha ao fechar adaptador planejador Dual-Model: %s", exc)
             if adaptador is not None and hasattr(adaptador, "fechar"):
                 try:
                     adaptador.fechar()

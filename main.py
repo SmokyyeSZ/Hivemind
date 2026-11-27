@@ -52,6 +52,7 @@ from Core.console_soberano import MotherMindConsoleWorker, ProcessadorSoberanoMo
 from Core.escudo_simplex import DominioOperacional, ModoOperacaoSpore
 from Core.intelligence_gatherer import IntelligenceGatherer
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
+from Core.logger_operacional import LoggerOperacionalSessao
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.skill_registry import SkillRegistry
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
@@ -193,6 +194,7 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
             modo=ModoBackendLLM.OLLAMA,
             endpoint_url=getattr(args, "endpoint", "http://127.0.0.1:11434"),
             modelo=getattr(args, "modelo", "mothermind"),
+            modelo_planejador=getattr(args, "modelo_planejador", None),
             timeout_segundos=timeout_llm,
             exigir_disponibilidade=True,
             validar_tags_boot=True,
@@ -270,6 +272,8 @@ def _instanciar_mothermind_cli(
             silencioso=silencioso,
             config_llm=cfg_llm,
         )
+        if getattr(mother, "aviso_dual_model", None) and not usar_json:
+            sys.stderr.write(f"{mother.aviso_dual_model}\n")
         return mother, int(CodigoSaidaCLI.SUCESSO)
     except ValueError as exc:
         return None, _emitir_erro_estruturado(
@@ -576,6 +580,44 @@ def _cmd_meta(args: argparse.Namespace) -> int:
             )
         finally:
             mother_tr.fechar()
+
+    if acao == "treinar-triade":
+        mother_tr_ml: Optional[MotherMind] = None
+        try:
+            mother_tr_ml = MotherMind(db_path=db_path, silencioso=True)
+            from Core.academia_recon import AcademiaReconMotherMind
+
+            academia = AcademiaReconMotherMind(mother=mother_tr_ml)
+            epocas_r = max(1, int(getattr(args, "epocas", 2) or 2))
+            res_ml = academia.treinar_triade_offline(epocas_replay=epocas_r)
+            if usar_json:
+                _emitir_saida(res_ml, usar_json=True)
+            else:
+                yk = res_ml["yuki"]
+                ny = res_ml["nythral"]
+                _emitir_saida(
+                    (
+                        f"[META-TREINAR-TRIADE] Offline concluído (0 tokens LLM) | "
+                        f"dossies={res_ml['dossies_replayed']} tool_logs={res_ml['tool_logs_replayed']} "
+                        f"livros={res_ml['priors_curriculo_livros']} | "
+                        f"Yuki(epis={yk['episodios_reais']}, w_mlp={yk['peso_mlp_atual']:.2f}, "
+                        f"H={yk['entropia_mlp_neutra']:.3f}, sha256_ok={yk['integridade_sha256_ok']}) | "
+                        f"Nythral(receitas={ny['receitas_ativas']}, execs={ny['total_execucoes_aprendidas']})"
+                    ),
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+            return _emitir_erro_estruturado(
+                "meta:treinar-triade",
+                str(exc),
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+        finally:
+            if mother_tr_ml is not None:
+                mother_tr_ml.fechar()
 
     if acao == "export-dataset":
         if not os.path.isfile(db_path):
@@ -1666,7 +1708,19 @@ def _executar_dossie_acao(
                 return cod_boot
             fechar_final = True
 
+        log_op_dos: Optional[LoggerOperacionalSessao] = None
         try:
+            if getattr(mother_run, "logger_operacional", None) is None:
+                try:
+                    mod_dos = str(getattr(getattr(mother_run, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
+                    log_op_dos = LoggerOperacionalSessao(
+                        modo="dossie",
+                        db_path=db_path,
+                        modelo_llm=mod_dos,
+                    )
+                    mother_run.logger_operacional = log_op_dos
+                except OSError as exc_log_d:
+                    logger.debug("[DOSSIE] Logger operacional desativado por erro de I/O: %s", exc_log_d)
             resp = mother_run.executar_analise_completa_servidor(
                 alvo=alvo,
                 ssh_config=ssh_cfg,
@@ -1834,6 +1888,16 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         return cod_boot
 
     try:
+        if getattr(mother, "logger_operacional", None) is None:
+            try:
+                mod_sh = str(getattr(getattr(mother, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
+                mother.logger_operacional = LoggerOperacionalSessao(
+                    modo="shell",
+                    db_path=db_path,
+                    modelo_llm=mod_sh,
+                )
+            except OSError as exc_log_sh:
+                logger.debug("[SHELL] Logger operacional desativado por erro de I/O: %s", exc_log_sh)
         if args.max_spores is not None and mother.policy_engine is not None:
             mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
         orq = OrquestradorColoniaViva(mother)
@@ -2080,10 +2144,25 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         if args.max_spores is not None and mother.policy_engine is not None:
             mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
 
+        if getattr(mother, "logger_operacional", None) is None:
+            try:
+                mod_ui = str(getattr(getattr(mother, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
+                mother.logger_operacional = LoggerOperacionalSessao(
+                    modo="ui",
+                    db_path=db_path,
+                    modelo_llm=mod_ui,
+                )
+            except OSError as exc_log_ui:
+                logger.debug("[UI] Logger operacional desativado por erro de I/O: %s", exc_log_ui)
+
         orq = OrquestradorColoniaViva(mother, telemetria=telemetria)
         orq.iniciar()
 
-        proc = ProcessadorSoberanoMotherMind(mother=mother, colonia=orq)
+        proc = ProcessadorSoberanoMotherMind(
+            mother=mother,
+            colonia=orq,
+            logger_operacional=getattr(mother, "logger_operacional", None),
+        )
         worker = MotherMindConsoleWorker(proc)
         worker.iniciar()
 
@@ -2136,6 +2215,7 @@ def _adicionar_flags_llm(
 ) -> None:
     dflt_modo = modo_padrao if usar_default_global else argparse.SUPPRESS
     dflt_mod = "mothermind" if usar_default_global else argparse.SUPPRESS
+    dflt_mod_plan = None if usar_default_global else argparse.SUPPRESS
     dflt_end = "http://127.0.0.1:11434" if usar_default_global else argparse.SUPPRESS
     dflt_timeout = 120.0 if usar_default_global else argparse.SUPPRESS
     dflt_gguf = None if usar_default_global else argparse.SUPPRESS
@@ -2150,7 +2230,16 @@ def _adicionar_flags_llm(
         choices=("legado", "ollama", "llamacpp"),
         help=f"Backend LLM (padrão neste comando: {modo_padrao}).",
     )
-    p.add_argument("--modelo", default=dflt_mod, help="Nome do modelo Ollama.")
+    p.add_argument("--modelo", default=dflt_mod, help="Nome do modelo Ollama principal (síntese/código).")
+    p.add_argument(
+        "--modelo-planejador",
+        dest="modelo_planejador",
+        default=dflt_mod_plan,
+        help=(
+            "Modelo Ollama leve opcional para passos curtos ReAct JSON (ex.: qwen2.5-coder:3b). "
+            "Configure OLLAMA_MAX_LOADED_MODELS=2 no Ollama para evitar thrashing em RAM."
+        ),
+    )
     p.add_argument("--endpoint", default=dflt_end, help="Endpoint HTTP do Ollama.")
     p.add_argument(
         "--timeout-llm",
@@ -2397,6 +2486,163 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     _adicionar_flags_llm(p_dexp, False, modo_padrao="ollama")
 
 
+def _cmd_ml(args: argparse.Namespace) -> int:
+    """Inspeção e gestão dos motores ML da Tríade (Yuki ML + Nythral ML) no SQLite WAL."""
+    acao = str(getattr(args, "acao_ml", "status"))
+    db_path = str(getattr(args, "db", "hivemind.db"))
+    usar_json = bool(getattr(args, "json", False))
+    gw: Optional[GerenciadorSQLiteWAL] = None
+    try:
+        from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
+        from Core.ml_yuki_taticas import MotorMLTaticasYuki
+
+        gw = GerenciadorSQLiteWAL(db_path)
+        yuki_ml = MotorMLTaticasYuki(db_gateway=gw)
+        nyth_ml = MotorMLFerramentasNythral(db_gateway=gw)
+
+        if acao == "status":
+            payload = {
+                "db_path": os.path.abspath(db_path),
+                "yuki": yuki_ml.obter_resumo_status(),
+                "nythral": nyth_ml.obter_resumo_status(),
+            }
+            if usar_json:
+                _emitir_saida(payload, usar_json=True)
+            else:
+                yk = payload["yuki"]
+                ny = payload["nythral"]
+                linhas = [
+                    f"[ML-STATUS] DB={payload['db_path']}",
+                    f"  Yuki ML    : episodios={yk['episodios_reais']} | peso_mlp={yk['peso_mlp_atual']:.2f} "
+                    f"(warmup={yk['episodios_warmup']}) | lr={yk['taxa_aprendizado']} | "
+                    f"H={yk['entropia_mlp_neutra']:.3f} | replay={yk['buffer_replay']} | "
+                    f"sha256_ok={yk['integridade_sha256_ok']}",
+                    f"  Nythral ML : ativas={ny['receitas_ativas']} (teto={ny['teto_receitas_por_ferramenta']}/tool) | "
+                    f"arquivadas={ny['receitas_arquivadas']} | execs={ny['total_execucoes_aprendidas']} | "
+                    f"taxa_ok={ny['taxa_sucesso_global']:.2f} | penalidades={ny['penalidades_flags_ativas']}",
+                ]
+                _emitir_saida("\n".join(linhas), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "inspect":
+            ferr = getattr(args, "ferramenta", None)
+            if ferr:
+                payload_i = {
+                    "db_path": os.path.abspath(db_path),
+                    "nythral_ferramenta": nyth_ml.inspecionar_ferramenta(str(ferr)),
+                    "yuki": yuki_ml.obter_resumo_status(),
+                }
+            else:
+                payload_i = {
+                    "db_path": os.path.abspath(db_path),
+                    "receitas_ativas": nyth_ml.listar_receitas(apenas_ativas=True),
+                    "yuki": yuki_ml.obter_resumo_status(),
+                }
+            if usar_json:
+                _emitir_saida(payload_i, usar_json=True)
+            else:
+                if ferr:
+                    info = payload_i["nythral_ferramenta"]
+                    linhas = [
+                        f"[ML-INSPECT] ferramenta={info['ferramenta']} ativas={info['total_ativas']}/{info['teto_receitas_ativas']} "
+                        f"arquivadas={info['total_arquivadas']}"
+                    ]
+                    for r in info["receitas_ativas"]:
+                        linhas.append(
+                            f"  - {r['receita_id']} args={r['args_template']} to={r['timeout_sugerido_s']}s "
+                            f"usos={r['usos']} ok={r['taxa_sucesso']:.2f} r_med={r['recompensa_media']:+.3f}"
+                        )
+                    for pen in info["penalidades_flags"]:
+                        linhas.append(
+                            f"  ! flag={pen['flag']} ctx={pen['contexto']} pen={pen['penalidade']:.2f} causa={pen['ultima_causa']}"
+                        )
+                    _emitir_saida("\n".join(linhas), usar_json=False)
+                else:
+                    linhas = [f"[ML-INSPECT] Total receitas ativas={len(payload_i['receitas_ativas'])}"]
+                    for r in payload_i["receitas_ativas"][:25]:
+                        linhas.append(
+                            f"  - {r['receita_id']} ({r['ferramenta']}) usos={r['usos']} r_med={r['recompensa_media']:+.3f}"
+                        )
+                    _emitir_saida("\n".join(linhas), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "reset":
+            alvo_res = str(getattr(args, "alvo", "ambos") or "ambos").lower()
+            resetados: List[str] = []
+            if alvo_res in ("yuki", "ambos"):
+                yuki_ml.resetar()
+                resetados.append("yuki")
+            if alvo_res in ("nythral", "ambos"):
+                nyth_ml.resetar()
+                resetados.append("nythral")
+            payload_r = {"resetados": resetados, "db_path": os.path.abspath(db_path)}
+            _emitir_saida(
+                payload_r if usar_json else f"[ML-RESET] Motores reiniciados: {', '.join(resetados)}",
+                usar_json=usar_json,
+            )
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        return _emitir_erro_estruturado(
+            "ml", f"Ação ml desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+        return _emitir_erro_estruturado(
+            f"ml:{acao}", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
+        )
+    finally:
+        if gw is not None:
+            gw.fechar()
+
+
+def _cmd_logs(args: argparse.Namespace) -> int:
+    """Inspeciona trilhas operacionais forenses (`Logs_Operacionais/`)."""
+    from Core.logger_operacional import ler_sessao_operacional, listar_sessoes_operacionais
+
+    acao = str(getattr(args, "acao_logs", "list"))
+    usar_json = bool(getattr(args, "json", False))
+    dir_logs = getattr(args, "dir", None)
+    try:
+        if acao == "list":
+            sessoes = listar_sessoes_operacionais(dir_logs=dir_logs)
+            payload = {"total": len(sessoes), "sessoes": sessoes}
+            if usar_json:
+                _emitir_saida(payload, usar_json=True)
+            else:
+                linhas = [f"[LOGS-OPERACIONAIS] Total={len(sessoes)} sessão(ões)"]
+                for s in sessoes[:30]:
+                    linhas.append(
+                        f"  - {s.get('session_id')} | modo={s.get('modo', '?')} | "
+                        f"inicio={s.get('iniciado_em', '?')} | md={s.get('md_bytes', 0)}B | jsonl={s.get('jsonl_bytes', 0)}B"
+                    )
+                _emitir_saida("\n".join(linhas), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao in ("show", "tail"):
+            seletor = str(getattr(args, "seletor", "ultima") or "ultima")
+            fmt = str(getattr(args, "formato", "md") or "md")
+            linhas_n = getattr(args, "linhas", None)
+            if acao == "tail" and linhas_n is None:
+                linhas_n = 40
+            caminho, texto = ler_sessao_operacional(
+                dir_logs=dir_logs, seletor=seletor, formato=fmt, linhas=linhas_n
+            )
+            if usar_json:
+                _emitir_saida(
+                    {"arquivo": str(caminho), "formato": fmt, "conteudo": texto},
+                    usar_json=True,
+                )
+            else:
+                _emitir_saida(texto, usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        return _emitir_erro_estruturado(
+            "logs", f"Ação logs desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
+        return _emitir_erro_estruturado(f"logs:{acao}", str(exc), usar_json, cod)
+
+
 def construir_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI oficial do HIVEMIND ACM v1.1."""
     parser = argparse.ArgumentParser(
@@ -2434,6 +2680,7 @@ def construir_parser() -> argparse.ArgumentParser:
         ("curriculo", "Exibe o currículo técnico de livros e especialidades do HIVEMIND."),
         ("sync-recon", "Sincroniza skills especializadas de reconhecimento (recon_lab + especialidades)."),
         ("train-recon", "Executa missões de treino e validação na AcademiaRecon."),
+        ("treinar-triade", "Bootstrap offline determinístico da Yuki ML e Nythral ML (replay DB + 17 livros, 0 tokens LLM)."),
         ("export-dataset", "Exporta dataset de treinamento nos formatos ChatML, Alpaca ou JSONL."),
     ):
         p_acao = sub_meta.add_parser(nome_acao, help=ajuda)
@@ -2443,6 +2690,8 @@ def construir_parser() -> argparse.ArgumentParser:
             p_acao.add_argument("--alvo", default="127.0.0.1", help="Alvo autorizado para as missões.")
             p_acao.add_argument("--missao", default=None, help="Nome da missão específica (ou todas).")
             _adicionar_flags_llm(p_acao, True, modo_padrao="ollama")
+        elif nome_acao == "treinar-triade":
+            p_acao.add_argument("--epocas", type=int, default=2, help="Épocas conservadoras de Experience Replay (padrão: 2).")
         elif nome_acao == "export-dataset":
             p_acao.add_argument("--saida", default="dataset_recon_chatml.jsonl", help="Caminho do arquivo de saída.")
             p_acao.add_argument("--formato", default="chatml", choices=("chatml", "alpaca", "jsonl"), help="Formato.")
@@ -2470,6 +2719,37 @@ def construir_parser() -> argparse.ArgumentParser:
         help="Análise completa Externa + Interna e consulta a dossiês (`list`, `show`, `run`).",
     )
     _registrar_subparsers_dossie(p_dossie, usar_default_global=True)
+
+    p_ml = sub.add_parser("ml", help="Inspeção e gestão dos motores ML da Tríade (`status`, `inspect`, `reset`).")
+    p_ml.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+    p_ml.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub_ml = p_ml.add_subparsers(dest="acao_ml", required=True)
+    p_ml_st = sub_ml.add_parser("status", help="Exibe métricas da Yuki ML e Nythral ML.")
+    _adicionar_flags_comuns_subparser(p_ml_st, False)
+    p_ml_in = sub_ml.add_parser("inspect", help="Inspeciona receitas e penalidades por ferramenta.")
+    _adicionar_flags_comuns_subparser(p_ml_in, False)
+    p_ml_in.add_argument("--ferramenta", default=None, help="Filtrar receitas por ferramenta (ex.: nmap).")
+    p_ml_rs = sub_ml.add_parser("reset", help="Reinicia pesos/receitas de yuki, nythral ou ambos.")
+    _adicionar_flags_comuns_subparser(p_ml_rs, False)
+    p_ml_rs.add_argument("--alvo", default="ambos", choices=("yuki", "nythral", "ambos"))
+
+    p_logs = sub.add_parser("logs", help="Lista e exibe logs operacionais unificados (`list`, `show`, `tail`).")
+    p_logs.add_argument("--dir", default=None, help="Diretório de logs (padrão: Logs_Operacionais/).")
+    p_logs.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub_logs = p_logs.add_subparsers(dest="acao_logs", required=True)
+    p_lg_ls = sub_logs.add_parser("list", help="Lista sessões gravadas.")
+    p_lg_ls.add_argument("--dir", default=argparse.SUPPRESS)
+    p_lg_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    for nm_lg, aj_lg in (
+        ("show", "Exibe a última sessão ou sessão específica."),
+        ("tail", "Exibe as últimas linhas da sessão operacional."),
+    ):
+        p_lg_s = sub_logs.add_parser(nm_lg, help=aj_lg)
+        p_lg_s.add_argument("seletor", nargs="?", default="ultima", help="'ultima' ou nome do arquivo de sessão.")
+        p_lg_s.add_argument("--formato", default="md", choices=("md", "jsonl"))
+        p_lg_s.add_argument("--linhas", type=int, default=None, help="Exibir apenas as últimas N linhas.")
+        p_lg_s.add_argument("--dir", default=argparse.SUPPRESS)
+        p_lg_s.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_shell = sub.add_parser("shell", help="Sessão interativa contínua Actor REPL para governo da colônia.")
     p_shell.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
@@ -2522,6 +2802,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "swarm": _cmd_swarm,
         "db": _cmd_db,
         "dossie": _cmd_dossie,
+        "ml": _cmd_ml,
+        "logs": _cmd_logs,
         "shell": _cmd_shell,
         "ui": _cmd_ui,
         "monitor": _cmd_ui,

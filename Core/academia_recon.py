@@ -247,3 +247,186 @@ class AcademiaReconMotherMind:
 
         logger.info(f"[ACADEMIA] Exportados {len(registros_saida)} registros ChatML para '{caminho_saida}'.")
         return len(registros_saida)
+
+    def treinar_triade_offline(self, epocas_replay: int = 2) -> Dict[str, Any]:
+        """
+        Bootstrap offline determinístico da Tríade ML (zero tokens LLM):
+        - Reproduz histórico real do `hivemind.db` (`dossie_servidores_alvo`, `tool_learn_memory`,
+          `estrategias`) calibrando Yuki ML e Nythral ML;
+        - Injeta priors táticos estruturados derivados do catálogo dos 17 livros
+          (`Core/especialidades_catalogo.py`) respeitando limites de estabilidade da Yuki ML.
+        """
+        from Core.especialidades_catalogo import CATALOGO_LIVROS_ACERVO
+        from Core.ml_nythral_ferramentas import ContextoFerramentaML
+        from Core.ml_yuki_taticas import EstadoSituacionalAlvo
+
+        yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
+        nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
+        coord = getattr(self.mother, "coordenador_triade", None)
+        if yuki_ml is None or nyth_ml is None or coord is None:
+            raise RuntimeError("Motores ML da Tríade não inicializados na MotherMind.")
+
+        dossies_replayed = 0
+        tool_logs_replayed = 0
+        priors_curriculo = 0
+
+        # 1. Replay histórico real de dossiês salvos no hivemind.db
+        if hasattr(self.mother, "listar_dossies_servidor"):
+            dossies = self.mother.listar_dossies_servidor(limite=50)
+            for dos in reversed(dossies):
+                mapa_ep = {(ep.proto.lower(), int(ep.porta)): ep for ep in dos.superficie_externa}
+                n_open = sum(1 for ep in dos.superficie_externa if str(ep.estado_porta or "open").lower() != "filtered")
+                n_filt = sum(1 for ep in dos.superficie_externa if str(ep.estado_porta or "open").lower() == "filtered")
+                n_rotas = sum(len(ep.rotas_web_descobertas) for ep in dos.superficie_externa)
+                n_socks = len(dos.postura_interna.sockets)
+                est, ctx = coord.construir_estado_e_contexto(
+                    alvo_missao=dos.alvo_canonico,
+                    mapa_endpoints_ext=mapa_ep,
+                    resumo_firewall_ext={"filtered_ocultas": n_filt * 100, "firewall_detectado": n_filt > 0},
+                    postura_interna=dos.postura_interna,
+                    ssh_disponivel=bool(dos.host_ssh),
+                    postura_missao="RED",
+                )
+                if n_open > 0 or n_filt > 0:
+                    r_y = yuki_ml.calcular_recompensa_tatica(
+                        novas_portas_open=n_open,
+                        novas_portas_filtered=n_filt,
+                        novos_banners_ou_rotas=n_rotas,
+                        sucesso_execucao=True,
+                    )
+                    yuki_ml.registrar_episodio(
+                        est,
+                        "recon_portas_ocultas_full" if n_filt > 0 else "recon_portas_inicial",
+                        recompensa=r_y,
+                        tatica_anterior="INICIO",
+                    )
+                    nyth_ml.registrar_execucao_real(
+                        ferramenta="nmap",
+                        args_usados=("-sT", "-Pn", "-p-", "--max-retries", "1", "--min-rate", "500")
+                        if n_filt > 0
+                        else ("-sT", "-Pn", "-T4", "--top-ports", "1000"),
+                        ctx=ctx,
+                        rc=0,
+                        causa="SUCESSO",
+                        duracao_ms=5500.0,
+                        evidencias_novas=n_open + n_filt,
+                        origem_promocao="replay",
+                    )
+                if n_rotas > 0:
+                    yuki_ml.registrar_episodio(
+                        est,
+                        "mapeamento_web_wahh2e",
+                        recompensa=yuki_ml.calcular_recompensa_tatica(novos_banners_ou_rotas=n_rotas),
+                        tatica_anterior="recon_portas_inicial",
+                    )
+                if n_socks > 0:
+                    yuki_ml.registrar_episodio(
+                        est,
+                        "coleta_interna_ssh_postura",
+                        recompensa=yuki_ml.calcular_recompensa_tatica(novos_sockets_internos=n_socks),
+                        tatica_anterior="recon_portas_inicial",
+                    )
+                    nyth_ml.registrar_execucao_real(
+                        ferramenta="conector_interno",
+                        args_usados=(),
+                        ctx=ctx,
+                        rc=0,
+                        causa="SUCESSO",
+                        duracao_ms=float(dos.postura_interna.latencia_total_ms or 1200.0),
+                        evidencias_novas=n_socks,
+                        origem_promocao="replay",
+                    )
+                dossies_replayed += 1
+
+        # 2. Replay de memórias reais de execução CLI (`tool_learn_memory`) no Nythral ML
+        gw = getattr(self.mother, "db_gateway", None)
+        if gw is not None:
+            def _ler_tool_mem(conn: Any) -> List[Tuple[str, str, str]]:
+                tabs = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "tool_learn_memory" not in tabs:
+                    return []
+                return conn.execute(
+                    "SELECT nome_tool, cmd_json, causa_erro FROM tool_learn_memory ORDER BY id ASC LIMIT 200"
+                ).fetchall()
+
+            rows_tm = gw.executar_leitura(_ler_tool_mem)
+            ctx_base = ContextoFerramentaML(alvo_remoto_priv=1.0, eh_root=0.0, tem_wordlist=True)
+            for nome_t, cmd_j, causa_e in rows_tm:
+                try:
+                    argv_l = json.loads(str(cmd_j or "[]"))
+                    args_l = argv_l[1:] if isinstance(argv_l, list) and len(argv_l) > 1 else []
+                except (json.JSONDecodeError, TypeError):
+                    args_l = []
+                ok_tm = str(causa_e or "").upper() == "SUCESSO"
+                nyth_ml.registrar_execucao_real(
+                    ferramenta=str(nome_t),
+                    args_usados=args_l,
+                    ctx=ctx_base,
+                    rc=0 if ok_tm else 1,
+                    causa=str(causa_e or "RUNTIME_ERROR"),
+                    duracao_ms=1500.0 if ok_tm else 5000.0,
+                    evidencias_novas=1 if ok_tm else 0,
+                    origem_promocao="replay",
+                )
+                tool_logs_replayed += 1
+
+        # 3. Calibração curricular estruturada dos 17 livros (`CATALOGO_LIVROS`)
+        mapa_dominio_tatica: Dict[str, Tuple[str, EstadoSituacionalAlvo, str]] = {
+            "web": (
+                "mapeamento_web_wahh2e",
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, tem_http=1.0, fase_ext_feita=1.0, postura_red=1.0),
+                "recon_portas_inicial",
+            ),
+            "protocolos": (
+                "inspecao_protocolos_brutos",
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, tem_servicos_altos=1.0, portas_filtered_norm=0.5, postura_red=1.0),
+                "recon_portas_ocultas_full",
+            ),
+            "rede": (
+                "recon_portas_ocultas_full",
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, portas_filtered_norm=0.8, fase_ext_feita=1.0, postura_red=1.0),
+                "recon_portas_inicial",
+            ),
+            "linux": (
+                "coleta_interna_ssh_postura",
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, tem_cred_ssh=1.0, tem_ssh=1.0, postura_red=1.0),
+                "recon_portas_inicial",
+            ),
+            "defesa": (
+                "auditoria_defensiva_blue",
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, fase_ext_feita=1.0, postura_red=-1.0),
+                "INICIO",
+            ),
+        }
+        for livro in CATALOGO_LIVROS_ACERVO:
+            cat_l = str(getattr(livro, "dominio", "") or "").lower()
+            tit_l = str(getattr(livro, "titulo", "") or "").lower()
+            chave_dom = "rede"
+            if "web" in cat_l or "web" in tit_l:
+                chave_dom = "web"
+            elif "protocol" in tit_l or "network" in tit_l or "tcp" in cat_l:
+                chave_dom = "protocolos"
+            elif "blue" in cat_l or "defens" in cat_l or "forens" in cat_l or "hardening" in tit_l:
+                chave_dom = "defesa"
+            elif "linux" in tit_l or "intern" in tit_l or "python" in tit_l:
+                chave_dom = "linux"
+            t_id, est_l, t_ant = mapa_dominio_tatica[chave_dom]
+            # Calibração curricular suave: treina transições e replay sem inflar episodios_reais do warm-up
+            yuki_ml.registrar_episodio(
+                est_l,
+                t_id,
+                recompensa=0.65,
+                tatica_anterior=t_ant,
+                contar_como_episodio_real=False,
+            )
+            priors_curriculo += 1
+
+        replay_res = yuki_ml.treinar_replay_lote(epocas=max(1, int(epocas_replay)))
+        return {
+            "dossies_replayed": dossies_replayed,
+            "tool_logs_replayed": tool_logs_replayed,
+            "priors_curriculo_livros": priors_curriculo,
+            "replay_yuki": replay_res,
+            "yuki": yuki_ml.obter_resumo_status(),
+            "nythral": nyth_ml.obter_resumo_status(),
+        }

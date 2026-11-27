@@ -1,0 +1,969 @@
+"""
+Nythral ML — Motor Online Especialista em Ferramentas & Receitas de Argumentos.
+
+Implementa Contextual Multi-Armed Bandit (LinUCB) com atualização exata de
+Sherman-Morrison O(d^2) em Python puro, persistência transacional em SQLite WAL,
+memória empírica de penalidade de flags e promoção dinâmica de receitas descobertas
+com teto rígido de 10 receitas ativas por ferramenta (arquivando automaticamente as
+de menor recompensa para evitar fragmentação do LinUCB).
+
+Conformidade:
+- 100% agnóstico a ferramentas novas cadastradas no ToolRegistry;
+- Zero mocks, zero dependências externas obrigatórias (PEP 668 Windows/Linux);
+- Latência de seleção/atualização < 1 ms na CPU;
+- Complementa a MotherMind (LLM ativo obrigatório) sem jamais substituir o LLM.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+logger = logging.getLogger("Hivemind.NythralML")
+
+DIM_CONTEXTO_NYTHRAL: int = 10
+MAX_RECEITAS_ATIVAS_POR_FERRAMENTA: int = 10
+ALPHA_LINUCB_PADRAO: float = 0.35
+_FLAGS_BASE_NAO_PENALIZAR_TIMEOUT = frozenset({"-sT", "-Pn", "-n", "-v", "-i", "-sS"})
+
+_RE_IPV4_LIT = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?$")
+_RE_URL_LIT = re.compile(r"^https?://", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ContextoFerramentaML:
+    """Vetor contextual normalizado x in R^10 para seleção de receita no Nythral ML."""
+
+    alvo_local: float = 0.0
+    alvo_remoto_priv: float = 0.0
+    rtt_alto: float = 0.0
+    fw_filtrado: float = 0.0
+    tem_http: float = 0.0
+    tem_ssh: float = 0.0
+    eh_root: float = 0.0
+    paranoia: float = 0.0
+    postura_red: float = 1.0
+    tem_wordlist: bool = True
+    caminho_wordlist: str = ""
+    rate_limit_policy: int = 0
+    timeout_max_policy: float = 0.0
+
+    def como_vetor(self) -> List[float]:
+        return [
+            1.0,
+            max(0.0, min(1.0, float(self.alvo_local))),
+            max(0.0, min(1.0, float(self.alvo_remoto_priv))),
+            max(0.0, min(1.0, float(self.rtt_alto))),
+            max(0.0, min(1.0, float(self.fw_filtrado))),
+            max(0.0, min(1.0, float(self.tem_http))),
+            max(0.0, min(1.0, float(self.tem_ssh))),
+            max(0.0, min(1.0, float(self.eh_root))),
+            max(0.0, min(1.0, float(self.paranoia))),
+            max(0.0, min(1.0, float(self.postura_red))),
+        ]
+
+    def tag_contexto(self) -> str:
+        partes: List[str] = []
+        if self.eh_root >= 0.5:
+            partes.append("root")
+        else:
+            partes.append("nonroot")
+        if self.fw_filtrado >= 0.5:
+            partes.append("fw")
+        if self.alvo_local >= 0.5:
+            partes.append("local")
+        return "|".join(partes)
+
+
+@dataclass
+class ReceitaFerramentaML:
+    """Braço contextual LinUCB representando uma receita parametrizada de ferramenta."""
+
+    receita_id: str
+    ferramenta: str
+    args_template: Tuple[str, ...]
+    timeout_sugerido_s: float
+    prerequisitos: Tuple[str, ...]
+    A_inv: List[List[float]]
+    b_vec: List[float]
+    usos: int = 0
+    sucessos: int = 0
+    yield_medio: float = 0.0
+    latencia_media_ms: float = 0.0
+    recompensa_media: float = 0.0
+    ativa: bool = True
+    origem: str = "seed"
+    atualizado_em: str = ""
+
+    @property
+    def taxa_sucesso(self) -> float:
+        return (self.sucessos / self.usos) if self.usos > 0 else 0.5
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "receita_id": self.receita_id,
+            "ferramenta": self.ferramenta,
+            "args_template": list(self.args_template),
+            "timeout_sugerido_s": round(float(self.timeout_sugerido_s), 2),
+            "prerequisitos": list(self.prerequisitos),
+            "usos": int(self.usos),
+            "sucessos": int(self.sucessos),
+            "taxa_sucesso": round(self.taxa_sucesso, 4),
+            "yield_medio": round(float(self.yield_medio), 4),
+            "latencia_media_ms": round(float(self.latencia_media_ms), 2),
+            "recompensa_media": round(float(self.recompensa_media), 4),
+            "ativa": bool(self.ativa),
+            "origem": self.origem,
+            "atualizado_em": self.atualizado_em,
+        }
+
+
+@dataclass(frozen=True)
+class RecomendacaoFerramentaNythral:
+    """Recomendação contextual selecionada pelo Nythral ML para uma ferramenta."""
+
+    ferramenta: str
+    receita_id: str
+    args_resolvidos: Tuple[str, ...]
+    timeout_sugerido_s: float
+    score_ucb: float
+    taxa_sucesso: float
+    yield_medio: float
+    usos: int
+    penalidade_flags: float
+    motivo: str
+
+
+def _identidade(d: int, escala: float = 1.0) -> List[List[float]]:
+    return [[escala if i == j else 0.0 for j in range(d)] for i in range(d)]
+
+
+def _matvec(M: Sequence[Sequence[float]], x: Sequence[float]) -> List[float]:
+    return [sum(linha[j] * x[j] for j in range(len(x))) for linha in M]
+
+
+def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return sum(a[i] * b[i] for i in range(len(a)))
+
+
+def _normalizar_template_args(ferramenta: str, args: Sequence[str]) -> Tuple[str, ...]:
+    """Generaliza argumentos concretos (IPs, URLs, caminhos de wordlist) em template reutilizável."""
+    nome = Path(str(ferramenta or "")).stem.lower()
+    out: List[str] = []
+    args_s = [str(a).strip() for a in args if str(a).strip()]
+    idx = 0
+    while idx < len(args_s):
+        tok = args_s[idx]
+        if tok in ("-w", "--wordlist") and idx + 1 < len(args_s):
+            out.extend([tok, "{wordlist}"])
+            idx += 2
+            continue
+        if tok.startswith("--wordlist="):
+            out.append("--wordlist={wordlist}")
+            idx += 1
+            continue
+        if _RE_URL_LIT.match(tok):
+            if "FUZZ" in tok:
+                out.append("http://{alvo}/FUZZ")
+            else:
+                out.append("http://{alvo}/")
+            idx += 1
+            continue
+        if _RE_IPV4_LIT.match(tok) or tok in ("localhost", "127.0.0.1", "::1"):
+            idx += 1
+            continue
+        if nome == "nmap" and tok.startswith("-p") and len(tok) > 2 and tok != "-p-":
+            out.append(tok)
+            idx += 1
+            continue
+        out.append(tok)
+        idx += 1
+    return tuple(out)
+
+
+def _receitas_seed_iniciais() -> Tuple[Tuple[str, str, Tuple[str, ...], float, Tuple[str, ...], List[float]], ...]:
+    """
+    Receitas iniciais práticas (com priors suaves em b_vec) cobrindo o conjunto
+    mais frequente de ferramentas, permanecendo 100% extensível a qualquer CLI nova.
+    Formato: (receita_id, ferramenta, args_template, timeout_s, prerequisitos, b_prior)
+    Vetor x: [bias, local, rem_priv, rtt_alto, fw_filt, tem_http, tem_ssh, eh_root, paranoia, red]
+    """
+    return (
+        (
+            "nmap:rapido_top1000",
+            "nmap",
+            ("-sT", "-Pn", "-T4", "--top-ports", "1000"),
+            30.0,
+            (),
+            [0.35, 0.15, 0.25, -0.10, -0.05, 0.0, 0.0, -0.10, -0.15, 0.15],
+        ),
+        (
+            "nmap:full_evasivo_filtrado",
+            "nmap",
+            ("-sT", "-Pn", "-p-", "--max-retries", "1", "--min-rate", "500"),
+            90.0,
+            (),
+            [0.10, 0.05, 0.20, -0.15, 0.70, 0.0, 0.0, -0.05, -0.10, 0.25],
+        ),
+        (
+            "nmap:versao_servicos",
+            "nmap",
+            ("-sT", "-Pn", "-sV", "--version-light", "-T4"),
+            45.0,
+            (),
+            [0.20, 0.10, 0.20, -0.05, 0.10, 0.15, 0.15, 0.0, -0.10, 0.20],
+        ),
+        (
+            "nmap:descoberta_cidr",
+            "nmap",
+            ("-sn",),
+            25.0,
+            ("requer_cidr",),
+            [0.10, 0.0, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.10],
+        ),
+        (
+            "nmap:syn_root_rapido",
+            "nmap",
+            ("-sS", "-Pn", "-T4", "--top-ports", "1000"),
+            30.0,
+            ("requer_root",),
+            [0.25, 0.10, 0.20, 0.0, 0.10, 0.0, 0.0, 0.65, -0.10, 0.20],
+        ),
+        (
+            "curl:headers_http",
+            "curl",
+            ("-sS", "-I", "-m", "5", "http://{alvo}/"),
+            15.0,
+            (),
+            [0.30, 0.10, 0.15, -0.05, 0.0, 0.60, 0.0, 0.0, 0.0, 0.15],
+        ),
+        (
+            "curl:robots_e_corpo",
+            "curl",
+            ("-sS", "-i", "-m", "5", "http://{alvo}/robots.txt"),
+            15.0,
+            (),
+            [0.15, 0.05, 0.10, 0.0, 0.0, 0.45, 0.0, 0.0, 0.0, 0.20],
+        ),
+        (
+            "ffuf:dir_wordlist_local",
+            "ffuf",
+            ("-w", "{wordlist}", "-u", "http://{alvo}/FUZZ", "-mc", "200,204,301,302,307,401,403", "-t", "10"),
+            45.0,
+            ("requer_wordlist",),
+            [0.15, 0.05, 0.15, -0.15, 0.0, 0.55, 0.0, 0.0, -0.25, 0.25],
+        ),
+        (
+            "gobuster:dir_wordlist_local",
+            "gobuster",
+            ("dir", "-w", "{wordlist}", "-u", "http://{alvo}", "-q", "-t", "10"),
+            45.0,
+            ("requer_wordlist",),
+            [0.12, 0.05, 0.12, -0.15, 0.0, 0.48, 0.0, 0.0, -0.25, 0.20],
+        ),
+        (
+            "ss:sockets_listen",
+            "ss",
+            ("-tulpn",),
+            10.0,
+            (),
+            [0.35, 0.60, 0.0, 0.0, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+        (
+            "ip:addr_v4",
+            "ip",
+            ("-4", "addr"),
+            10.0,
+            (),
+            [0.35, 0.60, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+        (
+            "ncat:banner_tcp",
+            "ncat",
+            ("-v", "-z", "-w", "2"),
+            12.0,
+            (),
+            [0.20, 0.10, 0.15, -0.10, 0.20, 0.05, 0.10, 0.0, 0.0, 0.15],
+        ),
+        (
+            "conector_interno:postura_padrao",
+            "conector_interno",
+            (),
+            60.0,
+            (),
+            [0.35, 0.45, 0.15, 0.0, 0.30, 0.0, 0.45, 0.0, 0.0, 0.10],
+        ),
+        (
+            "tcp_sonda:probe_porta",
+            "tcp_sonda",
+            (),
+            15.0,
+            (),
+            [0.25, 0.10, 0.20, 0.0, 0.25, 0.10, 0.10, 0.0, 0.0, 0.10],
+        ),
+    )
+
+
+class MotorMLFerramentasNythral:
+    """
+    Motor Contextual LinUCB (Sherman-Morrison O(d^2)) do Hemisfério Nythral para
+    aprender as melhores combinações de flags, timeouts e receitas por ferramenta.
+    """
+
+    def __init__(
+        self,
+        db_gateway: Optional[Any] = None,
+        alpha: float = ALPHA_LINUCB_PADRAO,
+        max_receitas_por_ferramenta: int = MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
+    ) -> None:
+        self.db_gateway = db_gateway
+        self.alpha = max(0.05, float(alpha))
+        self.max_receitas_por_ferramenta = max(2, int(max_receitas_por_ferramenta))
+        self._lock = threading.RLock()
+        self._receitas: Dict[str, ReceitaFerramentaML] = {}
+        self._penalidades_flag: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+        if self.db_gateway is not None:
+            self._garantir_tabelas()
+            self._carregar_do_banco()
+        self._garantir_seeds()
+
+    def _garantir_tabelas(self) -> None:
+        if self.db_gateway is None:
+            return
+        with self.db_gateway.transacao_escrita() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ml_nythral_receitas (
+                    receita_id          TEXT PRIMARY KEY,
+                    ferramenta          TEXT NOT NULL,
+                    args_json           TEXT NOT NULL,
+                    timeout_sugerido_s  REAL NOT NULL,
+                    prerequisitos_json  TEXT NOT NULL,
+                    a_inv_json          TEXT NOT NULL,
+                    b_vec_json          TEXT NOT NULL,
+                    usos                INTEGER NOT NULL DEFAULT 0,
+                    sucessos            INTEGER NOT NULL DEFAULT 0,
+                    yield_medio         REAL NOT NULL DEFAULT 0.0,
+                    latencia_media_ms   REAL NOT NULL DEFAULT 0.0,
+                    recompensa_media    REAL NOT NULL DEFAULT 0.0,
+                    ativa               INTEGER NOT NULL DEFAULT 1,
+                    origem              TEXT NOT NULL DEFAULT 'seed',
+                    atualizado_em       TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ml_nythral_flag_penalidades (
+                    ferramenta      TEXT NOT NULL,
+                    flag            TEXT NOT NULL,
+                    contexto_tag    TEXT NOT NULL,
+                    falhas          INTEGER NOT NULL DEFAULT 0,
+                    sucessos        INTEGER NOT NULL DEFAULT 0,
+                    penalidade      REAL NOT NULL DEFAULT 0.0,
+                    ultima_causa    TEXT NOT NULL DEFAULT '',
+                    atualizado_em   TEXT NOT NULL,
+                    PRIMARY KEY (ferramenta, flag, contexto_tag)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ml_nythral_ferr_ativa "
+                "ON ml_nythral_receitas(ferramenta, ativa)"
+            )
+
+    def _carregar_do_banco(self) -> None:
+        if self.db_gateway is None:
+            return
+
+        def _ler(conn: sqlite3.Connection) -> Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]]]:
+            r_rows = conn.execute(
+                """
+                SELECT receita_id, ferramenta, args_json, timeout_sugerido_s, prerequisitos_json,
+                       a_inv_json, b_vec_json, usos, sucessos, yield_medio, latencia_media_ms,
+                       recompensa_media, ativa, origem, atualizado_em
+                FROM ml_nythral_receitas
+                """
+            ).fetchall()
+            p_rows = conn.execute(
+                """
+                SELECT ferramenta, flag, contexto_tag, falhas, sucessos, penalidade, ultima_causa, atualizado_em
+                FROM ml_nythral_flag_penalidades
+                """
+            ).fetchall()
+            return r_rows, p_rows
+
+        r_rows, p_rows = self.db_gateway.executar_leitura(_ler)
+        with self._lock:
+            self._receitas.clear()
+            for r in r_rows:
+                try:
+                    a_inv = json.loads(str(r[5]))
+                    b_vec = json.loads(str(r[6]))
+                    if len(a_inv) != DIM_CONTEXTO_NYTHRAL or len(b_vec) != DIM_CONTEXTO_NYTHRAL:
+                        a_inv = _identidade(DIM_CONTEXTO_NYTHRAL)
+                        b_vec = [0.0] * DIM_CONTEXTO_NYTHRAL
+                    rec = ReceitaFerramentaML(
+                        receita_id=str(r[0]),
+                        ferramenta=str(r[1]).lower(),
+                        args_template=tuple(str(x) for x in json.loads(str(r[2] or "[]"))),
+                        timeout_sugerido_s=float(r[3] or 15.0),
+                        prerequisitos=tuple(str(x) for x in json.loads(str(r[4] or "[]"))),
+                        A_inv=[[float(v) for v in row] for row in a_inv],
+                        b_vec=[float(v) for v in b_vec],
+                        usos=int(r[7] or 0),
+                        sucessos=int(r[8] or 0),
+                        yield_medio=float(r[9] or 0.0),
+                        latencia_media_ms=float(r[10] or 0.0),
+                        recompensa_media=float(r[11] or 0.0),
+                        ativa=bool(int(r[12]) if r[12] is not None else 1),
+                        origem=str(r[13] or "seed"),
+                        atualizado_em=str(r[14] or ""),
+                    )
+                    self._receitas[rec.receita_id] = rec
+                except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                    logger.debug("[NYTHRAL-ML] Receita corrompida ignorada (%s): %s", r[0], exc)
+
+            self._penalidades_flag.clear()
+            for p in p_rows:
+                chave = (str(p[0]).lower(), str(p[1]), str(p[2]))
+                self._penalidades_flag[chave] = {
+                    "falhas": int(p[3] or 0),
+                    "sucessos": int(p[4] or 0),
+                    "penalidade": float(p[5] or 0.0),
+                    "ultima_causa": str(p[6] or ""),
+                    "atualizado_em": str(p[7] or ""),
+                }
+
+    def _garantir_seeds(self) -> None:
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        novas: List[ReceitaFerramentaML] = []
+        with self._lock:
+            for rid, ferr, args_t, to_s, prereqs, b_prior in _receitas_seed_iniciais():
+                if rid not in self._receitas:
+                    rec = ReceitaFerramentaML(
+                        receita_id=rid,
+                        ferramenta=ferr.lower(),
+                        args_template=args_t,
+                        timeout_sugerido_s=float(to_s),
+                        prerequisitos=prereqs,
+                        A_inv=_identidade(DIM_CONTEXTO_NYTHRAL, 1.0),
+                        b_vec=[float(v) for v in b_prior],
+                        usos=0,
+                        sucessos=0,
+                        yield_medio=0.0,
+                        latencia_media_ms=0.0,
+                        recompensa_media=round(float(b_prior[0]), 4),
+                        ativa=True,
+                        origem="seed",
+                        atualizado_em=agora,
+                    )
+                    self._receitas[rid] = rec
+                    novas.append(rec)
+        if novas and self.db_gateway is not None:
+            for rec in novas:
+                self._persistir_receita(rec)
+
+    def _persistir_receita(self, rec: ReceitaFerramentaML) -> None:
+        if self.db_gateway is None:
+            return
+        with self.db_gateway.transacao_escrita() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO ml_nythral_receitas (
+                    receita_id, ferramenta, args_json, timeout_sugerido_s, prerequisitos_json,
+                    a_inv_json, b_vec_json, usos, sucessos, yield_medio, latencia_media_ms,
+                    recompensa_media, ativa, origem, atualizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec.receita_id,
+                    rec.ferramenta,
+                    json.dumps(list(rec.args_template), ensure_ascii=False),
+                    float(rec.timeout_sugerido_s),
+                    json.dumps(list(rec.prerequisitos), ensure_ascii=False),
+                    json.dumps(rec.A_inv, separators=(",", ":")),
+                    json.dumps(rec.b_vec, separators=(",", ":")),
+                    int(rec.usos),
+                    int(rec.sucessos),
+                    float(rec.yield_medio),
+                    float(rec.latencia_media_ms),
+                    float(rec.recompensa_media),
+                    1 if rec.ativa else 0,
+                    rec.origem,
+                    rec.atualizado_em or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+
+    def _persistir_penalidade(self, ferramenta: str, flag: str, ctx_tag: str, meta: Mapping[str, Any]) -> None:
+        if self.db_gateway is None:
+            return
+        with self.db_gateway.transacao_escrita() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO ml_nythral_flag_penalidades (
+                    ferramenta, flag, contexto_tag, falhas, sucessos, penalidade, ultima_causa, atualizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ferramenta.lower(),
+                    flag,
+                    ctx_tag,
+                    int(meta.get("falhas", 0)),
+                    int(meta.get("sucessos", 0)),
+                    float(meta.get("penalidade", 0.0)),
+                    str(meta.get("ultima_causa", "")),
+                    str(meta.get("atualizado_em", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))),
+                ),
+            )
+
+    def _calcular_penalidade_flags(
+        self,
+        ferramenta: str,
+        args_template: Sequence[str],
+        ctx: ContextoFerramentaML,
+    ) -> float:
+        ferr_low = ferramenta.lower()
+        tag = ctx.tag_contexto()
+        soma = 0.0
+        for tok in args_template:
+            if not str(tok).startswith("-"):
+                continue
+            fl = str(tok).split("=", 1)[0]
+            meta = self._penalidades_flag.get((ferr_low, fl, tag)) or self._penalidades_flag.get((ferr_low, fl, "*"))
+            if meta is not None:
+                soma += float(meta.get("penalidade", 0.0))
+        return min(1.5, soma)
+
+    @staticmethod
+    def _prerequisitos_satisfeitos(
+        prereqs: Sequence[str],
+        ctx: ContextoFerramentaML,
+        alvo: str = "",
+    ) -> bool:
+        for req in prereqs:
+            if req == "requer_wordlist" and not ctx.tem_wordlist:
+                return False
+            if req == "requer_root" and ctx.eh_root < 0.5:
+                return False
+            if req == "requer_cidr" and "/" not in str(alvo or ""):
+                return False
+        return True
+
+    @staticmethod
+    def _resolver_args_template(
+        args_template: Sequence[str],
+        alvo: str,
+        ctx: ContextoFerramentaML,
+    ) -> Tuple[str, ...]:
+        alvo_s = str(alvo or "127.0.0.1").strip() or "127.0.0.1"
+        wl_s = str(ctx.caminho_wordlist or "Artefatos_Lab/wordlists/web_padrao.txt").strip()
+        out: List[str] = []
+        for tok in args_template:
+            s = str(tok).replace("{alvo}", alvo_s).replace("{wordlist}", wl_s)
+            out.append(s)
+        if ctx.rate_limit_policy > 0 and "--min-rate" in out:
+            idx_r = out.index("--min-rate")
+            if idx_r + 1 < len(out):
+                out[idx_r] = "--max-rate"
+                out[idx_r + 1] = str(min(500, max(10, int(ctx.rate_limit_policy))))
+        return tuple(out)
+
+    @staticmethod
+    def _ajustar_timeout_por_politica(timeout_s: float, ctx: ContextoFerramentaML) -> float:
+        t_val = max(2.0, float(timeout_s))
+        if ctx.timeout_max_policy > 0.0:
+            t_val = min(t_val, float(ctx.timeout_max_policy))
+        return round(t_val, 2)
+
+    def recomendar_receita(
+        self,
+        ferramenta: str,
+        ctx: ContextoFerramentaML,
+        alvo: str = "",
+        flags_permitidas: Optional[Sequence[str]] = None,
+    ) -> Optional[RecomendacaoFerramentaNythral]:
+        """Seleciona a melhor receita ativa da ferramenta via LinUCB contextual + penalidades."""
+        ferr_low = Path(str(ferramenta or "")).stem.lower()
+        if not ferr_low:
+            return None
+        x = ctx.como_vetor()
+        permitidas_set = set(flags_permitidas) if flags_permitidas else None
+
+        melhor: Optional[RecomendacaoFerramentaNythral] = None
+        with self._lock:
+            candidatas = [
+                r for r in self._receitas.values()
+                if r.ativa and r.ferramenta == ferr_low
+            ]
+            for rec in candidatas:
+                if not self._prerequisitos_satisfeitos(rec.prerequisitos, ctx, alvo=alvo):
+                    continue
+                if permitidas_set is not None:
+                    incompativel = False
+                    for tok in rec.args_template:
+                        if tok.startswith("-"):
+                            fl_base = tok.split("=", 1)[0]
+                            if fl_base not in permitidas_set and not (len(fl_base) > 2 and fl_base[:2] in permitidas_set):
+                                incompativel = True
+                                break
+                    if incompativel:
+                        continue
+                theta = _matvec(rec.A_inv, rec.b_vec)
+                media = _dot(theta, x)
+                a_inv_x = _matvec(rec.A_inv, x)
+                incerteza = math.sqrt(max(0.0, _dot(x, a_inv_x)))
+                pen = self._calcular_penalidade_flags(ferr_low, rec.args_template, ctx)
+                score = media + self.alpha * incerteza - pen
+                args_res = self._resolver_args_template(rec.args_template, alvo=alvo, ctx=ctx)
+                to_res = self._ajustar_timeout_por_politica(rec.timeout_sugerido_s, ctx)
+                cand = RecomendacaoFerramentaNythral(
+                    ferramenta=ferr_low,
+                    receita_id=rec.receita_id,
+                    args_resolvidos=args_res,
+                    timeout_sugerido_s=to_res,
+                    score_ucb=round(score, 4),
+                    taxa_sucesso=round(rec.taxa_sucesso, 4),
+                    yield_medio=round(rec.yield_medio, 4),
+                    usos=rec.usos,
+                    penalidade_flags=round(pen, 4),
+                    motivo=f"LinUCB(mu={media:+.2f},ucb={self.alpha * incerteza:.2f},pen={pen:.2f})",
+                )
+                if melhor is None or cand.score_ucb > melhor.score_ucb:
+                    melhor = cand
+        return melhor
+
+    @staticmethod
+    def calcular_recompensa_ferramenta(
+        rc: Optional[int],
+        causa: str,
+        duracao_ms: float,
+        evidencias_novas: int = 0,
+        timeout_s: float = 30.0,
+    ) -> float:
+        """Calcula recompensa empírica R_nythral em [-1.0, +1.0]."""
+        causa_u = str(causa or "").upper()
+        if causa_u == "CLI_SYNTAX_ERROR":
+            return -0.85
+        if causa_u == "TIMEOUT_OR_STALL":
+            return -0.55 if evidencias_novas == 0 else -0.10
+        if causa_u != "SUCESSO" or (rc is not None and int(rc) != 0):
+            return -0.65
+        base = 0.35
+        yield_bonus = 0.45 * min(1.0, max(0, int(evidencias_novas)) / 3.0)
+        denom_ms = max(1000.0, float(timeout_s) * 1000.0)
+        speed_bonus = 0.20 * max(0.0, 1.0 - (max(0.0, float(duracao_ms)) / denom_ms))
+        return round(max(-1.0, min(1.0, base + yield_bonus + speed_bonus)), 4)
+
+    def _aplicar_teto_receitas_ativas(self, ferramenta: str) -> List[str]:
+        """
+        Garante o limite máximo de receitas ativas por ferramenta (`MAX_RECEITAS_ATIVAS_POR_FERRAMENTA = 10`),
+        arquivando (`ativa = False`) as de menor `recompensa_media` para não fragmentar o LinUCB.
+        """
+        ferr_low = ferramenta.lower()
+        arquivadas: List[str] = []
+        with self._lock:
+            ativas = [
+                r for r in self._receitas.values()
+                if r.ativa and r.ferramenta == ferr_low
+            ]
+            if len(ativas) <= self.max_receitas_por_ferramenta:
+                return arquivadas
+            ativas.sort(
+                key=lambda r: (
+                    float(r.recompensa_media),
+                    float(r.taxa_sucesso),
+                    int(r.usos),
+                    r.receita_id,
+                )
+            )
+            excesso = len(ativas) - self.max_receitas_por_ferramenta
+            agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            for vitima in ativas[:excesso]:
+                vitima.ativa = False
+                vitima.atualizado_em = agora
+                arquivadas.append(vitima.receita_id)
+                self._persistir_receita(vitima)
+        return arquivadas
+
+    def _atualizar_sherman_morrison(
+        self,
+        rec: ReceitaFerramentaML,
+        x: List[float],
+        recompensa: float,
+        sucesso: bool,
+        evidencias_novas: int,
+        duracao_ms: float,
+    ) -> None:
+        v = _matvec(rec.A_inv, x)
+        denom = 1.0 + max(0.0, _dot(x, v))
+        d = len(x)
+        for i in range(d):
+            vi_over = v[i] / denom
+            linha_i = rec.A_inv[i]
+            for j in range(d):
+                linha_i[j] -= vi_over * v[j]
+            rec.b_vec[i] += recompensa * x[i]
+
+        rec.usos += 1
+        if sucesso:
+            rec.sucessos += 1
+        n = float(rec.usos)
+        rec.yield_medio = rec.yield_medio + (float(evidencias_novas) - rec.yield_medio) / n
+        rec.latencia_media_ms = rec.latencia_media_ms + (float(duracao_ms) - rec.latencia_media_ms) / n
+        rec.recompensa_media = rec.recompensa_media + (float(recompensa) - rec.recompensa_media) / n
+        if sucesso and duracao_ms > 0.0:
+            # Adapta timeout sugerido suavemente sem ultrapassar limites absurdos
+            alvo_to = max(10.0, min(180.0, (float(duracao_ms) / 1000.0) * 2.5 + 8.0))
+            rec.timeout_sugerido_s = round(0.8 * rec.timeout_sugerido_s + 0.2 * alvo_to, 2)
+        rec.atualizado_em = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def registrar_execucao_real(
+        self,
+        ferramenta: str,
+        args_usados: Sequence[str],
+        ctx: ContextoFerramentaML,
+        rc: Optional[int],
+        causa: str,
+        duracao_ms: float,
+        evidencias_novas: int = 0,
+        receita_id: Optional[str] = None,
+        timeout_s: float = 30.0,
+        origem_promocao: str = "descoberta_llm",
+    ) -> Dict[str, Any]:
+        """
+        Atualiza LinUCB via Sherman-Morrison + penalidades de flag e promove receitas
+        inéditas bem-sucedidas com respeito estrito ao teto de 10 receitas ativas/ferramenta.
+        """
+        ferr_low = Path(str(ferramenta or "")).stem.lower()
+        if not ferr_low:
+            return {"recompensa": 0.0, "receita_id": "", "promovida": False, "arquivadas": []}
+
+        template = _normalizar_template_args(ferr_low, args_usados)
+        recompensa = self.calcular_recompensa_ferramenta(
+            rc=rc,
+            causa=causa,
+            duracao_ms=duracao_ms,
+            evidencias_novas=evidencias_novas,
+            timeout_s=timeout_s,
+        )
+        sucesso = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
+        x = ctx.como_vetor()
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        promovida = False
+        arquivadas: List[str] = []
+
+        with self._lock:
+            rec_alvo: Optional[ReceitaFerramentaML] = None
+            if receita_id and receita_id in self._receitas:
+                rec_alvo = self._receitas[receita_id]
+            else:
+                for cand in self._receitas.values():
+                    if cand.ferramenta == ferr_low and cand.args_template == template:
+                        rec_alvo = cand
+                        break
+
+            if rec_alvo is None and sucesso and evidencias_novas > 0:
+                digest = hashlib.sha256(
+                    f"{ferr_low}|{' '.join(template)}".encode("utf-8")
+                ).hexdigest()[:8]
+                novo_id = f"{ferr_low}:auto_{digest}"
+                prereqs_auto: List[str] = []
+                if "{wordlist}" in template or "-w" in template:
+                    prereqs_auto.append("requer_wordlist")
+                if "-sS" in template:
+                    prereqs_auto.append("requer_root")
+                rec_alvo = ReceitaFerramentaML(
+                    receita_id=novo_id,
+                    ferramenta=ferr_low,
+                    args_template=template,
+                    timeout_sugerido_s=max(15.0, min(120.0, float(timeout_s))),
+                    prerequisitos=tuple(prereqs_auto),
+                    A_inv=_identidade(DIM_CONTEXTO_NYTHRAL, 1.0),
+                    b_vec=[0.0] * DIM_CONTEXTO_NYTHRAL,
+                    ativa=True,
+                    origem=origem_promocao,
+                    atualizado_em=agora,
+                )
+                self._receitas[novo_id] = rec_alvo
+                promovida = True
+
+            if rec_alvo is not None:
+                if not rec_alvo.ativa and sucesso and evidencias_novas > 0:
+                    rec_alvo.ativa = True
+                self._atualizar_sherman_morrison(
+                    rec_alvo, x, recompensa, sucesso, evidencias_novas, duracao_ms
+                )
+                self._persistir_receita(rec_alvo)
+                arquivadas = self._aplicar_teto_receitas_ativas(ferr_low)
+
+            # Atualiza tabela empírica de penalidade de flags
+            ctx_tag = ctx.tag_contexto()
+            causa_u = str(causa or "").upper()
+            flags_usadas = sorted(
+                {str(tok).split("=", 1)[0] for tok in template if str(tok).startswith("-")}
+            )
+            for fl in flags_usadas:
+                if (
+                    not sucesso
+                    and causa_u == "TIMEOUT_OR_STALL"
+                    and fl in _FLAGS_BASE_NAO_PENALIZAR_TIMEOUT
+                ):
+                    continue
+                chave_p = (ferr_low, fl, ctx_tag)
+                meta = self._penalidades_flag.setdefault(
+                    chave_p,
+                    {
+                        "falhas": 0,
+                        "sucessos": 0,
+                        "penalidade": 0.0,
+                        "ultima_causa": "",
+                        "atualizado_em": agora,
+                    },
+                )
+                if not sucesso and causa_u in ("CLI_SYNTAX_ERROR", "RUNTIME_ERROR", "TIMEOUT_OR_STALL", "PERMISSION_DENIED"):
+                    delta_pen = 0.40 if causa_u in ("CLI_SYNTAX_ERROR", "PERMISSION_DENIED") else 0.15
+                    meta["falhas"] = int(meta["falhas"]) + 1
+                    meta["penalidade"] = round(min(1.2, float(meta["penalidade"]) + delta_pen), 4)
+                    meta["ultima_causa"] = causa_u
+                elif sucesso:
+                    meta["sucessos"] = int(meta["sucessos"]) + 1
+                    meta["penalidade"] = round(max(0.0, float(meta["penalidade"]) * 0.70 - 0.05), 4)
+                meta["atualizado_em"] = agora
+                self._persistir_penalidade(ferr_low, fl, ctx_tag, meta)
+
+        return {
+            "recompensa": recompensa,
+            "receita_id": rec_alvo.receita_id if rec_alvo is not None else "",
+            "promovida": promovida,
+            "arquivadas": arquivadas,
+        }
+
+    def listar_receitas(
+        self,
+        ferramenta: Optional[str] = None,
+        apenas_ativas: bool = True,
+    ) -> List[Dict[str, Any]]:
+        ferr_filtro = Path(str(ferramenta)).stem.lower() if ferramenta else None
+        with self._lock:
+            itens = [
+                r.to_summary_dict()
+                for r in self._receitas.values()
+                if (not apenas_ativas or r.ativa)
+                and (ferr_filtro is None or r.ferramenta == ferr_filtro)
+            ]
+        itens.sort(key=lambda d: (d["ferramenta"], -d["recompensa_media"], -d["usos"], d["receita_id"]))
+        return itens
+
+    def inspecionar_ferramenta(self, ferramenta: str) -> Dict[str, Any]:
+        ferr_low = Path(str(ferramenta or "")).stem.lower()
+        with self._lock:
+            ativas = self.listar_receitas(ferr_low, apenas_ativas=True)
+            arquivadas = [
+                r.to_summary_dict()
+                for r in self._receitas.values()
+                if (not r.ativa) and r.ferramenta == ferr_low
+            ]
+            penalidades = [
+                {"flag": fl, "contexto": tag, **meta}
+                for (f_k, fl, tag), meta in sorted(self._penalidades_flag.items())
+                if f_k == ferr_low and float(meta.get("penalidade", 0.0)) > 0.0
+            ]
+        return {
+            "ferramenta": ferr_low,
+            "teto_receitas_ativas": self.max_receitas_por_ferramenta,
+            "total_ativas": len(ativas),
+            "total_arquivadas": len(arquivadas),
+            "receitas_ativas": ativas,
+            "receitas_arquivadas": arquivadas,
+            "penalidades_flags": penalidades,
+        }
+
+    def obter_resumo_status(self) -> Dict[str, Any]:
+        with self._lock:
+            ativas = [r for r in self._receitas.values() if r.ativa]
+            arquivadas = [r for r in self._receitas.values() if not r.ativa]
+            total_usos = sum(r.usos for r in self._receitas.values())
+            total_suc = sum(r.sucessos for r in self._receitas.values())
+            ferramentas = sorted({r.ferramenta for r in ativas})
+            pen_ativas = sum(
+                1 for meta in self._penalidades_flag.values() if float(meta.get("penalidade", 0.0)) > 0.01
+            )
+            top = sorted(ativas, key=lambda r: (r.usos, r.recompensa_media), reverse=True)[:5]
+        return {
+            "alpha_linucb": self.alpha,
+            "teto_receitas_por_ferramenta": self.max_receitas_por_ferramenta,
+            "ferramentas_cobertas": ferramentas,
+            "receitas_ativas": len(ativas),
+            "receitas_arquivadas": len(arquivadas),
+            "total_execucoes_aprendidas": total_usos,
+            "taxa_sucesso_global": round(total_suc / total_usos, 4) if total_usos > 0 else 0.0,
+            "penalidades_flags_ativas": pen_ativas,
+            "top_receitas": [r.to_summary_dict() for r in top],
+        }
+
+    def resetar(self) -> None:
+        with self._lock:
+            self._receitas.clear()
+            self._penalidades_flag.clear()
+            if self.db_gateway is not None:
+                with self.db_gateway.transacao_escrita() as conn:
+                    conn.execute("DELETE FROM ml_nythral_receitas")
+                    conn.execute("DELETE FROM ml_nythral_flag_penalidades")
+        self._garantir_seeds()
+
+
+def gerar_chunks_full_scan_paralelo(
+    alvo: str,
+    max_spores_policy: int = 4,
+    rate_limit_policy: int = 0,
+    eh_root: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Divide a varredura completa TCP 1-65535 em chunks paralelos para Spores no Q2,
+    respeitando estritamente `max_spores` e `rate_limit` da `PolicyEngine` (sem overrides hardcoded).
+    """
+    alvo_limpo = str(alvo or "").strip()
+    if not alvo_limpo:
+        return []
+    n_chunks = max(1, min(4, int(max_spores_policy or 1)))
+    if rate_limit_policy > 0 and rate_limit_policy < 20:
+        n_chunks = 1
+
+    faixas_padrao: Dict[int, Tuple[str, ...]] = {
+        1: ("1-65535",),
+        2: ("1-32768", "32769-65535"),
+        3: ("1-21845", "21846-43690", "43691-65535"),
+        4: ("1-16384", "16385-32768", "32769-49152", "49153-65535"),
+    }
+    faixas = faixas_padrao[n_chunks]
+    scan_flag = "-sS" if eh_root else "-sT"
+    tarefas: List[Dict[str, Any]] = []
+    for faixa in faixas:
+        args_chunk = [scan_flag, "-Pn", "-p", faixa, "--max-retries", "1"]
+        if rate_limit_policy > 0:
+            taxa_chunk = max(5, int(rate_limit_policy) // n_chunks)
+            args_chunk.extend(["--max-rate", str(taxa_chunk)])
+        else:
+            args_chunk.extend(["--min-rate", "500"])
+        tarefas.append(
+            {
+                "ferramenta": "nmap",
+                "alvo": alvo_limpo,
+                "args": args_chunk,
+                "dominio": "cli",
+                "faixa_portas": faixa,
+            }
+        )
+    return tarefas

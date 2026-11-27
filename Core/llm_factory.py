@@ -66,6 +66,7 @@ class ConfiguracaoLLM:
     num_thread: Optional[int] = None
     timeout_prefill_s: Optional[float] = None
     timeout_stream_total_max_s: Optional[float] = None
+    modelo_planejador: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.modo, ModoBackendLLM):
@@ -109,6 +110,35 @@ class ConfiguracaoLLM:
         keep_norm = str(self.keep_alive or "").strip() or "30m"
         object.__setattr__(self, "keep_alive", keep_norm)
         object.__setattr__(self, "desativar_thinking", bool(self.desativar_thinking))
+        mod_plan = str(self.modelo_planejador or "").strip() or None
+        object.__setattr__(self, "modelo_planejador", mod_plan)
+
+
+def _normalizar_tag_modelo(nome: Optional[str]) -> str:
+    s = str(nome or "").strip()
+    if not s:
+        return ""
+    return s if ":" in s else f"{s}:latest"
+
+
+def aviso_dual_model_ollama(
+    modelo_principal: str,
+    modelo_planejador: Optional[str],
+) -> Optional[str]:
+    """
+    Emite aviso operacional obrigatório quando Dual-Model está ativo (--modelo-planejador
+    diferente de --modelo), orientando configurar OLLAMA_MAX_LOADED_MODELS=2 para evitar
+    thrashing de carga/descarga na RAM.
+    """
+    if not modelo_planejador:
+        return None
+    if _normalizar_tag_modelo(modelo_principal) == _normalizar_tag_modelo(modelo_planejador):
+        return None
+    return (
+        f"[DUAL-MODEL] Planejador='{modelo_planejador}' + Córtex='{modelo_principal}' ativos. "
+        "Configure OLLAMA_MAX_LOADED_MODELS=2 no serviço Ollama para manter ambos em RAM "
+        "e evitar thrashing de carga/descarga entre passos ReAct e síntese."
+    )
 
 
 class FabricaAdaptadorLLM:
@@ -245,6 +275,50 @@ class FabricaAdaptadorLLM:
         return cls.criar(
             config=config,
             db_path=db_path,
+            db_gateway=db_gateway,
+            context_builder=context_builder,
+            training_pipeline=training_pipeline,
+            skill_registry=skill_registry,
+            auditoria_interna_ollama=False,
+        )
+
+    @classmethod
+    def criar_planejador_dual_model(
+        cls,
+        config: ConfiguracaoLLM,
+        db_gateway: Optional[GerenciadorSQLiteWAL] = None,
+        context_builder: Optional[Any] = None,
+        training_pipeline: Optional[Any] = None,
+        skill_registry: Optional[Any] = None,
+    ) -> Optional[BaseLLMAdapter]:
+        """
+        Constrói o adaptador secundário leve (`--modelo-planejador`) quando configurado
+        e distinto do modelo principal, reservando o modelo principal 7B para síntese e código.
+        """
+        if config.modo != ModoBackendLLM.OLLAMA or not config.modelo_planejador:
+            return None
+        if _normalizar_tag_modelo(config.modelo) == _normalizar_tag_modelo(config.modelo_planejador):
+            return None
+        cfg_plan = ConfiguracaoLLM(
+            modo=ModoBackendLLM.OLLAMA,
+            endpoint_url=config.endpoint_url,
+            modelo=config.modelo_planejador,
+            timeout_segundos=config.timeout_segundos,
+            limiar_falhas_cb=config.limiar_falhas_cb,
+            janela_reset_cb_s=config.janela_reset_cb_s,
+            exigir_disponibilidade=config.exigir_disponibilidade,
+            validar_tags_boot=config.validar_tags_boot,
+            keep_alive=config.keep_alive,
+            num_ctx=config.num_ctx,
+            num_predict=min(256, int(config.num_predict or 256)),
+            desativar_thinking=config.desativar_thinking,
+            num_thread=config.num_thread,
+            timeout_prefill_s=config.timeout_prefill_s,
+            timeout_stream_total_max_s=config.timeout_stream_total_max_s,
+        )
+        return cls.criar(
+            config=cfg_plan,
+            db_path=None,
             db_gateway=db_gateway,
             context_builder=context_builder,
             training_pipeline=training_pipeline,

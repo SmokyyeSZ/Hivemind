@@ -51,6 +51,34 @@ class HemisferioYuki:
         self.cortex_x86 = RedeNeuralSintetizadoraX86()
         self.ultimo_binario_sintetizado: Optional[bytes] = None
         self.historico_entropia: Dict[str, List[float]] = {}
+        self.ml_taticas: Optional[Any] = None
+
+    def vincular_ml_taticas(self, motor_ml: Any) -> None:
+        """Acopla o motor online `MotorMLTaticasYuki` ao Hemisfério Yuki."""
+        self.ml_taticas = motor_ml
+
+    def recomendar_taticas_situacao(
+        self, estado: Any, top_k: int = 3
+    ) -> Tuple[List[Any], List[str]]:
+        if self.ml_taticas is None:
+            return [], []
+        return self.ml_taticas.recomendar_taticas(estado, top_k=top_k)
+
+    def aprender_desfecho_tatico(
+        self,
+        estado: Any,
+        tatica_id: str,
+        recompensa: float,
+        tatica_anterior: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if self.ml_taticas is None:
+            return {"atualizado": False, "motivo": "ml_taticas não acoplado"}
+        return self.ml_taticas.registrar_episodio(
+            estado=estado,
+            tatica_id=tatica_id,
+            recompensa=recompensa,
+            tatica_anterior=tatica_anterior,
+        )
 
     def obter_peso_chassi_casta(self, casta: str) -> str:
         """Retorna a classe de chassi canônica (LEVE/MEDIO/PESADO) para a casta."""
@@ -551,6 +579,53 @@ class HemisferioNythral:
             v: {"usos": 0.0, "sucessos": 0.0, "ganho_medio": 0.5}
             for v in ("3A_nativo", "3B_python", "3C_aob", "BLUE_REVERTER")
         }
+        self.ml_ferramentas: Optional[Any] = None
+
+    def vincular_ml_ferramentas(self, motor_ml: Any) -> None:
+        """Acopla o motor online `MotorMLFerramentasNythral` ao Hemisfério Nythral."""
+        self.ml_ferramentas = motor_ml
+
+    def recomendar_receita_ferramenta(
+        self,
+        ferramenta: str,
+        contexto: Any,
+        alvo: str = "",
+        flags_permitidas: Optional[Sequence[str]] = None,
+    ) -> Optional[Any]:
+        if self.ml_ferramentas is None:
+            return None
+        return self.ml_ferramentas.recomendar_receita(
+            ferramenta=ferramenta,
+            ctx=contexto,
+            alvo=alvo,
+            flags_permitidas=flags_permitidas,
+        )
+
+    def aprender_execucao_ferramenta(
+        self,
+        ferramenta: str,
+        args_usados: Sequence[str],
+        contexto: Any,
+        rc: Optional[int],
+        causa: str,
+        duracao_ms: float,
+        evidencias_novas: int = 0,
+        receita_id: Optional[str] = None,
+        timeout_s: float = 30.0,
+    ) -> Dict[str, Any]:
+        if self.ml_ferramentas is None:
+            return {"recompensa": 0.0, "receita_id": "", "promovida": False, "arquivadas": []}
+        return self.ml_ferramentas.registrar_execucao_real(
+            ferramenta=ferramenta,
+            args_usados=args_usados,
+            ctx=contexto,
+            rc=rc,
+            causa=causa,
+            duracao_ms=duracao_ms,
+            evidencias_novas=evidencias_novas,
+            receita_id=receita_id,
+            timeout_s=timeout_s,
+        )
 
     def registrar_resultado_vetor_operacional(
         self, vetor: str, sucesso: bool, duracao_ms: float = 0.0

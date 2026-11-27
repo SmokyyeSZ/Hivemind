@@ -943,6 +943,7 @@ class EndpointExterno:
     rotas_web_descobertas: Tuple[str, ...] = ()
     stack_web: Tuple[str, ...] = ()
     superficie_web_resumo: Optional[Dict[str, Any]] = None
+    estado_porta: str = "open"
 
     def to_dict(self) -> Dict[str, Any]:
         res: Dict[str, Any] = {
@@ -961,6 +962,7 @@ class EndpointExterno:
                 if isinstance(self.superficie_web_resumo, Mapping)
                 else None
             ),
+            "estado_porta": str(self.estado_porta or "open").lower(),
         }
         return res
 
@@ -980,6 +982,7 @@ class EndpointExterno:
             rotas_web_descobertas=tuple(str(x) for x in raw.get("rotas_web_descobertas", ())),
             stack_web=tuple(str(x) for x in raw.get("stack_web", ())),
             superficie_web_resumo=sw_dict,
+            estado_porta=str(raw.get("estado_porta", "open") or "open").lower(),
         )
 
 
@@ -1557,11 +1560,69 @@ def classificar_escopo_bind(ip_bruto: str) -> Tuple[str, str]:
     return (str(addr), "INTERFACE")
 
 
+_PRIORIDADE_ESTADO_PORTA: Dict[str, int] = {
+    "open": 3,
+    "open|filtered": 2,
+    "filtered": 1,
+}
+
+
+def extrair_resumo_firewall_nmap(texto: str) -> Dict[str, Any]:
+    """
+    Extrai estatísticas de filtragem/firewall da saída do `nmap`
+    (ex.: `Not shown: 997 filtered tcp ports (no-response)` ou `All 1000 scanned ports ... ignored`).
+    """
+    bruto = str(texto or "")
+    filtered_ocultas = 0
+    closed_ocultas = 0
+    motivo_filtro = ""
+
+    for m in re.finditer(
+        r"Not\s+shown:\s+(\d+)\s+(filtered|closed|unfiltered)(?:\s+(?:tcp|udp))?\s+ports?(?:\s*\(([^)]+)\))?",
+        bruto,
+        re.IGNORECASE,
+    ):
+        qtd = int(m.group(1))
+        estado = m.group(2).lower()
+        mot = (m.group(3) or "").strip()
+        if estado == "filtered":
+            filtered_ocultas += qtd
+            if mot and not motivo_filtro:
+                motivo_filtro = mot
+        elif estado == "closed":
+            closed_ocultas += qtd
+
+    m_all = re.search(
+        r"All\s+(\d+)\s+scanned\s+ports?\s+on\s+\S+\s+are\s+in\s+ignored\s+states",
+        bruto,
+        re.IGNORECASE,
+    )
+    if m_all and filtered_ocultas == 0 and closed_ocultas == 0:
+        if re.search(r"Not\s+shown:.*filtered|no-response|filtered", bruto, re.IGNORECASE):
+            filtered_ocultas = int(m_all.group(1))
+            if not motivo_filtro:
+                motivo_filtro = "ignored-states"
+
+    portas_filtered_explicitas = len(
+        re.findall(r"^\s*\d{1,5}/(?:tcp|udp)\s+filtered\b", bruto, re.IGNORECASE | re.MULTILINE)
+    )
+    return {
+        "filtered_ocultas": filtered_ocultas,
+        "closed_ocultas": closed_ocultas,
+        "portas_filtered_explicitas": portas_filtered_explicitas,
+        "motivo_filtro": motivo_filtro,
+        "firewall_detectado": bool(filtered_ocultas > 0 or portas_filtered_explicitas > 0),
+    }
+
+
 def parsear_saida_nmap(texto: str) -> Tuple[EndpointExterno, ...]:
-    """Extrai `EndpointExterno` da saída tabular padrão do utilitário `nmap`."""
+    """
+    Extrai `EndpointExterno` da saída tabular padrão do utilitário `nmap`,
+    capturando portas listadas nominalmente como `open`, `open|filtered` e `filtered`.
+    """
     resultados: Dict[Tuple[str, int], EndpointExterno] = {}
     re_linha = re.compile(
-        r"^\s*(\d{1,5})/(tcp|udp)\s+(open(?:\|filtered)?)\s+(\S+)(?:\s+(.*))?$",
+        r"^\s*(\d{1,5})/(tcp|udp)\s+(open(?:\|filtered)?|filtered)\s+(\S+)(?:\s+(.*))?$",
         re.IGNORECASE,
     )
     for linha in str(texto or "").splitlines():
@@ -1572,6 +1633,7 @@ def parsear_saida_nmap(texto: str) -> Tuple[EndpointExterno, ...]:
         if not (1 <= porta <= 65535):
             continue
         proto = m.group(2).lower()
+        estado_porta = m.group(3).lower()
         servico = m.group(4).strip()
         versao = (m.group(5) or "").strip()
         chave = (proto, porta)
@@ -1582,10 +1644,16 @@ def parsear_saida_nmap(texto: str) -> Tuple[EndpointExterno, ...]:
             versao=versao,
             banner=versao,
             origem_ferramenta="nmap",
+            estado_porta=estado_porta,
         )
         existente = resultados.get(chave)
-        if existente is None or len(cand.versao) > len(existente.versao):
+        if existente is None:
             resultados[chave] = cand
+        else:
+            p_cand = _PRIORIDADE_ESTADO_PORTA.get(cand.estado_porta, 1)
+            p_ex = _PRIORIDADE_ESTADO_PORTA.get(existente.estado_porta, 1)
+            if p_cand > p_ex or (p_cand == p_ex and len(cand.versao) > len(existente.versao)):
+                resultados[chave] = cand
     return tuple(resultados[k] for k in sorted(resultados))
 
 
@@ -4101,11 +4169,20 @@ class CorrelatorExternoInterno:
                         else None
                     )
                 )
+                p_ext = _PRIORIDADE_ESTADO_PORTA.get(str(ext.estado_porta or "open").lower(), 1)
+                p_ant = _PRIORIDADE_ESTADO_PORTA.get(str(ant.estado_porta or "open").lower(), 1)
+                estado_merged = ext.estado_porta if p_ext >= p_ant else ant.estado_porta
                 pref = (
                     ext
                     if (
-                        len(ext.versao) > len(ant.versao)
-                        or (len(ext.versao) == len(ant.versao) and len(ext.banner) > len(ant.banner))
+                        p_ext > p_ant
+                        or (
+                            p_ext == p_ant
+                            and (
+                                len(ext.versao) > len(ant.versao)
+                                or (len(ext.versao) == len(ant.versao) and len(ext.banner) > len(ant.banner))
+                            )
+                        )
                     )
                     else ant
                 )
@@ -4122,6 +4199,7 @@ class CorrelatorExternoInterno:
                     rotas_web_descobertas=tuple(rotas_merged),
                     stack_web=tuple(stacks_merged),
                     superficie_web_resumo=sw_merged,
+                    estado_porta=estado_merged,
                 )
 
         mapa_int_por_porta: Dict[Tuple[str, int], List[SocketInterno]] = {}
@@ -4136,11 +4214,64 @@ class CorrelatorExternoInterno:
         alertas: List[str] = []
         fatores: List[Tuple[str, float, str]] = []
 
-        # 1. Endpoints externos -> EXPOSTO (quando há socket interno) ou NAT_OU_EFEMERO
+        # 1. Endpoints externos -> EXPOSTO / FILTRADO (se estado_porta=='filtered') / NAT_OU_EFEMERO
         for chave in sorted(mapa_ext):
             ext = mapa_ext[chave]
             lista_sock = mapa_int_por_porta.get(chave, [])
             srv_rotulo = ext.servico or ext.versao or ext.banner or ext.origem_ferramenta
+            estado_ext = str(ext.estado_porta or "open").lower()
+            if estado_ext == "filtered":
+                if lista_sock:
+                    sock_melhor = max(lista_sock, key=_prioridade_socket_para_correlacao)
+                    sev_flt = (
+                        "ALTA"
+                        if (ext.porta in _PORTAS_ADMINISTRATIVAS_CRITICAS or sock_melhor.usuario == "root")
+                        else "MEDIA"
+                    )
+                    motivo_flt = (
+                        f"Porta {ext.porta}/{ext.proto} reportada como FILTERED externamente ({srv_rotulo or 'unknown'}) "
+                        f"e confirmada internamente em escuta {sock_melhor.ip_bind}:{sock_melhor.porta} "
+                        f"({sock_melhor.processo or 'pid=' + str(sock_melhor.pid or '?')}) — serviço ativo protegido por firewall."
+                    )
+                    filtrados.append(
+                        AchadoCorrelacao(
+                            categoria="FILTRADO",
+                            proto=ext.proto,
+                            porta=ext.porta,
+                            servico_externo=srv_rotulo,
+                            processo_interno=sock_melhor.processo,
+                            pid=sock_melhor.pid,
+                            ip_bind=sock_melhor.ip_bind,
+                            escopo_bind=sock_melhor.escopo_bind,
+                            severidade=sev_flt,
+                            motivo=motivo_flt,
+                        )
+                    )
+                    alerta_flt = (
+                        f"[FIREWALL-FILTRADO-CONFIRMADO] Porta {ext.porta}/{ext.proto} filtrada externamente "
+                        f"corresponde ao processo interno '{sock_melhor.processo or '?'}' em {sock_melhor.ip_bind}:{sock_melhor.porta}."
+                    )
+                    alertas.append(alerta_flt)
+                    fatores.append((f"filtrado_confirmado:{ext.proto}/{ext.porta}", 0.08, alerta_flt))
+                else:
+                    filtrados.append(
+                        AchadoCorrelacao(
+                            categoria="FILTRADO",
+                            proto=ext.proto,
+                            porta=ext.porta,
+                            servico_externo=srv_rotulo,
+                            processo_interno="",
+                            pid=None,
+                            ip_bind="",
+                            escopo_bind="",
+                            severidade="MEDIA",
+                            motivo=(
+                                f"Porta {ext.porta}/{ext.proto} observada externamente como FILTERED "
+                                f"({srv_rotulo or 'unknown'}) — filtragem de firewall/ACL ativa."
+                            ),
+                        )
+                    )
+                continue
             if lista_sock:
                 sock_melhor = max(lista_sock, key=_prioridade_socket_para_correlacao)
                 if ext.porta in _PORTAS_ADMINISTRATIVAS_CRITICAS or sock_melhor.usuario == "root":

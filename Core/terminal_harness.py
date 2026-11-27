@@ -325,6 +325,10 @@ class TerminalToolHarness:
 
         if self.db_gateway is not None:
             self._inicializar_tabelas()
+            try:
+                self.reparsear_flags_cacheadas_se_obsoletas()
+            except (sqlite3.Error, ValueError, OSError) as exc:
+                logger.debug("[TOOL-REGISTRY] Reparse inicial de flags obsoletas ignorado: %s", exc)
 
     def _inicializar_tabelas(self) -> None:
         assert self.db_gateway is not None
@@ -1347,6 +1351,268 @@ class TerminalToolHarness:
 
         return self.db_gateway.executar_leitura(_contar)
 
+    @staticmethod
+    def _eh_flag_ruido_obsoleta(flag: str) -> bool:
+        """Identifica flags-lixo de parsers legados (ex.: `-p22`, `-p1-65535`, `-p80`, `-p1234`), preservando `-T0..-T5`."""
+        fl = str(flag or "").strip()
+        if fl in ("-T0", "-T1", "-T2", "-T3", "-T4", "-T5"):
+            return False
+        return bool(re.fullmatch(r"-[A-Za-z]\d+(?:[-.:]\d+)*", fl))
+
+    def reparsear_flags_cacheadas_se_obsoletas(self) -> int:
+        """
+        Limpa flags antigas poluídas (`-p22`, `-p1-65535`, `-p80`, `-p1234`) já gravadas
+        no `tool_registry` reprocessando `help_bruto` com `parsear_help()` atual (zero subprocessos),
+        preservando integralmente `usos` e `sucessos`.
+        """
+        if self.db_gateway is None:
+            return 0
+
+        def _ler_candidatos(conn: sqlite3.Connection) -> List[Tuple[str, str, str, str]]:
+            rows = conn.execute(
+                """
+                SELECT nome, flags_descobertas_json, escolhas_json, help_bruto
+                FROM tool_registry
+                """
+            ).fetchall()
+            return [
+                (str(r[0]), str(r[1] or "[]"), str(r[2] or "{}"), str(r[3] or ""))
+                for r in rows
+            ]
+
+        linhas = self.db_gateway.executar_leitura(_ler_candidatos)
+        atualizacoes: List[Tuple[str, str, str, str]] = []
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for nome, flags_json, escolhas_json, help_bruto in linhas:
+            try:
+                flags_atuais = [str(x) for x in json.loads(flags_json)]
+            except (json.JSONDecodeError, TypeError):
+                flags_atuais = []
+            if not any(self._eh_flag_ruido_obsoleta(fl) for fl in flags_atuais):
+                continue
+            if help_bruto.strip():
+                novas_flags_t, novas_escolhas = self.parsear_help(help_bruto)
+                novas_flags = [fl for fl in novas_flags_t if not self._eh_flag_ruido_obsoleta(fl)]
+                novas_esc_ser = {k: list(v) for k, v in novas_escolhas.items()}
+                escolhas_out = json.dumps(novas_esc_ser, ensure_ascii=False)
+            else:
+                novas_flags = [fl for fl in flags_atuais if not self._eh_flag_ruido_obsoleta(fl)]
+                escolhas_out = escolhas_json
+            if novas_flags != flags_atuais:
+                atualizacoes.append(
+                    (json.dumps(novas_flags, ensure_ascii=False), escolhas_out, agora, nome)
+                )
+
+        if not atualizacoes:
+            return 0
+        with self.db_gateway.transacao_escrita() as conn:
+            conn.executemany(
+                """
+                UPDATE tool_registry
+                SET flags_descobertas_json = ?,
+                    escolhas_json = ?,
+                    atualizado_em = ?
+                WHERE nome = ?
+                """,
+                atualizacoes,
+            )
+        return len(atualizacoes)
+
+    _WORDLIST_WEB_PADRAO: Tuple[str, ...] = (
+        "admin",
+        "administrator",
+        "login",
+        "signin",
+        "logout",
+        "dashboard",
+        "panel",
+        "portal",
+        "console",
+        "api",
+        "api/v1",
+        "api/v2",
+        "v1",
+        "v2",
+        "graphql",
+        "swagger",
+        "swagger-ui",
+        "openapi.json",
+        "docs",
+        "health",
+        "status",
+        "metrics",
+        "info",
+        "debug",
+        "actuator",
+        "actuator/health",
+        "actuator/env",
+        "robots.txt",
+        "sitemap.xml",
+        ".well-known/security.txt",
+        ".env",
+        ".git/HEAD",
+        ".htaccess",
+        "config",
+        "config.php",
+        "web.config",
+        "backup",
+        "backups",
+        "backup.zip",
+        "dump.sql",
+        "db",
+        "database",
+        "uploads",
+        "files",
+        "static",
+        "assets",
+        "private",
+        "internal",
+        "secret",
+        "secrets",
+        "test",
+        "dev",
+        "staging",
+        "server-status",
+        "phpinfo.php",
+        "wp-login.php",
+        "wp-admin",
+        "cgi-bin",
+        "manager",
+        "package.json",
+        "composer.json",
+    )
+
+    _CAMINHOS_WORDLIST_SISTEMA: Tuple[str, ...] = (
+        "/usr/share/wordlists/dirb/common.txt",
+        "/usr/share/wordlists/dirbuster/directory-list-2.3-small.txt",
+        "/usr/share/seclists/Discovery/Web-Content/common.txt",
+        "/usr/share/ffuf/wordlist.txt",
+    )
+
+    def garantir_wordlist_local(self, forcar_recriar: bool = False) -> Path:
+        """Cria e retorna wordlist local compacta em `Artefatos_Lab/wordlists/web_padrao.txt` (`0o640`)."""
+        destino = self.obter_diretorio_artefatos_lab() / "wordlists" / "web_padrao.txt"
+        if destino.is_file() and not forcar_recriar:
+            return destino
+        os.makedirs(destino.parent, mode=0o750, exist_ok=True)
+        conteudo = ("\n".join(self._WORDLIST_WEB_PADRAO) + "\n").encode("utf-8")
+        staging = destino.parent / f".{destino.name}.{os.getpid()}.{threading.get_ident()}.staging"
+        try:
+            fd = os.open(str(staging), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+            try:
+                view = memoryview(conteudo)
+                escrito = 0
+                while escrito < len(conteudo):
+                    n = os.write(fd, view[escrito:])
+                    if n <= 0:
+                        raise OSError("Escrita interrompida ao criar wordlist local.")
+                    escrito += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if sys.platform != "win32":
+                os.chmod(str(staging), 0o640)
+            os.replace(str(staging), str(destino))
+        finally:
+            if staging.exists():
+                try:
+                    os.unlink(str(staging))
+                except OSError as exc:
+                    logger.debug("Falha ao remover staging wordlist %s: %s", staging, exc)
+        return destino
+
+    def localizar_wordlist_web(self, preferir_sistema: bool = True) -> Path:
+        """Retorna wordlist web existente no sistema ou garante `Artefatos_Lab/wordlists/web_padrao.txt`."""
+        if preferir_sistema:
+            for cand in self._CAMINHOS_WORDLIST_SISTEMA:
+                p = Path(cand)
+                if p.is_file() and os.access(str(p), os.R_OK):
+                    return p
+        return self.garantir_wordlist_local()
+
+    def validar_prerequisitos_ferramenta(
+        self,
+        ferramenta: str,
+        args: Sequence[str],
+        alvo_recurso: str = "",
+    ) -> Optional[str]:
+        """
+        Valida pré-requisitos operacionais antes do spawn cego para evitar erros determinísticos
+        (ex.: `ffuf`/`gobuster` sem wordlist ou sem `FUZZ`, `hydra` sem credenciais, `sqlmap` sem alvo).
+        Retorna `None` se pronto, ou mensagem acionável com o caminho da wordlist local pronta.
+        """
+        nome = Path(str(ferramenta or "")).stem.lower()
+        args_s = [str(a) for a in args if str(a) != ""]
+
+        def _extrair_flag_valor(flags: Tuple[str, ...]) -> Optional[str]:
+            for idx, tok in enumerate(args_s):
+                for fl in flags:
+                    if tok == fl and idx + 1 < len(args_s):
+                        return args_s[idx + 1]
+                    if tok.startswith(f"{fl}="):
+                        return tok.split("=", 1)[1]
+                    if len(fl) == 2 and tok.startswith(fl) and len(tok) > 2:
+                        return tok[2:]
+            return None
+
+        if nome == "ffuf":
+            wl = _extrair_flag_valor(("-w", "--wordlist"))
+            url = _extrair_flag_valor(("-u", "--url"))
+            tem_fuzz = any("FUZZ" in tok for tok in args_s)
+            faltas: List[str] = []
+            if not wl:
+                wl_sug = self.localizar_wordlist_web()
+                faltas.append(f"wordlist ausente (use -w {wl_sug})")
+            else:
+                wl_path = wl.split(":", 1)[0]
+                if not Path(wl_path).is_file():
+                    wl_sug = self.localizar_wordlist_web()
+                    faltas.append(f"wordlist inexistente '{wl_path}' (use -w {wl_sug})")
+            if not url:
+                alvo_h = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
+                faltas.append(f"URL ausente (use -u http://{alvo_h}/FUZZ)")
+            elif not tem_fuzz:
+                faltas.append("keyword 'FUZZ' ausente na URL/argumentos")
+            if faltas:
+                return f"[PREREQ-VETO] Pré-requisito ausente para 'ffuf': {'; '.join(faltas)}."
+            return None
+
+        if nome == "gobuster":
+            subcmd = next((t.lower() for t in args_s if not t.startswith("-")), "")
+            if subcmd in ("", "dir", "dns", "vhost", "fuzz"):
+                wl = _extrair_flag_valor(("-w", "--wordlist"))
+                url = _extrair_flag_valor(("-u", "--url"))
+                faltas_g: List[str] = []
+                if not subcmd:
+                    faltas_g.append("subcomando ausente (ex.: dir)")
+                if not wl or not Path(wl).is_file():
+                    wl_sug = self.localizar_wordlist_web()
+                    faltas_g.append(f"wordlist válida ausente (use -w {wl_sug})")
+                if subcmd in ("", "dir", "vhost", "fuzz") and not url:
+                    alvo_h = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
+                    faltas_g.append(f"URL ausente (use -u http://{alvo_h})")
+                if faltas_g:
+                    return f"[PREREQ-VETO] Pré-requisito ausente para 'gobuster': {'; '.join(faltas_g)}."
+            return None
+
+        if nome == "sqlmap":
+            tem_alvo_sql = any(
+                t in ("-u", "--url", "-r", "-m", "-l", "--wizard", "--version", "-h", "--help")
+                or t.startswith(("--url=", "-u"))
+                for t in args_s
+            )
+            if not tem_alvo_sql:
+                return "[PREREQ-VETO] Pré-requisito ausente para 'sqlmap': informe -u <URL>, -r <arquivo> ou -m <lista>."
+            return None
+
+        if nome == "hydra":
+            tem_cred = any(t in ("-l", "-L", "-p", "-P", "-C", "-h", "--help") for t in args_s)
+            if not tem_cred:
+                return "[PREREQ-VETO] Pré-requisito ausente para 'hydra': informe credenciais (-l/-L e -p/-P ou -C)."
+            return None
+
+        return None
+
     def autodescobrir_ferramentas_path(
         self,
         candidatos: Optional[Sequence[str]] = None,
@@ -1356,7 +1622,13 @@ class TerminalToolHarness:
         """
         Descobre idempotentemente utilitários presentes no `$PATH` sem reexecutar `--help`
         nem zerar `usos`/`sucessos` de ferramentas já catalogadas com mesmo caminho resolvido.
+        Limpa automaticamente caches antigos com flags-ruído via `reparsear_flags_cacheadas_se_obsoletas()`.
         """
+        if aprender_help:
+            try:
+                self.reparsear_flags_cacheadas_se_obsoletas()
+            except (sqlite3.Error, ValueError, OSError) as exc:
+                logger.debug("[TOOL-DISCOVERY] Reparse de flags obsoletas ignorado: %s", exc)
         lista = tuple(candidatos) if candidatos is not None else _CATALOGO_CANDIDATOS_PATH
         descobertas: List[FichaFerramentaCLI] = []
         for nome_raw in lista:

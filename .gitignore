@@ -238,3 +238,6 @@ Spores_Genoma/
 
 # Controlled lab artifacts generated at runtime via escritor_lab
 Artefatos_Lab/
+
+# Operational forensic session logs (Markdown + JSONL)
+Logs_Operacionais/
