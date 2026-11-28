@@ -35,6 +35,7 @@ DIM_CONTEXTO_NYTHRAL: int = 10
 MAX_RECEITAS_ATIVAS_POR_FERRAMENTA: int = 10
 ALPHA_LINUCB_PADRAO: float = 0.35
 _FLAGS_BASE_NAO_PENALIZAR_TIMEOUT = frozenset({"-sT", "-Pn", "-n", "-v", "-i", "-sS"})
+_FLAGS_BASE_NAO_PENALIZAR_COLATERAL = frozenset({"-sT", "-Pn", "-T4", "-T3", "-sS"})
 
 _RE_IPV4_LIT = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?$")
 _RE_URL_LIT = re.compile(r"^https?://", re.IGNORECASE)
@@ -829,6 +830,7 @@ class MotorMLFerramentasNythral:
         timeout_s: float = 30.0,
         origem_promocao: str = "descoberta_llm",
         redundante: bool = False,
+        flags_culpadas: Sequence[str] = (),
     ) -> Dict[str, Any]:
         """
         Atualiza LinUCB via Sherman-Morrison + penalidades de flag e promove receitas
@@ -897,19 +899,30 @@ class MotorMLFerramentasNythral:
                 self._persistir_receita(rec_alvo)
                 arquivadas = self._aplicar_teto_receitas_ativas(ferr_low)
 
-            # Atualiza tabela empírica de penalidade de flags
+            # Atualiza tabela empírica de penalidade de flags (cirúrgica: evita punição colateral)
             ctx_tag = ctx.tag_contexto()
             causa_u = str(causa or "").upper()
             flags_usadas = sorted(
                 {str(tok).split("=", 1)[0] for tok in template if str(tok).startswith("-")}
             )
-            for fl in flags_usadas:
-                if (
-                    not sucesso
-                    and causa_u == "TIMEOUT_OR_STALL"
-                    and fl in _FLAGS_BASE_NAO_PENALIZAR_TIMEOUT
-                ):
-                    continue
+            culpadas_norm = sorted(
+                {str(tok).split("=", 1)[0] for tok in (flags_culpadas or ()) if str(tok).startswith("-")}
+            )
+            if not sucesso and culpadas_norm:
+                flags_alvo_pen = culpadas_norm
+            else:
+                flags_alvo_pen = flags_usadas
+
+            for fl in flags_alvo_pen:
+                if not sucesso:
+                    if causa_u == "TIMEOUT_OR_STALL" and fl in _FLAGS_BASE_NAO_PENALIZAR_TIMEOUT:
+                        continue
+                    if (
+                        not culpadas_norm
+                        and causa_u in ("CLI_SYNTAX_ERROR", "RUNTIME_ERROR")
+                        and fl in _FLAGS_BASE_NAO_PENALIZAR_COLATERAL
+                    ):
+                        continue
                 chave_p = (ferr_low, fl, ctx_tag)
                 meta = self._penalidades_flag.setdefault(
                     chave_p,

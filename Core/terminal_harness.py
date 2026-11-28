@@ -412,6 +412,8 @@ class TerminalToolHarness:
 
         padroes_opt = (
             r"(?:unknown option|invalid option|unrecognized option|no such option)[:\s'\"]*(--?[a-zA-Z0-9_-]+)",
+            r"you cannot use\s+(--?[a-zA-Z0-9_-]+)",
+            r"conflicting options?[:\s'\"]*(--?[a-zA-Z0-9_-]+)",
         )
         for pad in padroes_opt:
             for m in re.finditer(pad, stderr_texto, re.IGNORECASE):
@@ -482,6 +484,18 @@ class TerminalToolHarness:
 
         if returncode == 0 and exc is None:
             saida_bruta_ok = f"{stdout}\n{stderr}"
+            # Nmap pode retornar rc=0 mesmo quando nenhum host foi escaneado por alvo malformado (ex.: URL com http://)
+            if (
+                ("unable to split netmask from target expression" in err_low
+                 or "invalid target host specification" in err_low
+                 or "no targets were specified" in err_low)
+                and ("0 hosts scanned" in out_low or "0 ip addresses" in out_low or "0 hosts up" in out_low)
+            ):
+                return (
+                    CausaErroTerminal.CLI_SYNTAX_ERROR,
+                    ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                    flags_bad,
+                )
             matches_prog = list(
                 re.finditer(
                     r"Progress:\s*\[(\d+)/(\d+)\][^\r\n]*Errors:\s*(\d+)",
@@ -564,6 +578,9 @@ class TerminalToolHarness:
                     "unknown option",
                     "the following arguments are required",
                     "missing required",
+                    "you cannot use ",
+                    "illegal combination of options",
+                    "unable to split netmask from target expression",
                 )
             )
         ):
@@ -1879,10 +1896,26 @@ class TerminalToolHarness:
                         break
                 idx_nc += 1
             if not tem_porta_nc:
-                alvo_h = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
+                from urllib.parse import urlsplit
+
+                alvo_raw_nc = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
+                alvo_h = alvo_raw_nc
+                porta_sug = "80"
+                if "://" in alvo_raw_nc:
+                    p_nc = urlsplit(alvo_raw_nc)
+                    if p_nc.hostname:
+                        alvo_h = p_nc.hostname
+                    if p_nc.port:
+                        porta_sug = str(int(p_nc.port))
+                    elif p_nc.scheme == "https":
+                        porta_sug = "443"
+                elif alvo_raw_nc.count(":") == 1 and alvo_raw_nc.split(":", 1)[1].isdigit():
+                    alvo_h, porta_sug = alvo_raw_nc.split(":", 1)
+                elif "/" in alvo_raw_nc and not re.search(r"/\d{1,2}$", alvo_raw_nc):
+                    alvo_h = alvo_raw_nc.split("/", 1)[0]
                 return (
                     f"[PREREQ-VETO] Pré-requisito ausente para '{nome}': informe a porta alvo "
-                    f"(ex.: args=['-v', '-z', '-w', '2', '{alvo_h}', '80'] ou use nmap/curl)."
+                    f"(ex.: args=['-v', '-z', '-w', '2', '{alvo_h}', '{porta_sug}'] ou use nmap/curl)."
                 )
             return None
 

@@ -2942,6 +2942,7 @@ class MotherMind:
                 ferramenta_alvo=ferr_nome,
                 decisao_politica=dec_pol,
                 circuit_breaker_aberto=circuit_breaker_aberto,
+                timeout_solicitado_s=timeout_s,
             )
             est_pre = self.escudo_rta.obter_estado_campo_sprt(alvo_epi)
             paranoia_pre = float(getattr(intel, "nivel_paranoia_inicial", 0.0))

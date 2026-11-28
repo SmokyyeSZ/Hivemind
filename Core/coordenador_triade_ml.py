@@ -373,6 +373,7 @@ class CoordenadorTriadeML:
         bloqueio_prereq: bool = False,
         logger_operacional: Optional[Any] = None,
         erro_infra_texto: str = "",
+        flags_culpadas: Sequence[str] = (),
     ) -> Dict[str, Any]:
         """Alimenta simultaneamente Yuki ML e Nythral ML após cada execução real (com Admission Gate)."""
         t_id = tatica_id or self.inferir_tatica_de_ferramenta(
@@ -442,6 +443,7 @@ class CoordenadorTriadeML:
                 evidencias_novas=evidencias_tot,
                 timeout_s=timeout_s,
                 redundante=eh_redundante,
+                flags_culpadas=flags_culpadas,
             )
             r_nyth = float(res_nyth.get("recompensa", 0.0))
 

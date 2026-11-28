@@ -36,8 +36,11 @@ DIM_OCULTA_YUKI: int = 16
 TAXA_APRENDIZADO_PADRAO: float = 0.008
 TAXA_APRENDIZADO_TETO: float = 0.01
 CLIP_GRADIENTE_NORMA: float = 1.0
-COEF_ENTROPIA_PADRAO: float = 0.025
+COEF_ENTROPIA_PADRAO: float = 0.06
 WEIGHT_DECAY_L2: float = 1e-4
+ADAM_BETA1: float = 0.9
+ADAM_BETA2: float = 0.999
+ADAM_EPS: float = 1e-8
 EPISODIOS_WARMUP_PADRAO: int = 25
 PESO_MAX_MLP: float = 0.70
 JANELA_REPLAY_MAX: int = 500
@@ -277,9 +280,21 @@ class MotorMLTaticasYuki:
             self._garantir_tabelas()
             self._carregar_do_banco()
 
+    def _resetar_momentos_adam(self) -> None:
+        self._adam_t: int = 0
+        self._mW1: List[List[float]] = [[0.0] * DIM_ESTADO_YUKI for _ in range(DIM_OCULTA_YUKI)]
+        self._vW1: List[List[float]] = [[0.0] * DIM_ESTADO_YUKI for _ in range(DIM_OCULTA_YUKI)]
+        self._mb1: List[float] = [0.0] * DIM_OCULTA_YUKI
+        self._vb1: List[float] = [0.0] * DIM_OCULTA_YUKI
+        self._mW2: List[List[float]] = [[0.0] * DIM_OCULTA_YUKI for _ in range(self.num_acoes)]
+        self._vW2: List[List[float]] = [[0.0] * DIM_OCULTA_YUKI for _ in range(self.num_acoes)]
+        self._mb2: List[float] = [0.0] * self.num_acoes
+        self._vb2: List[float] = [0.0] * self.num_acoes
+
     def _inicializar_pesos(self, semente: int = 42) -> None:
         rng = random.Random(int(semente))
-        esc1 = math.sqrt(2.0 / (DIM_ESTADO_YUKI + DIM_OCULTA_YUKI)) * 0.5
+        # Xavier/Glorot em W1 evita vanishing activations em tanh; W2 suave inicia política próxima da uniforme
+        esc1 = math.sqrt(2.0 / (DIM_ESTADO_YUKI + DIM_OCULTA_YUKI))
         esc2 = math.sqrt(2.0 / (DIM_OCULTA_YUKI + self.num_acoes)) * 0.5
         self.W1 = [[rng.uniform(-esc1, esc1) for _ in range(DIM_ESTADO_YUKI)] for _ in range(DIM_OCULTA_YUKI)]
         self.b1 = [0.0 for _ in range(DIM_OCULTA_YUKI)]
@@ -287,6 +302,7 @@ class MotorMLTaticasYuki:
         self.b2 = [0.0 for _ in range(self.num_acoes)]
         self.baseline_recompensa = 0.0
         self.episodios_reais = 0
+        self._resetar_momentos_adam()
         self.sha256_ultimo = self._calcular_sha256_pesos()
 
     def _inicializar_transicoes_prior(self) -> None:
@@ -461,6 +477,7 @@ class MotorMLTaticasYuki:
                             self.baseline_recompensa = baseline
                             self.episodios_reais = epis
                             self.sha256_ultimo = sha_salvo
+                            self._resetar_momentos_adam()
                     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                         logger.warning("[YUKI-ML] Falha ao decodificar ml_yuki_politica: %s", exc)
                 else:
@@ -718,7 +735,7 @@ class MotorMLTaticasYuki:
         gW1 = [[dz1[i] * x[j] - WEIGHT_DECAY_L2 * self.W1[i][j] for j in range(DIM_ESTADO_YUKI)] for i in range(DIM_OCULTA_YUKI)]
         gb1 = list(dz1)
 
-        # Gradient clipping global por norma L2
+        # Gradient clipping global por norma L2 + otimizador AdamW (estável com lr <= 0.01)
         norma_sq = (
             sum(v * v for ln in gW2 for v in ln)
             + sum(v * v for v in gb2)
@@ -727,16 +744,43 @@ class MotorMLTaticasYuki:
         )
         norma = math.sqrt(norma_sq)
         escala = (self.clip_norma / norma) if norma > self.clip_norma else 1.0
-        passo = min(TAXA_APRENDIZADO_TETO, max(1e-5, float(lr_efetivo))) * escala
+        lr_seguro = min(TAXA_APRENDIZADO_TETO, max(1e-5, float(lr_efetivo)))
+
+        self._adam_t += 1
+        corr_b1 = 1.0 - (ADAM_BETA1 ** self._adam_t)
+        corr_b2 = 1.0 - (ADAM_BETA2 ** self._adam_t)
+        one_m_b1 = 1.0 - ADAM_BETA1
+        one_m_b2 = 1.0 - ADAM_BETA2
 
         for k in range(self.num_acoes):
-            self.b2[k] += passo * gb2[k]
+            g_b2 = gb2[k] * escala
+            m_b2 = ADAM_BETA1 * self._mb2[k] + one_m_b1 * g_b2
+            v_b2 = ADAM_BETA2 * self._vb2[k] + one_m_b2 * (g_b2 * g_b2)
+            self._mb2[k] = m_b2
+            self._vb2[k] = v_b2
+            self.b2[k] += lr_seguro * (m_b2 / corr_b1) / (math.sqrt(v_b2 / corr_b2) + ADAM_EPS)
             for i in range(DIM_OCULTA_YUKI):
-                self.W2[k][i] += passo * gW2[k][i]
+                g_w2 = gW2[k][i] * escala
+                m_w2 = ADAM_BETA1 * self._mW2[k][i] + one_m_b1 * g_w2
+                v_w2 = ADAM_BETA2 * self._vW2[k][i] + one_m_b2 * (g_w2 * g_w2)
+                self._mW2[k][i] = m_w2
+                self._vW2[k][i] = v_w2
+                self.W2[k][i] += lr_seguro * (m_w2 / corr_b1) / (math.sqrt(v_w2 / corr_b2) + ADAM_EPS)
+
         for i in range(DIM_OCULTA_YUKI):
-            self.b1[i] += passo * gb1[i]
+            g_b1 = gb1[i] * escala
+            m_b1 = ADAM_BETA1 * self._mb1[i] + one_m_b1 * g_b1
+            v_b1 = ADAM_BETA2 * self._vb1[i] + one_m_b2 * (g_b1 * g_b1)
+            self._mb1[i] = m_b1
+            self._vb1[i] = v_b1
+            self.b1[i] += lr_seguro * (m_b1 / corr_b1) / (math.sqrt(v_b1 / corr_b2) + ADAM_EPS)
             for j in range(DIM_ESTADO_YUKI):
-                self.W1[i][j] += passo * gW1[i][j]
+                g_w1 = gW1[i][j] * escala
+                m_w1 = ADAM_BETA1 * self._mW1[i][j] + one_m_b1 * g_w1
+                v_w1 = ADAM_BETA2 * self._vW1[i][j] + one_m_b2 * (g_w1 * g_w1)
+                self._mW1[i][j] = m_w1
+                self._vW1[i][j] = v_w1
+                self.W1[i][j] += lr_seguro * (m_w1 / corr_b1) / (math.sqrt(v_w1 / corr_b2) + ADAM_EPS)
 
         probs_pos, _, _ = self._forward_mlp(x)
         return self.calcular_entropia_politica(probs_pos)
@@ -947,6 +991,7 @@ class MotorMLTaticasYuki:
             self.b2 = [float(v) for v in b2]
             self.baseline_recompensa = float(snap.get("baseline_recompensa", 0.0))
             self.episodios_reais = int(snap.get("episodios_reais", 0))
+            self._resetar_momentos_adam()
             self._transicoes.clear()
             for item in snap.get("transicoes") or ():
                 self._transicoes[(str(item["ant"]), str(item["prox"]))] = {
@@ -984,10 +1029,40 @@ class MotorMLTaticasYuki:
             else:
                 self.sha256_ultimo = self._calcular_sha256_pesos()
 
+    def _calcular_entropia_contextual(self) -> Tuple[float, float]:
+        """
+        Calcula `(entropia_media_contextual, prob_max_media_contextual)` sobre estados reais do
+        buffer de replay (ou sondas situacionais canônicas em cold-start), evitando o viés do
+        vetor neutro `x=[0]*14` que anula integralmente a contribuição de `W1`.
+        """
+        vetores: List[List[float]] = []
+        if self._replay_buffer:
+            for x_r, _, _, _ in self._replay_buffer[-32:]:
+                if len(x_r) == DIM_ESTADO_YUKI:
+                    vetores.append(x_r)
+        if not vetores:
+            sondas = (
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, postura_red=1.0, fase_ext_feita=0.0),
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, portas_abertas_norm=0.2, tem_http=1.0, postura_red=1.0, fase_ext_feita=1.0),
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, portas_filtered_norm=0.8, postura_red=1.0, fase_ext_feita=1.0),
+                EstadoSituacionalAlvo(tem_ip_alvo=1.0, alvo_local=1.0, postura_red=1.0, fase_ext_feita=1.0),
+            )
+            vetores = [s.como_vetor() for s in sondas]
+
+        soma_ent = 0.0
+        soma_pmax = 0.0
+        for vec in vetores:
+            pr, _, _ = self._forward_mlp(vec)
+            soma_ent += self.calcular_entropia_politica(pr)
+            soma_pmax += max(pr) if pr else 0.0
+        n_v = float(len(vetores) or 1)
+        return round(soma_ent / n_v, 6), round(soma_pmax / n_v, 4)
+
     def obter_resumo_status(self) -> Dict[str, Any]:
         with self._lock:
             probs_neutro, _, _ = self._forward_mlp([0.0] * DIM_ESTADO_YUKI)
             ent_neutro = self.calcular_entropia_politica(probs_neutro)
+            ent_ctx, pmax_ctx = self._calcular_entropia_contextual()
             norma_l2, pesos_finitos = self.calcular_norma_l2_pesos()
             top_trans = sorted(
                 (
@@ -1012,6 +1087,8 @@ class MotorMLTaticasYuki:
                 "peso_prior_bayes_atual": round(1.0 - self.obter_peso_mlp(), 4),
                 "baseline_recompensa": round(self.baseline_recompensa, 4),
                 "entropia_mlp_neutra": ent_neutro,
+                "entropia_mlp_contextual": ent_ctx,
+                "prob_max_media_contextual": pmax_ctx,
                 "norma_l2_pesos": norma_l2,
                 "pesos_finitos": pesos_finitos,
                 "buffer_replay": len(self._replay_buffer),

@@ -145,12 +145,14 @@ class RelatorioSaudeML:
     episodios_quarentena: int
     achados: Tuple[str, ...]
     recomendacao: str
+    entropia_yuki_contextual: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "status": self.status,
             "requer_rollback_automatico": self.requer_rollback_automatico,
             "entropia_yuki": round(float(self.entropia_yuki), 4),
+            "entropia_yuki_contextual": round(float(self.entropia_yuki_contextual), 4),
             "norma_l2_yuki": round(float(self.norma_l2_yuki), 4),
             "sha256_ok_yuki": bool(self.sha256_ok_yuki),
             "pesos_finitos_ok": bool(self.pesos_finitos_ok),
@@ -183,6 +185,7 @@ def auditar_saude_triade_ml(
     atencoes: List[str] = []
 
     ent_yuki = 0.0
+    ent_yuki_ctx = 0.0
     norma_yuki = 0.0
     sha_ok = True
     finitos_ok = True
@@ -191,7 +194,10 @@ def auditar_saude_triade_ml(
 
     if yuki_ml is not None and hasattr(yuki_ml, "obter_resumo_status"):
         st_y = yuki_ml.obter_resumo_status()
-        ent_yuki = float(st_y.get("entropia_mlp_neutra", 0.0) or 0.0)
+        ent_neutro = float(st_y.get("entropia_mlp_neutra", 0.0) or 0.0)
+        ent_yuki_ctx = float(st_y.get("entropia_mlp_contextual", ent_neutro) or ent_neutro)
+        # Audita pelo menor valor entre entropia neutra e contextual (captura tanto colapso de bias quanto colapso situacional)
+        ent_yuki = min(ent_neutro, ent_yuki_ctx) if (math.isfinite(ent_neutro) and math.isfinite(ent_yuki_ctx)) else ent_neutro
         norma_yuki = float(st_y.get("norma_l2_pesos", 0.0) or 0.0)
         sha_ok = bool(st_y.get("integridade_sha256_ok", True))
         pesos_fin_y = bool(st_y.get("pesos_finitos", True))
@@ -199,7 +205,7 @@ def auditar_saude_triade_ml(
 
         if not sha_ok:
             criticos.append("Integridade SHA-256 da política Yuki ML violada.")
-        if (not pesos_fin_y) or (not math.isfinite(norma_yuki)) or (not math.isfinite(ent_yuki)):
+        if (not pesos_fin_y) or (not math.isfinite(norma_yuki)) or (not math.isfinite(ent_yuki)) or (not math.isfinite(ent_yuki_ctx)):
             finitos_ok = False
             criticos.append("Pesos não-finitos (NaN/Inf) detectados no MLP da Yuki ML.")
         elif norma_yuki > float(norma_l2_max):
@@ -273,6 +279,7 @@ def auditar_saude_triade_ml(
         episodios_quarentena=int(episodios_quarentena),
         achados=tuple(criticos + atencoes),
         recomendacao=rec_txt,
+        entropia_yuki_contextual=ent_yuki_ctx,
     )
 
 
@@ -336,7 +343,10 @@ class GerenciadorCheckpointsTriadeML:
         ep_y = int(snap_yuki.get("episodios_reais", 0)) if isinstance(snap_yuki, Mapping) else 0
         ent_y = 0.0
         if yuki_ml is not None and hasattr(yuki_ml, "obter_resumo_status"):
-            ent_y = float(yuki_ml.obter_resumo_status().get("entropia_mlp_neutra", 0.0) or 0.0)
+            st_ckpt_y = yuki_ml.obter_resumo_status()
+            ent_y = float(
+                st_ckpt_y.get("entropia_mlp_contextual", st_ckpt_y.get("entropia_mlp_neutra", 0.0)) or 0.0
+            )
         ex_n = 0
         if nythral_ml is not None and hasattr(nythral_ml, "obter_resumo_status"):
             ex_n = int(nythral_ml.obter_resumo_status().get("total_execucoes_aprendidas", 0) or 0)

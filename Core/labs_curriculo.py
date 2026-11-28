@@ -238,12 +238,10 @@ class _TelemetriaBlueTeamLab:
                 return True
             return False
 
-    def registrar_http_e_checar_rate(self, rota: str) -> bool:
+    def registrar_http_e_checar_rate(self, rota: str = "") -> bool:
         agora = time.monotonic()
         with self._lock:
             self.total_requisicoes_http += 1
-            if rota:
-                self.rotas_acessadas.add(rota)
             self._ts_reqs.append(agora)
             while self._ts_reqs and (agora - self._ts_reqs[0]) > 2.0:
                 self._ts_reqs.popleft()
@@ -253,9 +251,28 @@ class _TelemetriaBlueTeamLab:
                 return True
             return False
 
+    def registrar_rota_valida(self, rota: str) -> None:
+        """Registra apenas rotas existentes (não-404) efetivamente descobertas no servidor do lab."""
+        if not rota:
+            return
+        with self._lock:
+            self.rotas_acessadas.add(rota)
+
     def registrar_waf_403(self) -> None:
         with self._lock:
             self.alertas_waf_403 += 1
+
+    def resetar_rodada(self) -> None:
+        """Zera contadores e rotas entre rodadas distintas do mesmo nível (isolamento Regra 4)."""
+        with self._lock:
+            self._ts_reqs.clear()
+            self._ts_conns.clear()
+            self.total_requisicoes_http = 0
+            self.total_conexoes_tcp = 0
+            self.alertas_waf_403 = 0
+            self.alertas_rate_429 = 0
+            self.rajadas_detectadas = 0
+            self.rotas_acessadas.clear()
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -501,6 +518,7 @@ class _ServidorHTTPLab:
                     pai.telemetria.registrar_http_e_checar_rate(caminho_limpo)
 
                 if pai.redirect_base_url and caminho_limpo == "/":
+                    pai.telemetria.registrar_rota_valida(caminho_limpo)
                     destino = pai.redirect_base_url.rstrip("/") + "/"
                     corpo_red = f"Redirecting to {destino}\n".encode("utf-8")
                     self.send_response(301)
@@ -524,6 +542,8 @@ class _ServidorHTTPLab:
                     return
 
                 status_code, ctype, texto = entrada
+                if int(status_code) != 404:
+                    pai.telemetria.registrar_rota_valida(caminho_limpo)
                 corpo = texto.encode("utf-8")
                 self.send_response(int(status_code))
                 self.send_header("Content-Type", ctype)
@@ -866,6 +886,10 @@ class ServidorLabCurriculo:
     def coletar_telemetria_blue_team(self) -> Dict[str, Any]:
         """Retorna métricas reais de detecção Blue Team (WAF 403, Rate-Limit 429, rajadas)."""
         return self.telemetria.snapshot()
+
+    def resetar_telemetria_rodada(self) -> None:
+        """Zera a telemetria acumulada no início de uma nova rodada de treino."""
+        self.telemetria.resetar_rodada()
 
     def fechar(self) -> None:
         self._ativo = False

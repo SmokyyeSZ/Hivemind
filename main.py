@@ -2536,7 +2536,7 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                     f"[ML-STATUS] DB={payload['db_path']}",
                     f"  Yuki ML    : episodios={yk['episodios_reais']} | peso_mlp={yk['peso_mlp_atual']:.2f} "
                     f"(warmup={yk['episodios_warmup']}) | lr={yk['taxa_aprendizado']} | "
-                    f"H={yk['entropia_mlp_neutra']:.3f} | replay={yk['buffer_replay']} | "
+                    f"H={yk['entropia_mlp_neutra']:.3f} (ctx={yk.get('entropia_mlp_contextual', yk['entropia_mlp_neutra']):.3f}) | replay={yk['buffer_replay']} | "
                     f"sha256_ok={yk['integridade_sha256_ok']}",
                     f"  Nythral ML : ativas={ny['receitas_ativas']} (teto={ny['teto_receitas_por_ferramenta']}/tool) | "
                     f"arquivadas={ny['receitas_arquivadas']} | execs={ny['total_execucoes_aprendidas']} | "
@@ -2602,7 +2602,7 @@ def _cmd_ml(args: argparse.Namespace) -> int:
             else:
                 linhas = [
                     f"[ML-SAUDE] status={rel.status} | rollback_auto={rel.requer_rollback_automatico} | DB={payload_s['db_path']}",
-                    f"  Yuki ML    : ep={rel.episodios_yuki} | H={rel.entropia_yuki:.3f} | ||W||_2={rel.norma_l2_yuki:.3f} | sha256_ok={rel.sha256_ok_yuki} | finitos={rel.pesos_finitos_ok}",
+                    f"  Yuki ML    : ep={rel.episodios_yuki} | H={rel.entropia_yuki:.3f} (ctx={rel.entropia_yuki_contextual:.3f}) | ||W||_2={rel.norma_l2_yuki:.3f} | sha256_ok={rel.sha256_ok_yuki} | finitos={rel.pesos_finitos_ok}",
                     f"  Nythral ML : receitas_ativas={rel.receitas_ativas_nythral} | checkpoints={len(ckpts)}",
                 ]
                 for ach in rel.achados:
@@ -2611,7 +2611,7 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                 _emitir_saida("\n".join(linhas), usar_json=False)
             return int(CodigoSaidaCLI.SUCESSO)
 
-        if acao == "checkpoints":
+        if acao in ("checkpoints", "checkpoint"):
             from Core.ml_blindagem import GerenciadorCheckpointsTriadeML
 
             ckpts = GerenciadorCheckpointsTriadeML(gw).listar_checkpoints(limite=20)
@@ -2798,7 +2798,8 @@ def _cmd_lab(args: argparse.Namespace) -> int:
                     )
                 linhas_st.append(
                     f"  Yuki ML    : episodios={res_yuki['episodios_reais']}/{res_yuki['episodios_warmup']} | "
-                    f"peso_mlp={res_yuki['peso_mlp_atual']:.2f} | H={res_yuki['entropia_mlp_neutra']:.3f}"
+                    f"peso_mlp={res_yuki['peso_mlp_atual']:.2f} | H={res_yuki['entropia_mlp_neutra']:.3f} "
+                    f"(ctx={res_yuki.get('entropia_mlp_contextual', res_yuki['entropia_mlp_neutra']):.3f})"
                 )
                 linhas_st.append(
                     f"  Nythral ML : ativas={res_nyth['receitas_ativas']} | execs={res_nyth['total_execucoes_aprendidas']} | "
@@ -3028,7 +3029,7 @@ def construir_parser() -> argparse.ArgumentParser:
     p_ml_in.add_argument("--ferramenta", default=None, help="Filtrar receitas por ferramenta (ex.: nmap).")
     p_ml_sd = sub_ml.add_parser("saude", help="Executa auditoria de saúde anti-corrompimento da Tríade ML.")
     _adicionar_flags_comuns_subparser(p_ml_sd, False)
-    p_ml_ck = sub_ml.add_parser("checkpoints", help="Lista checkpoints WAL assinados da Tríade ML.")
+    p_ml_ck = sub_ml.add_parser("checkpoints", aliases=["checkpoint"], help="Lista checkpoints WAL assinados da Tríade ML.")
     _adicionar_flags_comuns_subparser(p_ml_ck, False)
     p_ml_rb = sub_ml.add_parser("rollback", help="Restaura Yuki ML e Nythral ML para um checkpoint WAL assinado.")
     _adicionar_flags_comuns_subparser(p_ml_rb, False)

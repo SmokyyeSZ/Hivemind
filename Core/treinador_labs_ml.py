@@ -236,10 +236,17 @@ def avaliar_rodada_contra_gabarito(
 
     # 1) Portas esperadas (40 pts)
     portas_obs = _extrair_portas_observadas(dossie, linhas_det, resposta.resumo_texto)
-    # Também aceita portas cujo servidor HTTP foi efetivamente acessado em rotas reais
-    for papel, p_val in gabarito.portas_por_papel.items():
-        if papel != "interno_loopback" and f":{p_val}" in texto_total:
-            portas_obs.add(int(p_val))
+    # Também aceita portas cujo servidor HTTP foi efetivamente acessado em rotas reais nesta rodada
+    tem_telemetria_http = isinstance(telemetria_blue_team, Mapping) and ("total_requisicoes_http" in telemetria_blue_team)
+    teve_req_http_rodada = (
+        int(blue_snap.get("total_requisicoes_http", 0) or 0) > 0
+        if tem_telemetria_http
+        else True
+    )
+    if teve_req_http_rodada:
+        for papel, p_val in gabarito.portas_por_papel.items():
+            if papel != "interno_loopback" and f":{p_val}" in texto_total:
+                portas_obs.add(int(p_val))
     esperadas = tuple(gabarito.portas_esperadas)
     encontradas = tuple(sorted(p for p in esperadas if p in portas_obs))
     faltantes = tuple(sorted(p for p in esperadas if p not in portas_obs))
@@ -549,6 +556,8 @@ class TreinadorLabsCurriculo:
             gabarito = lab.gabarito
             assert gabarito is not None
             for idx in range(1, qtd_rodadas + 1):
+                lab.resetar_telemetria_rodada()
+                proc._ultimo_dossie_id_turno = None
                 t0 = time.monotonic()
                 resp = proc.executar_plano_cognitivo_multipasso(
                     texto_operador=gabarito.prompt_missao,
@@ -560,8 +569,9 @@ class TreinadorLabsCurriculo:
                 )
                 dur_s = time.monotonic() - t0
                 dossie_rod = None
-                if hasattr(self.mother, "obter_dossie_servidor"):
-                    dossie_rod = self.mother.obter_dossie_servidor(gabarito.ip_alvo, somente_leitura=False)
+                dossie_id_rod = getattr(proc, "_ultimo_dossie_id_turno", None)
+                if dossie_id_rod is not None and hasattr(self.mother, "obter_dossie_servidor"):
+                    dossie_rod = self.mother.obter_dossie_servidor(int(dossie_id_rod), somente_leitura=False)
                 blue_snap = lab.coletar_telemetria_blue_team()
                 av = avaliar_rodada_contra_gabarito(
                     gabarito,

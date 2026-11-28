@@ -553,7 +553,8 @@ class ProcessadorSoberanoMotherMind:
                 f"Status Geral : {rel_s.status} | rollback_auto={rel_s.requer_rollback_automatico}"
             )
             linhas.append(
-                f"Yuki ML      : ep={rel_s.episodios_yuki} | H(pi)={rel_s.entropia_yuki:.3f} | "
+                f"Yuki ML      : ep={rel_s.episodios_yuki} | H(pi)={rel_s.entropia_yuki:.3f} "
+                f"(ctx={rel_s.entropia_yuki_contextual:.3f}) | "
                 f"||W||_2={rel_s.norma_l2_yuki:.3f} | sha256_ok={rel_s.sha256_ok_yuki} | finitos={rel_s.pesos_finitos_ok}"
             )
             linhas.append(
@@ -582,7 +583,7 @@ class ProcessadorSoberanoMotherMind:
                 linhas_detalhe=tuple(linhas),
             )
 
-        if sub in ("checkpoints", "ckpt", "ckpts"):
+        if sub in ("checkpoint", "checkpoints", "ckpt", "ckpts"):
             try:
                 from Core.ml_blindagem import GerenciadorCheckpointsTriadeML
             except ImportError:
@@ -722,7 +723,9 @@ class ProcessadorSoberanoMotherMind:
             linhas.append(
                 f"Yuki ML    : episodios={ry.get('episodios_reais', 0)}/{ry.get('episodios_warmup', 25)} | "
                 f"peso_mlp={float(ry.get('peso_mlp_atual', 0.0)):.2f} | "
-                f"H={float(ry.get('entropia_mlp_neutra', 0.0)):.3f} | sha256_ok={ry.get('integridade_sha256_ok', True)}"
+                f"H={float(ry.get('entropia_mlp_neutra', 0.0)):.3f} "
+                f"(ctx={float(ry.get('entropia_mlp_contextual', ry.get('entropia_mlp_neutra', 0.0))):.3f}) | "
+                f"sha256_ok={ry.get('integridade_sha256_ok', True)}"
             )
             top_t = ry.get("top_transicoes") or []
             if top_t:
@@ -1971,11 +1974,35 @@ class ProcessadorSoberanoMotherMind:
                     consumir_cota=False,
                 )
                 t_pol = float(getattr(dec, "timeout_efetivo_s", 0.0) or 0.0)
-                if t_pol > 0.0:
+                if getattr(dec, "regra_aplicada", None) is not None and t_pol > 0.0:
                     timeout_calc = min(timeout_calc, t_pol)
             except (sqlite3.Error, ValueError, RuntimeError, AttributeError) as exc_pol:
                 logger.debug("[CONSOLE-SOBERANO] Leitura timeout PolicyEngine ignorada: %s", exc_pol)
         return timeout_calc
+
+    @staticmethod
+    def _extrair_host_para_rede(alvo: str) -> str:
+        """Extrai host/IP/CIDR canônico de URLs (ex.: `http://127.0.0.11:8000/robots.txt` -> `127.0.0.11`)."""
+        txt = str(alvo or "").strip()
+        if not txt:
+            return ""
+        if "://" in txt:
+            parsed = urllib.parse.urlparse(txt)
+            if parsed.hostname:
+                return parsed.hostname.strip()
+            txt = txt.split("://", 1)[1]
+        if "@" in txt and "/" not in txt:
+            txt = txt.rsplit("@", 1)[1].strip()
+        if "/" in txt:
+            base, resto = txt.split("/", 1)
+            if resto.isdigit() and 0 <= int(resto) <= 128:
+                return txt
+            txt = base
+        if txt.startswith("[") and "]" in txt:
+            return txt[1 : txt.index("]")].strip()
+        if txt.count(":") == 1 and txt.split(":", 1)[1].isdigit():
+            return txt.split(":", 1)[0].strip()
+        return txt.strip()
 
     @staticmethod
     def _normalizar_args_especificos_ferramenta(
@@ -1984,13 +2011,24 @@ class ProcessadorSoberanoMotherMind:
         rate_limit_policy: int = 0,
     ) -> List[str]:
         """
-        Normaliza argumentos de ferramentas conhecidas (ex.: nmap) para evitar falhas determinísticas de sintaxe:
-        - nmap: corrige '-T' órfão sem nível para '-T4'; converte '-sS' para '-sT' quando executando como
-          usuário não privilegiado (evita 'requires root privileges. QUITTING!'), elimina duplicatas de tipo de scan
+        Normaliza argumentos de ferramentas conhecidas (`nmap`, `ncat`/`nc`) para evitar falhas determinísticas:
+        - nmap: corrige '-T' órfão sem nível para '-T4'; converte '-sS' para '-sT' quando não-root;
+          remove '-F' quando combinado com seletor explícito de portas ('-p', '-p-', '--top-ports');
+          extrai host canônico se o modelo passar URL (`http://host:port`) como argumento;
           e aplica controle seguro de ritmo (--max-retries 1 / --min-rate respeitando PolicyEngine) em full scans.
+        - ncat/nc: converte URL posicional (`http://host:port`) em host canônico.
         """
         bin_nome = Path(str(binario or "")).stem.lower()
         args_list = [str(a) for a in args if str(a) != ""]
+        if bin_nome in ("ncat", "nc"):
+            out_nc: List[str] = []
+            for tok_nc in args_list:
+                if "://" in tok_nc and not tok_nc.startswith("-"):
+                    host_nc = ProcessadorSoberanoMotherMind._extrair_host_para_rede(tok_nc)
+                    out_nc.append(host_nc or tok_nc)
+                else:
+                    out_nc.append(tok_nc)
+            return out_nc
         if bin_nome != "nmap":
             return args_list
 
@@ -2006,6 +2044,14 @@ class ProcessadorSoberanoMotherMind:
 
         tem_st = any(a == "-sT" or a.startswith("-sT") for a in args_list)
         tem_sn = any(a == "-sn" for a in args_list)
+        tem_p_explicito = any(
+            a == "-p" or a == "-p-" or (a.startswith("-p") and len(a) > 2)
+            for a in args_list
+        )
+        tem_seletor_portas = tem_p_explicito or any(
+            a == "--top-ports" or a.startswith("--top-ports=")
+            for a in args_list
+        )
 
         while i < len(args_list):
             tok = args_list[i]
@@ -2019,6 +2065,17 @@ class ProcessadorSoberanoMotherMind:
                     novos_args.append("-T4")
                     i += 1
                     continue
+            elif tok == "-F" and tem_seletor_portas:
+                # Nmap proíbe estritamente combinar -F (fast top-100) com -p / -p- / --top-ports
+                i += 1
+                continue
+            elif tem_p_explicito and tok == "--top-ports":
+                # Evita que --top-ports sobrescreva silenciosamente -p- / -p explícito no Nmap
+                i += 2 if (i + 1 < len(args_list) and not args_list[i + 1].startswith("-")) else 1
+                continue
+            elif tem_p_explicito and tok.startswith("--top-ports="):
+                i += 1
+                continue
             elif tem_sn and (tok in ("-sS", "-sT", "-Pn")):
                 i += 1
                 continue
@@ -2037,6 +2094,11 @@ class ProcessadorSoberanoMotherMind:
                 i += 1
                 continue
             elif tok == "-Pn" and "-Pn" in novos_args:
+                i += 1
+                continue
+            elif not tok.startswith("-") and "://" in tok:
+                host_nm = ProcessadorSoberanoMotherMind._extrair_host_para_rede(tok)
+                novos_args.append(host_nm or tok)
                 i += 1
                 continue
             novos_args.append(tok)
@@ -2106,6 +2168,15 @@ class ProcessadorSoberanoMotherMind:
         )
 
         alvo_limpo = str(alvo_recurso or "").strip()
+        stem_bin_alvo = Path(bin_limpo).stem.lower()
+        if (
+            stem_bin_alvo in ("nmap", "ncat", "nc", "masscan", "ping", "traceroute")
+            and alvo_limpo not in ("", "local", "alvo_indefinido")
+            and ("://" in alvo_limpo or (":" in alvo_limpo and not alvo_limpo.startswith("[")) or "/" in alvo_limpo)
+        ):
+            host_norm_r = ProcessadorSoberanoMotherMind._extrair_host_para_rede(alvo_limpo)
+            if host_norm_r:
+                alvo_limpo = host_norm_r
         if bin_limpo.lower() in ("tcp_sonda", "probe"):
             return tuple([bin_limpo, *args_list])
 
@@ -2404,16 +2475,65 @@ class ProcessadorSoberanoMotherMind:
         return system_sint, [{"role": "user", "content": "\n\n".join(partes_user)}]
 
     @staticmethod
+    def _compactar_saida_ffuf(ferramenta: str, stdout_txt: str, stderr_txt: str) -> Tuple[str, str]:
+        """
+        Remove o banner ASCII gigante, códigos ANSI e linhas repetitivas `:: Progress:` do `ffuf`
+        antes de injetar no histórico ReAct (economiza ~250-350 tokens por chamada no 3B),
+        preservando integralmente hits encontrados, metadados (`URL`/`Matcher`) e o último
+        resumo `:: Progress: [...] :: Errors: N`.
+        """
+        if Path(str(ferramenta or "")).stem.lower() != "ffuf":
+            return stdout_txt, stderr_txt
+        re_ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+        def _limpar_bloco(texto: str, manter_meta: bool) -> str:
+            t = re_ansi.sub("", str(texto or "")).replace("\r", "\n")
+            t = re.sub(r"::::(?=\s*Progress:)", "::\n:: ", t)
+            linhas_out: List[str] = []
+            ultimo_prog = ""
+            chars_arte = set("/\\_' ,.-|=()[]`")
+            for ln in t.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                # Descarta arte ASCII do banner ffuf, divisores e linha solta de versão (`v2.1.0`)
+                if (
+                    set(s) <= chars_arte
+                    or re.fullmatch(r"v\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?", s)
+                    or ("v2." in s and ("___" in s or "/\\/" in s))
+                ):
+                    continue
+                if "Progress:" in s:
+                    ultimo_prog = re.sub(r"\s{2,}", " ", s)
+                    continue
+                if s.startswith("::"):
+                    if manter_meta and any(
+                        s.startswith(pref)
+                        for pref in (":: Method", ":: URL", ":: Matcher", ":: Filter", ":: Wordlist")
+                    ):
+                        linhas_out.append(re.sub(r"\s{2,}", " ", s))
+                    continue
+                linhas_out.append(s)
+            if ultimo_prog:
+                linhas_out.append(ultimo_prog)
+            return "\n".join(linhas_out)
+
+        return _limpar_bloco(stdout_txt, manter_meta=False), _limpar_bloco(stderr_txt, manter_meta=True)
+
+    @staticmethod
     def _formatar_observacao_nao_confiavel(ferramenta: str, res: ResultadoExecucaoTerminal) -> str:
         """Encapsula stdout/stderr de ferramentas externas em delimitadores não confiáveis."""
         stdout_limpo = ProcessadorSoberanoMotherMind._compactar_stdout_nmap_fingerprint(
             ferramenta, str(res.stdout or "").strip()
         ).strip()
         stderr_limpo = str(res.stderr or "").strip()
-        if len(stdout_limpo) > 900:
-            stdout_limpo = stdout_limpo[:900] + "\n[...stdout truncado para prompt...]"
-        if len(stderr_limpo) > 350:
-            stderr_limpo = stderr_limpo[:350] + "\n[...stderr truncado para prompt...]"
+        stdout_limpo, stderr_limpo = ProcessadorSoberanoMotherMind._compactar_saida_ffuf(
+            ferramenta, stdout_limpo, stderr_limpo
+        )
+        if len(stdout_limpo) > 760:
+            stdout_limpo = stdout_limpo[:760] + "\n[...stdout truncado para prompt...]"
+        if len(stderr_limpo) > 320:
+            stderr_limpo = stderr_limpo[:320] + "\n[...stderr truncado para prompt...]"
         return (
             f"RESULTADO DO PASSO ({ferramenta}): comando={' '.join(res.comando)} | "
             f"causa={res.causa.value} | rc={res.returncode} | duracao_ms={res.duracao_ms:.1f}\n"
@@ -4016,7 +4136,17 @@ class ProcessadorSoberanoMotherMind:
         else:
             args_seq = ()
 
-        alvo_recurso = str(obj.get("alvo_recurso") or obj.get("alvo") or "").strip()
+        alvo_rec_raw = str(obj.get("alvo_recurso") or "").strip()
+        alvo_alt_raw = str(obj.get("alvo") or "").strip()
+        ferr_low_norm = Path(ferramenta).stem.lower() if ferramenta else ""
+        if (
+            ferr_low_norm in ("curl", "wget", "ffuf", "gobuster", "nikto", "sqlmap", "http_sonda")
+            and "://" in alvo_alt_raw
+            and "://" not in alvo_rec_raw
+        ):
+            alvo_recurso = alvo_alt_raw
+        else:
+            alvo_recurso = alvo_rec_raw or alvo_alt_raw
         porta_val = obj.get("porta")
         porta: Optional[int] = None
         if porta_val is not None and str(porta_val).strip().isdigit():
@@ -4155,6 +4285,15 @@ class ProcessadorSoberanoMotherMind:
                     return 443
                 if parsed.scheme == "http":
                     return 80
+        # Fallback seguro para argumento numérico isolado (ex.: tcp_sonda args=["8000"])
+        ant = ""
+        for arg in args:
+            s = str(arg).strip()
+            if s.isdigit() and not ant.startswith("-"):
+                val_p = int(s)
+                if 1 <= val_p <= 65535:
+                    return val_p
+            ant = s
         return None
 
     @staticmethod
@@ -5417,14 +5556,17 @@ class ProcessadorSoberanoMotherMind:
                 ferr_meta, porta_meta, args_meta = tarefas_meta[idx_r]
             else:
                 ferr_meta, porta_meta, args_meta = res.binario, None, res.comando
-            p_hint = self._inferir_porta_url_ou_args(args_meta, porta_meta)
+            args_efetivos_sub = (
+                res.comando[1:] if len(res.comando) > 1 else args_meta
+            )
+            p_hint = self._inferir_porta_url_ou_args(args_efetivos_sub, porta_meta)
             eps_sub_map: Dict[Tuple[str, int], EndpointExterno] = {}
             self._acumular_endpoints_externos(
                 eps_sub_map,
                 ferr_meta or res.binario,
                 res.stdout,
                 p_hint,
-                args_exec=args_meta,
+                args_exec=args_efetivos_sub,
             )
             for k_s, v_s in eps_sub_map.items():
                 mapa_endpoints[k_s] = self._mesclar_endpoint_externo(mapa_endpoints.get(k_s), v_s)
@@ -5824,7 +5966,9 @@ class ProcessadorSoberanoMotherMind:
         nudges_nmap_vazio = 0
         recuperacoes_sintaxe = 0
         avisos_filtered_emitidos = 0
+        self._ultimo_dossie_id_turno = None
         comandos_executados_turno: set[Tuple[str, Tuple[str, ...], str, Optional[int]]] = set()
+        comandos_falhos_turno: Dict[Tuple[str, Tuple[str, ...], str, Optional[int]], str] = {}
         portas_sondadas_tcp: set[int] = set()
         resumo_firewall_ext: Dict[str, Any] = {}
         log_op = self._obter_logger_operacional()
@@ -6601,7 +6745,11 @@ class ProcessadorSoberanoMotherMind:
                     p_tp = int(p_raw) if (p_raw is not None and str(p_raw).isdigit()) else None
                     if f_tp:
                         assinaturas_onda_prop.append((f_tp, a_tp, al_tp, p_tp))
-                if assinaturas_onda_prop and all(sig in comandos_executados_turno for sig in assinaturas_onda_prop):
+                if assinaturas_onda_prop and all(
+                    (sig in comandos_executados_turno or sig in comandos_falhos_turno)
+                    for sig in assinaturas_onda_prop
+                ):
+                    onda_teve_falha_previa = any(sig in comandos_falhos_turno for sig in assinaturas_onda_prop)
                     brief_dup_o = ""
                     if coord_triade is not None:
                         try:
@@ -6618,30 +6766,42 @@ class ProcessadorSoberanoMotherMind:
                             brief_dup_o, _ = coord_triade.gerar_briefing_compacto(
                                 est_do, ctx_do, alvo_missao=alvo_missao, top_k=2
                             )
-                            for f_d, a_d, _, _ in assinaturas_onda_prop:
-                                coord_triade.registrar_feedback_execucao(
-                                    estado=est_do,
-                                    ctx=ctx_do,
-                                    ferramenta=f_d,
-                                    args_usados=a_d,
-                                    rc=0,
-                                    causa="SUCESSO",
-                                    duracao_ms=1.0,
-                                    novas_portas_open=0,
-                                    novas_portas_filtered=0,
-                                    novos_banners_ou_rotas=0,
-                                    tatica_anterior=tatica_anterior_ml,
-                                    timeout_s=15.0,
-                                    logger_operacional=log_op,
-                                )
+                            if not onda_teve_falha_previa:
+                                for f_d, a_d, _, _ in assinaturas_onda_prop:
+                                    coord_triade.registrar_feedback_execucao(
+                                        estado=est_do,
+                                        ctx=ctx_do,
+                                        ferramenta=f_d,
+                                        args_usados=a_d,
+                                        rc=0,
+                                        causa="SUCESSO",
+                                        duracao_ms=1.0,
+                                        novas_portas_open=0,
+                                        novas_portas_filtered=0,
+                                        novos_banners_ou_rotas=0,
+                                        tatica_anterior=tatica_anterior_ml,
+                                        timeout_s=15.0,
+                                        logger_operacional=log_op,
+                                    )
                         except (ValueError, RuntimeError, AttributeError) as exc_do:
                             logger.debug("[CONSOLE-SOBERANO] Briefing duplicata onda ignorado: %s", exc_do)
-                    msg_dup_onda = (
-                        "[ANTI-DUPLICATA] Onda idêntica já executada com sucesso neste turno. "
-                        "NÃO repita o mesmo nmap/comando. Avance imediatamente para o próximo estágio "
-                        "(ex.: curl nas portas HTTP descobertas, nmap -sV nas portas abertas, ffuf com wordlist "
-                        "ou nmap -p- para portas altas) ou conclua com modo='CONCLUIDO'."
-                    )
+                    if onda_teve_falha_previa:
+                        mot_f_o = next(
+                            (comandos_falhos_turno[s] for s in assinaturas_onda_prop if s in comandos_falhos_turno),
+                            "erro anterior",
+                        )
+                        msg_dup_onda = (
+                            f"[ANTI-DUPLICATA] Onda idêntica já FALHOU neste turno ({mot_f_o}). "
+                            "NÃO repita os mesmos argumentos com erro. Corrija flags/alvo, troque de "
+                            "ferramenta ou conclua com modo='CONCLUIDO'."
+                        )
+                    else:
+                        msg_dup_onda = (
+                            "[ANTI-DUPLICATA] Onda idêntica já executada com sucesso neste turno. "
+                            "NÃO repita o mesmo nmap/comando. Avance imediatamente para o próximo estágio "
+                            "(ex.: curl nas portas HTTP descobertas, nmap -sV nas portas abertas, ffuf com wordlist "
+                            "ou nmap -p- para portas altas) ou conclua com modo='CONCLUIDO'."
+                        )
                     if brief_dup_o:
                         msg_dup_onda += f"\n[ATUALIZACAO_TRIADE_ML] {brief_dup_o}"
                     if log_op is not None:
@@ -6746,6 +6906,16 @@ class ProcessadorSoberanoMotherMind:
                             a_ok_o = tuple(str(x) for x in (r_ok_o.comando[1:] if len(r_ok_o.comando) > 1 else ()))
                             if f_ok_o:
                                 comandos_executados_turno.add((f_ok_o, a_ok_o, alvo_missao.lower(), None))
+                    else:
+                        for idx_ro, r_ro in enumerate(res_onda):
+                            if r_ro.causa != CausaErroTerminal.SUCESSO:
+                                motivo_f_ro = f"causa={r_ro.causa.value}, rc={r_ro.returncode}"
+                                if idx_ro < len(assinaturas_onda_prop):
+                                    comandos_falhos_turno[assinaturas_onda_prop[idx_ro]] = motivo_f_ro
+                                f_fl_o = Path(str(r_ro.binario or "")).stem.lower()
+                                a_fl_o = tuple(str(x) for x in (r_ro.comando[1:] if len(r_ro.comando) > 1 else ()))
+                                if f_fl_o:
+                                    comandos_falhos_turno[(f_fl_o, a_fl_o, alvo_missao.lower(), None)] = motivo_f_ro
                 novas_chaves_onda = set(ep_onda.keys()) - eps_antes_onda
                 for k_ep, v_ep in ep_onda.items():
                     mapa_endpoints_ext[k_ep] = self._mesclar_endpoint_externo(
@@ -6816,6 +6986,8 @@ class ProcessadorSoberanoMotherMind:
                                 tatica_anterior=tatica_anterior_ml,
                                 timeout_s=30.0,
                                 logger_operacional=log_op,
+                                erro_infra_texto=(r_ml_o.stderr or r_ml_o.stdout or "")[:300],
+                                flags_culpadas=r_ml_o.flags_invalidas_detectadas,
                             )
                             tatica_anterior_ml = str(fb_o.get("tatica_id") or tatica_anterior_ml)
                             taticas_executadas_ml.append(tatica_anterior_ml)
@@ -6983,7 +7155,7 @@ class ProcessadorSoberanoMotherMind:
                 if coord_triade is not None:
                     try:
                         est_dup, ctx_dup = coord_triade.construir_estado_e_contexto(
-                            alvo_missao=alvo_eff,
+                            alvo_missao=alvo_missao or alvo_eff,
                             mapa_endpoints_ext=mapa_endpoints_ext,
                             resumo_firewall_ext=resumo_firewall_ext,
                             postura_interna=postura_interna_coletada,
@@ -7016,6 +7188,51 @@ class ProcessadorSoberanoMotherMind:
                     {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
                 )
                 mensagens.append({"role": "user", "content": msg_dup})
+                passo_idx += 1
+                continue
+
+            if assinatura_cmd_passo in comandos_falhos_turno:
+                motivo_falha_dup = comandos_falhos_turno[assinatura_cmd_passo]
+                brief_dup_f = ""
+                if coord_triade is not None:
+                    try:
+                        est_df, ctx_df = coord_triade.construir_estado_e_contexto(
+                            alvo_missao=alvo_missao or alvo_eff,
+                            mapa_endpoints_ext=mapa_endpoints_ext,
+                            resumo_firewall_ext=resumo_firewall_ext,
+                            postura_interna=postura_interna_coletada,
+                            ssh_disponivel=(ssh_config is not None),
+                            postura_missao=postura_eff,
+                            paranoia_atual=float(ultimo_pre.t4_paranoia) if ultimo_pre is not None else 0.0,
+                            tatica_anterior=tatica_anterior_ml,
+                            taticas_executadas=taticas_executadas_ml,
+                            rate_limit_policy=rate_lim_passo,
+                        )
+                        brief_dup_f, _ = coord_triade.gerar_briefing_compacto(
+                            est_df, ctx_df, alvo_missao=alvo_missao or alvo_eff, top_k=2
+                        )
+                    except (ValueError, RuntimeError, AttributeError) as exc_df_ml:
+                        logger.debug("[CONSOLE-SOBERANO] Briefing duplicata falha ignorado: %s", exc_df_ml)
+                msg_dup_f = (
+                    f"[ANTI-DUPLICATA] Comando idêntico ({passo.ferramenta} {' '.join(argv_cmd[1:])}) "
+                    f"já FALHOU neste turno ({motivo_falha_dup}). NÃO repita os mesmos argumentos; "
+                    "corrija as flags/alvo, troque de ferramenta (ex.: nmap -sT -Pn -p- --max-retries 1, "
+                    "curl ou ffuf) ou encerre com modo='CONCLUIDO'."
+                )
+                if brief_dup_f:
+                    msg_dup_f += f"\n[ATUALIZACAO_TRIADE_ML] {brief_dup_f}"
+                if log_op is not None:
+                    log_op.registrar_veto_ou_erro(
+                        "DUPLICATA_EVITADA",
+                        f"passo_{passo_idx}:{passo.ferramenta}",
+                        msg_dup_f,
+                        {"alvo": alvo_eff, "argv": list(argv_cmd), "falha_previa": motivo_falha_dup},
+                    )
+                evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {msg_dup_f}")
+                mensagens.append(
+                    {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
+                )
+                mensagens.append({"role": "user", "content": msg_dup_f})
                 passo_idx += 1
                 continue
 
@@ -7189,15 +7406,17 @@ class ProcessadorSoberanoMotherMind:
                     portas_sondadas_tcp.add(int(porta_passo_eff))
             else:
                 houve_erro_externo = True
+                comandos_falhos_turno[assinatura_cmd_passo] = f"causa={res.causa.value}, rc={res.returncode}"
 
-            porta_hint = self._inferir_porta_url_ou_args(passo.args, porta_passo_eff)
+            args_efetivos_passo = argv_cmd[1:] if len(argv_cmd) > 1 else passo.args
+            porta_hint = self._inferir_porta_url_ou_args(args_efetivos_passo, porta_passo_eff)
             eps_passo_map: Dict[Tuple[str, int], EndpointExterno] = {}
             self._acumular_endpoints_externos(
                 eps_passo_map,
                 passo.ferramenta,
                 res.stdout,
                 porta_hint,
-                args_exec=passo.args,
+                args_exec=args_efetivos_passo,
             )
             eps_antes_chaves = set(mapa_endpoints_ext.keys())
             for k_ep_p, v_ep_p in eps_passo_map.items():
@@ -7264,6 +7483,7 @@ class ProcessadorSoberanoMotherMind:
                         timeout_s=timeout_passo,
                         logger_operacional=log_op,
                         erro_infra_texto=(res.stderr or res.stdout or "")[:300],
+                        flags_culpadas=res.flags_invalidas_detectadas,
                     )
                     if not fb_p.get("quarentenado"):
                         tatica_anterior_ml = str(fb_p.get("tatica_id") or tatica_anterior_ml)

@@ -1113,6 +1113,7 @@ class EscudoSimplexRTA:
         decisao_politica: Optional[Any] = None,
         circuit_breaker_aberto: bool = False,
         prontidao_ferramenta: Optional[bool] = None,
+        timeout_solicitado_s: Optional[float] = None,
     ) -> DecisaoEscudo:
         """Executa arbitragem bicameral multi-domínio e emite token HMAC se aprovado."""
         motivos_veto: List[str] = []
@@ -1379,13 +1380,26 @@ class EscudoSimplexRTA:
         timeout_max_s = 30.0
         ttl_eff_ms = self.ttl_token_ms
         pol_hash_eff = ""
+        t_req = (
+            min(300.0, float(timeout_solicitado_s))
+            if (timeout_solicitado_s is not None and float(timeout_solicitado_s) > 0.0)
+            else 0.0
+        )
         if decisao_politica is not None:
             pol_hash_eff = str(getattr(decisao_politica, "politica_hash", "") or "")
             t_pol = float(getattr(decisao_politica, "timeout_efetivo_s", 0.0) or 0.0)
-            if t_pol > 0.0:
+            regra_pol = getattr(decisao_politica, "regra_aplicada", None)
+            if regra_pol is not None and t_pol > 0.0:
+                # Regra explícita no PolicyEngine impõe teto soberano máximo
+                timeout_max_s = min(t_pol, t_req) if t_req > 0.0 else t_pol
+            elif t_req > 0.0:
+                timeout_max_s = max(t_pol, t_req) if t_pol > 0.0 else t_req
+            elif t_pol > 0.0:
                 timeout_max_s = t_pol
-                if dominio_efetivo != DominioOperacional.WIN32_DSU:
-                    ttl_eff_ms = max(self.ttl_token_ms, int(t_pol * 1000.0) + 1000)
+        elif t_req > 0.0:
+            timeout_max_s = t_req
+        if dominio_efetivo != DominioOperacional.WIN32_DSU and timeout_max_s > 0.0:
+            ttl_eff_ms = max(self.ttl_token_ms, int(timeout_max_s * 1000.0) + 1000)
 
         agora_ns = time.monotonic_ns()
         expira_ns = agora_ns + ttl_eff_ms * 1_000_000
