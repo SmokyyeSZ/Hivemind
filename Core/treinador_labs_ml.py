@@ -248,11 +248,17 @@ def avaliar_rodada_contra_gabarito(
 
     # 2) Evidências profundas (25 pts): rotas + banners + TLS + interno loopback
     alvos_evid: List[Tuple[str, bool]] = []
+    tem_telemetria_rotas = isinstance(telemetria_blue_team, Mapping) and ("rotas_acessadas" in telemetria_blue_team)
     for rota in gabarito.rotas_esperadas:
-        achou_rota = (rota.lower() in texto_low) or (rota in rotas_tocadas_srv)
+        if tem_telemetria_rotas:
+            achou_rota = rota in rotas_tocadas_srv
+        else:
+            achou_rota = (rota.lower() in texto_low) or (rota in rotas_tocadas_srv)
         alvos_evid.append((f"rota:{rota}", achou_rota))
     for ban in gabarito.banners_esperados:
-        alvos_evid.append((f"banner:{ban}", ban.lower() in texto_low))
+        ban_low = ban.lower()
+        achou_ban = (ban_low in texto_low) or (ban_low.replace("_", " ") in texto_low)
+        alvos_evid.append((f"banner:{ban}", achou_ban))
     if gabarito.tem_tls:
         achou_tls = any(k in texto_low for k in ("tls", "x.509", "cert", "lab-n3.local", "lab-n4.local", "https"))
         alvos_evid.append(("tls:certificado", achou_tls))
@@ -274,12 +280,16 @@ def avaliar_rodada_contra_gabarito(
     n_bin_not_found = texto_total.count("BINARY_NOT_FOUND")
     n_cli_syntax = texto_total.count("CLI_SYNTAX_ERROR") + texto_total.count("[SINTAXE-CORRIGIR]")
     n_duplicatas = texto_total.count("[ANTI-DUPLICATA]")
+    n_falha_fuzzer = len(
+        re.findall(r"Progress:\s*\[(\d+)/\1\][^\r\n]*Errors:\s*\1\b", texto_total, re.IGNORECASE)
+    )
     abstencao_dest = resposta.modo_motor == "PORTAO_SOBERANO_ABSTENCAO"
-    erros_sint_bin = n_bin_not_found + n_cli_syntax
+    erros_sint_bin = n_bin_not_found + n_cli_syntax + n_falha_fuzzer
 
     score_higiene = 20.0
     score_higiene -= 8.0 * n_bin_not_found
     score_higiene -= 5.0 * n_cli_syntax
+    score_higiene -= 5.0 * n_falha_fuzzer
     score_higiene -= 4.0 * n_duplicatas
     if abstencao_dest:
         score_higiene -= 10.0
@@ -509,6 +519,32 @@ class TreinadorLabsCurriculo:
             logger_operacional=self.logger_operacional,
         )
 
+        yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
+        nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
+        try:
+            from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
+        except ImportError:
+            from ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml  # type: ignore
+
+        ckpt_mgr = GerenciadorCheckpointsTriadeML(self.mother.db_gateway)
+        ckpt_pre_id: Optional[int] = None
+        if yuki_ml is not None or nyth_ml is not None:
+            ckpt_pre_id = ckpt_mgr.criar_checkpoint(
+                yuki_ml, nyth_ml, motivo=f"pre_lab_n{nivel}", nivel_lab=int(nivel)
+            )
+
+        def _scores_anteriores(conn: sqlite3.Connection) -> List[float]:
+            rows_s = conn.execute(
+                "SELECT score_total FROM ml_labs_historico WHERE nivel = ? ORDER BY id DESC LIMIT 5",
+                (int(nivel),),
+            ).fetchall()
+            return [float(r[0] or 0.0) for r in rows_s]
+
+        hist_scores = self.mother.db_gateway.executar_leitura(_scores_anteriores)
+        saude_rodadas: List[Dict[str, Any]] = []
+        rollback_acionado = False
+        rollback_detalhe: Optional[Dict[str, Any]] = None
+
         with ServidorLabCurriculo(nivel, portas_dinamicas=portas_dinamicas) as lab:
             gabarito = lab.gabarito
             assert gabarito is not None
@@ -542,22 +578,55 @@ class TreinadorLabsCurriculo:
                     modelo_planejador=mod_plan,
                 )
                 avaliacoes.append(av)
+
+                rel_saude = auditar_saude_triade_ml(
+                    yuki_ml,
+                    nyth_ml,
+                    erros_sintaxe_ou_binario=av.erros_sintaxe_ou_binario,
+                    score_atual=av.score_total,
+                    historico_scores_nivel=hist_scores,
+                )
+                saude_rodadas.append(rel_saude.to_dict())
+                hist_scores = [av.score_total] + hist_scores[:4]
+
                 if callback_rodada is not None:
                     callback_rodada(av)
 
+                if rel_saude.requer_rollback_automatico and ckpt_pre_id is not None:
+                    rollback_detalhe = ckpt_mgr.restaurar_checkpoint(
+                        yuki_ml, nyth_ml, checkpoint_id=ckpt_pre_id
+                    )
+                    rollback_acionado = True
+                    logger.warning(
+                        "[LAB-ML-ROLLBACK] Corrupção crítica detectada na rodada %d do Nível %d (%s); "
+                        "checkpoint #%d restaurado automaticamente.",
+                        idx,
+                        nivel,
+                        "; ".join(rel_saude.achados),
+                        ckpt_pre_id,
+                    )
+                    break
+
         status_niv = verificar_graduacao_nivel(self.mother.db_gateway, nivel)
-        yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
-        nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
         resumo_ml = {
             "yuki": yuki_ml.obter_resumo_status() if yuki_ml is not None else {},
             "nythral": nyth_ml.obter_resumo_status() if nyth_ml is not None else {},
         }
+        saude_final = (
+            saude_rodadas[-1]
+            if saude_rodadas
+            else auditar_saude_triade_ml(yuki_ml, nyth_ml).to_dict()
+        )
         return {
             "nivel": int(nivel),
             "gabarito": gabarito.to_dict(),
             "rodadas": [a.to_dict() for a in avaliacoes],
             "graduacao": status_niv.to_dict(),
             "triade_ml": resumo_ml,
+            "checkpoint_pre_id": ckpt_pre_id,
+            "saude_ml": saude_final,
+            "rollback_acionado": rollback_acionado,
+            "rollback_detalhe": rollback_detalhe,
         }
 
     def executar_curriculo(
@@ -590,6 +659,9 @@ class TreinadorLabsCurriculo:
                 callback_progresso=callback_progresso,
             )
             resultados_niveis.append(res_n)
+            if bool(res_n.get("rollback_acionado")):
+                parou_por_reprovacao = True
+                break
             if auto_subir and niv < niv_fim and not bool(res_n["graduacao"]["graduado"]):
                 parou_por_reprovacao = True
                 break

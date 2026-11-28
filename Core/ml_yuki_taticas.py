@@ -880,10 +880,115 @@ class MotorMLTaticasYuki:
                 "sha256": self.sha256_ultimo[:16],
             }
 
+    def calcular_norma_l2_pesos(self) -> Tuple[float, bool]:
+        """Retorna `(norma_l2, todos_finitos)` sobre W1, b1, W2 e b2."""
+        soma_q = 0.0
+        for linha in self.W1:
+            for v in linha:
+                if not math.isfinite(v):
+                    return float("inf"), False
+                soma_q += v * v
+        for v in self.b1:
+            if not math.isfinite(v):
+                return float("inf"), False
+            soma_q += v * v
+        for linha in self.W2:
+            for v in linha:
+                if not math.isfinite(v):
+                    return float("inf"), False
+                soma_q += v * v
+        for v in self.b2:
+            if not math.isfinite(v):
+                return float("inf"), False
+            soma_q += v * v
+        return round(math.sqrt(soma_q), 6), True
+
+    def exportar_estado_snapshot(self) -> Dict[str, Any]:
+        """Exporta snapshot completo e determinístico da política + transições para checkpoint WAL."""
+        with self._lock:
+            return {
+                "W1": [[round(float(v), 7) for v in linha] for linha in self.W1],
+                "b1": [round(float(v), 7) for v in self.b1],
+                "W2": [[round(float(v), 7) for v in linha] for linha in self.W2],
+                "b2": [round(float(v), 7) for v in self.b2],
+                "baseline_recompensa": float(self.baseline_recompensa),
+                "episodios_reais": int(self.episodios_reais),
+                "sha256": self._calcular_sha256_pesos(),
+                "transicoes": [
+                    {
+                        "ant": ant,
+                        "prox": prox,
+                        "usos": float(st["usos"]),
+                        "alpha": float(st["alpha"]),
+                        "beta": float(st["beta"]),
+                        "soma_recompensa": float(st["soma_recompensa"]),
+                    }
+                    for (ant, prox), st in sorted(self._transicoes.items())
+                ],
+            }
+
+    def restaurar_estado_snapshot(self, snap: Mapping[str, Any]) -> None:
+        """Restaura política MLP e matriz Bayesiana de um snapshot validado (memória + WAL)."""
+        w1 = snap["W1"]
+        b1 = snap["b1"]
+        w2 = snap["W2"]
+        b2 = snap["b2"]
+        if (
+            len(w1) != DIM_OCULTA_YUKI
+            or len(b1) != DIM_OCULTA_YUKI
+            or len(w2) != self.num_acoes
+            or len(b2) != self.num_acoes
+        ):
+            raise ValueError("Dimensões incompatíveis no snapshot da Yuki ML.")
+        with self._lock:
+            self.W1 = [[float(v) for v in linha] for linha in w1]
+            self.b1 = [float(v) for v in b1]
+            self.W2 = [[float(v) for v in linha] for linha in w2]
+            self.b2 = [float(v) for v in b2]
+            self.baseline_recompensa = float(snap.get("baseline_recompensa", 0.0))
+            self.episodios_reais = int(snap.get("episodios_reais", 0))
+            self._transicoes.clear()
+            for item in snap.get("transicoes") or ():
+                self._transicoes[(str(item["ant"]), str(item["prox"]))] = {
+                    "usos": float(item.get("usos", 0.0)),
+                    "alpha": float(item.get("alpha", 1.5)),
+                    "beta": float(item.get("beta", 1.5)),
+                    "soma_recompensa": float(item.get("soma_recompensa", 0.0)),
+                }
+            if not self._transicoes:
+                self._inicializar_transicoes_prior()
+            if self.db_gateway is not None:
+                agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                with self.db_gateway.transacao_escrita() as conn:
+                    conn.execute("DELETE FROM ml_yuki_transicoes")
+                    conn.executemany(
+                        """
+                        INSERT INTO ml_yuki_transicoes (
+                            tatica_anterior, tatica_proxima, usos, alpha, beta, soma_recompensa, atualizado_em
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                ant,
+                                prox,
+                                float(st["usos"]),
+                                float(st["alpha"]),
+                                float(st["beta"]),
+                                float(st["soma_recompensa"]),
+                                agora,
+                            )
+                            for (ant, prox), st in self._transicoes.items()
+                        ],
+                    )
+                self._persistir_politica()
+            else:
+                self.sha256_ultimo = self._calcular_sha256_pesos()
+
     def obter_resumo_status(self) -> Dict[str, Any]:
         with self._lock:
             probs_neutro, _, _ = self._forward_mlp([0.0] * DIM_ESTADO_YUKI)
             ent_neutro = self.calcular_entropia_politica(probs_neutro)
+            norma_l2, pesos_finitos = self.calcular_norma_l2_pesos()
             top_trans = sorted(
                 (
                     {
@@ -907,6 +1012,8 @@ class MotorMLTaticasYuki:
                 "peso_prior_bayes_atual": round(1.0 - self.obter_peso_mlp(), 4),
                 "baseline_recompensa": round(self.baseline_recompensa, 4),
                 "entropia_mlp_neutra": ent_neutro,
+                "norma_l2_pesos": norma_l2,
+                "pesos_finitos": pesos_finitos,
                 "buffer_replay": len(self._replay_buffer),
                 "integridade_sha256_ok": self.verificar_integridade_persistida(),
                 "sha256_prefix": self.sha256_ultimo[:16],

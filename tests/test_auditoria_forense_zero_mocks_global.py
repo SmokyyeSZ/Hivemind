@@ -350,6 +350,32 @@ class TestAuditoriaForenseZeroMocksGlobal(unittest.TestCase):
             f"Violações da Regra 9/11 (comentários TODO/FIXME em produção): {violacoes}",
         )
 
+    def test_zero_not_implemented_error_em_producao(self) -> None:
+        """Verifica mecanicamente via AST que nenhum módulo de produção levanta `NotImplementedError` (Regra 9)."""
+        arquivos = [
+            p
+            for p in _coletar_arquivos_python(RAIZ_PROJETO)
+            if not os.path.relpath(p, RAIZ_PROJETO).startswith("tests")
+        ]
+        self.assertGreater(len(arquivos), 0)
+
+        violacoes: List[str] = []
+        for caminho in arquivos:
+            rel = os.path.relpath(caminho, RAIZ_PROJETO)
+            with open(caminho, "r", encoding="utf-8") as f:
+                arvore = ast.parse(f.read(), filename=rel)
+            for node in ast.walk(arvore):
+                if isinstance(node, ast.Raise) and node.exc is not None:
+                    alvo_exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+                    if isinstance(alvo_exc, ast.Name) and alvo_exc.id == "NotImplementedError":
+                        violacoes.append(f"{rel}:{node.lineno} -> raise NotImplementedError proibido (Regra 9)")
+
+        self.assertEqual(
+            violacoes,
+            [],
+            f"Violações da Regra 9 (NotImplementedError em produção): {violacoes}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

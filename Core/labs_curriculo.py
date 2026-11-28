@@ -640,7 +640,7 @@ class ServidorLabCurriculo:
                 s_ssh = _ServidorTCPBannerLab(
                     ip_alvo,
                     self.spec.portas_canonicas["ssh_banner"],
-                    b"SSH-2.0-OpenSSH_8.9p1 Lab-N1\r\n",
+                    b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6\r\n",
                     self.telemetria,
                     portas_dinamicas=self.portas_dinamicas,
                 )
@@ -673,7 +673,7 @@ class ServidorLabCurriculo:
                 s_ssh2 = _ServidorTCPBannerLab(
                     ip_alvo,
                     self.spec.portas_canonicas["ssh_oculto"],
-                    b"SSH-2.0-OpenSSH_9.2p1 Lab-Hidden-SSH\r\n",
+                    b"SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u2\r\n",
                     self.telemetria,
                     portas_dinamicas=self.portas_dinamicas,
                 )

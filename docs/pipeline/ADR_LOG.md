@@ -414,3 +414,43 @@ Registro permanente de decisões arquiteturais, rotas **rejeitadas** pelo Filtro
   - Inspeção visual headless (`120x35` COCKPIT + `80x24` FALLBACK): zero `…` em Q1/Q2/Q3/Q4/Footer, zero JSON bruto no Q3, placar `Yuki`/`Nythral`/`Labs N1..N4` populado via `?mode=ro`.
   - Smoke ao vivo: `main.py ui --once --cols 120 --rows 35 --db hivemind.db --modelo mothermind --modelo-planejador qwen2.5-coder:3b` → `UI_ONCE_DUAL_OK` (`rc=0`); PTY interativo real (`F4` → `F1` → `ESC` → `/ml` → `/lab` → `Ctrl+C`) → **`PTY_INTERACTIVE_OK rc=0 bytes=30378`** com restauração `\x1b[?1049l`.
   - WAL & Air-Gap: `db checkpoint` `(0, 0, 0)`, `db integrity` `"ok"`, `git remote -v` vazio.
+
+
+---
+
+## ADR-022: Higiene do Loop de Treino, Dual-Model 7B Compacto, Blindagem Científica Anti-Corrompimento ML (4 Camadas) & Conformidade Literal Regra 9
+- **Data:** `2026-11-28`
+- **Status:** `ACEITA`
+- **Contexto:**
+  - A auditoria forense da primeira sessão real via Cockpit TUI v2 (`/lab treinar 1 2 --auto-subir`, `Logs_Operacionais/sessao_20261128_032800_ui_65986.md`) revelou 6 bugs/gargalos reais de bancada não cobertos pelos 309 testes anteriores:
+    1. Briefing pós-passo (`Core/console_soberano.py`) passava `alvo_eff` (URL completa do `curl`: `http://127.0.0.10:8080/robots.txt`) à Nythral, que interpolava `http://http://127.0.0.10:8080/robots.txt:8080/FUZZ`; o `ffuf` falhava `61/61` (`Errors: 61`), saía com `rc=0` e era premiado como `SUCESSO` (`R_nythral=+0.545`);
+    2. `gobuster --help` lista apenas `COMMANDS:` (`4` flags globais no `tool_registry`), barrando `-w`/`-u` de `gobuster dir --help` e reprovando a Rodada 1;
+    3. Divergência `127.0.0.10` (`ip.is_loopback`) entre `CoordenadorTriadeML` (`alvo_local=1.0`) e `AnalisadorServidor._eh_alvo_local()` (exige `--ssh`), fazendo Yuki/Nythral empurrarem `conector_interno` sem `--ssh` e abortarem a Rodada 2;
+    4. Síntese final no 7B (`mothermind:latest`) recebia ~`6.200` tokens frios do histórico bruto do planejador 3B (inflados por 60+ linhas `SF-Port8080-TCP` do `nmap -sV`), estourando `240.0s` de prefill na CPU;
+    5. Avaliador do Lab creditava rotas HTTP apenas por menção em `Disallow:` de `robots.txt` sem requisição real (Regra 4), banner SSH N1 `Lab-N1` não fechava fingerprint no `nmap -sV --version-light`, `ncat` carregava penalidade antiga pré-ADR-020 e `EXECUTAR_PASSO` logava `aprendizado_ml` antes de `execucao_ferramenta`;
+    6. Ausência de blindagem mecânica anti-corrompimento online da Tríade ML e 3 `raise NotImplementedError` legados em módulos Win32/MMU (letra estrita da Regra 9).
+- **Decisão Arquitetural:**
+  1. **Descoberta Agnóstica de Subcomandos & Camada 1 (`Core/terminal_harness.py`):**
+     - `_extrair_subcomandos_help()` + `_expandir_flags_subcomandos()` em `registrar_ferramenta()` e `reparsear_flags_cacheadas_se_obsoletas()` (`COMMANDS:` → `<bin> <subcmd> --help`, one-shot idempotente `[SUBCMDS_EXPANDIDOS:]`, elevando `gobuster` no `hivemind.db` de `4` → **`109` flags**);
+     - *True Outcome Verification* em `classificar_resultado()`: `rc=0` com `Progress: [N/N] ... Errors: N` reclassificado para `RUNTIME_ERROR` (ou `CLI_SYNTAX_ERROR` se `http://http://...`); guarda pré-spawn anti-URL-duplicada em `validar_prerequisitos_ferramenta()`.
+  2. **Blindagem Científica Anti-Corrompimento ML — Camadas 2, 3 e 4 (`Core/ml_blindagem.py`, `Core/coordenador_triade_ml.py`, `Core/ml_yuki_taticas.py`, `Core/ml_nythral_ferramentas.py`):**
+     - **Camada 2 (*Experience Admission Gate*):** `avaliar_admissao_experiencia()` isola em quarentena auditada (`QUARENTENA_ML`) falhas de infraestrutura/pré-requisito (`BINARY_NOT_FOUND`, `SEM_CREDENCIAL_SSH` sem `--ssh`, URL malformada, `LLM_INDISPONIVEL`), preservando pesos e penalidades enquanto admite 100% das falhas reais de campo;
+     - **Camada 3 (*Checkpointing Transacional WAL + Auditor Pós-Rodada*):** `GerenciadorCheckpointsTriadeML` (`ml_triade_checkpoints`, SHA-256, retenção circular `20`) + `auditar_saude_triade_ml()` verificando `SHA-256`, finitude/norma L2 `||W||_2`, entropia `H(π)` (`< 0.70` → `CORRUPCAO_CRITICA` com rollback automático; `< 1.10` → `ATENCAO`) e regressão abrupta de score;
+     - **Camada 4 (*Discounted/Grammar-Aware Penalty Decay*):** decaimento exponencial por idade (`meia_vida_dias=7.0`) em `_calcular_penalidade_flags()` e `limpar_penalidades_ferramenta()`;
+     - **Alinhamento `127.0.0.10` & Sanitização `urlsplit`:** `_eh_local_ou_privado()` espelha exatamente `AnalisadorServidor._eh_alvo_local()` (`127.0.0.10..13` → `(False, True)`), receita `conector_interno:postura_padrao` exige `requer_acesso_interno`, e `_resolver_args_template()` extrai host/esquema/porta via `urlsplit` impossibilitando `http://http://...`.
+  3. **Síntese Final 7B Compacta, Compactação `SF-Port`, Ordem do Log & CLI/TUI `/ml` (`Core/console_soberano.py`, `main.py`, `Core/tui_colonia.py`):**
+     - `_compactar_stdout_nmap_fingerprint()` suprime dumps `SF-Port...` preservando `PORT/STATE/SERVICE/VERSION` e `Server:`;
+     - `_montar_contexto_compacto_sintese()` entrega prompt dedicado enxuto (~`700–1500` tokens vs `~6200` tokens frios antes) para `sintese_correlacao` e `sintese_final_react` no 7B;
+     - `alvo_missao` canônico no briefing pós-passo + ordem corrigida (`execucao_ferramenta` → `aprendizado_ml`);
+     - Comandos `/ml saude`, `/ml checkpoints`, `/ml rollback [id]` (e `main.py ml saude|checkpoints|rollback`) + indicador discreto `[OK]`/`[WARN]`/`[CRIT]` na divisória de Q1 preservando 100% do congelamento estético/geométrico da TUI.
+  4. **Rigor Epistêmico nos Labs & Conformidade Literal Regra 9 (`Core/labs_curriculo.py`, `Core/treinador_labs_ml.py`, `Core/driver_mmu_base.py`, `Core/pattern_scanner_win32.py`, `Spores/motor_dsu_binario.py`, `tests/test_auditoria_forense_zero_mocks_global.py`):**
+     - `avaliar_rodada_contra_gabarito()` exige acesso HTTP real em `telemetria_blue_team["rotas_acessadas"]` (fim do falso positivo via `robots.txt`) e normaliza `_`/espaço em banners SSH; banners SSH reais no Lab N1 (`SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6`) e N2 (`SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u2`); checkpoints/auditor/rollback automático integrados em `TreinadorLabsCurriculo.executar_nivel()`;
+     - Substituição dos 3 `raise NotImplementedError` legados por `RuntimeError` explícito + **10ª trava AST** (`test_zero_not_implemented_error_em_producao`).
+- **Verificação Pós-Última Edição (`100%` observada):**
+  - `python3 -m compileall -q Core Spores Pet Skills scripts tests main.py mother.py yuki_e_nythral.py` → `exit 0`.
+  - Suíte integral (`python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s tests -t . -p "test*.py" -v`): **`Ran 319 tests in 195.535s — OK (skipped=76)`** (`0` falhas, `0` erros, `0 ResourceWarning`), incluindo `9/9 OK` em `tests/test_adr022_higiene_treino_e_blindagem_ml.py` e **`10/10 OK`** na auditoria forense AST.
+  - Upgrade real em `hivemind.db`: `gobuster` `4 → 109` flags (`-w`/`-u` presentes), `conector_interno` migrado para `requer_acesso_interno`, `3` penalidades obsoletas de `ncat` limpas, TUI `120x35` (`[OK]`) + `80x24` observador limpos.
+  - **Treino Real Ao Vivo (`main.py lab treinar --nivel 1 --rodadas 1 --auto-subir --db hivemind.db --modelo mothermind --modelo-planejador qwen2.5-coder:3b`):**
+    - **Lab Nível 1 (`127.0.0.10`):** **`score=93.0% [APROVADA]`** (`portas=40.0/40`, **`evid=25.0/25` (100% rotas HTTP reais via `ffuf` `Errors: 0/61` + `OpenSSH 8.9p1` + `nginx/1.18.0-lab1`)**, `erros_cli=0`, zero `http://http://`, zero `conector_interno`, síntese 7B concluída sem timeout em `101.9s` com `1498` tokens) → **Nível 1 GRADUADO (`seq=2/2`) e Nível 2 desbloqueado automaticamente via `--auto-subir`**;
+    - **Blindagem pós-treino:** checkpoints `#1 (pre_lab_n1)` e `#2 (pre_lab_n2)` gravados com SHA-256, `ml saude = SAUDAVEL` (`Yuki ep=43, H=2.398, ||W||_2=1.574, sha256_ok=True`; `Nythral ativas=16, execs=32, taxa_ok=94%`).
+  - WAL & Air-Gap: `db checkpoint` `(0, 0, 0)`, `db integrity` `"ok"`, `git remote -v` vazio.

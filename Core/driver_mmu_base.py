@@ -118,7 +118,7 @@ class DriverMMUBase(ABC):
         Registra 'endereco_base_regiao + offset_alvo' como destino de chamada indireta válido
         no bitmap de Control Flow Guard (CFG) do processo alvo.
         """
-        raise NotImplementedError("registrar_alvo_cfg não implementado neste driver MMU.")
+        raise RuntimeError("registrar_alvo_cfg não suportado neste driver MMU.")
 
     def hot_swap_completo(
         self,

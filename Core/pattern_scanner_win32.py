@@ -718,7 +718,7 @@ class PatternScannerWin32(SymbolResolverBase):
         """
         Não aplicável ao PatternScannerWin32; varreduras AOB não consomem arquivos .pid.
         """
-        raise NotImplementedError(
+        raise RuntimeError(
             "PatternScannerWin32 não suporta resolução via arquivo .pid; "
             "utilize PidFileResolver/NativeResolverWin32 ou HivemindResolver."
         )

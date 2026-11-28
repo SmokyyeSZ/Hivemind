@@ -2322,6 +2322,7 @@ class CockpitColoniaTUI:
         ny_execs = snap_db.nythral_execs
         ny_ok = snap_db.nythral_taxa_ok
         ny_top = snap_db.nythral_top_tool
+        saude_tag = "OK"
 
         if self.mother is not None:
             yk_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
@@ -2331,6 +2332,13 @@ class CockpitColoniaTUI:
                     yk_ep = int(ry.get("episodios_reais", yk_ep) or 0)
                     yk_warm = max(1, int(ry.get("episodios_warmup", yk_warm) or 25))
                     yk_peso = float(ry.get("peso_mlp_atual", yk_peso) or 0.0)
+                    sha_ok = bool(ry.get("integridade_sha256_ok", True))
+                    pesos_fin = bool(ry.get("pesos_finitos", True))
+                    ent_y = float(ry.get("entropia_mlp_neutra", 2.0) or 2.0)
+                    if (not sha_ok) or (not pesos_fin) or (yk_ep >= 5 and ent_y < 0.70):
+                        saude_tag = "CRIT"
+                    elif yk_ep >= 5 and ent_y < 1.10:
+                        saude_tag = "WARN"
                 except Exception as exc:
                     logger.debug("[TUI-ML] Falha ao ler Yuki ML ao vivo: %s", exc)
             ny_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
@@ -2355,6 +2363,7 @@ class CockpitColoniaTUI:
             "nythral_execs": ny_execs,
             "nythral_ok": ny_ok,
             "nythral_top": ny_top,
+            "saude_tag": saude_tag,
         }
 
     def _desenhar_q1_braille(
@@ -2425,9 +2434,16 @@ class CockpitColoniaTUI:
         ml = self._coletar_resumo_triade_ml(snap_db)
         bar_w = 8 if iw >= 36 else 5
         if linhas_rodape_ml >= 4 and cy < y + h - 1:
-            sep_txt = "── Triade ML " + ("─" * max(0, iw - 13))
+            tag_s = str(ml.get("saude_tag", "OK") or "OK")
+            pref_sep = f"── Triade ML [{tag_s}] "
+            cor_sep = (
+                PaletaTriade.MOTHER_BRIGHT
+                if tag_s == "CRIT"
+                else (PaletaTriade.SEMANTIC_WARN if tag_s == "WARN" else PaletaTriade.BORDER_DIM)
+            )
+            sep_txt = pref_sep + ("─" * max(0, iw - len(pref_sep)))
             grid.escrever_texto(
-                x + 1, cy, sep_txt, fg=PaletaTriade.BORDER_DIM, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                x + 1, cy, sep_txt, fg=cor_sep, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
             )
             cy += 1
 
@@ -3009,7 +3025,7 @@ class CockpitColoniaTUI:
             (PaletaTriade.TEXT_BRIGHT, True, "COMANDOS DO COCKPIT"),
             (PaletaTriade.YUKI_TEXT, False, "  /analisar <ip>  Varredura externa + Web WAHH 2e (ou --ssh u@ip)"),
             (PaletaTriade.YUKI_TEXT, False, "  /lab [list|status|start N|stop|treinar N [R] [--auto-subir]]"),
-            (PaletaTriade.YUKI_TEXT, False, "  /ml [status | inspect <tool>]   Inspecionar Yuki ML e Nythral ML"),
+            (PaletaTriade.YUKI_TEXT, False, "  /ml [status|inspect <t>|saude|checkpoints|rollback] Tríade ML"),
             (PaletaTriade.YUKI_TEXT, False, "  /logs [list | tail N | ultima]  Ler Logs_Operacionais recentes"),
             (PaletaTriade.YUKI_TEXT, False, "  /dossie [list | <id> | export]  Consultar/exportar dossies WAL"),
             (PaletaTriade.YUKI_TEXT, False, "  /clear | /status | /policy | /tools | /guia | /quit (Ctrl+C)"),

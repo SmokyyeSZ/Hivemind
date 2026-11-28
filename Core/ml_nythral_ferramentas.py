@@ -60,6 +60,7 @@ class ContextoFerramentaML:
     portas_conhecidas: int = 0
     porta_http_alvo: Optional[int] = None
     esquema_http_alvo: str = "http"
+    acesso_interno_disponivel: bool = False
 
     def como_vetor(self) -> List[float]:
         return [
@@ -303,7 +304,7 @@ def _receitas_seed_iniciais() -> Tuple[Tuple[str, str, Tuple[str, ...], float, T
             "conector_interno",
             (),
             60.0,
-            (),
+            ("requer_acesso_interno",),
             [0.35, 0.45, 0.15, 0.0, 0.30, 0.0, 0.45, 0.0, 0.0, 0.10],
         ),
         (
@@ -548,9 +549,12 @@ class MotorMLFerramentasNythral:
         ferramenta: str,
         args_template: Sequence[str],
         ctx: ContextoFerramentaML,
+        *,
+        meia_vida_dias: float = 7.0,
     ) -> float:
         ferr_low = ferramenta.lower()
         tag = ctx.tag_contexto()
+        agora_dt = datetime.now()
         soma = 0.0
         for tok in args_template:
             if not str(tok).startswith("-"):
@@ -558,8 +562,19 @@ class MotorMLFerramentasNythral:
             fl = str(tok).split("=", 1)[0]
             meta = self._penalidades_flag.get((ferr_low, fl, tag)) or self._penalidades_flag.get((ferr_low, fl, "*"))
             if meta is not None:
-                soma += float(meta.get("penalidade", 0.0))
-        return min(1.5, soma)
+                pen_base = float(meta.get("penalidade", 0.0))
+                if pen_base > 0.0 and meia_vida_dias > 0.0:
+                    ts_txt = str(meta.get("atualizado_em", "") or "").strip()
+                    if ts_txt:
+                        try:
+                            dt_reg = datetime.strptime(ts_txt[:19], "%Y-%m-%d %H:%M:%S")
+                            idade_dias = max(0.0, (agora_dt - dt_reg).total_seconds() / 86400.0)
+                            fator_decay = 0.5 ** (idade_dias / float(meia_vida_dias))
+                            pen_base *= fator_decay
+                        except ValueError as exc_dt:
+                            logger.debug("[NYTHRAL-ML] Timestamp de penalidade ignorado (%s): %s", ts_txt, exc_dt)
+                soma += pen_base
+        return min(1.5, round(soma, 6))
 
     @staticmethod
     def _prerequisitos_satisfeitos(
@@ -573,6 +588,10 @@ class MotorMLFerramentasNythral:
             if req == "requer_root" and ctx.eh_root < 0.5:
                 return False
             if req == "requer_cidr" and "/" not in str(alvo or ""):
+                return False
+            if req == "requer_acesso_interno" and not (
+                bool(getattr(ctx, "acesso_interno_disponivel", False)) or ctx.alvo_local >= 0.5
+            ):
                 return False
             if (
                 req == "requer_porta_conhecida"
@@ -589,12 +608,41 @@ class MotorMLFerramentasNythral:
         alvo: str,
         ctx: ContextoFerramentaML,
     ) -> Tuple[str, ...]:
-        alvo_s = str(alvo or "127.0.0.1").strip() or "127.0.0.1"
+        from urllib.parse import urlsplit
+
+        alvo_raw = str(alvo or "127.0.0.1").strip() or "127.0.0.1"
         wl_s = str(ctx.caminho_wordlist or "Artefatos_Lab/wordlists/web_padrao.txt").strip()
         esquema = str(getattr(ctx, "esquema_http_alvo", "http") or "http").strip().lower()
         if esquema not in ("http", "https"):
             esquema = "http"
         porta_web = getattr(ctx, "porta_http_alvo", None)
+
+        if "://" in alvo_raw:
+            limpo_url = re.sub(r"^(?:https?://)+", lambda m: m.group(0).split("://", 1)[0] + "://", alvo_raw, flags=re.IGNORECASE)
+            parsed = urlsplit(limpo_url)
+            if parsed.hostname:
+                alvo_s = parsed.hostname
+                if parsed.scheme in ("http", "https") and porta_web is None:
+                    esquema = parsed.scheme
+                if parsed.port is not None and porta_web is None:
+                    porta_web = int(parsed.port)
+            else:
+                alvo_s = re.sub(r"^(?:https?://)+", "", alvo_raw, flags=re.IGNORECASE).split("/", 1)[0].split(":", 1)[0] or "127.0.0.1"
+        elif "/" in alvo_raw and not re.search(r"/\d{1,2}$", alvo_raw):
+            host_parte = alvo_raw.split("/", 1)[0]
+            if ":" in host_parte and host_parte.count(":") == 1 and host_parte.split(":", 1)[1].isdigit():
+                alvo_s, porta_txt = host_parte.split(":", 1)
+                if porta_web is None:
+                    porta_web = int(porta_txt)
+            else:
+                alvo_s = host_parte or "127.0.0.1"
+        elif alvo_raw.count(":") == 1 and alvo_raw.split(":", 1)[1].isdigit():
+            alvo_s, porta_txt = alvo_raw.split(":", 1)
+            if porta_web is None:
+                porta_web = int(porta_txt)
+        else:
+            alvo_s = alvo_raw
+
         if porta_web is not None and int(porta_web) not in (80, 443):
             alvo_http = f"{alvo_s}:{int(porta_web)}"
         else:
@@ -953,6 +1001,128 @@ class MotorMLFerramentasNythral:
             "penalidades_flags_ativas": pen_ativas,
             "top_receitas": [r.to_summary_dict() for r in top],
         }
+
+    def verificar_finitude_matrizes(self) -> bool:
+        """Verifica que todos os elementos de A_inv e b_vec nas receitas são finitos."""
+        with self._lock:
+            for rec in self._receitas.values():
+                for linha in rec.A_inv:
+                    for v in linha:
+                        if not math.isfinite(float(v)):
+                            return False
+                for v in rec.b_vec:
+                    if not math.isfinite(float(v)):
+                        return False
+        return True
+
+    def limpar_penalidades_ferramenta(
+        self,
+        ferramenta: str,
+        *,
+        apenas_causas: Sequence[str] = ("CLI_SYNTAX_ERROR",),
+    ) -> int:
+        """
+        Camada 4 (Discounted/Grammar-Aware Reset): zera penalidades obsoletas de uma
+        ferramenta quando sua gramática no `tool_registry` ou montagem de argv evolui.
+        """
+        ferr_low = Path(str(ferramenta or "")).stem.lower()
+        if not ferr_low:
+            return 0
+        causas_set = {str(c).strip().upper() for c in apenas_causas if str(c).strip()}
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        limpas = 0
+        with self._lock:
+            for (f_k, fl, tag), meta in list(self._penalidades_flag.items()):
+                if f_k != ferr_low:
+                    continue
+                if float(meta.get("penalidade", 0.0)) <= 0.0:
+                    continue
+                ult_c = str(meta.get("ultima_causa", "") or "").strip().upper()
+                if causas_set and ult_c and ult_c not in causas_set:
+                    continue
+                meta["penalidade"] = 0.0
+                meta["ultima_causa"] = "RESET_GRAMATICA"
+                meta["atualizado_em"] = agora
+                self._persistir_penalidade(f_k, fl, tag, meta)
+                limpas += 1
+        return limpas
+
+    def exportar_estado_snapshot(self) -> Dict[str, Any]:
+        """Exporta estado completo das receitas LinUCB e penalidades de flag para checkpoint WAL."""
+        with self._lock:
+            return {
+                "receitas": [
+                    {
+                        "receita_id": r.receita_id,
+                        "ferramenta": r.ferramenta,
+                        "args_template": list(r.args_template),
+                        "timeout_sugerido_s": float(r.timeout_sugerido_s),
+                        "prerequisitos": list(r.prerequisitos),
+                        "A_inv": [[float(v) for v in row] for row in r.A_inv],
+                        "b_vec": [float(v) for v in r.b_vec],
+                        "usos": int(r.usos),
+                        "sucessos": int(r.sucessos),
+                        "yield_medio": float(r.yield_medio),
+                        "latencia_media_ms": float(r.latencia_media_ms),
+                        "recompensa_media": float(r.recompensa_media),
+                        "ativa": bool(r.ativa),
+                        "origem": r.origem,
+                        "atualizado_em": r.atualizado_em,
+                    }
+                    for r in sorted(self._receitas.values(), key=lambda x: x.receita_id)
+                ],
+                "penalidades": [
+                    {
+                        "ferramenta": f_k,
+                        "flag": fl,
+                        "contexto_tag": tag,
+                        **dict(meta),
+                    }
+                    for (f_k, fl, tag), meta in sorted(self._penalidades_flag.items())
+                ],
+            }
+
+    def restaurar_estado_snapshot(self, snap: Mapping[str, Any]) -> None:
+        """Restaura atomicamente receitas LinUCB e penalidades a partir de um snapshot WAL."""
+        with self._lock:
+            self._receitas.clear()
+            for item in snap.get("receitas") or ():
+                rec = ReceitaFerramentaML(
+                    receita_id=str(item["receita_id"]),
+                    ferramenta=str(item["ferramenta"]).lower(),
+                    args_template=tuple(str(x) for x in item.get("args_template") or ()),
+                    timeout_sugerido_s=float(item.get("timeout_sugerido_s", 15.0)),
+                    prerequisitos=tuple(str(x) for x in item.get("prerequisitos") or ()),
+                    A_inv=[[float(v) for v in row] for row in item["A_inv"]],
+                    b_vec=[float(v) for v in item["b_vec"]],
+                    usos=int(item.get("usos", 0)),
+                    sucessos=int(item.get("sucessos", 0)),
+                    yield_medio=float(item.get("yield_medio", 0.0)),
+                    latencia_media_ms=float(item.get("latencia_media_ms", 0.0)),
+                    recompensa_media=float(item.get("recompensa_media", 0.0)),
+                    ativa=bool(item.get("ativa", True)),
+                    origem=str(item.get("origem", "seed")),
+                    atualizado_em=str(item.get("atualizado_em", "")),
+                )
+                self._receitas[rec.receita_id] = rec
+            self._penalidades_flag.clear()
+            for p_it in snap.get("penalidades") or ():
+                chave = (str(p_it["ferramenta"]).lower(), str(p_it["flag"]), str(p_it["contexto_tag"]))
+                self._penalidades_flag[chave] = {
+                    "falhas": int(p_it.get("falhas", 0)),
+                    "sucessos": int(p_it.get("sucessos", 0)),
+                    "penalidade": float(p_it.get("penalidade", 0.0)),
+                    "ultima_causa": str(p_it.get("ultima_causa", "")),
+                    "atualizado_em": str(p_it.get("atualizado_em", "")),
+                }
+            if self.db_gateway is not None:
+                with self.db_gateway.transacao_escrita() as conn:
+                    conn.execute("DELETE FROM ml_nythral_receitas")
+                    conn.execute("DELETE FROM ml_nythral_flag_penalidades")
+                for rec in self._receitas.values():
+                    self._persistir_receita(rec)
+                for (f_k, fl, tag), meta in self._penalidades_flag.items():
+                    self._persistir_penalidade(f_k, fl, tag, meta)
 
     def resetar(self) -> None:
         with self._lock:

@@ -543,6 +543,135 @@ class ProcessadorSoberanoMotherMind:
         nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
         linhas: List[str] = []
 
+        if sub in ("saude", "health"):
+            try:
+                from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
+            except ImportError:
+                from ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml  # type: ignore
+            rel_s = auditar_saude_triade_ml(yuki_ml, nyth_ml)
+            linhas.append(
+                f"Status Geral : {rel_s.status} | rollback_auto={rel_s.requer_rollback_automatico}"
+            )
+            linhas.append(
+                f"Yuki ML      : ep={rel_s.episodios_yuki} | H(pi)={rel_s.entropia_yuki:.3f} | "
+                f"||W||_2={rel_s.norma_l2_yuki:.3f} | sha256_ok={rel_s.sha256_ok_yuki} | finitos={rel_s.pesos_finitos_ok}"
+            )
+            linhas.append(
+                f"Nythral ML   : receitas_ativas={rel_s.receitas_ativas_nythral} | quarentena={rel_s.episodios_quarentena}"
+            )
+            for ach in rel_s.achados:
+                linhas.append(f"  - {ach}")
+            linhas.append(f"Recomendacao : {rel_s.recomendacao}")
+            gw_ml = getattr(self.mother, "db_gateway", None)
+            if gw_ml is not None:
+                ckpts = GerenciadorCheckpointsTriadeML(gw_ml).listar_checkpoints(limite=3)
+                if ckpts:
+                    linhas.append(
+                        "Checkpoints  : "
+                        + ", ".join(
+                            f"#{c['id']}({c['motivo']},ep={c['episodios_yuki']},H={c['entropia_yuki']:.2f})"
+                            for c in ckpts
+                        )
+                    )
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto=f"[TRIADE-ML] Auditoria de Saúde ({rel_s.status}):",
+                linhas_detalhe=tuple(linhas),
+            )
+
+        if sub in ("checkpoints", "ckpt", "ckpts"):
+            try:
+                from Core.ml_blindagem import GerenciadorCheckpointsTriadeML
+            except ImportError:
+                from ml_blindagem import GerenciadorCheckpointsTriadeML  # type: ignore
+            gw_ml = getattr(self.mother, "db_gateway", None)
+            if gw_ml is None:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto="[TRIADE-ML] Banco SQLite WAL indisponível para checkpoints.",
+                    linhas_detalhe=(),
+                )
+            ckpts = GerenciadorCheckpointsTriadeML(gw_ml).listar_checkpoints(limite=10)
+            if not ckpts:
+                linhas.append("Nenhum checkpoint salvo ainda (gerado automaticamente antes de cada /lab treinar).")
+            else:
+                for c in ckpts:
+                    linhas.append(
+                        f"  #{c['id']} | {c['criado_em']} | motivo={c['motivo']} | "
+                        f"N{c['nivel_lab']} | yuki_ep={c['episodios_yuki']} H={c['entropia_yuki']:.3f} | "
+                        f"nyth_execs={c['execs_nythral']} | sha={c['sha256_prefix']}"
+                    )
+            linhas.append("Use `/ml rollback [id]` para restaurar um checkpoint assinado.")
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto=f"[TRIADE-ML] Checkpoints WAL disponíveis ({len(ckpts)}):",
+                linhas_detalhe=tuple(linhas),
+            )
+
+        if sub == "rollback":
+            try:
+                from Core.ml_blindagem import GerenciadorCheckpointsTriadeML
+            except ImportError:
+                from ml_blindagem import GerenciadorCheckpointsTriadeML  # type: ignore
+            gw_ml = getattr(self.mother, "db_gateway", None)
+            if gw_ml is None:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto="[TRIADE-ML] Banco SQLite WAL indisponível para rollback.",
+                    linhas_detalhe=(),
+                )
+            ckpt_id_alvo: Optional[int] = None
+            if len(args) >= 2:
+                try:
+                    ckpt_id_alvo = int(str(args[1]).lstrip("#"))
+                except ValueError:
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.CONSULTA_READONLY,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="CONSULTA_READONLY",
+                        resumo_texto="[TRIADE-ML] Uso: /ml rollback [id] (ex.: /ml rollback 3)",
+                        linhas_detalhe=(),
+                    )
+            try:
+                res_rb = GerenciadorCheckpointsTriadeML(gw_ml).restaurar_checkpoint(
+                    yuki_ml, nyth_ml, checkpoint_id=ckpt_id_alvo
+                )
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.ACAO_ATIVA,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor="TRIADE_ML_ROLLBACK",
+                    resumo_texto=(
+                        f"[ML-ROLLBACK] Checkpoint #{res_rb['checkpoint_id']} restaurado com SHA-256 verificado "
+                        f"({', '.join(res_rb['motores_restaurados'])})."
+                    ),
+                    linhas_detalhe=(
+                        f"Motivo original: {res_rb['motivo']} | criado_em={res_rb['criado_em']} | sha={res_rb['sha256_prefix']}",
+                    ),
+                )
+            except (ValueError, RuntimeError, sqlite3.Error) as exc_rb:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto=f"[ML-ROLLBACK] Falha ao restaurar checkpoint: {exc_rb}",
+                    linhas_detalhe=(),
+                )
+
         if sub == "inspect":
             ferr = str(args[1]).strip().lower() if len(args) >= 2 else ""
             if not ferr:
@@ -612,7 +741,9 @@ class ProcessadorSoberanoMotherMind:
             )
         else:
             linhas.append("Nythral ML : indisponivel nesta instancia.")
-        linhas.append("Dica: use `/ml inspect <ferramenta>` (ex.: `/ml inspect nmap`) para ver receitas LinUCB.")
+        linhas.append(
+            "Dica: use `/ml inspect <ferramenta>`, `/ml saude`, `/ml checkpoints` ou `/ml rollback [id]`."
+        )
 
         return RespostaSoberana(
             rota=TipoRotaInteracao.CONSULTA_READONLY,
@@ -2183,9 +2314,101 @@ class ProcessadorSoberanoMotherMind:
         return None
 
     @staticmethod
+    def _compactar_stdout_nmap_fingerprint(ferramenta: str, stdout_txt: str) -> str:
+        """
+        Remove blocos verbosos `SF-Port...-TCP:...` / `SF:...` do `nmap -sV` antes de
+        injetar no histórico ReAct (economiza ~800 tokens/passo no planejador 3B),
+        preservando integralmente a tabela `PORT STATE SERVICE VERSION` e extraindo
+        eventual cabeçalho `Server:` encontrado dentro do fingerprint.
+        """
+        txt = str(stdout_txt or "")
+        if "nmap" not in Path(str(ferramenta or "")).stem.lower() or "SF:" not in txt:
+            return txt
+        linhas_limpas: List[str] = []
+        servidores_sf: List[str] = []
+        suprimidas = 0
+        for m_srv in re.finditer(r'Server:\\x20([^\r\n"\']+?)(?:\\r|\\n|"|$)', txt):
+            val_s = m_srv.group(1).replace("\\.", ".").replace("\\x20", " ").strip()
+            if val_s and val_s not in servidores_sf:
+                servidores_sf.append(val_s[:64])
+        for linha in txt.splitlines():
+            s = linha.strip()
+            if s.startswith("SF-Port") or s.startswith("SF:") or "submit.cgi?new-service" in s or "unrecognized despite returning data" in s:
+                suprimidas += 1
+                continue
+            linhas_limpas.append(linha)
+        if suprimidas > 0:
+            nota_sf = f"[nmap SF-fingerprint compactado: {suprimidas} linhas omitidas"
+            if servidores_sf:
+                nota_sf += f" | Server: {', '.join(servidores_sf[:3])}"
+            nota_sf += "]"
+            linhas_limpas.append(nota_sf)
+        return "\n".join(linhas_limpas)
+
+    @staticmethod
+    def _montar_contexto_compacto_sintese(
+        *,
+        texto_operador: str,
+        postura_eff: str,
+        passos_executados: int,
+        evidencias_linhas: Sequence[str],
+        observacoes_reais: Sequence[str],
+        bloco_estruturado: str = "",
+        diretriz_extra: str = "",
+    ) -> Tuple[str, List[Dict[str, str]]]:
+        """
+        Constrói prompt dedicado ultracompacto (~700-950 tokens) para a síntese final no 7B,
+        evitando re-prefill frio de 5k-6k tokens do histórico bruto do planejador 3B na CPU.
+        """
+        system_sint = (
+            "Voce e a MotherMind (sintese tecnica executiva).\n"
+            "Responda EXCLUSIVAMENTE com um objeto JSON valido:\n"
+            '{"modo":"CONCLUIDO","resposta_final":"<sintese tecnica concisa em PT-BR>"}\n'
+            "REGRAS:\n"
+            "1. NAO proponha novas execucoes de ferramentas.\n"
+            "2. REGRA 4 (ANTI-ALUCINACAO): baseie-se EXCLUSIVAMENTE nos dados reais listados abaixo; "
+            "jamais invente portas, arquivos, banners ou vulnerabilidades ausentes.\n"
+            "3. Seja objetivo, claro e direto."
+        )
+        resumo_passos: List[str] = []
+        for ln in evidencias_linhas:
+            s = str(ln).strip()
+            if s.startswith(("[PASSO ", "[ONDA-SPORES]", "[FASE_", "[COLETA-INTERNA]", "[CORRELACAO")):
+                resumo_passos.append(s[:160])
+        bloco_passos = "\n".join(resumo_passos[:12])[:900] if resumo_passos else "(sem linhas de passo)"
+
+        partes_user: List[str] = [
+            f"PEDIDO_OPERADOR: {str(texto_operador or '')[:260]}",
+            f"POSTURA: {postura_eff} | PASSOS_EXECUTADOS: {int(passos_executados)}",
+        ]
+        if diretriz_extra:
+            partes_user.append(f"DIRETRIZ: {diretriz_extra}")
+        partes_user.append(f"RESUMO_PASSOS:\n{bloco_passos}")
+        if bloco_estruturado:
+            partes_user.append(f"DADOS_CORRELACAO:\n{bloco_estruturado[:2300]}")
+        elif observacoes_reais:
+            obs_compactas: List[str] = []
+            orcamento = 2200
+            for obs in observacoes_reais[-5:]:
+                ped = str(obs or "").strip()
+                if len(ped) > 520:
+                    ped = ped[:520] + "\n[...truncado...]"
+                if orcamento <= 0:
+                    break
+                obs_compactas.append(ped[:orcamento])
+                orcamento -= len(ped)
+            partes_user.append("OBSERVACOES_REAIS:\n" + "\n---\n".join(obs_compactas))
+        partes_user.append(
+            "Produza agora o JSON final com modo='CONCLUIDO' e resposta_final concisa."
+        )
+        return system_sint, [{"role": "user", "content": "\n\n".join(partes_user)}]
+
+    @staticmethod
     def _formatar_observacao_nao_confiavel(ferramenta: str, res: ResultadoExecucaoTerminal) -> str:
         """Encapsula stdout/stderr de ferramentas externas em delimitadores não confiáveis."""
-        stdout_limpo = str(res.stdout or "").strip()
+        stdout_limpo = ProcessadorSoberanoMotherMind._compactar_stdout_nmap_fingerprint(
+            ferramenta, str(res.stdout or "").strip()
+        ).strip()
         stderr_limpo = str(res.stderr or "").strip()
         if len(stdout_limpo) > 900:
             stdout_limpo = stdout_limpo[:900] + "\n[...stdout truncado para prompt...]"
@@ -6330,10 +6553,13 @@ class ProcessadorSoberanoMotherMind:
                             tatica_id="coleta_interna_ssh_postura",
                             tatica_anterior=tatica_anterior_ml,
                             timeout_s=60.0,
+                            bloqueio_prereq=(postura_interna_coletada.status_coleta == "SEM_CREDENCIAL_SSH"),
                             logger_operacional=log_op,
+                            erro_infra_texto="; ".join(postura_interna_coletada.erros or ()),
                         )
-                        tatica_anterior_ml = str(fb_ssh.get("tatica_id") or "coleta_interna_ssh_postura")
-                        taticas_executadas_ml.append(tatica_anterior_ml)
+                        if not fb_ssh.get("quarentenado"):
+                            tatica_anterior_ml = str(fb_ssh.get("tatica_id") or "coleta_interna_ssh_postura")
+                            taticas_executadas_ml.append(tatica_anterior_ml)
                     except (ValueError, RuntimeError, AttributeError) as exc_fb_s:
                         logger.debug("[CONSOLE-SOBERANO] Feedback ML SSH ignorado: %s", exc_fb_s)
                 mensagens.append(
@@ -6996,10 +7222,23 @@ class ProcessadorSoberanoMotherMind:
                 fw_p = extrair_resumo_firewall_nmap(res.stdout)
                 if fw_p.get("firewall_detectado"):
                     resumo_firewall_ext = fw_p
+            if log_op is not None:
+                log_op.registrar_execucao_ferramenta(
+                    ferramenta=passo.ferramenta,
+                    argv=res.comando,
+                    alvo=alvo_eff,
+                    rc=res.returncode,
+                    causa=res.causa.value,
+                    duracao_ms=res.duracao_ms,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    endpoints_extraidos=tuple(eps_passo_map.values()),
+                )
+            alvo_ml_canon = alvo_missao or alvo_eff
             if coord_triade is not None:
                 try:
                     est_p_ml, ctx_p_ml = coord_triade.construir_estado_e_contexto(
-                        alvo_missao=alvo_eff,
+                        alvo_missao=alvo_ml_canon,
                         mapa_endpoints_ext=mapa_endpoints_ext,
                         resumo_firewall_ext=resumo_firewall_ext,
                         postura_interna=postura_interna_coletada,
@@ -7024,23 +7263,13 @@ class ProcessadorSoberanoMotherMind:
                         tatica_anterior=tatica_anterior_ml,
                         timeout_s=timeout_passo,
                         logger_operacional=log_op,
+                        erro_infra_texto=(res.stderr or res.stdout or "")[:300],
                     )
-                    tatica_anterior_ml = str(fb_p.get("tatica_id") or tatica_anterior_ml)
-                    taticas_executadas_ml.append(tatica_anterior_ml)
+                    if not fb_p.get("quarentenado"):
+                        tatica_anterior_ml = str(fb_p.get("tatica_id") or tatica_anterior_ml)
+                        taticas_executadas_ml.append(tatica_anterior_ml)
                 except (ValueError, RuntimeError, AttributeError) as exc_fb_p:
                     logger.debug("[CONSOLE-SOBERANO] Feedback ML passo ignorado: %s", exc_fb_p)
-            if log_op is not None:
-                log_op.registrar_execucao_ferramenta(
-                    ferramenta=passo.ferramenta,
-                    argv=res.comando,
-                    alvo=alvo_eff,
-                    rc=res.returncode,
-                    causa=res.causa.value,
-                    duracao_ms=res.duracao_ms,
-                    stdout=res.stdout,
-                    stderr=res.stderr,
-                    endpoints_extraidos=tuple(eps_passo_map.values()),
-                )
 
             linhas_passo = [
                 f"{pref_fase}[PASSO {passo_idx}/{k_lim}] {passo.ferramenta} -> {alvo_eff} | causa={res.causa.value} | rc={res.returncode} | {res.duracao_ms:.1f}ms",
@@ -7103,7 +7332,7 @@ class ProcessadorSoberanoMotherMind:
             if coord_triade is not None and passo_idx < k_lim:
                 try:
                     est_prox, ctx_prox = coord_triade.construir_estado_e_contexto(
-                        alvo_missao=alvo_eff,
+                        alvo_missao=alvo_ml_canon,
                         mapa_endpoints_ext=mapa_endpoints_ext,
                         resumo_firewall_ext=resumo_firewall_ext,
                         postura_interna=postura_interna_coletada,
@@ -7115,7 +7344,7 @@ class ProcessadorSoberanoMotherMind:
                         rate_limit_policy=rate_lim_passo,
                     )
                     brief_prox, _ = coord_triade.gerar_briefing_compacto(
-                        est_prox, ctx_prox, alvo_missao=alvo_eff, top_k=2
+                        est_prox, ctx_prox, alvo_missao=alvo_ml_canon, top_k=2
                     )
                     if brief_prox:
                         nota_extra_passo += "\n[ATUALIZACAO_TRIADE_ML] " + brief_prox
@@ -7300,30 +7529,31 @@ class ProcessadorSoberanoMotherMind:
             corr_dict_dedup = dict(correlacao.to_dict())
             if isinstance(corr_dict_dedup.get("alertas_hardening"), list):
                 corr_dict_dedup["alertas_hardening"] = list(dict.fromkeys(corr_dict_dedup["alertas_hardening"]))
-            mensagens.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "CORRELACAO DETERMINISTICA CONCLUIDA. NAO proponha novas execucoes de ferramentas. "
-                        f"{diretriz_postura_sint} "
-                        "Responda com modo='CONCLUIDO' e uma sintese tecnica executiva concisa sobre os achados reais: "
-                        + json.dumps(corr_dict_dedup, ensure_ascii=False, separators=(",", ":"))[:1600]
-                        + bloco_web_llm
-                    ),
-                }
+            bloco_corr_compacto = (
+                json.dumps(corr_dict_dedup, ensure_ascii=False, separators=(",", ":"))[:1600]
+                + bloco_web_llm
+            )
+            sys_sint_corr, msgs_sint_corr = self._montar_contexto_compacto_sintese(
+                texto_operador=texto_seguro,
+                postura_eff=postura_eff,
+                passos_executados=passos_executados,
+                evidencias_linhas=evidencias_linhas,
+                observacoes_reais=observacoes_reais,
+                bloco_estruturado=bloco_corr_compacto,
+                diretriz_extra=diretriz_postura_sint,
             )
             sintese_llm = f"Correlacao deterministica concluida (risco={correlacao.risco_score:.2f})."
             modo_final = motor_tag
             try:
                 kwargs_sint_corr: Dict[str, Any] = {
-                    "system_prompt": system_prompt,
-                    "mensagens": mensagens,
+                    "system_prompt": sys_sint_corr,
+                    "mensagens": msgs_sint_corr,
                 }
                 if aceita_cb_stream:
                     kwargs_sint_corr["callback_progresso"] = _cb_stream_react
                 if aceita_num_pred_plan:
                     kwargs_sint_corr["num_predict_override"] = max(
-                        1536, int(getattr(adapter, "num_predict", 320) or 320)
+                        512, min(768, int(getattr(adapter, "num_predict", 512) or 512) * 2)
                     )
                 if aceita_temp_plan:
                     kwargs_sint_corr["temperature_override"] = 0.25
@@ -7453,28 +7683,26 @@ class ProcessadorSoberanoMotherMind:
             if postura_eff == "BLUE"
             else "Postura RED (Ofensiva): destaque vetores, versoes, rotas/configs sensiveis observadas sem dar sermao defensivo."
         )
-        mensagens.append(
-            {
-                "role": "user",
-                "content": (
-                    f"Execucao de passos encerrada. NAO proponha novas execucoes de ferramentas. {dir_fim} "
-                    "Responda com modo='CONCLUIDO' e uma resposta_final tecnica concisa fundamentada "
-                    "EXCLUSIVAMENTE nas observacoes reais coletadas acima."
-                ),
-            }
+        sys_sint_fim, msgs_sint_fim = self._montar_contexto_compacto_sintese(
+            texto_operador=texto_seguro,
+            postura_eff=postura_eff,
+            passos_executados=passos_executados,
+            evidencias_linhas=evidencias_linhas,
+            observacoes_reais=observacoes_reais,
+            diretriz_extra=dir_fim,
         )
         resumo_final = f"[MOTHER-REACT] {passos_executados} passo(s) concluído(s)."
         modo_final = motor_tag
         try:
             kwargs_sint_fim: Dict[str, Any] = {
-                "system_prompt": system_prompt,
-                "mensagens": mensagens,
+                "system_prompt": sys_sint_fim,
+                "mensagens": msgs_sint_fim,
             }
             if aceita_cb_stream:
                 kwargs_sint_fim["callback_progresso"] = _cb_stream_react
             if aceita_num_pred_plan:
                 kwargs_sint_fim["num_predict_override"] = max(
-                    1536, int(getattr(adapter, "num_predict", 320) or 320)
+                    512, min(768, int(getattr(adapter, "num_predict", 512) or 512) * 2)
                 )
             if aceita_temp_plan:
                 kwargs_sint_fim["temperature_override"] = 0.25
@@ -7500,7 +7728,7 @@ class ProcessadorSoberanoMotherMind:
                 contexto_memoria=linhas_mem,
             )
             if falha_r4_fim is not None:
-                mensagens_rework = list(mensagens)
+                mensagens_rework = list(msgs_sint_fim)
                 mensagens_rework.append(
                     {"role": "assistant", "content": json.dumps(obj_sint, ensure_ascii=False)[:600]}
                 )

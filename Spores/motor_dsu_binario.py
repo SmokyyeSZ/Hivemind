@@ -40,7 +40,7 @@ class PaginaMemoriaMMU:
         self.permissao_atual: str = "NAO_ALOCADA"
         self.tamanho_codigo: int = 0
         if sys.platform != "win32":
-            raise NotImplementedError("Este driver MMU usa a API nativa Win32 (VirtualAlloc/VirtualProtect).")
+            raise RuntimeError("Este driver MMU usa a API nativa Win32 (VirtualAlloc/VirtualProtect).")
 
         self._k32 = ctypes.windll.kernel32
         self._k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]

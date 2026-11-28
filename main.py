@@ -2587,6 +2587,65 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                     _emitir_saida("\n".join(linhas), usar_json=False)
             return int(CodigoSaidaCLI.SUCESSO)
 
+        if acao == "saude":
+            from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
+
+            rel = auditar_saude_triade_ml(yuki_ml, nyth_ml)
+            ckpts = GerenciadorCheckpointsTriadeML(gw).listar_checkpoints(limite=5)
+            payload_s = {
+                "db_path": os.path.abspath(db_path),
+                "saude": rel.to_dict(),
+                "checkpoints_recentes": ckpts,
+            }
+            if usar_json:
+                _emitir_saida(payload_s, usar_json=True)
+            else:
+                linhas = [
+                    f"[ML-SAUDE] status={rel.status} | rollback_auto={rel.requer_rollback_automatico} | DB={payload_s['db_path']}",
+                    f"  Yuki ML    : ep={rel.episodios_yuki} | H={rel.entropia_yuki:.3f} | ||W||_2={rel.norma_l2_yuki:.3f} | sha256_ok={rel.sha256_ok_yuki} | finitos={rel.pesos_finitos_ok}",
+                    f"  Nythral ML : receitas_ativas={rel.receitas_ativas_nythral} | checkpoints={len(ckpts)}",
+                ]
+                for ach in rel.achados:
+                    linhas.append(f"  ! {ach}")
+                linhas.append(f"  Recomendacao: {rel.recomendacao}")
+                _emitir_saida("\n".join(linhas), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "checkpoints":
+            from Core.ml_blindagem import GerenciadorCheckpointsTriadeML
+
+            ckpts = GerenciadorCheckpointsTriadeML(gw).listar_checkpoints(limite=20)
+            payload_c = {"db_path": os.path.abspath(db_path), "checkpoints": ckpts}
+            if usar_json:
+                _emitir_saida(payload_c, usar_json=True)
+            else:
+                linhas = [f"[ML-CHECKPOINTS] total={len(ckpts)} DB={payload_c['db_path']}"]
+                for c in ckpts:
+                    linhas.append(
+                        f"  #{c['id']} | {c['criado_em']} | motivo={c['motivo']} | N{c['nivel_lab']} | "
+                        f"yuki_ep={c['episodios_yuki']} H={c['entropia_yuki']:.3f} | nyth={c['execs_nythral']} | sha={c['sha256_prefix']}"
+                    )
+                _emitir_saida("\n".join(linhas), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "rollback":
+            from Core.ml_blindagem import GerenciadorCheckpointsTriadeML
+
+            ckpt_id = getattr(args, "checkpoint_id", None)
+            res_rb = GerenciadorCheckpointsTriadeML(gw).restaurar_checkpoint(
+                yuki_ml, nyth_ml, checkpoint_id=ckpt_id
+            )
+            payload_rb = {"db_path": os.path.abspath(db_path), **res_rb}
+            if usar_json:
+                _emitir_saida(payload_rb, usar_json=True)
+            else:
+                _emitir_saida(
+                    f"[ML-ROLLBACK] Checkpoint #{res_rb['checkpoint_id']} restaurado "
+                    f"(motores={','.join(res_rb['motores_restaurados'])}, sha={res_rb['sha256_prefix']})",
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+
         if acao == "reset":
             alvo_res = str(getattr(args, "alvo", "ambos") or "ambos").lower()
             resetados: List[str] = []
@@ -2955,7 +3014,10 @@ def construir_parser() -> argparse.ArgumentParser:
     )
     _registrar_subparsers_dossie(p_dossie, usar_default_global=True)
 
-    p_ml = sub.add_parser("ml", help="Inspeção e gestão dos motores ML da Tríade (`status`, `inspect`, `reset`).")
+    p_ml = sub.add_parser(
+        "ml",
+        help="Inspeção, saúde e checkpoints dos motores ML da Tríade (`status`, `inspect`, `saude`, `checkpoints`, `rollback`, `reset`).",
+    )
     p_ml.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
     p_ml.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
     sub_ml = p_ml.add_subparsers(dest="acao_ml", required=True)
@@ -2964,6 +3026,13 @@ def construir_parser() -> argparse.ArgumentParser:
     p_ml_in = sub_ml.add_parser("inspect", help="Inspeciona receitas e penalidades por ferramenta.")
     _adicionar_flags_comuns_subparser(p_ml_in, False)
     p_ml_in.add_argument("--ferramenta", default=None, help="Filtrar receitas por ferramenta (ex.: nmap).")
+    p_ml_sd = sub_ml.add_parser("saude", help="Executa auditoria de saúde anti-corrompimento da Tríade ML.")
+    _adicionar_flags_comuns_subparser(p_ml_sd, False)
+    p_ml_ck = sub_ml.add_parser("checkpoints", help="Lista checkpoints WAL assinados da Tríade ML.")
+    _adicionar_flags_comuns_subparser(p_ml_ck, False)
+    p_ml_rb = sub_ml.add_parser("rollback", help="Restaura Yuki ML e Nythral ML para um checkpoint WAL assinado.")
+    _adicionar_flags_comuns_subparser(p_ml_rb, False)
+    p_ml_rb.add_argument("--id", dest="checkpoint_id", type=int, default=None, help="ID do checkpoint (padrão: mais recente).")
     p_ml_rs = sub_ml.add_parser("reset", help="Reinicia pesos/receitas de yuki, nythral ou ambos.")
     _adicionar_flags_comuns_subparser(p_ml_rs, False)
     p_ml_rs.add_argument("--alvo", default="ambos", choices=("yuki", "nythral", "ambos"))

@@ -481,6 +481,31 @@ class TerminalToolHarness:
             )
 
         if returncode == 0 and exc is None:
+            saida_bruta_ok = f"{stdout}\n{stderr}"
+            matches_prog = list(
+                re.finditer(
+                    r"Progress:\s*\[(\d+)/(\d+)\][^\r\n]*Errors:\s*(\d+)",
+                    saida_bruta_ok,
+                    re.IGNORECASE,
+                )
+            )
+            if matches_prog:
+                ult_prog = matches_prog[-1]
+                feitos_p = int(ult_prog.group(1))
+                total_p = int(ult_prog.group(2))
+                erros_p = int(ult_prog.group(3))
+                if total_p > 0 and feitos_p >= total_p and erros_p >= total_p:
+                    if re.search(r"https?://https?://", saida_bruta_ok, re.IGNORECASE):
+                        return (
+                            CausaErroTerminal.CLI_SYNTAX_ERROR,
+                            ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                            tuple(),
+                        )
+                    return (
+                        CausaErroTerminal.RUNTIME_ERROR,
+                        ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE,
+                        tuple(),
+                    )
             return (
                 CausaErroTerminal.SUCESSO,
                 ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
@@ -1174,6 +1199,99 @@ class TerminalToolHarness:
 
         return tuple(flags), escolhas
 
+    @staticmethod
+    def _extrair_subcomandos_help(help_txt: str, limite: int = 6) -> Tuple[str, ...]:
+        """
+        Extrai subcomandos de CLIs que separam flags por subcomando (`COMMANDS:` /
+        `SUBCOMMANDS:` / `Available Commands:`, ex.: `gobuster dir --help`, `docker`, `git`).
+        """
+        if not help_txt:
+            return ()
+        subcomandos: List[str] = []
+        ignorados = frozenset({"help", "h", "version", "completion", "completions", "man"})
+        em_secao = False
+        re_header = re.compile(
+            r"^\s*(?:available\s+)?(?:sub)?commands\s*:\s*$", re.IGNORECASE
+        )
+        re_item = re.compile(r"^\s{1,8}([a-z][a-z0-9_-]{1,20})(?:,\s*[a-z0-9_-]+)?(?:\s{2,}|\t+)\S")
+        re_nova_secao = re.compile(r"^[A-Za-z][A-Za-z0-9 _/-]{1,35}:\s*$")
+        for linha in str(help_txt).splitlines():
+            if re_header.match(linha):
+                em_secao = True
+                continue
+            if not em_secao:
+                continue
+            if not linha.strip():
+                if subcomandos:
+                    em_secao = False
+                continue
+            if re_nova_secao.match(linha) and not linha.startswith((" ", "\t")):
+                em_secao = False
+                continue
+            m_it = re_item.match(linha)
+            if m_it:
+                cand = m_it.group(1).strip().lower()
+                if cand and cand not in ignorados and cand not in subcomandos:
+                    subcomandos.append(cand)
+                    if len(subcomandos) >= max(1, int(limite)):
+                        break
+        return tuple(subcomandos)
+
+    def _expandir_flags_subcomandos(
+        self,
+        binario_exec: str,
+        prefixo_args: Sequence[str],
+        help_txt_raiz: str,
+        flags_atuais: Sequence[str],
+        escolhas_atuais: Mapping[str, Sequence[str]],
+        timeout_s: float = 2.0,
+    ) -> Tuple[Tuple[str, ...], Dict[str, Tuple[str, ...]], str, Tuple[str, ...]]:
+        """
+        Expande flags de subcomandos via `<bin> [prefixo] <subcmd> --help` de forma
+        agnóstica à ferramenta (sem hardcode de nomes).
+        """
+        subcmds = self._extrair_subcomandos_help(help_txt_raiz, limite=6)
+        if not subcmds:
+            return (
+                tuple(flags_atuais),
+                {k: tuple(v) for k, v in escolhas_atuais.items()},
+                help_txt_raiz,
+                (),
+            )
+        vistos_fl: List[str] = [fl for fl in flags_atuais if not self._eh_flag_ruido_obsoleta(fl)]
+        vistos_set = set(vistos_fl)
+        esc_out: Dict[str, Tuple[str, ...]] = {k: tuple(v) for k, v in escolhas_atuais.items()}
+        expandidos: List[str] = []
+        blocos_extra: List[str] = []
+        to_sub = max(0.5, min(2.0, float(timeout_s)))
+
+        for sc in subcmds:
+            cmd_sc = [binario_exec] + list(prefixo_args) + [sc, "--help"]
+            res_sc = self.executar_comando(cmd_sc, timeout_s=to_sub, verificar_politica=False)
+            txt_sc = f"{res_sc.stdout or ''}\n{res_sc.stderr or ''}".strip()
+            if not txt_sc:
+                continue
+            fl_sc, esc_sc = self.parsear_help(txt_sc)
+            ganhou = False
+            for fl_item in fl_sc:
+                if not self._eh_flag_ruido_obsoleta(fl_item) and fl_item not in vistos_set:
+                    vistos_fl.append(fl_item)
+                    vistos_set.add(fl_item)
+                    ganhou = True
+            for k_e, v_e in esc_sc.items():
+                if k_e not in esc_out:
+                    esc_out[k_e] = tuple(v_e)
+                    ganhou = True
+            if ganhou:
+                expandidos.append(sc)
+                blocos_extra.append(f"\n--- SUBCMD {sc} --help ---\n{txt_sc[:3000]}")
+
+        if not expandidos:
+            return tuple(vistos_fl), esc_out, help_txt_raiz, ()
+        cabecalho = f"[SUBCMDS_EXPANDIDOS: {','.join(expandidos)}]\n"
+        help_combinado = (cabecalho + help_txt_raiz + "".join(blocos_extra))[:24576]
+        return tuple(vistos_fl), esc_out, help_combinado, tuple(expandidos)
+
     def registrar_ferramenta(
         self,
         nome: str,
@@ -1220,6 +1338,23 @@ class TerminalToolHarness:
                     flags_desc = tuple(vistos_fl)
                     escolhas = dict(escolhas)
                     escolhas.update(esc_all)
+            if (
+                tuple(flags_help) == ("--help",)
+                and len(flags_desc) <= 10
+                and "[SUBCMDS_EXPANDIDOS:" not in help_txt
+            ):
+                flags_sub, esc_sub, help_sub, sub_exp = self._expandir_flags_subcomandos(
+                    binario_exec=bin_limpo,
+                    prefixo_args=prefixo_args,
+                    help_txt_raiz=help_txt,
+                    flags_atuais=flags_desc,
+                    escolhas_atuais=escolhas,
+                    timeout_s=min(2.0, timeout_s),
+                )
+                if sub_exp and len(flags_sub) > len(flags_desc):
+                    flags_desc = flags_sub
+                    escolhas = esc_sub
+                    help_txt = help_sub
             if (
                 not flags_desc
                 and (res_h.returncode != 0 or not help_txt.strip())
@@ -1418,7 +1553,14 @@ class TerminalToolHarness:
                 flags_atuais = []
             tem_ruido = any(self._eh_flag_ruido_obsoleta(fl) for fl in flags_atuais)
             precisa_help_all = "--help all" in help_bruto.lower() and bool(caminho_r) and Path(caminho_r).is_file()
-            if not tem_ruido and not precisa_help_all:
+            precisa_subcmds = (
+                "[SUBCMDS_EXPANDIDOS:" not in help_bruto
+                and len(flags_atuais) <= 10
+                and bool(self._extrair_subcomandos_help(help_bruto))
+                and bool(caminho_r)
+                and Path(caminho_r).is_file()
+            )
+            if not tem_ruido and not precisa_help_all and not precisa_subcmds:
                 continue
             help_bruto_out = help_bruto
             if precisa_help_all:
@@ -1455,6 +1597,32 @@ class TerminalToolHarness:
                 else:
                     novas_flags = [fl for fl in flags_atuais if not self._eh_flag_ruido_obsoleta(fl)]
                     escolhas_out = escolhas_json
+            elif precisa_subcmds:
+                try:
+                    pref_args_s = [str(x) for x in json.loads(prefixo_json or "[]")]
+                except (json.JSONDecodeError, TypeError):
+                    pref_args_s = []
+                try:
+                    esc_base_s = json.loads(escolhas_json) if escolhas_json else {}
+                except (json.JSONDecodeError, TypeError):
+                    esc_base_s = {}
+                esc_base_map = esc_base_s if isinstance(esc_base_s, dict) else {}
+                fl_sub_t, esc_sub_m, help_sub_out, sub_exp = self._expandir_flags_subcomandos(
+                    binario_exec=binario_r or caminho_r,
+                    prefixo_args=pref_args_s,
+                    help_txt_raiz=help_bruto,
+                    flags_atuais=flags_atuais,
+                    escolhas_atuais=esc_base_map,
+                    timeout_s=2.0,
+                )
+                if sub_exp and len(fl_sub_t) > len(flags_atuais):
+                    novas_flags = list(fl_sub_t)
+                    escolhas_out = json.dumps({k: list(v) for k, v in esc_sub_m.items()}, ensure_ascii=False)
+                    help_bruto_out = help_sub_out
+                else:
+                    novas_flags = [fl for fl in flags_atuais if not self._eh_flag_ruido_obsoleta(fl)]
+                    escolhas_out = escolhas_json
+                    help_bruto_out = f"[SUBCMDS_EXPANDIDOS: none]\n{help_bruto}"[:24576]
             elif help_bruto.strip():
                 novas_flags_t, novas_escolhas = self.parsear_help(help_bruto)
                 novas_flags = [fl for fl in novas_flags_t if not self._eh_flag_ruido_obsoleta(fl)]
@@ -1637,6 +1805,9 @@ class TerminalToolHarness:
             if not url:
                 alvo_h = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
                 faltas.append(f"URL ausente (use -u http://{alvo_h}/FUZZ)")
+            elif re.search(r"https?://https?://", url, re.IGNORECASE):
+                url_corr = re.sub(r"^(https?://)+", r"\1", url, flags=re.IGNORECASE)
+                faltas.append(f"URL malformada com esquema duplicado '{url}' (use -u {url_corr})")
             elif not tem_fuzz:
                 faltas.append("keyword 'FUZZ' ausente na URL/argumentos")
             if faltas:
@@ -1657,6 +1828,9 @@ class TerminalToolHarness:
                 if subcmd in ("", "dir", "vhost", "fuzz") and not url:
                     alvo_h = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
                     faltas_g.append(f"URL ausente (use -u http://{alvo_h})")
+                elif url and re.search(r"https?://https?://", url, re.IGNORECASE):
+                    url_corr_g = re.sub(r"^(https?://)+", r"\1", url, flags=re.IGNORECASE)
+                    faltas_g.append(f"URL malformada com esquema duplicado '{url}' (use -u {url_corr_g})")
                 if faltas_g:
                     return f"[PREREQ-VETO] Pré-requisito ausente para 'gobuster': {'; '.join(faltas_g)}."
             return None

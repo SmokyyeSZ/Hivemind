@@ -21,7 +21,10 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from urllib.parse import urlsplit
+
 try:
+    from Core.ml_blindagem import avaliar_admissao_experiencia
     from Core.ml_nythral_ferramentas import (
         ContextoFerramentaML,
         MotorMLFerramentasNythral,
@@ -33,6 +36,7 @@ try:
         RecomendacaoTaticaYuki,
     )
 except ImportError:
+    from ml_blindagem import avaliar_admissao_experiencia  # type: ignore
     from ml_nythral_ferramentas import (  # type: ignore
         ContextoFerramentaML,
         MotorMLFerramentasNythral,
@@ -47,14 +51,44 @@ except ImportError:
 logger = logging.getLogger("Hivemind.CoordenadorTriadeML")
 
 
+def _extrair_host_canonico_ml(alvo: str) -> str:
+    """Extrai o host/IP canônico (ou CIDR) evitando passar URLs completas ao briefing ML."""
+    s = str(alvo or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        parsed = urlsplit(s)
+        if parsed.hostname:
+            return parsed.hostname
+        s = s.split("://", 1)[1]
+    if "@" in s and "/" not in s:
+        s = s.rsplit("@", 1)[1].strip()
+    if "/" in s:
+        base, resto = s.split("/", 1)
+        if resto.isdigit() and 0 <= int(resto) <= 128:
+            return s
+        s = base
+    if s.startswith("[") and "]" in s:
+        return s[1 : s.index("]")].strip()
+    if s.count(":") == 1 and s.split(":", 1)[1].isdigit():
+        return s.split(":", 1)[0].strip()
+    return s.strip()
+
+
 def _eh_local_ou_privado(alvo: str) -> Tuple[bool, bool]:
-    s = str(alvo or "").strip().lower()
+    """
+    Retorna `(eh_host_local_coleta, eh_rede_privada_ou_lab)`.
+    Alinhado 100% com `AnalisadorServidor._eh_alvo_local`: apenas `local`, `localhost`,
+    `127.0.0.1` e `::1` permitem coleta interna local sem `--ssh`. IPs de laboratório
+    isolado (`127.0.0.10..13`) retornam `(False, True)`.
+    """
+    s = _extrair_host_canonico_ml(alvo).lower()
     if not s or s in ("local", "localhost", "127.0.0.1", "::1"):
         return True, False
     try:
         ip = ipaddress.ip_address(s.split("/", 1)[0])
         if ip.is_loopback:
-            return True, False
+            return False, True
         return False, bool(ip.is_private)
     except ValueError:
         return False, s.endswith((".local", ".lan", ".internal", ".lab"))
@@ -90,7 +124,7 @@ class CoordenadorTriadeML:
         rate_limit_policy: int = 0,
         timeout_max_policy: float = 0.0,
     ) -> Tuple[EstadoSituacionalAlvo, ContextoFerramentaML]:
-        alvo_s = str(alvo_missao or "").strip()
+        alvo_s = _extrair_host_canonico_ml(alvo_missao)
         eh_local, eh_priv = _eh_local_ou_privado(alvo_s)
         eps = list((mapa_endpoints_ext or {}).values())
         n_open = 0
@@ -197,6 +231,7 @@ class CoordenadorTriadeML:
             portas_conhecidas=n_open + n_filt_exp,
             porta_http_alvo=porta_http_sel,
             esquema_http_alvo=esquema_http_sel,
+            acesso_interno_disponivel=bool(eh_local or ssh_disponivel),
         )
         return estado, ctx
 
@@ -208,6 +243,7 @@ class CoordenadorTriadeML:
         top_k: int = 3,
     ) -> Tuple[str, Dict[str, Any]]:
         """Gera bloco `[BRIEFING_TRIADE_ML]` compacto (~55–85 tokens) + payload estruturado."""
+        alvo_canon = _extrair_host_canonico_ml(alvo_missao)
         yuki_ml = self._obter_yuki_ml()
         nyth_ml = self._obter_nythral_ml()
         if yuki_ml is None and nyth_ml is None:
@@ -229,7 +265,7 @@ class CoordenadorTriadeML:
         recs_nyth: List[RecomendacaoFerramentaNythral] = []
         if nyth_ml is not None:
             for f_nm in ferramentas_alvo[:3]:
-                rn = nyth_ml.recomendar_receita(f_nm, ctx, alvo=alvo_missao)
+                rn = nyth_ml.recomendar_receita(f_nm, ctx, alvo=alvo_canon)
                 if rn is not None:
                     recs_nyth.append(rn)
 
@@ -336,11 +372,52 @@ class CoordenadorTriadeML:
         timeout_s: float = 30.0,
         bloqueio_prereq: bool = False,
         logger_operacional: Optional[Any] = None,
+        erro_infra_texto: str = "",
     ) -> Dict[str, Any]:
-        """Alimenta simultaneamente Yuki ML e Nythral ML após cada execução real."""
+        """Alimenta simultaneamente Yuki ML e Nythral ML após cada execução real (com Admission Gate)."""
         t_id = tatica_id or self.inferir_tatica_de_ferramenta(
             ferramenta, args_usados, postura_missao="RED" if estado.postura_red > 0 else "BLUE"
         )
+        acesso_int_disp = bool(
+            getattr(ctx, "acesso_interno_disponivel", False)
+            or estado.alvo_local >= 0.5
+            or estado.tem_cred_ssh >= 0.5
+        )
+        admissao = avaliar_admissao_experiencia(
+            ferramenta=ferramenta,
+            args_usados=args_usados,
+            rc=rc,
+            causa=causa,
+            bloqueio_prereq=bloqueio_prereq,
+            erro_infra_texto=erro_infra_texto,
+            acesso_interno_disponivel=acesso_int_disp,
+        )
+        if not admissao.admitido:
+            detalhes_q = {
+                "ferramenta": ferramenta,
+                "tatica_id": t_id,
+                "quarentenado": True,
+                "categoria_quarentena": admissao.categoria,
+                "motivo_quarentena": admissao.motivo,
+            }
+            if logger_operacional is not None and hasattr(logger_operacional, "registrar_veto_ou_erro"):
+                logger_operacional.registrar_veto_ou_erro(
+                    tipo_veto="QUARENTENA_ML",
+                    origem=f"triade_ml:{ferramenta}",
+                    motivo=admissao.motivo,
+                    contexto={"categoria": admissao.categoria, "causa": causa, "rc": rc},
+                )
+            return {
+                "tatica_id": t_id,
+                "r_yuki": None,
+                "r_nythral": None,
+                "yuki": {"atualizado": False, "quarentenado": True},
+                "nythral": {"atualizado": False, "quarentenado": True},
+                "quarentenado": True,
+                "admissao": admissao.to_dict(),
+                "detalhes": detalhes_q,
+            }
+
         evidencias_tot = (
             max(0, int(novas_portas_open))
             + max(0, int(novas_portas_filtered))
