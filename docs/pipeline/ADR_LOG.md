@@ -386,3 +386,31 @@ Registro permanente de decisões arquiteturais, rotas **rejeitadas** pelo Filtro
   - Autoexpansão `--help all` no host Arch (`hivemind.db`): `curl` expandido de `28` para **`320` flags** (`-S: True`, `-m: True`, `-k: True`).
   - Rodada ao vivo no **Lab Nível 1** com **Dual-Model** (`mothermind:latest` + `qwen2.5-coder:3b`, `127.0.0.10`): encadeamento autônomo `nmap` (`2222/8080`) → `curl -s -S -I -m 5 http://127.0.0.10:8080/` (`nginx/1.18.0-lab1`) → `ffuf` (`/login`, `/admin`, `/health`, `/info`, `/robots.txt`) → `nmap -sV` → `nmap -p-`, alcançando **`85.4%`** (`portas=40.0/40`, `evid=21.4/25`, 6/7 evidências, `alertas_blue=72`), completando o warm-up de **Yuki ML (`27/25`, `peso_mlp=0.70`, `H=2.398`)** e atualizando **Nythral ML (`ativas=15`, `execs=20`, `taxa_ok=0.95`)**.
   - Integridade SQLite WAL: `db checkpoint` `(0, 0, 0)`, `db integrity` `"ok"`; `git remote -v` vazio (air-gap mantido) e `git diff Core/tui_colonia.py` vazio.
+
+
+---
+
+## ADR-021: Redesign do Cockpit TUI v2 (`100%` Stdlib) — Layout Assimétrico `40%/60%`, Telemetria Tríade ML/Labs, Limpeza Q2/Q3, Cursor Navegável Q4, Modal `F1` & Controle `/lab` Ao Vivo
+- **Data:** `2026-11-28`
+- **Status:** `ACEITA`
+- **Contexto:**
+  - Após o congelamento da TUI nas ADRs 019 e 020, o `CockpitColoniaTUI` (`Core/tui_colonia.py`) apresentava 4 gargalos práticos de operação no render real (`120x35`): (1) Q4 espremido em menos de 1/4 da tela (`61x17`); (2) ausência total de visibilidade para a Tríade ML (`Yuki ML` + `Nythral ML`), Dual-Model (`7B+3B`, KV%, tok/s) e Academia de Labs (`N1..N4` + Blue Team); (3) Q2 desperdiçando 10 linhas com slots `[OCIOSO]` e Q3 poluído por JSON bruto truncado de `policy_audit_log`; (4) ausência de navegação por cursor no prompt (`←/→/Home/End/Del`), realce semântico no Q4, modal real de ajuda `F1` e controle direto de `/ml`, `/logs` e `/lab` dentro do cockpit.
+- **Decisão Arquitetural:**
+  1. **Motor 100% Python Stdlib & Contratos Preservados (`Core/tui_colonia.py`):**
+     - Mantidos intactos `CellGrid` (`?2026h`/`?2026l`, guarda `(linhas-1, colunas-1)`), `RasterizadorBraille`, `TerminalRawGuard`, `ObservadorSQLiteHibrido` (`?mode=ro` efêmero, `busy == 0`) e os 11 tons base da `PaletaTriade` (adicionando 4 acentos semânticos aditivos: `SEMANTIC_OK`, `SEMANTIC_WARN`, `SEMANTIC_CYAN`, `BORDER_DIM`, mais `_barra_progresso` `█░`).
+     - Novo layout padrão **`cockpit`** (`40%` esquerda empilhando Q1/Q2/Q3 + `60%` direita altura inteira dedicada ao Q4), alternável em tempo real via **`F4` / `/layout`** para o preset **`classico` (`2x2`)** (com fallback automático em `80x24`), preservando `F2`/`/expand` e `F3`/`/mouse`.
+     - `ObservadorSQLiteHibrido` estendido (`?mode=ro`, fechamento garantido em `finally`, `busy == 0`) para ler também `ml_yuki_politica`, `ml_yuki_experiencias`, `ml_nythral_receitas` e `ml_labs_historico` — iluminando Q1 inclusive no modo `--somente-observador`.
+     - Cabeçalho exibindo estado da colônia, badge `LAB:N<k>` quando ativo, tag LLM (`7B+3B`, `KV%`, `tok/s`), Spores, Paranoia, SPRT, DB, HAC e preset `[COCKPIT]`/`[2x2]`.
+     - **Q1 (`1:BRAILLE · TRIADE ML · LABS`):** KPI responsivo + Braille compacto + micro-barras `Yuki` (`ep/warmup`, `MLP%`) e `Nythral` (`taxa_ok`, receitas, `top_tool`) + placar `Labs N1..N4` com cores semânticas e contador Blue Team `B:<N>`.
+     - **Q2 (`2:COLONIA SPORES & CB`):** slots ativos/recentes expandidos com micro-barra de energia e `Spores_Genoma/`, e todos os slots ociosos agrupados em 1 linha limpa (`S01..S09 [OCIOSO] ...`).
+     - **Q3 (`3:TELEMETRIA & AUDIT WAL`):** parser `_formatar_evento_audit_wal()` convertendo registros JSON de `policy_audit_log` (incl. `DISPATCH`, `ABSTENTION`, `DELIB_RESOLVED`) em 1 linha legível com redação de segredos e deduplicação consecutiva `(xN)`.
+     - **Q4 (`4:MINI-TERMINAL SOBERANO`) & Modal `F1`:** cursor navegável (`LEFT`/`RIGHT`/`HOME`/`END`/`DELETE`/`CTRL_A/E/K/W`), renderização semântica leve preservando word-wrap sem `…`, separadores de turno `BORDER_DIM`, modal centralizado `F1`/`?` fechável por `ESC`/`F1`, e comandos locais `/layout` e `/clear` (além de `/ml`, `/lab [list|status]` e `/logs` em modo read-only no observador).
+  2. **Integração `/ml`, `/logs` e `/lab` Ao Vivo com Teardown Seguro (`Core/console_soberano.py`, `Core/treinador_labs_ml.py`):**
+     - `ProcessadorSoberanoMotherMind`: handlers `/ml [status|inspect <tool>]`, `/logs [list|tail N|ultima]`, `/lab [list|status|start N|stop|treinar N [R] [--auto-subir]]`, controle exclusivo de no máximo 1 `ServidorLabCurriculo` por sessão sob `RLock` (`obter_estado_lab_sessao()`, `encerrar_lab_ativo()` usando `fechar()`), acionado no `finally` de `CockpitColoniaTUI.executar_loop()` e `MotherMindConsoleWorker.encerrar()`.
+     - `TreinadorLabsCurriculo`: parâmetros opcionais `colonia` e `callback_progresso` permitindo que `/lab treinar` dentro da TUI anime Q1 Braille, Q2 Spores, Q3 Telemetria e Q4 Streaming em tempo real.
+- **Verificação Pós-Última Edição (`100%` observada):**
+  - `python3 -m compileall -q Core Spores Pet Skills scripts tests main.py mother.py yuki_e_nythral.py` → `exit 0`.
+  - Suíte integral (`python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s tests -t . -p "test*.py" -v`): **`Ran 309 tests in 197.604s — OK (skipped=76)`** (`0` falhas, `0` erros, `0 ResourceWarning`), incluindo `8/8 OK` em `tests/test_tui_cockpit_v2.py` e `9/9 OK` na auditoria AST zero-mocks.
+  - Inspeção visual headless (`120x35` COCKPIT + `80x24` FALLBACK): zero `…` em Q1/Q2/Q3/Q4/Footer, zero JSON bruto no Q3, placar `Yuki`/`Nythral`/`Labs N1..N4` populado via `?mode=ro`.
+  - Smoke ao vivo: `main.py ui --once --cols 120 --rows 35 --db hivemind.db --modelo mothermind --modelo-planejador qwen2.5-coder:3b` → `UI_ONCE_DUAL_OK` (`rc=0`); PTY interativo real (`F4` → `F1` → `ESC` → `/ml` → `/lab` → `Ctrl+C`) → **`PTY_INTERACTIVE_OK rc=0 bytes=30378`** com restauração `\x1b[?1049l`.
+  - WAL & Air-Gap: `db checkpoint` `(0, 0, 0)`, `db integrity` `"ok"`, `git remote -v` vazio.

@@ -494,6 +494,8 @@ class TreinadorLabsCurriculo:
         rodadas: int = 2,
         portas_dinamicas: bool = False,
         callback_rodada: Optional[Callable[[AvaliacaoRodadaLab], None]] = None,
+        colonia: Optional[Any] = None,
+        callback_progresso: Optional[Callable[[Any], None]] = None,
     ) -> Dict[str, Any]:
         """Executa `rodadas` sessões reais contra o `ServidorLabCurriculo(nivel)`."""
         qtd_rodadas = max(1, int(rodadas))
@@ -503,6 +505,7 @@ class TreinadorLabsCurriculo:
 
         proc = ProcessadorSoberanoMotherMind(
             mother=self.mother,
+            colonia=colonia,
             logger_operacional=self.logger_operacional,
         )
 
@@ -514,6 +517,7 @@ class TreinadorLabsCurriculo:
                 resp = proc.executar_plano_cognitivo_multipasso(
                     texto_operador=gabarito.prompt_missao,
                     k_max=max(4, min(12, gabarito.passos_orcamento + 2)),
+                    callback_progresso=callback_progresso,
                     escopo_extra=(gabarito.ip_alvo,),
                     auditoria_completa_servidor=gabarito.auditoria_completa,
                     modo_web="COMPLETA" if gabarito.tem_tls else "RAPIDA",
@@ -565,6 +569,8 @@ class TreinadorLabsCurriculo:
         nivel_max: int = 4,
         portas_dinamicas: bool = False,
         callback_rodada: Optional[Callable[[AvaliacaoRodadaLab], None]] = None,
+        colonia: Optional[Any] = None,
+        callback_progresso: Optional[Callable[[Any], None]] = None,
     ) -> Dict[str, Any]:
         """Executa o nível inicial e, se `auto_subir=True`, avança somente após graduação real."""
         niv_ini = max(1, min(4, int(nivel_inicial)))
@@ -580,6 +586,8 @@ class TreinadorLabsCurriculo:
                 rodadas=rodadas_por_nivel,
                 portas_dinamicas=portas_dinamicas,
                 callback_rodada=callback_rodada,
+                colonia=colonia,
+                callback_progresso=callback_progresso,
             )
             resultados_niveis.append(res_n)
             if auto_subir and niv < niv_fim and not bool(res_n["graduacao"]["graduado"]):

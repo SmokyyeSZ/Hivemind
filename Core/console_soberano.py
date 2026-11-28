@@ -473,6 +473,10 @@ class ProcessadorSoberanoMotherMind:
         self._historico_dialogo: deque[Tuple[str, str]] = deque(maxlen=6)
         self._segredos_transientes: List[str] = []
         self._postura_sessao: str = "RED"
+        self._lab_lock = threading.RLock()
+        self._lab_ativo: Optional[Any] = None
+        self._lab_nivel_manual: Optional[int] = None
+        self._lab_treino_ativo: Optional[int] = None
 
         yuki_init = getattr(self.mother, "yuki", None)
         if yuki_init is not None and hasattr(self.mother, "sincronizar_todas_sinapses_disco"):
@@ -502,6 +506,441 @@ class ProcessadorSoberanoMotherMind:
     def obter_deliberacao_pendente(self) -> Optional[DeliberacaoPendente]:
         with self._lock:
             return self._deliberacao_pendente
+
+    def obter_estado_lab_sessao(self) -> Dict[str, Any]:
+        """Retorna estado leve do servidor de Lab ativo na sessão (manual ou treino)."""
+        with self._lab_lock:
+            if self._lab_treino_ativo is not None:
+                return {"nivel_ativo": int(self._lab_treino_ativo), "modo": "treino"}
+            if self._lab_ativo is not None and self._lab_nivel_manual is not None:
+                gab = getattr(self._lab_ativo, "gabarito", None)
+                return {
+                    "nivel_ativo": int(self._lab_nivel_manual),
+                    "modo": "manual",
+                    "ip": str(getattr(gab, "ip_alvo", "") or ""),
+                    "portas": dict(getattr(gab, "portas_por_papel", {}) or {}),
+                }
+            return {"nivel_ativo": None, "modo": ""}
+
+    def encerrar_lab_ativo(self) -> Optional[int]:
+        """Encerra de forma idempotente qualquer `ServidorLabCurriculo` manual aberto na sessão."""
+        with self._lab_lock:
+            lab_ref = self._lab_ativo
+            nivel_ant = self._lab_nivel_manual
+            self._lab_ativo = None
+            self._lab_nivel_manual = None
+        if lab_ref is not None:
+            try:
+                lab_ref.fechar()
+            except Exception as exc:
+                logger.debug("[CONSOLE-LAB] Falha ao encerrar lab manual N%s: %s", nivel_ant, exc)
+        return nivel_ant
+
+    def _executar_comando_ml(self, args: Sequence[str]) -> RespostaSoberana:
+        """Executa `/ml [status | inspect <ferramenta>]` diretamente no cockpit."""
+        sub = str(args[0]).strip().lower() if args else "status"
+        yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
+        nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
+        linhas: List[str] = []
+
+        if sub == "inspect":
+            ferr = str(args[1]).strip().lower() if len(args) >= 2 else ""
+            if not ferr:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto="[TRIADE-ML] Uso: /ml inspect <ferramenta> (ex.: /ml inspect nmap)",
+                    linhas_detalhe=(),
+                )
+            if nyth_ml is None:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto="[TRIADE-ML] Motor Nythral ML indisponível nesta sessão.",
+                    linhas_detalhe=(),
+                )
+            insp = nyth_ml.inspecionar_ferramenta(ferr)
+            recs_at = insp.get("receitas_ativas") or []
+            recs_aq = insp.get("receitas_arquivadas") or []
+            recs_all = [("ATIVA", r) for r in recs_at] + [("ARQ", r) for r in recs_aq]
+            if not recs_all:
+                linhas.append(f"Nenhuma receita registrada para '{ferr}'.")
+            else:
+                for st, rec in recs_all[:12]:
+                    linhas.append(
+                        f"  [{st}] {rec.get('receita_id', '?')} | usos={rec.get('usos', 0)} "
+                        f"ok={rec.get('sucessos', 0)} r_med={float(rec.get('recompensa_media', 0.0)):+.3f} "
+                        f"to={float(rec.get('timeout_sugerido_s', 0.0)):.1f}s args={rec.get('args_template', [])}"
+                    )
+            pens = insp.get("penalidades_flags") or []
+            if pens:
+                linhas.append("  Penalidades de flags: " + ", ".join(f"{p.get('flag')}({float(p.get('penalidade', 0.0)):.2f})" for p in pens[:6]))
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto=f"[TRIADE-ML] Receitas Nythral para '{ferr}' (teto {insp.get('teto_receitas_ativas', 10)}):",
+                linhas_detalhe=tuple(linhas),
+            )
+
+        if yuki_ml is not None and hasattr(yuki_ml, "obter_resumo_status"):
+            ry = yuki_ml.obter_resumo_status()
+            linhas.append(
+                f"Yuki ML    : episodios={ry.get('episodios_reais', 0)}/{ry.get('episodios_warmup', 25)} | "
+                f"peso_mlp={float(ry.get('peso_mlp_atual', 0.0)):.2f} | "
+                f"H={float(ry.get('entropia_mlp_neutra', 0.0)):.3f} | sha256_ok={ry.get('integridade_sha256_ok', True)}"
+            )
+            top_t = ry.get("top_transicoes") or []
+            if top_t:
+                linhas.append(
+                    "  Top transicoes: "
+                    + ", ".join(f"{t.get('de')}->{t.get('para')}({t.get('usos', 0)})" for t in top_t[:3])
+                )
+        else:
+            linhas.append("Yuki ML    : indisponivel nesta instancia.")
+
+        if nyth_ml is not None and hasattr(nyth_ml, "obter_resumo_status"):
+            rn = nyth_ml.obter_resumo_status()
+            linhas.append(
+                f"Nythral ML : ativas={rn.get('receitas_ativas', 0)} (teto {rn.get('teto_receitas_por_ferramenta', 10)}/tool) | "
+                f"execs={rn.get('total_execucoes_aprendidas', 0)} | taxa_ok={float(rn.get('taxa_sucesso_global', 0.0)) * 100:.1f}%"
+            )
+        else:
+            linhas.append("Nythral ML : indisponivel nesta instancia.")
+        linhas.append("Dica: use `/ml inspect <ferramenta>` (ex.: `/ml inspect nmap`) para ver receitas LinUCB.")
+
+        return RespostaSoberana(
+            rota=TipoRotaInteracao.CONSULTA_READONLY,
+            executado_autonomamente=True,
+            requer_escolha_operador=False,
+            modo_motor="CONSULTA_READONLY",
+            resumo_texto="[TRIADE-ML] Estado atual dos motores de aprendizado contínuo:",
+            linhas_detalhe=tuple(linhas),
+        )
+
+    def _executar_comando_logs(self, args: Sequence[str]) -> RespostaSoberana:
+        """Executa `/logs [list | tail [N] | ultima [N]]` lendo `Logs_Operacionais/`."""
+        try:
+            from Core.logger_operacional import ler_sessao_operacional, listar_sessoes_operacionais
+        except ImportError:
+            from logger_operacional import ler_sessao_operacional, listar_sessoes_operacionais  # type: ignore
+
+        log_op = self._obter_logger_operacional()
+        dir_logs = getattr(log_op, "dir_logs", None) if log_op is not None else None
+        sub = str(args[0]).strip().lower() if args else "tail"
+        try:
+            if sub == "list":
+                sessoes = listar_sessoes_operacionais(dir_logs=dir_logs)
+                linhas_l: List[str] = []
+                for s in sessoes[:15]:
+                    linhas_l.append(
+                        f"  {s.get('sessao_id', '?')} | modo={s.get('modo', '?')} | "
+                        f"llm={s.get('modelo', '-')} | turnos={s.get('turnos', 0)}"
+                    )
+                if not linhas_l:
+                    linhas_l.append("  Nenhuma sessao registrada em Logs_Operacionais/.")
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto=f"[LOGS] {len(sessoes)} sessao(oes) disponivel(is):",
+                    linhas_detalhe=tuple(linhas_l),
+                )
+
+            n_lin = 35
+            seletor = "ultima"
+            if sub in ("tail", "ultima", "show"):
+                if len(args) >= 2 and str(args[1]).isdigit():
+                    n_lin = max(5, min(200, int(args[1])))
+                elif len(args) >= 2:
+                    seletor = str(args[1])
+                    if len(args) >= 3 and str(args[2]).isdigit():
+                        n_lin = max(5, min(200, int(args[2])))
+            elif sub.isdigit():
+                n_lin = max(5, min(200, int(sub)))
+            else:
+                seletor = sub
+
+            caminho, texto = ler_sessao_operacional(
+                dir_logs=dir_logs, seletor=seletor, formato="md", linhas=n_lin
+            )
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto=f"[LOGS] {caminho.name} (ultimas {n_lin} linhas):",
+                linhas_detalhe=tuple(self._redigir_segredos_texto(ln) for ln in texto.splitlines()),
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto=f"[LOGS] {exc}",
+                linhas_detalhe=(),
+            )
+
+    def _executar_comando_lab(
+        self,
+        args: Sequence[str],
+        callback_progresso: Optional[Callable[[RespostaSoberana], None]] = None,
+    ) -> RespostaSoberana:
+        """Executa `/lab [status | list | start <1..4> | stop | treinar <1..4> [rodadas] [--auto-subir]]`."""
+        try:
+            from Core.labs_curriculo import CATALOGO_LABS_CURRICULO, ServidorLabCurriculo
+            from Core.treinador_labs_ml import (
+                TreinadorLabsCurriculo,
+                consultar_progresso_curriculo,
+            )
+        except ImportError:
+            from labs_curriculo import CATALOGO_LABS_CURRICULO, ServidorLabCurriculo  # type: ignore
+            from treinador_labs_ml import (  # type: ignore
+                TreinadorLabsCurriculo,
+                consultar_progresso_curriculo,
+            )
+
+        sub = str(args[0]).strip().lower() if args else "status"
+
+        if sub == "list":
+            linhas_cat = [
+                f"  N{sp.nivel} {sp.nome} | host={sp.ip_preferido} | portas={dict(sp.portas_canonicas)} | orcam={sp.passos_orcamento}p"
+                for sp in CATALOGO_LABS_CURRICULO
+            ]
+            linhas_cat.append("Uso: /lab start <1..4> | /lab stop | /lab treinar <1..4> [rodadas] [--auto-subir]")
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto="[ACADEMIA-LABS] 4 Niveis Progressivos (100% Python stdlib, sockets reais):",
+                linhas_detalhe=tuple(linhas_cat),
+            )
+
+        if sub == "status":
+            progs = consultar_progresso_curriculo(self.mother.db_gateway)
+            est_lab = self.obter_estado_lab_sessao()
+            linhas_st: List[str] = []
+            for st in progs:
+                tag = "[GRADUADO]" if st.graduado else ("[EM_TREINO]" if st.desbloqueado else "[BLOQUEADO]")
+                linhas_st.append(
+                    f"  N{st.nivel} {tag} {st.nome:28s} | rod={st.total_rodadas} ult={st.ultimo_score:5.1f}% "
+                    f"max={st.melhor_score:5.1f}% seq={st.sequencia_aprovadas}/2 blue={st.alertas_blue_team_total}"
+                )
+            if est_lab.get("nivel_ativo"):
+                linhas_st.append(
+                    f"  Servidor ativo na sessao: N{est_lab['nivel_ativo']} ({est_lab['modo']}) "
+                    f"ip={est_lab.get('ip', '')} portas={est_lab.get('portas', {})}"
+                )
+            else:
+                linhas_st.append("  Servidor ativo na sessao: nenhum (use `/lab start 1` ou `/lab treinar 1 1`).")
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto="[LAB-STATUS] Boletim da Academia de Labs (graduacao >= 80% 2x seguidas, 0 erros CLI):",
+                linhas_detalhe=tuple(linhas_st),
+            )
+
+        if sub == "stop":
+            nv_ant = self.encerrar_lab_ativo()
+            if nv_ant is None:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor="CONTROLE_LOCAL",
+                    resumo_texto="[LAB-STOP] Nenhum servidor de Lab manual estava ativo nesta sessao.",
+                    linhas_detalhe=(),
+                )
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONTROLE_LOCAL",
+                resumo_texto=f"[OK] [LAB-STOP] Servidor do Lab Nivel {nv_ant} encerrado com seguranca.",
+                linhas_detalhe=(),
+            )
+
+        if sub == "start":
+            if len(args) < 2 or not str(args[1]).isdigit() or not (1 <= int(args[1]) <= 4):
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONTROLE_LOCAL",
+                    resumo_texto="[LAB-ERRO] Informe o nivel (1 a 4): /lab start 1 [--portas-dinamicas]",
+                    linhas_detalhe=(),
+                )
+            nivel = int(args[1])
+            dinamicas = any(str(a).strip().lower() in ("--portas-dinamicas", "--dinamicas") for a in args[2:])
+            with self._lab_lock:
+                if self._lab_treino_ativo is not None:
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="CONTROLE_LOCAL",
+                        resumo_texto=f"[LAB-ERRO] Treino do Nivel {self._lab_treino_ativo} ja em andamento.",
+                        linhas_detalhe=(),
+                    )
+            self.encerrar_lab_ativo()
+            srv = ServidorLabCurriculo(nivel, portas_dinamicas=dinamicas)
+            try:
+                gab = srv.iniciar()
+            except OSError as exc:
+                srv.fechar()
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONTROLE_LOCAL",
+                    resumo_texto=f"[LAB-ERRO] Falha ao iniciar Lab Nivel {nivel}: {exc}",
+                    linhas_detalhe=(),
+                )
+            with self._lab_lock:
+                self._lab_ativo = srv
+                self._lab_nivel_manual = nivel
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONTROLE_LOCAL",
+                resumo_texto=f"[OK] [LAB-N{nivel}] {gab.nome} ativo em {gab.ip_alvo}!",
+                linhas_detalhe=(
+                    f"Portas reais: {dict(gab.portas_por_papel)}",
+                    f"Teste agora no Q4: /analisar {gab.ip_alvo} ou frase livre apontando para {gab.ip_alvo}",
+                    "Para encerrar: /lab stop (tambem fecha automaticamente ao sair da TUI).",
+                ),
+            )
+
+        if sub in ("treinar", "train"):
+            if len(args) < 2 or not str(args[1]).isdigit() or not (1 <= int(args[1]) <= 4):
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONTROLE_LOCAL",
+                    resumo_texto="[LAB-ERRO] Uso: /lab treinar <1..4> [rodadas=1..5] [--auto-subir]",
+                    linhas_detalhe=(),
+                )
+            nivel = int(args[1])
+            rodadas = 1
+            auto_subir = False
+            dinamicas = False
+            for tok in args[2:]:
+                tl = str(tok).strip().lower()
+                if tl == "--auto-subir":
+                    auto_subir = True
+                elif tl in ("--portas-dinamicas", "--dinamicas"):
+                    dinamicas = True
+                elif tl.isdigit():
+                    rodadas = max(1, min(5, int(tl)))
+
+            with self._lab_lock:
+                if self._lab_treino_ativo is not None:
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="CONTROLE_LOCAL",
+                        resumo_texto=f"[LAB-ERRO] Ja existe treino ativo no Nivel {self._lab_treino_ativo}.",
+                        linhas_detalhe=(),
+                    )
+                self._lab_treino_ativo = nivel
+            self.encerrar_lab_ativo()
+
+            if callback_progresso is not None:
+                callback_progresso(
+                    RespostaSoberana(
+                        rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                        executado_autonomamente=True,
+                        requer_escolha_operador=False,
+                        modo_motor="LAB_TREINO",
+                        resumo_texto=(
+                            f"[LAB-TREINO] Iniciando Nivel {nivel} ({rodadas} rodada(s)"
+                            f"{', --auto-subir' if auto_subir else ''})..."
+                        ),
+                        linhas_detalhe=(),
+                        eh_parcial=True,
+                    )
+                )
+
+            linhas_res: List[str] = []
+
+            def _on_rodada(av: Any) -> None:
+                tag_ap = "[OK] APROVADA" if av.aprovado_rodada else "[REFORCO]"
+                ln_r = (
+                    f"[LAB-N{av.nivel} R#{av.rodada_idx}] {tag_ap} score={av.score_total:.1f}% "
+                    f"(portas={av.score_portas:.0f}/40 evid={av.score_evidencias:.1f}/25 "
+                    f"hig={av.score_higiene:.0f}/20 efic={av.score_eficiencia:.0f}/15) "
+                    f"| passos={av.passos_executados} err_cli={av.erros_sintaxe_ou_binario} "
+                    f"blue={av.alertas_deteccao_lab} | {av.duracao_s:.1f}s"
+                )
+                linhas_res.append(ln_r)
+                for fb in av.feedback_diagnostico:
+                    linhas_res.append(f"  -> {fb}")
+                if callback_progresso is not None:
+                    callback_progresso(
+                        RespostaSoberana(
+                            rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                            executado_autonomamente=True,
+                            requer_escolha_operador=False,
+                            modo_motor="LAB_TREINO",
+                            resumo_texto=ln_r,
+                            linhas_detalhe=tuple(f"  -> {fb}" for fb in av.feedback_diagnostico),
+                            eh_parcial=True,
+                        )
+                    )
+
+            try:
+                treinador = TreinadorLabsCurriculo(
+                    self.mother,
+                    logger_operacional=self._obter_logger_operacional(),
+                )
+                resultado = treinador.executar_curriculo(
+                    nivel_inicial=nivel,
+                    rodadas_por_nivel=rodadas,
+                    auto_subir=auto_subir,
+                    portas_dinamicas=dinamicas,
+                    callback_rodada=_on_rodada,
+                    colonia=self.colonia,
+                    callback_progresso=callback_progresso,
+                )
+            finally:
+                with self._lab_lock:
+                    self._lab_treino_ativo = None
+
+            for n_res in resultado.get("niveis_executados", []):
+                gr = n_res.get("graduacao", {})
+                linhas_res.append(f"Nivel {n_res.get('nivel')}: {gr.get('diagnostico', '')}")
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="LAB_TREINO",
+                resumo_texto=(
+                    f"[LAB-TREINO-CONCLUIDO] Nivel inicial={nivel} -> ultimo={resultado.get('ultimo_nivel_executado', nivel)}"
+                ),
+                linhas_detalhe=tuple(linhas_res),
+            )
+
+        return RespostaSoberana(
+            rota=TipoRotaInteracao.CONTROLE_LOCAL,
+            executado_autonomamente=False,
+            requer_escolha_operador=False,
+            modo_motor="CONTROLE_LOCAL",
+            resumo_texto="[LAB-ERRO] Subcomando desconhecido. Use: /lab [status|list|start N|stop|treinar N [R] [--auto-subir]]",
+            linhas_detalhe=(),
+        )
 
     def _registrar_segredo_transiente(self, segredo: Optional[str]) -> None:
         if segredo:
@@ -8242,7 +8681,8 @@ class ProcessadorSoberanoMotherMind:
                 linhas_detalhe=(
                     "Guia Rapido: /guia (ou /exemplos) -> exemplos praticos de uso | /especialidades -> mapa curricular dos livros",
                     "Controle: /help | /status | /spores | /recon <pid> | /pause | /resume | /spawn <N> | /quit",
-                    "TUI: /expand (F2 expandir Q4) | /mouse (F3 alternar captura mouse para selecao nativa)",
+                    "TUI: /layout (F4 COCKPIT<->2x2) | /expand (F2 tela cheia Q4) | /mouse (F3) | /clear | F1 (modal ajuda)",
+                    "ML & Labs: /ml [status|inspect <tool>] | /lab [list|status|start N|stop|treinar N [R] [--auto-subir]] | /logs [list|tail N]",
                     "Swarm/DB: /swarm <start|pause|resume|stop|scale N|status|run> | /db <checkpoint|snapshot|integrity>",
                     "Governanca: /policy <list|create|get|update|enable|disable|delete|clear-all|config-get|config-set>",
                     "Ferramentas: /tools | /tool <list|info|forget|learn|add|run> | /exec ... | Linguagem natural (LLM ReAct)",
@@ -8265,9 +8705,19 @@ class ProcessadorSoberanoMotherMind:
                     "3) Auditoria completa Externa x Interna em servidor remoto (temporariamente requer --ssh):",
                     "   /analisar 192.168.1.50 --ssh ubuntu@192.168.1.50 --chave ~/.ssh/id_ed25519 --porta-ssh 22",
                     "4) Consultar dossies por especialidade e exportar Obsidian: /dossie list | /dossie 1 --secao web | /dossie export all",
-                    "5) Curriculo e politicas: /especialidades | /policy config-get | /status | /tools | /expand (F2) | /mouse (F3)",
+                    "5) Academia de Labs & Triade ML: /lab list | /lab start 1 | /lab treinar 1 1 | /lab status | /ml | /logs tail 30",
+                    "6) Curriculo e Cockpit: /especialidades | /policy config-get | /status | /tools | /layout (F4) | /expand (F2) | /mouse (F3) | /clear",
                 ),
             )
+
+        if head == "ml" and (tem_barra or not rest or rest[0].lower() in ("status", "inspect")):
+            return self._executar_comando_ml(rest)
+
+        if head in ("logs", "log") and (tem_barra or not rest or rest[0].lower() in ("list", "tail", "ultima", "show") or rest[0].isdigit()):
+            return self._executar_comando_logs(rest)
+
+        if head in ("lab", "labs") and (tem_barra or not rest or rest[0].lower() in ("status", "list", "start", "stop", "treinar", "train")):
+            return self._executar_comando_lab(rest, callback_progresso=callback_progresso)
 
         if head in ("especialidades", "curriculo") and (tem_barra or not rest):
             mapa_txt = formatar_mapa_curricular()
@@ -8756,6 +9206,11 @@ class MotherMindConsoleWorker:
             t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=max(0.2, float(timeout_s)))
+        if hasattr(self._processador, "encerrar_lab_ativo"):
+            try:
+                self._processador.encerrar_lab_ativo()
+            except Exception as exc_lb:
+                logger.debug("[CONSOLE-WORKER] Falha ao encerrar lab ativo no teardown: %s", exc_lb)
 
     def _loop_worker(self) -> None:
         while not self._parar.is_set():

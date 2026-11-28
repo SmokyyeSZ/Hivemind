@@ -31,6 +31,7 @@ import atexit
 from collections import deque
 import ctypes
 from dataclasses import dataclass
+import json
 import logging
 import os
 from pathlib import Path
@@ -78,6 +79,20 @@ class PaletaTriade:
     MOTHER_BRIGHT: Tuple[int, int, int] = (248, 113, 113)  # #f87171
     TEXT_MUTED: Tuple[int, int, int] = (148, 128, 178)
     TEXT_BRIGHT: Tuple[int, int, int] = (240, 232, 252)
+    # Acentos semânticos sutis (aditivos — preservam integralmente os 11 tons base da Tríade)
+    SEMANTIC_OK: Tuple[int, int, int] = (52, 211, 153)     # #34d399 esmeralda (OK / graduado / ativo)
+    SEMANTIC_WARN: Tuple[int, int, int] = (251, 191, 36)   # #fbbf24 âmbar (aviso / 429 / warm-up / em treino)
+    SEMANTIC_CYAN: Tuple[int, int, int] = (56, 189, 248)   # #38bdf8 ciano frio (Nythral ML / rede / comandos)
+    BORDER_DIM: Tuple[int, int, int] = (48, 24, 92)        # #30185c divisória interna discreta
+
+
+def _barra_progresso(fracao: float, largura: int = 10) -> str:
+    """Renderiza micro-barra limpa 1 célula/char (`█`/`░`) sem depender de fontes Nerd."""
+    w = max(1, int(largura))
+    f = max(0.0, min(1.0, float(fracao)))
+    cheios = int(round(f * w))
+    cheios = max(0, min(w, cheios))
+    return ("█" * cheios) + ("░" * (w - cheios))
 
 
 STD_INPUT_HANDLE = 0xFFFFFFF6
@@ -520,6 +535,7 @@ class ParserEntradaVT:
         ";": "F1",
         "<": "F2",
         "=": "F3",
+        ">": "F4",
     }
 
     _MAPA_CSI_FINAL: Dict[str, str] = {
@@ -540,12 +556,14 @@ class ParserEntradaVT:
         "11": "F1",
         "12": "F2",
         "13": "F3",
+        "14": "F4",
     }
 
     _MAPA_SS3: Dict[str, str] = {
         "\x1bOP": "F1",
         "\x1bOQ": "F2",
         "\x1bOR": "F3",
+        "\x1bOS": "F4",
         "\x1bOH": "HOME",
         "\x1bOF": "END",
     }
@@ -619,10 +637,16 @@ class ParserEntradaVT:
         return eventos
 
     def _processar_char_avulso(self, ch: str) -> List[EventoEntradaTUI]:
+        if ch == "\x01":
+            return [EventoEntradaTUI("KEY", "CTRL_A")]
         if ch == "\x03":
             return [EventoEntradaTUI("KEY", "CTRL_C")]
         if ch == "\x04":
             return [EventoEntradaTUI("EOF", "EOF")]
+        if ch == "\x05":
+            return [EventoEntradaTUI("KEY", "CTRL_E")]
+        if ch == "\x0b":
+            return [EventoEntradaTUI("KEY", "CTRL_K")]
         if ch in ("\r", "\n"):
             return [EventoEntradaTUI("KEY", "ENTER")]
         if ch in ("\x08", "\x7f"):
@@ -631,6 +655,8 @@ class ParserEntradaVT:
             return [EventoEntradaTUI("KEY", "TAB")]
         if ch == "\x15":
             return [EventoEntradaTUI("KEY", "CTRL_U")]
+        if ch == "\x17":
+            return [EventoEntradaTUI("KEY", "CTRL_W")]
         if ch == "\x0c":
             return [EventoEntradaTUI("KEY", "CTRL_L")]
         if ord(ch) >= 32:
@@ -909,6 +935,18 @@ class SnapshotBancoExterno:
     total_dossies: int = 0
     ultimo_dossie_alvo: str = ""
     ultimo_dossie_risco: float = 0.0
+    # Telemetria Tríade ML & Academia de Labs (lida via ?mode=ro efêmero quando tabelas existem)
+    yuki_episodios: int = 0
+    yuki_warmup: int = 25
+    yuki_peso_mlp: float = 0.0
+    yuki_top_tatica: str = ""
+    nythral_receitas_ativas: int = 0
+    nythral_execs: int = 0
+    nythral_taxa_ok: float = 0.0
+    nythral_top_tool: str = ""
+    # Por nível: (nivel, melhor_score, seq_aprovadas, graduado, alertas_blue_nivel)
+    labs_resumo: Tuple[Tuple[int, float, int, bool, int], ...] = ()
+    labs_alertas_blue_total: int = 0
 
 
 class ObservadorSQLiteHibrido:
@@ -1095,6 +1133,91 @@ class ObservadorSQLiteHibrido:
                         ultimo_dossie_alvo = str(row_du[0] or "")
                         ultimo_dossie_risco = round(float(row_du[1] or 0.0), 4)
 
+            yuki_episodios = 0
+            yuki_warmup = 25
+            yuki_peso_mlp = 0.0
+            yuki_top_tatica = ""
+            yuki_upd = ""
+            if "ml_yuki_politica" in tabs:
+                row_yk = conn.execute(
+                    "SELECT episodios_reais, atualizado_em FROM ml_yuki_politica WHERE id = 1"
+                ).fetchone()
+                if row_yk:
+                    yuki_episodios = int(row_yk[0] or 0)
+                    yuki_upd = str(row_yk[1] or "")
+                    yuki_peso_mlp = round(min(0.70, 0.70 * (float(yuki_episodios) / float(yuki_warmup))), 3)
+            if "ml_yuki_experiencias" in tabs:
+                row_ye = conn.execute(
+                    "SELECT tatica_id FROM ml_yuki_experiencias ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row_ye:
+                    yuki_top_tatica = str(row_ye[0] or "")
+
+            nythral_receitas_ativas = 0
+            nythral_execs = 0
+            nythral_taxa_ok = 0.0
+            nythral_top_tool = ""
+            nythral_upd = ""
+            if "ml_nythral_receitas" in tabs:
+                row_ny = conn.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN ativa=1 THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(SUM(usos), 0), COALESCE(SUM(sucessos), 0), COALESCE(MAX(atualizado_em), '') "
+                    "FROM ml_nythral_receitas"
+                ).fetchone()
+                if row_ny:
+                    nythral_receitas_ativas = int(row_ny[0] or 0)
+                    nythral_execs = int(row_ny[1] or 0)
+                    ny_suc = int(row_ny[2] or 0)
+                    nythral_upd = str(row_ny[3] or "")
+                    nythral_taxa_ok = round(float(ny_suc) / float(nythral_execs), 3) if nythral_execs > 0 else 0.0
+                row_nt = conn.execute(
+                    "SELECT ferramenta FROM ml_nythral_receitas WHERE ativa=1 "
+                    "ORDER BY usos DESC, recompensa_media DESC LIMIT 1"
+                ).fetchone()
+                if row_nt:
+                    nythral_top_tool = str(row_nt[0] or "")
+
+            labs_resumo_list: List[Tuple[int, float, int, bool, int]] = []
+            labs_alertas_blue_total = 0
+            max_id_lab = 0
+            if "ml_labs_historico" in tabs:
+                row_lm = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM ml_labs_historico"
+                ).fetchone()
+                max_id_lab = int(row_lm[0] or 0) if row_lm else 0
+                rows_lab = conn.execute(
+                    "SELECT nivel, score_total, erros_sintaxe_ou_binario, aprovado_rodada, alertas_deteccao_lab "
+                    "FROM ml_labs_historico ORDER BY id DESC"
+                ).fetchall()
+                por_nivel: Dict[int, List[Tuple[float, int, int, int]]] = {1: [], 2: [], 3: [], 4: []}
+                for r_lb in rows_lab:
+                    nv = int(r_lb[0] or 0)
+                    if nv in por_nivel:
+                        por_nivel[nv].append(
+                            (
+                                float(r_lb[1] or 0.0),
+                                int(r_lb[2] or 0),
+                                int(r_lb[3] or 0),
+                                int(r_lb[4] or 0),
+                            )
+                        )
+                for nv in (1, 2, 3, 4):
+                    hist_nv = por_nivel[nv]
+                    if not hist_nv:
+                        labs_resumo_list.append((nv, 0.0, 0, False, 0))
+                        continue
+                    melhor_sc = round(max(item[0] for item in hist_nv), 1)
+                    alertas_nv = sum(item[3] for item in hist_nv)
+                    labs_alertas_blue_total += alertas_nv
+                    seq_nv = 0
+                    for sc_i, err_i, apr_i, _ in hist_nv:
+                        if sc_i >= 80.0 and err_i == 0 and apr_i == 1:
+                            seq_nv += 1
+                        else:
+                            break
+                    labs_resumo_list.append((nv, melhor_sc, seq_nv, seq_nv >= 2, alertas_nv))
+
+            labs_resumo = tuple(labs_resumo_list)
             marca_dagua = (
                 versao_pol,
                 regras_ativas,
@@ -1109,6 +1232,12 @@ class ObservadorSQLiteHibrido:
                 max_id_audit,
                 total_dossies,
                 max_id_dossie,
+                yuki_episodios,
+                yuki_upd,
+                nythral_receitas_ativas,
+                nythral_execs,
+                nythral_upd,
+                max_id_lab,
             )
             return SnapshotBancoExterno(
                 estado_banco="OK",
@@ -1123,6 +1252,16 @@ class ObservadorSQLiteHibrido:
                 total_dossies=total_dossies,
                 ultimo_dossie_alvo=ultimo_dossie_alvo,
                 ultimo_dossie_risco=ultimo_dossie_risco,
+                yuki_episodios=yuki_episodios,
+                yuki_warmup=yuki_warmup,
+                yuki_peso_mlp=yuki_peso_mlp,
+                yuki_top_tatica=yuki_top_tatica,
+                nythral_receitas_ativas=nythral_receitas_ativas,
+                nythral_execs=nythral_execs,
+                nythral_taxa_ok=nythral_taxa_ok,
+                nythral_top_tool=nythral_top_tool,
+                labs_resumo=labs_resumo,
+                labs_alertas_blue_total=labs_alertas_blue_total,
             )
         except (sqlite3.Error, OSError) as exc:
             logger.debug("[OBS-SQLITE] Erro transitório em leitura ?mode=ro: %s", exc)
@@ -1139,6 +1278,16 @@ class ObservadorSQLiteHibrido:
                 total_dossies=self._ultimo_snapshot.total_dossies,
                 ultimo_dossie_alvo=self._ultimo_snapshot.ultimo_dossie_alvo,
                 ultimo_dossie_risco=self._ultimo_snapshot.ultimo_dossie_risco,
+                yuki_episodios=self._ultimo_snapshot.yuki_episodios,
+                yuki_warmup=self._ultimo_snapshot.yuki_warmup,
+                yuki_peso_mlp=self._ultimo_snapshot.yuki_peso_mlp,
+                yuki_top_tatica=self._ultimo_snapshot.yuki_top_tatica,
+                nythral_receitas_ativas=self._ultimo_snapshot.nythral_receitas_ativas,
+                nythral_execs=self._ultimo_snapshot.nythral_execs,
+                nythral_taxa_ok=self._ultimo_snapshot.nythral_taxa_ok,
+                nythral_top_tool=self._ultimo_snapshot.nythral_top_tool,
+                labs_resumo=self._ultimo_snapshot.labs_resumo,
+                labs_alertas_blue_total=self._ultimo_snapshot.labs_alertas_blue_total,
             )
         finally:
             if conn is not None:
@@ -1231,11 +1380,13 @@ class CockpitColoniaTUI:
         self._ultima_assinatura_amostra: Optional[Tuple[Any, ...]] = None
 
         self._buffer_prompt: str = ""
+        self._cursor_prompt: int = 0
         self._historico_comandos: List[str] = []
         self._idx_hist_cmd: int = -1
         self._scroll_q3: int = 0
         self._scroll_q4: int = 0
         self._quadrante_foco: int = 4
+        self._modo_layout: str = "cockpit"  # "cockpit" (40/60 assimétrico) | "classico" (2x2)
         self._q4_expandido: bool = False
         self._mostrar_ajuda: bool = False
         self._encerrar_solicitado: bool = False
@@ -1255,48 +1406,31 @@ class CockpitColoniaTUI:
             self._historico_mother.append(
                 ("INFO", "Modo Observador ativo (?mode=ro): zero escrita em hivemind.db.")
             )
+            self._historico_mother.append(
+                ("INFO", "Comandos RO: /ml | /lab | /logs | /status | /layout (F4) | /expand (F2) | F1")
+            )
         else:
             adapter_boot = getattr(self.mother, "llm_adapter", None) if self.mother is not None else None
+            adapter_plan = getattr(self.mother, "llm_adapter_planejador", None) if self.mother is not None else None
             diag_boot = getattr(adapter_boot, "ultimo_diagnostico_boot", None) if adapter_boot is not None else None
             if diag_boot is not None and getattr(diag_boot, "substituicao_automatica", False):
                 self._historico_mother.append(
                     ("ALERT", f"[OLLAMA-BOOT] {diag_boot.mensagem_diagnostico}")
                 )
+            mod_p = str(getattr(adapter_boot, "modelo", "") or "mothermind")
+            mod_pl = str(getattr(adapter_plan, "modelo", "") or "")
+            tag_llm = f"Dual-Model ({mod_p} + {mod_pl})" if mod_pl else f"LLM ativo ({mod_p})"
             self._historico_mother.append(
-                (
-                    "MOTHER",
-                    "MotherMind pronta (LLM ativo). Uso:",
-                )
+                ("MOTHER", f"MotherMind pronta (LLM ativo). {tag_llm}")
             )
             self._historico_mother.append(
-                (
-                    "INFO",
-                    "* Externo: /analisar <ip> ou frase NL",
-                )
+                ("INFO", "* Local/Ext: /analisar 127.0.0.1 ou <ip>")
             )
             self._historico_mother.append(
-                (
-                    "INFO",
-                    "* Local: /analisar 127.0.0.1",
-                )
+                ("INFO", "* Remoto: /analisar <ip> --ssh u@ip (versoes futuras)")
             )
             self._historico_mother.append(
-                (
-                    "INFO",
-                    "* Remoto (--ssh temporario; versoes futuras buscarao acesso sozinhas):",
-                )
-            )
-            self._historico_mother.append(
-                (
-                    "INFO",
-                    "  /analisar <ip> --ssh u@<ip>",
-                )
-            )
-            self._historico_mother.append(
-                (
-                    "INFO",
-                    "* /guia /help /dossie F2=exp F3=mouse",
-                )
+                ("INFO", "* /lab /ml /logs /dossie /guia | F1 F2 F3 F4")
             )
 
     @property
@@ -1309,18 +1443,50 @@ class CockpitColoniaTUI:
 
     @staticmethod
     def _geometria_quadrantes(
-        colunas: int, linhas: int, q4_expandido: bool = False
+        colunas: int,
+        linhas: int,
+        q4_expandido: bool = False,
+        modo_layout: str = "cockpit",
     ) -> Dict[int, Tuple[int, int, int, int]]:
-        """Geometria pura única `(x, y, w, h)` para Q1..Q4 usada igualmente por render e hit-test."""
+        """
+        Geometria pura única `(x, y, w, h)` para Q1..Q4 usada igualmente por render e hit-test.
+        - `q4_expandido=True`: Q4 em tela cheia (`F2` / `/expand`).
+        - `modo_layout="cockpit"` (padrão quando `cols >= 88` e `rows >= 18`): coluna esquerda ~40%
+          empilhando Q1 (Braille + Tríade ML + Labs), Q2 (Spores) e Q3 (Telemetria limpa), e coluna
+          direita ~60% em altura inteira dedicada ao Terminal Soberano Q4.
+        - `modo_layout="classico"` (ou fallback em terminais compactos como `80x24`): grade 2x2
+          reequilibrada (`40%` topo / `60%` base).
+        """
         cols = max(20, int(colunas))
         rows = max(10, int(linhas))
         body_y = 1
         body_h = max(4, rows - 2)
         if q4_expandido:
             return {4: (0, body_y, cols, body_h)}
-        h_top = max(2, (body_h * 45) // 100)
+        usar_cockpit = str(modo_layout or "cockpit").lower() == "cockpit" and cols >= 88 and body_h >= 16
+        if usar_cockpit:
+            w_left = max(34, min(cols - 40, (cols * 40) // 100))
+            w_right = max(20, cols - w_left)
+            h_q1 = max(7, (body_h * 36) // 100)
+            h_q2 = max(5, (body_h * 32) // 100)
+            h_q3 = body_h - h_q1 - h_q2
+            if h_q3 < 4:
+                deficit = 4 - h_q3
+                corte_q1 = min(deficit, max(0, h_q1 - 6))
+                h_q1 -= corte_q1
+                deficit -= corte_q1
+                corte_q2 = min(deficit, max(0, h_q2 - 4))
+                h_q2 -= corte_q2
+                h_q3 = max(2, body_h - h_q1 - h_q2)
+            return {
+                1: (0, body_y, w_left, h_q1),
+                2: (0, body_y + h_q1, w_left, h_q2),
+                3: (0, body_y + h_q1 + h_q2, w_left, h_q3),
+                4: (w_left, body_y, w_right, body_h),
+            }
+        h_top = max(2, (body_h * 40) // 100)
         h_bot = max(2, body_h - h_top)
-        w_left = max(10, (cols * 48) // 100)
+        w_left = max(10, (cols * 46) // 100)
         w_right = max(10, cols - w_left)
         return {
             1: (0, body_y, w_left, h_top),
@@ -1328,6 +1494,25 @@ class CockpitColoniaTUI:
             3: (0, body_y + h_top, w_left, h_bot),
             4: (w_left, body_y + h_top, w_right, h_bot),
         }
+
+    def _alternar_layout(self, modo: Optional[str] = None) -> str:
+        """Alterna entre layout `cockpit` (40/60 assimétrico) e `classico` (2x2)."""
+        if modo is not None:
+            m_norm = str(modo).strip().lower()
+            if m_norm in ("cockpit", "assimetrico", "v2"):
+                self._modo_layout = "cockpit"
+            elif m_norm in ("classico", "classic", "2x2"):
+                self._modo_layout = "classico"
+        else:
+            self._modo_layout = "classico" if self._modo_layout == "cockpit" else "cockpit"
+        if self._q4_expandido:
+            self._q4_expandido = False
+        if self._grid is not None:
+            self._grid.invalidar_front()
+        rotulo = "COCKPIT (40/60 assimetrico)" if self._modo_layout == "cockpit" else "CLASSICO (2x2)"
+        self._historico_mother.append(("INFO", f"[TUI-LAYOUT] Preset alterado para {rotulo}."))
+        self._scroll_q4 = 0
+        return self._modo_layout
 
     def _alternar_expandir_q4(self) -> None:
         self._q4_expandido = not self._q4_expandido
@@ -1687,6 +1872,7 @@ class CockpitColoniaTUI:
         if ev.tipo == "EOF":
             self._encerrar_solicitado = True
             return
+        self._cursor_prompt = max(0, min(self._cursor_prompt, len(self._buffer_prompt)))
         if ev.tipo == "KEY":
             val = ev.valor
             if val == "CTRL_C":
@@ -1696,18 +1882,51 @@ class CockpitColoniaTUI:
                     self._mostrar_ajuda = False
                 else:
                     self._buffer_prompt = ""
+                    self._cursor_prompt = 0
             elif val == "F1":
                 self._mostrar_ajuda = not self._mostrar_ajuda
             elif val == "F2":
                 self._alternar_expandir_q4()
             elif val == "F3":
                 self._alternar_mouse()
-            elif val == "BACKSPACE":
+            elif val == "F4":
+                self._alternar_layout()
+            elif val == "LEFT":
                 if not self.esta_preparando_boot():
-                    self._buffer_prompt = self._buffer_prompt[:-1]
+                    self._cursor_prompt = max(0, self._cursor_prompt - 1)
+            elif val == "RIGHT":
+                if not self.esta_preparando_boot():
+                    self._cursor_prompt = min(len(self._buffer_prompt), self._cursor_prompt + 1)
+            elif val in ("HOME", "CTRL_A"):
+                if not self.esta_preparando_boot():
+                    self._cursor_prompt = 0
+            elif val in ("END", "CTRL_E"):
+                if not self.esta_preparando_boot():
+                    self._cursor_prompt = len(self._buffer_prompt)
+            elif val == "BACKSPACE":
+                if not self.esta_preparando_boot() and self._cursor_prompt > 0:
+                    pos = self._cursor_prompt
+                    self._buffer_prompt = self._buffer_prompt[: pos - 1] + self._buffer_prompt[pos:]
+                    self._cursor_prompt = pos - 1
+            elif val == "DELETE":
+                if not self.esta_preparando_boot() and self._cursor_prompt < len(self._buffer_prompt):
+                    pos = self._cursor_prompt
+                    self._buffer_prompt = self._buffer_prompt[:pos] + self._buffer_prompt[pos + 1 :]
+            elif val == "CTRL_K":
+                if not self.esta_preparando_boot():
+                    self._buffer_prompt = self._buffer_prompt[: self._cursor_prompt]
+            elif val == "CTRL_W":
+                if not self.esta_preparando_boot() and self._cursor_prompt > 0:
+                    pos = self._cursor_prompt
+                    esq = self._buffer_prompt[:pos].rstrip()
+                    ult_esp = esq.rfind(" ")
+                    novo_pos = 0 if ult_esp < 0 else (ult_esp + 1)
+                    self._buffer_prompt = self._buffer_prompt[:novo_pos] + self._buffer_prompt[pos:]
+                    self._cursor_prompt = novo_pos
             elif val == "CTRL_U":
                 if not self.esta_preparando_boot():
                     self._buffer_prompt = ""
+                    self._cursor_prompt = 0
             elif val == "CTRL_L":
                 if self._grid is not None:
                     self._grid.invalidar_front()
@@ -1728,6 +1947,7 @@ class CockpitColoniaTUI:
                     elif self._idx_hist_cmd > 0:
                         self._idx_hist_cmd -= 1
                     self._buffer_prompt = self._historico_comandos[self._idx_hist_cmd]
+                    self._cursor_prompt = len(self._buffer_prompt)
             elif val == "DOWN":
                 if not self.esta_preparando_boot() and self._historico_comandos and self._idx_hist_cmd >= 0:
                     if self._idx_hist_cmd < len(self._historico_comandos) - 1:
@@ -1736,6 +1956,7 @@ class CockpitColoniaTUI:
                     else:
                         self._idx_hist_cmd = -1
                         self._buffer_prompt = ""
+                    self._cursor_prompt = len(self._buffer_prompt)
             elif val == "ENTER":
                 if not self.esta_preparando_boot():
                     self._submeter_prompt_atual()
@@ -1748,13 +1969,15 @@ class CockpitColoniaTUI:
             if ev.valor == "?" and not self._buffer_prompt:
                 self._mostrar_ajuda = not self._mostrar_ajuda
             else:
-                self._buffer_prompt += ev.valor
+                pos = self._cursor_prompt
+                self._buffer_prompt = self._buffer_prompt[:pos] + ev.valor + self._buffer_prompt[pos:]
+                self._cursor_prompt = pos + len(ev.valor)
         elif ev.tipo == "MOUSE":
             cols = self._grid.colunas if self._grid is not None else 120
             rows = self._grid.linhas if self._grid is not None else 40
             cx = int(ev.x) - 1
             cy = int(ev.y) - 1
-            geoms = self._geometria_quadrantes(cols, rows, self._q4_expandido)
+            geoms = self._geometria_quadrantes(cols, rows, self._q4_expandido, self._modo_layout)
             quad_alvo: Optional[int] = None
             for q_id, (qx, qy, qw, qh) in geoms.items():
                 if qx <= cx < (qx + qw) and qy <= cy < (qy + qh):
@@ -1806,6 +2029,7 @@ class CockpitColoniaTUI:
             return
         cmd = self._buffer_prompt.strip()
         self._buffer_prompt = ""
+        self._cursor_prompt = 0
         self._idx_hist_cmd = -1
         if not cmd:
             return
@@ -1814,17 +2038,29 @@ class CockpitColoniaTUI:
         self._historico_mother.append(("USER", f"> {cmd_exib}"))
         self._scroll_q4 = 0
 
+        partes_cmd = cmd.split()
+        head_cmd = partes_cmd[0].lstrip("/").lower() if partes_cmd else ""
+        args_cmd = partes_cmd[1:]
         low = cmd.lstrip("/").lower()
-        if low in ("exit", "quit", "sair"):
+
+        if head_cmd in ("exit", "quit", "sair") and not args_cmd:
             self._encerrar_solicitado = True
             return
-        if low in ("expand", "expandir", "full"):
+        if head_cmd in ("expand", "expandir", "full") and not args_cmd:
             self._alternar_expandir_q4()
-            estado_exp = "EXPANDIDO (tela cheia)" if self._q4_expandido else "NORMAL (4 quadrantes)"
+            estado_exp = "EXPANDIDO (tela cheia)" if self._q4_expandido else "NORMAL"
             self._historico_mother.append(("INFO", f"[TUI-EXPAND] Quadrante 4 em modo {estado_exp}."))
             return
-        if low in ("mouse", "selecao"):
+        if head_cmd in ("mouse", "selecao") and not args_cmd:
             self._alternar_mouse()
+            return
+        if head_cmd in ("layout", "preset"):
+            self._alternar_layout(args_cmd[0] if args_cmd else None)
+            return
+        if head_cmd in ("clear", "limpar", "cls") and not args_cmd:
+            self._historico_mother.clear()
+            self._historico_mother.append(("INFO", "[TUI] Historico visual limpo (DB e Logs_Operacionais preservados)."))
+            self._scroll_q4 = 0
             return
 
         if self.somente_observador or self.console_worker is None:
@@ -1832,7 +2068,8 @@ class CockpitColoniaTUI:
                 self._historico_mother.append(
                     (
                         "INFO",
-                        "Modo Observador: comandos locais: /help | /guia | /especialidades | /status | /spores | /expand (F2) | /mouse (F3) | /quit",
+                        "Modo Observador (?mode=ro): /help | /ml | /lab [list|status] | /logs [list|tail N] | "
+                        "/especialidades | /status | /layout (F4) | /expand (F2) | /mouse (F3) | /clear | /quit",
                     )
                 )
             elif low in ("especialidades", "curriculo"):
@@ -1842,7 +2079,7 @@ class CockpitColoniaTUI:
                     from especialidades_catalogo import formatar_mapa_curricular  # type: ignore
                 for ln_esp in formatar_mapa_curricular().splitlines():
                     self._historico_mother.append(("INFO", ln_esp))
-            elif low in ("status", "spores", "slots"):
+            elif head_cmd in ("status", "spores", "slots"):
                 _, snap = self.observador_db.poll(forcar=True)
                 self._historico_mother.append(
                     (
@@ -1851,6 +2088,56 @@ class CockpitColoniaTUI:
                         f"tools={snap.total_ferramentas} epi={snap.total_epigenetica} max_spores={snap.max_spores_db}",
                     )
                 )
+            elif head_cmd == "ml":
+                _, snap = self.observador_db.poll(forcar=True)
+                self._historico_mother.append(("MOTHER", "[TRIADE-ML] Leitura ?mode=ro do banco SQLite:"))
+                self._historico_mother.append(
+                    (
+                        "INFO",
+                        f"  Yuki ML    : episodios={snap.yuki_episodios}/{snap.yuki_warmup} "
+                        f"peso_mlp={snap.yuki_peso_mlp:.2f} ultima_tatica={snap.yuki_top_tatica or '-'}",
+                    )
+                )
+                self._historico_mother.append(
+                    (
+                        "INFO",
+                        f"  Nythral ML : ativas={snap.nythral_receitas_ativas} execs={snap.nythral_execs} "
+                        f"taxa_ok={snap.nythral_taxa_ok * 100:.0f}% top_tool={snap.nythral_top_tool or '-'}",
+                    )
+                )
+            elif head_cmd in ("lab", "labs"):
+                sub_lab = args_cmd[0].lower() if args_cmd else "status"
+                if sub_lab in ("start", "stop", "treinar", "train"):
+                    self._historico_mother.append(
+                        (
+                            "ALERT",
+                            "[LAB] Modo --somente-observador ativo: abra via `main.py ui` (sem --somente-observador) para iniciar ou treinar labs.",
+                        )
+                    )
+                elif sub_lab == "list":
+                    try:
+                        from Core.labs_curriculo import CATALOGO_LABS_CURRICULO
+                    except ImportError:
+                        from labs_curriculo import CATALOGO_LABS_CURRICULO  # type: ignore
+                    self._historico_mother.append(("MOTHER", "[ACADEMIA-LABS] 4 Niveis Progressivos (stdlib loopback):"))
+                    for sp_lb in CATALOGO_LABS_CURRICULO:
+                        self._historico_mother.append(
+                            (
+                                "INFO",
+                                f"  N{sp_lb.nivel} {sp_lb.nome} | host={sp_lb.ip_preferido} | portas={dict(sp_lb.portas_canonicas)}",
+                            )
+                        )
+                else:
+                    _, snap = self.observador_db.poll(forcar=True)
+                    self._historico_mother.append(("MOTHER", "[LAB-STATUS] Boletim read-only (?mode=ro):"))
+                    res_labs = snap.labs_resumo or ((1, 0.0, 0, False, 0), (2, 0.0, 0, False, 0), (3, 0.0, 0, False, 0), (4, 0.0, 0, False, 0))
+                    for nv, msc, sq, grd, ab in res_labs:
+                        st_lbl = "[GRADUADO]" if grd else ("[EM_TREINO]" if msc > 0 else "[PENDENTE]")
+                        self._historico_mother.append(
+                            ("INFO", f"  N{nv} {st_lbl} melhor={msc:.1f}% seq={sq}/2 alertas_blue={ab}")
+                        )
+            elif head_cmd in ("logs", "log"):
+                self._executar_logs_readonly_tui(args_cmd)
             else:
                 self._historico_mother.append(
                     ("ALERT", "Modo --somente-observador ativo: execute sem essa flag para operar a MotherMind.")
@@ -1863,6 +2150,92 @@ class CockpitColoniaTUI:
                 ("ALERT", "Fila do Mini-Terminal Soberano saturada; aguarde processamento atual.")
             )
 
+    def _executar_logs_readonly_tui(self, args_cmd: Sequence[str]) -> None:
+        """Lê `Logs_Operacionais/` em modo somente leitura para `/logs` dentro do observador."""
+        try:
+            from Core.logger_operacional import ler_sessao_operacional, listar_sessoes_operacionais
+        except ImportError:
+            from logger_operacional import ler_sessao_operacional, listar_sessoes_operacionais  # type: ignore
+        sub = args_cmd[0].lower() if args_cmd else "tail"
+        try:
+            if sub == "list":
+                sessoes = listar_sessoes_operacionais()
+                self._historico_mother.append(("MOTHER", f"[LOGS] {len(sessoes)} sessao(oes) recente(s):"))
+                for s in sessoes[:12]:
+                    self._historico_mother.append(
+                        (
+                            "INFO",
+                            f"  {s.get('sessao_id', '?')} | modo={s.get('modo', '?')} | "
+                            f"llm={s.get('modelo', '-')} | turnos={s.get('turnos', 0)}",
+                        )
+                    )
+                if not sessoes:
+                    self._historico_mother.append(("INFO", "  Nenhuma sessao gravada em Logs_Operacionais/."))
+                return
+            n_lin = 30
+            seletor = "ultima"
+            if sub in ("tail", "ultima", "show"):
+                if len(args_cmd) >= 2 and args_cmd[1].isdigit():
+                    n_lin = max(5, min(150, int(args_cmd[1])))
+                elif len(args_cmd) >= 2:
+                    seletor = args_cmd[1]
+                    if len(args_cmd) >= 3 and args_cmd[2].isdigit():
+                        n_lin = max(5, min(150, int(args_cmd[2])))
+            elif sub.isdigit():
+                n_lin = max(5, min(150, int(sub)))
+            else:
+                seletor = sub
+            caminho, texto = ler_sessao_operacional(seletor=seletor, formato="md", linhas=n_lin)
+            self._historico_mother.append(("MOTHER", f"[LOGS] {caminho.name} (ultimas {n_lin} linhas):"))
+            for ln in texto.splitlines():
+                self._historico_mother.append(("DETAIL", self._mascarar_segredos_prompt(ln)))
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            self._historico_mother.append(("ALERT", f"[LOGS] {exc}"))
+
+    def _obter_estado_lab_ativo(self) -> Dict[str, Any]:
+        """Consulta estado leve do lab ativo na sessão (sem I/O pesado)."""
+        proc = getattr(self.console_worker, "_processador", None) if self.console_worker is not None else None
+        if proc is not None and hasattr(proc, "obter_estado_lab_sessao"):
+            try:
+                est = proc.obter_estado_lab_sessao()
+                if isinstance(est, dict):
+                    return est
+            except Exception as exc:
+                logger.debug("[TUI-LAB] Falha ao ler estado do lab na sessao: %s", exc)
+        return {}
+
+    def _obter_resumo_llm_header(self) -> str:
+        """Retorna tag compacta do modelo LLM ativo (ex.: `7B+3B KV:85% 6.1t/s`)."""
+        if self.somente_observador or self.mother is None:
+            return "RO"
+        adp = getattr(self.mother, "llm_adapter", None)
+        adp_plan = getattr(self.mother, "llm_adapter_planejador", None)
+        if adp is None:
+            return "LLM:-"
+        mod_p = str(getattr(adp, "modelo", "") or "7B")
+        tag_p = "7B" if ("7b" in mod_p.lower() or "mothermind" in mod_p.lower()) else mod_p[:10]
+        if adp_plan is not None:
+            mod_pl = str(getattr(adp_plan, "modelo", "") or "3B")
+            tag_pl = "3B" if "3b" in mod_pl.lower() else mod_pl[:8]
+            base = f"{tag_p}+{tag_pl}"
+        else:
+            base = tag_p
+        met = getattr(adp_plan, "ultima_metrica_inferencia", None) if adp_plan is not None else None
+        if not isinstance(met, dict) or not met:
+            met = getattr(adp, "ultima_metrica_inferencia", None)
+        if isinstance(met, dict) and met:
+            p_tok = int(met.get("prompt_eval_count", 0) or 0)
+            c_tok = int(met.get("cached_tokens", 0) or 0)
+            tok_s = float(met.get("tokens_por_segundo", 0.0) or 0.0)
+            partes = [base]
+            if p_tok > 0 and c_tok > 0:
+                kv_pct = min(100, int(round((float(c_tok) / float(p_tok)) * 100.0)))
+                partes.append(f"KV:{kv_pct}%")
+            if tok_s > 0.0:
+                partes.append(f"{tok_s:.1f}t/s")
+            return " ".join(partes)
+        return base
+
     def _desenhar_header(
         self,
         grid: CellGrid,
@@ -1872,13 +2245,17 @@ class CockpitColoniaTUI:
         cols = grid.colunas
         grid.preencher_retangulo(0, 0, cols, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.YUKI_TEXT)
 
+        est_lab = self._obter_estado_lab_ativo()
+        lab_nv = est_lab.get("nivel_ativo")
+        lab_modo = str(est_lab.get("modo", "") or "")
+
         if tel_col is not None:
             est_col = "PAUSADA" if tel_col.pausado else ("ATIVA" if tel_col.ativo else "PARADA")
             sp_txt = f"SPORES {tel_col.spores_executando}/{tel_col.max_spores}"
             par_txt = f"PAR {tel_col.paranoia_colonia:.2f}"
             sprt_txt = f"SPRT {tel_col.confianca_media_sprt:.2f}"
             hac_txt = "HAC:ATIVO" if tel_col.modo_contingencia_hac else "HAC:OK"
-            hac_fg = PaletaTriade.MOTHER_BRIGHT if tel_col.modo_contingencia_hac else PaletaTriade.YUKI_TEXT
+            hac_fg = PaletaTriade.MOTHER_BRIGHT if tel_col.modo_contingencia_hac else PaletaTriade.TEXT_BRIGHT
         else:
             est_col = "OBSERVADOR"
             sp_txt = f"SPORES-DB {snap_db.max_spores_db}"
@@ -1887,20 +2264,98 @@ class CockpitColoniaTUI:
             hac_txt = "RO"
             hac_fg = PaletaTriade.YUKI_TEXT
 
-        titulo = " HIVEMIND COCKPIT "
+        llm_tag = self._obter_resumo_llm_header()
+        titulo = " HIVEMIND "
+        w_tit = min(len(titulo), cols)
         grid.escrever_texto(
-            0, 0, titulo, fg=PaletaTriade.MOTHER_BRIGHT, bg=PaletaTriade.MOTHER_DARK, max_largura=min(20, cols), negrito=True
+            0, 0, titulo, fg=PaletaTriade.MOTHER_BRIGHT, bg=PaletaTriade.MOTHER_DARK, max_largura=w_tit, negrito=True
         )
-        resumo = f" {est_col} | {sp_txt} | {par_txt} | {sprt_txt} | DB:{snap_db.estado_banco} | {hac_txt}"
+
+        cursor_x = w_tit
+        if lab_nv:
+            lab_badge = f" LAB:N{lab_nv}{'*' if lab_modo == 'treino' else ''} "
+            cor_lb = PaletaTriade.SEMANTIC_WARN if lab_modo == "treino" else PaletaTriade.SEMANTIC_OK
+            w_lb = min(len(lab_badge), max(0, cols - cursor_x))
+            if w_lb > 0:
+                grid.escrever_texto(
+                    cursor_x, 0, lab_badge, fg=cor_lb, bg=PaletaTriade.YUKI_BAR, max_largura=w_lb, negrito=True
+                )
+                cursor_x += w_lb
+
+        preset_tag = (
+            " [FULL] "
+            if self._q4_expandido
+            else (" [COCKPIT] " if self._modo_layout == "cockpit" else " [2x2] ")
+        )
+        w_preset = len(preset_tag) if cols >= 60 else 0
+        larg_meio = max(0, cols - cursor_x - w_preset)
+
+        seg_llm = f" {llm_tag} |" if llm_tag and llm_tag != "RO" else ""
+        resumo = f" {est_col} |{seg_llm} {sp_txt} | {par_txt} | {sprt_txt} | DB:{snap_db.estado_banco} | {hac_txt}"
         grid.escrever_texto(
-            min(20, cols),
+            cursor_x,
             0,
             resumo,
             fg=hac_fg,
             bg=PaletaTriade.YUKI_BAR,
-            max_largura=max(0, cols - 20),
+            max_largura=larg_meio,
             negrito=False,
         )
+        if w_preset > 0:
+            grid.escrever_texto(
+                cols - w_preset,
+                0,
+                preset_tag,
+                fg=PaletaTriade.SEMANTIC_CYAN,
+                bg=PaletaTriade.YUKI_BAR,
+                max_largura=w_preset,
+                negrito=True,
+            )
+
+    def _coletar_resumo_triade_ml(self, snap_db: SnapshotBancoExterno) -> Dict[str, Any]:
+        """Lê estado ao vivo de Yuki ML e Nythral ML (fallback automático para Snapshot WAL ?mode=ro)."""
+        yk_ep = snap_db.yuki_episodios
+        yk_warm = max(1, snap_db.yuki_warmup)
+        yk_peso = snap_db.yuki_peso_mlp
+        yk_top = snap_db.yuki_top_tatica
+        ny_ativas = snap_db.nythral_receitas_ativas
+        ny_execs = snap_db.nythral_execs
+        ny_ok = snap_db.nythral_taxa_ok
+        ny_top = snap_db.nythral_top_tool
+
+        if self.mother is not None:
+            yk_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
+            if yk_ml is not None and hasattr(yk_ml, "obter_resumo_status"):
+                try:
+                    ry = yk_ml.obter_resumo_status()
+                    yk_ep = int(ry.get("episodios_reais", yk_ep) or 0)
+                    yk_warm = max(1, int(ry.get("episodios_warmup", yk_warm) or 25))
+                    yk_peso = float(ry.get("peso_mlp_atual", yk_peso) or 0.0)
+                except Exception as exc:
+                    logger.debug("[TUI-ML] Falha ao ler Yuki ML ao vivo: %s", exc)
+            ny_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
+            if ny_ml is not None and hasattr(ny_ml, "obter_resumo_status"):
+                try:
+                    rn = ny_ml.obter_resumo_status()
+                    ny_ativas = int(rn.get("receitas_ativas", ny_ativas) or 0)
+                    ny_execs = int(rn.get("total_execucoes_aprendidas", ny_execs) or 0)
+                    ny_ok = float(rn.get("taxa_sucesso_global", ny_ok) or 0.0)
+                    top_recs = rn.get("top_receitas") or []
+                    if top_recs and isinstance(top_recs[0], dict):
+                        ny_top = str(top_recs[0].get("ferramenta", ny_top) or ny_top)
+                except Exception as exc:
+                    logger.debug("[TUI-ML] Falha ao ler Nythral ML ao vivo: %s", exc)
+
+        return {
+            "yuki_ep": yk_ep,
+            "yuki_warm": yk_warm,
+            "yuki_peso": yk_peso,
+            "yuki_top": yk_top,
+            "nythral_ativas": ny_ativas,
+            "nythral_execs": ny_execs,
+            "nythral_ok": ny_ok,
+            "nythral_top": ny_top,
+        }
 
     def _desenhar_q1_braille(
         self,
@@ -1913,8 +2368,9 @@ class CockpitColoniaTUI:
         snap_db: SnapshotBancoExterno,
     ) -> None:
         borda = PaletaTriade.YUKI_ACCENT if self._quadrante_foco == 1 else PaletaTriade.YUKI_BORDER
+        titulo_q1 = "1:BRAILLE · TRIADE ML · LABS" if w >= 34 else "1:ATIVIDADE & ML"
         grid.desenhar_caixa(
-            x, y, w, h, "1:ATIVIDADE & PARANOIA", borda, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL
+            x, y, w, h, titulo_q1, borda, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL
         )
         iw = max(1, w - 2)
         ih = max(1, h - 2)
@@ -1923,47 +2379,123 @@ class CockpitColoniaTUI:
 
         ativ_atual = self._serie_atividade[-1] if self._serie_atividade else 0.0
         par_atual = self._serie_paranoia[-1] if self._serie_paranoia else 0.0
-        lat_txt = f"{tel_col.latencia_media_ms:.1f}ms" if tel_col is not None else "0.0ms"
-        kpi = f"Ativ:{ativ_atual * 100:4.0f}%  Par:{par_atual:.2f}  Lat:{lat_txt}  Pol:{snap_db.total_regras_ativas}"
+        lat_txt = f"{tel_col.latencia_media_ms:.0f}ms" if tel_col is not None else "0ms"
+        if iw < 38:
+            kpi = f"Ativ:{ativ_atual * 100:.0f}% Par:{par_atual:.2f} Lat:{lat_txt} Pol:{snap_db.total_regras_ativas}"
+        else:
+            kpi = f"Ativ:{ativ_atual * 100:3.0f}%  Par:{par_atual:.2f}  Lat:{lat_txt}  Pol:{snap_db.total_regras_ativas}"
         grid.escrever_texto(
             x + 1, y + 1, kpi, fg=PaletaTriade.TEXT_BRIGHT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
         )
 
-        altura_disp = ih - 1
-        if altura_disp <= 0:
-            return
-        h_ativ = max(1, altura_disp // 2)
-        h_par = max(0, altura_disp - h_ativ - (1 if altura_disp >= 3 else 0))
+        # Reserva linhas inferiores para Tríade ML + Academia de Labs quando houver altura (>= 6 linhas úteis)
+        linhas_rodape_ml = 4 if ih >= 7 else (3 if ih >= 5 else 0)
+        altura_braille = max(0, ih - 1 - linhas_rodape_ml)
+        cy = y + 2
 
-        linhas_ativ = RasterizadorBraille.plotar_series(iw, h_ativ, list(self._serie_atividade), 0.0, 1.0)
-        for i, ln in enumerate(linhas_ativ):
-            grid.escrever_texto(
-                x + 1, y + 2 + i, ln, fg=PaletaTriade.YUKI_ACCENT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
-            )
-
-        y_par = y + 2 + h_ativ
-        if altura_disp >= 3 and y_par < y + h - 1:
-            grid.escrever_texto(
-                x + 1,
-                y_par,
-                f"Paranoia Epigenética ({par_atual:.2f})",
-                fg=PaletaTriade.MOTHER_BRIGHT,
-                bg=PaletaTriade.VANTABLACK_PANEL,
-                max_largura=iw,
-            )
-            y_par += 1
-        if h_par > 0 and y_par < y + h - 1:
-            linhas_par = RasterizadorBraille.plotar_series(iw, h_par, list(self._serie_paranoia), 0.0, 1.0)
-            for i, ln in enumerate(linhas_par):
-                if y_par + i >= y + h - 1:
+        if altura_braille > 0:
+            h_ativ = max(1, altura_braille // 2) if altura_braille >= 2 else 1
+            h_par = max(0, altura_braille - h_ativ)
+            linhas_ativ = RasterizadorBraille.plotar_series(iw, h_ativ, list(self._serie_atividade), 0.0, 1.0)
+            for ln in linhas_ativ:
+                if cy >= y + h - 1:
                     break
                 grid.escrever_texto(
-                    x + 1,
-                    y_par + i,
-                    ln,
-                    fg=PaletaTriade.MOTHER_CRIMSON,
+                    x + 1, cy, ln, fg=PaletaTriade.YUKI_ACCENT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                )
+                cy += 1
+            if h_par > 0 and cy < y + h - 1:
+                linhas_par = RasterizadorBraille.plotar_series(iw, h_par, list(self._serie_paranoia), 0.0, 1.0)
+                cor_par = (
+                    PaletaTriade.MOTHER_BRIGHT
+                    if par_atual >= 0.70
+                    else (PaletaTriade.SEMANTIC_WARN if par_atual >= 0.40 else PaletaTriade.MOTHER_CRIMSON)
+                )
+                for ln in linhas_par:
+                    if cy >= y + h - 1:
+                        break
+                    grid.escrever_texto(
+                        x + 1, cy, ln, fg=cor_par, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                    )
+                    cy += 1
+
+        if linhas_rodape_ml <= 0 or cy >= y + h - 1:
+            return
+
+        ml = self._coletar_resumo_triade_ml(snap_db)
+        bar_w = 8 if iw >= 36 else 5
+        if linhas_rodape_ml >= 4 and cy < y + h - 1:
+            sep_txt = "── Triade ML " + ("─" * max(0, iw - 13))
+            grid.escrever_texto(
+                x + 1, cy, sep_txt, fg=PaletaTriade.BORDER_DIM, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+            )
+            cy += 1
+
+        if cy < y + h - 1:
+            frac_yk = min(1.0, float(ml["yuki_ep"]) / float(max(1, ml["yuki_warm"])))
+            cor_yk = PaletaTriade.SEMANTIC_OK if ml["yuki_ep"] >= ml["yuki_warm"] else PaletaTriade.SEMANTIC_WARN
+            bar_yk = _barra_progresso(frac_yk, bar_w)
+            ln_yk = f"Yuki   [{bar_yk}] {ml['yuki_ep']}/{ml['yuki_warm']}ep MLP:{ml['yuki_peso'] * 100:2.0f}%"
+            grid.escrever_texto(
+                x + 1, cy, ln_yk, fg=cor_yk, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+            )
+            cy += 1
+
+        if cy < y + h - 1:
+            bar_ny = _barra_progresso(ml["nythral_ok"], bar_w)
+            top_t = f" {ml['nythral_top']}" if ml["nythral_top"] and iw >= 38 else ""
+            ln_ny = f"Nythral[{bar_ny}] {ml['nythral_ok'] * 100:3.0f}%ok {ml['nythral_ativas']}r{top_t}"
+            grid.escrever_texto(
+                x + 1, cy, ln_ny, fg=PaletaTriade.SEMANTIC_CYAN, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+            )
+            cy += 1
+
+        if cy < y + h - 1:
+            est_lab = self._obter_estado_lab_ativo()
+            nv_ativo = est_lab.get("nivel_ativo")
+            labs_r = snap_db.labs_resumo or ((1, 0.0, 0, False, 0), (2, 0.0, 0, False, 0), (3, 0.0, 0, False, 0), (4, 0.0, 0, False, 0))
+            cx_lab = x + 1
+            lim_x = x + 1 + iw
+            lbl_lab = "Labs "
+            grid.escrever_texto(
+                cx_lab, cy, lbl_lab, fg=PaletaTriade.TEXT_MUTED, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=max(0, lim_x - cx_lab)
+            )
+            cx_lab += len(lbl_lab)
+            for nv, msc, sq, grd, _ab in labs_r:
+                if cx_lab >= lim_x:
+                    break
+                if nv == nv_ativo:
+                    tok_l = f"N{nv}:ON "
+                    cor_l = PaletaTriade.SEMANTIC_WARN
+                elif grd:
+                    tok_l = f"N{nv}:OK "
+                    cor_l = PaletaTriade.SEMANTIC_OK
+                elif msc > 0.0:
+                    tok_l = f"N{nv}:{msc:.0f}% "
+                    cor_l = PaletaTriade.SEMANTIC_WARN
+                else:
+                    tok_l = f"N{nv}:-- "
+                    cor_l = PaletaTriade.TEXT_MUTED
+                w_tok = min(len(tok_l), lim_x - cx_lab)
+                grid.escrever_texto(
+                    cx_lab,
+                    cy,
+                    tok_l,
+                    fg=cor_l,
                     bg=PaletaTriade.VANTABLACK_PANEL,
-                    max_largura=iw,
+                    max_largura=w_tok,
+                    negrito=(grd or nv == nv_ativo),
+                )
+                cx_lab += w_tok
+            if snap_db.labs_alertas_blue_total > 0 and (lim_x - cx_lab) >= 6:
+                bt_txt = f"B:{snap_db.labs_alertas_blue_total}"
+                grid.escrever_texto(
+                    cx_lab,
+                    cy,
+                    bt_txt,
+                    fg=PaletaTriade.MOTHER_BRIGHT,
+                    bg=PaletaTriade.VANTABLACK_PANEL,
+                    max_largura=lim_x - cx_lab,
                 )
 
     def _desenhar_q2_slots(
@@ -1981,23 +2513,46 @@ class CockpitColoniaTUI:
             x, y, w, h, "2:COLONIA SPORES & CB", borda, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL
         )
         iw = max(1, w - 2)
-        ih = max(1, h - 2)
         cy = y + 1
         y_lim = y + h - 1
 
         if tel_col is not None:
             resumo_cb = (
-                f"Fila:{tel_col.fila_pendente}/{tel_col.capacidade_fila} OK:{tel_col.concluidas} "
-                f"Err:{tel_col.falhas} CB:{len(tel_col.circuit_breakers_abertos)}"
+                f"Fila:{tel_col.fila_pendente}/{tel_col.capacidade_fila} · "
+                f"OK:{tel_col.concluidas} · Err:{tel_col.falhas} · CB:{len(tel_col.circuit_breakers_abertos)}"
+            )
+            cor_res = (
+                PaletaTriade.MOTHER_BRIGHT
+                if (tel_col.falhas > 0 or tel_col.circuit_breakers_abertos)
+                else PaletaTriade.SEMANTIC_OK if tel_col.concluidas > 0 else PaletaTriade.TEXT_BRIGHT
             )
             grid.escrever_texto(
-                x + 1, cy, resumo_cb, fg=PaletaTriade.TEXT_BRIGHT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                x + 1, cy, resumo_cb, fg=cor_res, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
             )
             cy += 1
+
             slots_lista = list(tel_col.slots_spores)
-            espaco_sub = max(0, (y_lim - cy) - len(slots_lista) - (1 if tel_col.circuit_breakers_abertos else 0))
-            for slot in slots_lista:
-                if cy >= y_lim:
+            slots_ativos_ou_rec: List[Any] = []
+            slots_ociosos: List[Any] = []
+            for s in slots_lista:
+                fase_v = str(getattr(s, "fase_viva", "") or "")
+                dna_s = str(getattr(s, "dna_curto", "") or "")
+                eh_ocioso_puro = (
+                    s.estado not in ("EXECUTANDO", "ERRO", "BLOQUEADO_POLICY", "PAUSADO")
+                    and fase_v not in ("FORJA", "CAMPO", "OK", "MORTO")
+                    and not dna_s
+                    and not s.ferramenta
+                )
+                if eh_ocioso_puro:
+                    slots_ociosos.append(s)
+                else:
+                    slots_ativos_ou_rec.append(s)
+
+            reserva_rodape = (1 if slots_ociosos else 0) + (1 if tel_col.circuit_breakers_abertos else 0)
+            espaco_sub = max(0, (y_lim - cy) - len(slots_ativos_ou_rec) - reserva_rodape)
+
+            for slot in slots_ativos_ou_rec:
+                if cy >= y_lim - reserva_rodape:
                     break
                 fase_viva = str(getattr(slot, "fase_viva", "") or "")
                 peso = str(getattr(slot, "peso_chassi", "") or "")
@@ -2010,53 +2565,70 @@ class CockpitColoniaTUI:
                 arq_g = str(getattr(slot, "arquivo_genoma", "") or "")
 
                 if slot.estado == "EXECUTANDO":
-                    cor_st = PaletaTriade.TEXT_BRIGHT
+                    cor_st = PaletaTriade.SEMANTIC_CYAN
                     base_b = (fase_viva[:5] if fase_viva and fase_viva != "OCIOSO" else "EXEC")
                     badge = f"{base_b}·{p_lbl}" if p_lbl else base_b
                 elif fase_viva == "MORTO" or slot.estado in ("ERRO", "BLOQUEADO_POLICY"):
                     cor_st = PaletaTriade.MOTHER_BRIGHT
                     badge = "MORTO" if fase_viva == "MORTO" else slot.estado[:5]
                 elif fase_viva == "OK":
-                    cor_st = PaletaTriade.YUKI_ACCENT
+                    cor_st = PaletaTriade.SEMANTIC_OK
                     badge = f"OK·{p_lbl}" if p_lbl else "OK"
                 elif slot.estado == "PAUSADO":
-                    cor_st = PaletaTriade.TEXT_MUTED
+                    cor_st = PaletaTriade.SEMANTIC_WARN
                     badge = "PAUS"
                 else:
                     cor_st = PaletaTriade.YUKI_TEXT
                     badge = "OCIOSO"
 
-                if badge == "OCIOSO" and not dna and not slot.ferramenta:
-                    ln = f"S{slot.slot_id:02d} [OCIOSO] ocioso En={en:.2f} P={slot.confianca_sprt:.2f} 0ms"
-                    pode_sublinha = False
-                else:
-                    origem_n = slot.ferramenta or str(getattr(slot, "casta", "") or "spore")
-                    alvo_t = f"{origem_n}->{slot.alvo_recurso}" if slot.alvo_recurso else origem_n
-                    dna_part = f"{dna} " if dna else ""
-                    mic_part = f" {mic[:12]}" if (slot.estado == "EXECUTANDO" and mic) else ""
-                    slot_vivo_ou_retido = bool(slot.estado == "EXECUTANDO" or fase_viva in ("OK", "MORTO"))
-                    pode_sublinha = bool(arq_g and espaco_sub > 0 and (cy + 1) < y_lim and slot_vivo_ou_retido)
-                    gen_inline = (
-                        f" [Spores_Genoma/{os.path.basename(arq_g)[:16]}]"
-                        if (arq_g and slot_vivo_ou_retido and not pode_sublinha)
-                        else ""
-                    )
-                    ln = (
-                        f"S{slot.slot_id:02d} [{badge}] {dna_part}{alvo_t}{mic_part}{gen_inline} "
-                        f"En:{en:.2f} Par:{par_s:.2f} P={slot.confianca_sprt:.2f} {slot.ultima_latencia_ms:.0f}ms"
-                    )
+                origem_n = slot.ferramenta or str(getattr(slot, "casta", "") or "spore")
+                alvo_t = f"{origem_n}->{slot.alvo_recurso}" if slot.alvo_recurso else origem_n
+                dna_part = f"{dna} " if dna else ""
+                mic_part = f" {mic[:10]}" if (slot.estado == "EXECUTANDO" and mic) else ""
+                slot_vivo_ou_retido = bool(slot.estado == "EXECUTANDO" or fase_viva in ("OK", "MORTO"))
+                pode_sublinha = bool(arq_g and espaco_sub > 0 and (cy + 1) < (y_lim - reserva_rodape) and slot_vivo_ou_retido)
+                gen_inline = (
+                    f" [Spores_Genoma/{os.path.basename(arq_g)[:16]}]"
+                    if (arq_g and slot_vivo_ou_retido and not pode_sublinha)
+                    else ""
+                )
+                bar_en = _barra_progresso(en, 5)
+                ln = (
+                    f"S{slot.slot_id:02d} [{badge}] {dna_part}{alvo_t}{mic_part}{gen_inline} "
+                    f"{bar_en} P={slot.confianca_sprt:.2f} {slot.ultima_latencia_ms:.0f}ms"
+                )
                 grid.escrever_texto(
                     x + 1, cy, ln, fg=cor_st, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
                 )
                 cy += 1
                 if pode_sublinha:
                     gen_base = os.path.basename(arq_g)
-                    sub_ln = f"  └─ Spores_Genoma/{gen_base} Rui:{rui_s:.2f} {mic[:20]}".strip()
+                    sub_ln = f"  └─ Spores_Genoma/{gen_base} Par:{par_s:.2f} Rui:{rui_s:.2f}".strip()
                     grid.escrever_texto(
                         x + 1, cy, sub_ln, fg=PaletaTriade.TEXT_MUTED, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
                     )
                     cy += 1
                     espaco_sub -= 1
+
+            # Agrupa todos os slots ociosos em 1 única linha limpa (preservando '[OCIOSO]')
+            if slots_ociosos and cy < y_lim:
+                ids_oc = [s.slot_id for s in slots_ociosos]
+                faixa_id = (
+                    f"S{ids_oc[0]:02d}"
+                    if len(ids_oc) == 1
+                    else f"S{min(ids_oc):02d}..S{max(ids_oc):02d}"
+                )
+                en_med = sum(float(getattr(s, "energia", 1.0)) for s in slots_ociosos) / float(len(slots_ociosos))
+                sprt_med = sum(float(getattr(s, "confianca_sprt", 0.5)) for s in slots_ociosos) / float(len(slots_ociosos))
+                ln_oc = (
+                    f"{faixa_id} [OCIOSO] {len(slots_ociosos)}/{len(slots_lista)} dormentes · "
+                    f"En:{en_med:.2f} · P={sprt_med:.2f}"
+                )
+                grid.escrever_texto(
+                    x + 1, cy, ln_oc, fg=PaletaTriade.TEXT_MUTED, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                )
+                cy += 1
+
             if cy < y_lim and tel_col.circuit_breakers_abertos:
                 grid.escrever_texto(
                     x + 1,
@@ -2068,25 +2640,100 @@ class CockpitColoniaTUI:
                     negrito=True,
                 )
         else:
+            cor_db = PaletaTriade.SEMANTIC_OK if snap_db.estado_banco == "OK" else PaletaTriade.SEMANTIC_WARN
             linhas_obs = [
-                f"Banco: {snap_db.estado_banco} ({os.path.basename(self.db_path)})",
-                f"max_spores (DB): {snap_db.max_spores_db}",
-                f"Regras Policy ativas: {snap_db.total_regras_ativas} (v{snap_db.versao_politica})",
-                f"Ferramentas ToolRegistry: {snap_db.total_ferramentas}",
-                f"Anticorpos Epigenética: {snap_db.total_epigenetica} (risco={snap_db.soma_risco_epigenetica:.2f})",
+                (cor_db, f"Banco: {snap_db.estado_banco} ({os.path.basename(self.db_path)})"),
+                (PaletaTriade.YUKI_TEXT, f"Spores max: {snap_db.max_spores_db} · Policy: {snap_db.total_regras_ativas} (v{snap_db.versao_politica})"),
+                (PaletaTriade.SEMANTIC_CYAN, f"ToolRegistry: {snap_db.total_ferramentas} ferramentas"),
+                (PaletaTriade.YUKI_TEXT, f"Epigenetica: {snap_db.total_epigenetica} anticorpos (risco={snap_db.soma_risco_epigenetica:.2f})"),
                 (
-                    f"Dossiês salvos: {snap_db.total_dossies} (ultimo: {snap_db.ultimo_dossie_alvo} risco={snap_db.ultimo_dossie_risco:.2f})"
-                    if snap_db.ultimo_dossie_alvo
-                    else f"Dossiês salvos: {snap_db.total_dossies}"
+                    PaletaTriade.TEXT_BRIGHT,
+                    (
+                        f"Dossiês salvos: {snap_db.total_dossies} ({snap_db.ultimo_dossie_alvo} r={snap_db.ultimo_dossie_risco:.2f})"
+                        if snap_db.ultimo_dossie_alvo
+                        else f"Dossiês salvos: {snap_db.total_dossies}"
+                    ),
                 ),
             ]
-            for ln in linhas_obs:
+            for cor_l, ln in linhas_obs:
                 if cy >= y_lim:
                     break
                 grid.escrever_texto(
-                    x + 1, cy, ln, fg=PaletaTriade.YUKI_TEXT, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
+                    x + 1, cy, ln, fg=cor_l, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
                 )
                 cy += 1
+
+    @classmethod
+    def _formatar_evento_audit_wal(cls, au: Dict[str, Any]) -> Tuple[Tuple[int, int, int], str]:
+        """Converte entrada de `policy_audit_log` em linha limpa humana (sem JSON cru truncado)."""
+        ev_id = int(au.get("id", 0) or 0)
+        acao_raw = str(au.get("acao", "AUDIT") or "AUDIT")
+        acao_curta = (
+            acao_raw.replace("MOTHER_AUTO_", "")
+            .replace("MOTHER_DELIBERATION_", "DELIB_")
+            .replace("MOTHER_", "")
+            .replace("POLICY_", "POL_")
+        )
+        det_raw = str(au.get("detalhe", "") or "").strip()
+        resumo = ""
+        if det_raw.startswith("{"):
+            parsed: Optional[Dict[str, Any]] = None
+            try:
+                obj = json.loads(det_raw)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except json.JSONDecodeError:
+                parsed = None
+            if parsed is not None:
+                partes_p: List[str] = []
+                for chave in (
+                    "alvo",
+                    "ferramenta",
+                    "regra",
+                    "tipo_acao",
+                    "acao_escolhida",
+                    "opcao_indice",
+                    "motivo",
+                    "entrada",
+                    "comando",
+                ):
+                    val_c = parsed.get(chave)
+                    if val_c not in (None, "", [], {}):
+                        txt_c = str(val_c).strip()
+                        if len(txt_c) > 64:
+                            txt_c = txt_c[:61] + "..."
+                        partes_p.append(f"op={txt_c}" if chave == "opcao_indice" else txt_c)
+                        if len(partes_p) >= 2:
+                            break
+                resumo = " · ".join(partes_p)
+            else:
+                # JSON truncado em 160 chars no snapshot WAL -> extrai campos-chave sem chaves/aspas brutas
+                campos_rx = re.findall(
+                    r'"(?:alvo|ferramenta|regra|tipo_acao|acao_escolhida|motivo|entrada|deliberacao_id)"\s*:\s*"([^"]+)',
+                    det_raw,
+                )
+                if campos_rx:
+                    resumo = " · ".join(c.strip() for c in campos_rx[:2])
+                else:
+                    resumo = re.sub(r'[{}"\']+', "", det_raw).strip()
+        else:
+            resumo = det_raw
+
+        resumo = cls._mascarar_segredos_prompt(resumo)
+        if len(resumo) > 84:
+            resumo = resumo[:81] + "..."
+
+        if any(k in acao_raw for k in ("ABSTENTION", "DENY", "VETO", "BLOQ", "FALHA")):
+            cor = PaletaTriade.MOTHER_BRIGHT
+        elif any(k in acao_raw for k in ("RESOLVED", "ALLOW", "CREATE", "ENABLE")):
+            cor = PaletaTriade.SEMANTIC_OK
+        elif "DISPATCH" in acao_raw:
+            cor = PaletaTriade.SEMANTIC_CYAN
+        else:
+            cor = PaletaTriade.TEXT_MUTED
+
+        texto = f"[DB#{ev_id}] {acao_curta}: {resumo}" if resumo else f"[DB#{ev_id}] {acao_curta}"
+        return cor, texto
 
     def _desenhar_q3_telemetria(
         self,
@@ -2109,13 +2756,12 @@ class CockpitColoniaTUI:
         )
         iw = max(1, w - 2)
         ih = max(1, h - 2)
-        itens: List[Tuple[Tuple[int, int, int], str]] = []
+        itens_brutos: List[Tuple[Tuple[int, int, int], str, str]] = []
 
         for au in reversed(snap_db.ultimos_audits):
-            acao = str(au.get("acao", "AUDIT"))
-            cor_au = PaletaTriade.MOTHER_BRIGHT if ("ABSTENTION" in acao or "DENY" in acao or "VETO" in acao) else PaletaTriade.TEXT_MUTED
-            det_au = self._mascarar_segredos_prompt(str(au.get("detalhe", "")))
-            itens.append((cor_au, f"[DB#{au.get('id', 0)}] {acao}: {det_au}"))
+            cor_au, txt_au = self._formatar_evento_audit_wal(au)
+            chave_dedup = re.sub(r"^\[DB#\d+\]\s*", "", txt_au)
+            itens_brutos.append((cor_au, txt_au, chave_dedup))
 
         for ev in eventos_stream:
             niv = str(getattr(getattr(ev, "nivel", None), "value", "INFO"))
@@ -2123,15 +2769,29 @@ class CockpitColoniaTUI:
             if niv in ("FALHA", "ABORT"):
                 cor = PaletaTriade.MOTHER_BRIGHT
             elif niv in ("AVISO", "EPIGEN"):
-                cor = PaletaTriade.MOTHER_CRIMSON
+                cor = PaletaTriade.SEMANTIC_WARN
             elif niv == "SUCESSO":
-                cor = PaletaTriade.TEXT_BRIGHT
+                cor = PaletaTriade.SEMANTIC_OK
             ts_short = str(getattr(ev, "timestamp", ""))[-8:]
             msg_ev = self._mascarar_segredos_prompt(str(getattr(ev, "mensagem", "")))
-            itens.append((cor, f"[{ts_short}] {niv[:4]} {msg_ev}"))
+            itens_brutos.append((cor, f"[{ts_short}] {niv[:4]} {msg_ev}", f"{niv}:{msg_ev}"))
 
-        if not itens:
-            itens.append((PaletaTriade.TEXT_MUTED, "Aguardando eventos da colônia ou mutações em hivemind.db..."))
+        # Colapsa eventos consecutivos idênticos com sufixo (xN) mantendo o ID/timestamp mais recente
+        itens: List[Tuple[Tuple[int, int, int], str]] = []
+        if itens_brutos:
+            cur_cor, cur_txt, cur_chave = itens_brutos[0]
+            cont = 1
+            for cor_i, txt_i, ch_i in itens_brutos[1:]:
+                if ch_i == cur_chave:
+                    cur_cor, cur_txt = cor_i, txt_i
+                    cont += 1
+                else:
+                    itens.append((cur_cor, f"{cur_txt} (x{cont})" if cont > 1 else cur_txt))
+                    cur_cor, cur_txt, cur_chave = cor_i, txt_i, ch_i
+                    cont = 1
+            itens.append((cur_cor, f"{cur_txt} (x{cont})" if cont > 1 else cur_txt))
+        else:
+            itens.append((PaletaTriade.TEXT_MUTED, "Aguardando eventos da colonia ou mutacoes em hivemind.db..."))
 
         linhas_exp: List[Tuple[Tuple[int, int, int], str]] = []
         for cor, texto in itens:
@@ -2150,6 +2810,37 @@ class CockpitColoniaTUI:
             grid.escrever_texto(
                 x + 1, y + 1 + idx, texto_ln, fg=cor, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw
             )
+
+    @staticmethod
+    def _estilizar_linha_q4(tag: str, txt: str, em_bloco_codigo: bool) -> Tuple[Tuple[int, int, int], bool]:
+        """Define cor semântica e negrito para uma linha do Q4 preservando integridade textual."""
+        s = txt.strip()
+        if tag == "USER":
+            return PaletaTriade.TEXT_BRIGHT, True
+        if tag == "ALERT":
+            return PaletaTriade.MOTHER_BRIGHT, True
+        if tag == "STREAM_HB":
+            return PaletaTriade.TEXT_MUTED, False
+        if em_bloco_codigo or s.startswith(("```", "$ ", "python3 ", "python ", "/usr/bin/")):
+            return PaletaTriade.SEMANTIC_CYAN, False
+        if s.startswith(("# ", "## ", "### ")) or any(
+            s.startswith(pref)
+            for pref in ("[FASE ", "[CORRELACAO", "[LAB-", "[TRIADE-ML]", "[ACADEMIA-LABS]", "[DOSSIE")
+        ):
+            return PaletaTriade.TEXT_BRIGHT, True
+        if any(tok in s for tok in ("[OK]", "[GRADUADO]", "[PRONTO]", "APROVADO")):
+            return PaletaTriade.SEMANTIC_OK, True if "[PRONTO]" in s or "[GRADUADO]" in s else False
+        if any(tok in s for tok in ("(Recomendado)", "[VETO]", "[SCOPE-VETO]", "[PREREQ-VETO]", "[ERRO", "CRITICO")):
+            return PaletaTriade.MOTHER_BRIGHT, True
+        if any(tok in s for tok in ("[AVISO]", "[REFORCO]", "[EM_TREINO]", "[BOOT]", "[SINTAXE_RECUPERADA]", "[ANTI-DUPLICATA]")):
+            return PaletaTriade.SEMANTIC_WARN, False
+        if tag == "MOTHER":
+            return PaletaTriade.YUKI_TEXT, True
+        if tag == "DETAIL":
+            if s.startswith(("- ", "* ", "• ")):
+                return PaletaTriade.YUKI_TEXT, False
+            return PaletaTriade.TEXT_MUTED, False
+        return PaletaTriade.YUKI_TEXT, False
 
     def _desenhar_q4_mothermind(
         self,
@@ -2180,7 +2871,7 @@ class CockpitColoniaTUI:
         if ih < 2:
             return
 
-        # Linha de prompt fixa no rodapé interno do quadrante 4
+        # Linha de prompt fixa no rodapé interno do quadrante 4 com cursor navegável real
         y_prompt = y + h - 2
         proc_ativo = bool(self.console_worker is not None and self.console_worker.esta_processando())
         prep_boot = self.esta_preparando_boot()
@@ -2205,42 +2896,84 @@ class CockpitColoniaTUI:
             prefixo = "mother[preparando KV cache... aguarde]> "
         else:
             prefixo = "mother> "
-        texto_prompt = prefixo if (prep_boot and not proc_ativo) else f"{prefixo}{self._buffer_prompt}_"
-        if len(texto_prompt) > iw:
-            texto_prompt = (
-                prefixo[-iw:]
-                if (prep_boot and not proc_ativo)
-                else (prefixo + self._buffer_prompt[-(max(1, iw - len(prefixo) - 1)) :] + "_")
-            )
-        grid.preencher_retangulo(x + 1, y_prompt, iw, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.TEXT_BRIGHT)
-        grid.escrever_texto(
-            x + 1,
-            y_prompt,
-            texto_prompt,
-            fg=PaletaTriade.TEXT_MUTED if (prep_boot and not proc_ativo) else PaletaTriade.TEXT_BRIGHT,
-            bg=PaletaTriade.YUKI_BAR,
-            max_largura=iw,
-            negrito=True,
-        )
 
-        # Histórico da conversa com word-wrap multi-linha real (zero '…') + scroll independente _scroll_q4
+        buf = self._buffer_prompt
+        cur = max(0, min(self._cursor_prompt, len(buf)))
+        self._cursor_prompt = cur
+
+        grid.preencher_retangulo(x + 1, y_prompt, iw, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.TEXT_BRIGHT)
+        if prep_boot and not proc_ativo:
+            texto_prompt = prefixo[-iw:] if len(prefixo) > iw else prefixo
+            grid.escrever_texto(
+                x + 1,
+                y_prompt,
+                texto_prompt,
+                fg=PaletaTriade.TEXT_MUTED,
+                bg=PaletaTriade.YUKI_BAR,
+                max_largura=iw,
+                negrito=True,
+            )
+        else:
+            disp_buf = max(1, iw - len(prefixo) - 1)
+            if len(buf) <= disp_buf:
+                vis_buf = buf
+                cur_vis = cur
+            else:
+                inicio_v = max(0, cur - disp_buf + 1)
+                if inicio_v + disp_buf > len(buf):
+                    inicio_v = max(0, len(buf) - disp_buf)
+                vis_buf = buf[inicio_v : inicio_v + disp_buf]
+                cur_vis = max(0, min(len(vis_buf), cur - inicio_v))
+
+            if cur == len(buf):
+                texto_prompt = f"{prefixo}{vis_buf}_"
+                grid.escrever_texto(
+                    x + 1,
+                    y_prompt,
+                    texto_prompt,
+                    fg=PaletaTriade.TEXT_BRIGHT,
+                    bg=PaletaTriade.YUKI_BAR,
+                    max_largura=iw,
+                    negrito=True,
+                )
+            else:
+                texto_prompt = f"{prefixo}{vis_buf}"
+                grid.escrever_texto(
+                    x + 1,
+                    y_prompt,
+                    texto_prompt,
+                    fg=PaletaTriade.TEXT_BRIGHT,
+                    bg=PaletaTriade.YUKI_BAR,
+                    max_largura=iw,
+                    negrito=True,
+                )
+                cx_cur = x + 1 + len(prefixo) + cur_vis
+                if (x + 1) <= cx_cur < (x + 1 + iw):
+                    ch_cur = vis_buf[cur_vis] if cur_vis < len(vis_buf) else " "
+                    grid.definir_celula(
+                        cx_cur,
+                        y_prompt,
+                        ch_cur,
+                        fg=PaletaTriade.VANTABLACK_BG,
+                        bg=PaletaTriade.YUKI_TEXT,
+                        negrito=True,
+                    )
+
+        # Histórico da conversa com word-wrap multi-linha real (zero '…') + realce semântico + scroll independente _scroll_q4
         linhas_log_disp = max(0, ih - 1)
         linhas_exp: List[Tuple[Tuple[int, int, int], bool, str]] = []
+        em_codigo = False
+        primeiro_item = True
         for tag, txt in self._historico_mother:
-            cor = PaletaTriade.YUKI_TEXT
-            neg = False
-            if tag == "ALERT":
-                cor = PaletaTriade.MOTHER_BRIGHT
-                neg = True
-            elif tag == "USER":
-                cor = PaletaTriade.TEXT_BRIGHT
-            elif tag == "DETAIL":
-                cor = PaletaTriade.MOTHER_BRIGHT if "(Recomendado)" in txt else PaletaTriade.TEXT_MUTED
-            elif tag == "STREAM_HB":
-                cor = PaletaTriade.TEXT_MUTED
-            elif tag == "INFO":
-                cor = PaletaTriade.YUKI_TEXT
-            for sub_ln in quebrar_texto_multilinha(txt, iw):
+            if tag == "USER" and not primeiro_item and iw >= 12:
+                linhas_exp.append((PaletaTriade.BORDER_DIM, False, "─" * min(iw, 64)))
+            primeiro_item = False
+            s_strip = str(txt or "").strip()
+            eh_cerca = s_strip.startswith("```")
+            cor, neg = self._estilizar_linha_q4(tag, str(txt or ""), em_codigo or eh_cerca)
+            if eh_cerca:
+                em_codigo = not em_codigo
+            for sub_ln in quebrar_texto_multilinha(str(txt or ""), iw):
                 linhas_exp.append((cor, neg, sub_ln))
 
         max_scroll = max(0, len(linhas_exp) - linhas_log_disp)
@@ -2257,16 +2990,70 @@ class CockpitColoniaTUI:
                 x + 1, cy, texto_ln, fg=cor, bg=PaletaTriade.VANTABLACK_PANEL, max_largura=iw, negrito=neg
             )
 
+    def _desenhar_modal_ajuda(self, grid: CellGrid) -> None:
+        """Renderiza modal centralizado de atalhos e comandos `/` quando `F1`/`?` está ativo."""
+        cols = grid.colunas
+        rows = grid.linhas
+        if cols < 56 or rows < 16:
+            return
+        mw = min(cols - 6, 78)
+        linhas_modal: List[Tuple[Tuple[int, int, int], bool, str]] = [
+            (PaletaTriade.TEXT_BRIGHT, True, "ATALHOS DE TECLADO"),
+            (PaletaTriade.SEMANTIC_CYAN, False, "  F1 / ?          Abrir ou fechar este guia de ajuda"),
+            (PaletaTriade.SEMANTIC_CYAN, False, "  F2 / /expand    Alternar Terminal Q4 em tela cheia"),
+            (PaletaTriade.SEMANTIC_CYAN, False, "  F3 / /mouse     Alternar mouse VT vs selecao nativa"),
+            (PaletaTriade.SEMANTIC_CYAN, False, "  F4 / /layout    Alternar preset COCKPIT (40/60) <-> 2x2"),
+            (PaletaTriade.SEMANTIC_CYAN, False, "  Tab / Wheel     Trocar foco | PgUp/PgDn + Roda = Scroll Q3/Q4"),
+            (PaletaTriade.SEMANTIC_CYAN, False, "  <- -> Home End  Navegar cursor | Del/Ctrl+W/Ctrl+K/Esc editar"),
+            (PaletaTriade.BORDER_DIM, False, "─" * max(10, mw - 4)),
+            (PaletaTriade.TEXT_BRIGHT, True, "COMANDOS DO COCKPIT"),
+            (PaletaTriade.YUKI_TEXT, False, "  /analisar <ip>  Varredura externa + Web WAHH 2e (ou --ssh u@ip)"),
+            (PaletaTriade.YUKI_TEXT, False, "  /lab [list|status|start N|stop|treinar N [R] [--auto-subir]]"),
+            (PaletaTriade.YUKI_TEXT, False, "  /ml [status | inspect <tool>]   Inspecionar Yuki ML e Nythral ML"),
+            (PaletaTriade.YUKI_TEXT, False, "  /logs [list | tail N | ultima]  Ler Logs_Operacionais recentes"),
+            (PaletaTriade.YUKI_TEXT, False, "  /dossie [list | <id> | export]  Consultar/exportar dossies WAL"),
+            (PaletaTriade.YUKI_TEXT, False, "  /clear | /status | /policy | /tools | /guia | /quit (Ctrl+C)"),
+            (PaletaTriade.TEXT_MUTED, False, "Pressione ESC ou F1 para fechar."),
+        ]
+        mh = min(rows - 4, len(linhas_modal) + 2)
+        mx = max(1, (cols - mw) // 2)
+        my = max(1, (rows - mh) // 2)
+        grid.desenhar_caixa(
+            mx,
+            my,
+            mw,
+            mh,
+            "AJUDA · COCKPIT HIVEMIND (ESC/F1)",
+            PaletaTriade.YUKI_ACCENT,
+            PaletaTriade.TEXT_BRIGHT,
+            PaletaTriade.YUKI_BAR,
+        )
+        iw = max(1, mw - 2)
+        for idx, (cor_m, neg_m, txt_m) in enumerate(linhas_modal):
+            cy = my + 1 + idx
+            if cy >= my + mh - 1:
+                break
+            grid.escrever_texto(
+                mx + 1, cy, txt_m, fg=cor_m, bg=PaletaTriade.YUKI_BAR, max_largura=iw, negrito=neg_m
+            )
+
     def _desenhar_footer(self, grid: CellGrid) -> None:
         r = grid.linhas - 1
         cols = grid.colunas
         grid.preencher_retangulo(0, r, cols, 1, bg=PaletaTriade.YUKI_BAR, fg=PaletaTriade.YUKI_TEXT)
         mouse_tag = "ON" if self.habilitar_mouse else "OFF"
-        dica = (
-            f" AJUDA: Enter=Enviar | 1..4=Abstencao | PgUp/PgDn+Wheel=Scroll Q3/Q4 | F2=/expand | F3=/mouse({mouse_tag}) | Esc=Limpar | Ctrl+C=Sair"
-            if self._mostrar_ajuda
-            else f" Enter:Enviar | Tab:Foco | PgUp/PgDn:Scroll | F2:Expandir | F3:Mouse({mouse_tag}) | F1:Ajuda | Ctrl+C:Sair"
-        )
+        if self._mostrar_ajuda:
+            dica = (
+                f" AJUDA: Enter | 1..4 | PgUp/Dn | F2:Full | F3:Mouse({mouse_tag}) | F4:Layout | Esc:Fechar | ^C:Sair"
+                if cols >= 102
+                else f" AJUDA: Enter PgUp/Dn F2:Full F3:Mouse({mouse_tag}) F4:Layout Esc ^C"
+            )
+        else:
+            dica = (
+                f" Enter:Enviar | Tab:Foco | PgUp/Dn:Scroll | F2:Full | F3:Mouse({mouse_tag}) | F4:Layout | F1:Ajuda | ^C:Sair"
+                if cols >= 110
+                else f" Enter Tab PgUp/Dn F2:Full F3:Mouse({mouse_tag}) F4:Layout F1:Ajuda ^C:Sair"
+            )
         grid.escrever_texto(
             0, r, dica, fg=PaletaTriade.YUKI_TEXT, bg=PaletaTriade.YUKI_BAR, max_largura=max(1, cols - 1)
         )
@@ -2286,7 +3073,7 @@ class CockpitColoniaTUI:
 
         self._desenhar_header(grid, tel_col, snap_db)
 
-        geoms = self._geometria_quadrantes(cols, rows, self._q4_expandido)
+        geoms = self._geometria_quadrantes(cols, rows, self._q4_expandido, self._modo_layout)
         if 1 in geoms:
             x1, y1, w1, h1 = geoms[1]
             self._desenhar_q1_braille(grid, x1, y1, w1, h1, tel_col, snap_db)
@@ -2299,6 +3086,8 @@ class CockpitColoniaTUI:
         if 4 in geoms:
             x4, y4, w4, h4 = geoms[4]
             self._desenhar_q4_mothermind(grid, x4, y4, w4, h4)
+        if self._mostrar_ajuda:
+            self._desenhar_modal_ajuda(grid)
         self._desenhar_footer(grid)
 
         delta = grid.commit_diff()
@@ -2429,6 +3218,16 @@ class CockpitColoniaTUI:
                         time.sleep(min(0.02, sobra))
             finally:
                 self._guard_ativo = None
+                proc_fin = (
+                    getattr(self.console_worker, "_processador", None)
+                    if self.console_worker is not None
+                    else None
+                )
+                if proc_fin is not None and hasattr(proc_fin, "encerrar_lab_ativo"):
+                    try:
+                        proc_fin.encerrar_lab_ativo()
+                    except Exception as exc_lab:
+                        logger.debug("[TUI-LOOP] Falha ao encerrar lab ativo no teardown: %s", exc_lab)
                 t_disc = self._thread_discovery
                 if t_disc is not None and t_disc.is_alive():
                     t_disc.join(timeout=0.5)
