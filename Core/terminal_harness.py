@@ -1202,6 +1202,25 @@ class TerminalToolHarness:
             help_txt = f"{res_h.stdout or ''}\n{res_h.stderr or ''}".strip()
             flags_desc, escolhas = self.parsear_help(help_txt)
             if (
+                tuple(flags_help) == ("--help",)
+                and "--help all" in help_txt.lower()
+            ):
+                cmd_all = [bin_limpo] + list(prefixo_args) + ["--help", "all"]
+                res_all = self.executar_comando(cmd_all, timeout_s=timeout_s, verificar_politica=False)
+                help_txt_all = f"{res_all.stdout or ''}\n{res_all.stderr or ''}".strip()
+                flags_all, esc_all = self.parsear_help(help_txt_all)
+                if len(flags_all) > len(flags_desc):
+                    help_txt = help_txt_all
+                    vistos_fl: List[str] = list(flags_desc)
+                    vistos_set = set(vistos_fl)
+                    for fl_a in flags_all:
+                        if fl_a not in vistos_set:
+                            vistos_fl.append(fl_a)
+                            vistos_set.add(fl_a)
+                    flags_desc = tuple(vistos_fl)
+                    escolhas = dict(escolhas)
+                    escolhas.update(esc_all)
+            if (
                 not flags_desc
                 and (res_h.returncode != 0 or not help_txt.strip())
                 and tuple(flags_help) == ("--help",)
@@ -1254,7 +1273,7 @@ class TerminalToolHarness:
                         descricao,
                         json.dumps(list(flags_desc)),
                         json.dumps(escolhas_ser, ensure_ascii=False),
-                        help_txt[:8192],
+                        help_txt[:24576],
                         json.dumps(list(prefixo_tupla), ensure_ascii=False),
                         1 if pos_flag else 0,
                         agora,
@@ -1368,29 +1387,75 @@ class TerminalToolHarness:
         if self.db_gateway is None:
             return 0
 
-        def _ler_candidatos(conn: sqlite3.Connection) -> List[Tuple[str, str, str, str]]:
+        def _ler_candidatos(conn: sqlite3.Connection) -> List[Tuple[str, str, str, str, str, str, str]]:
             rows = conn.execute(
                 """
-                SELECT nome, flags_descobertas_json, escolhas_json, help_bruto
+                SELECT nome, flags_descobertas_json, escolhas_json, help_bruto,
+                       binario, caminho_resolvido, prefixo_args_json
                 FROM tool_registry
                 """
             ).fetchall()
             return [
-                (str(r[0]), str(r[1] or "[]"), str(r[2] or "{}"), str(r[3] or ""))
+                (
+                    str(r[0]),
+                    str(r[1] or "[]"),
+                    str(r[2] or "{}"),
+                    str(r[3] or ""),
+                    str(r[4] or ""),
+                    str(r[5] or ""),
+                    str(r[6] or "[]"),
+                )
                 for r in rows
             ]
 
         linhas = self.db_gateway.executar_leitura(_ler_candidatos)
-        atualizacoes: List[Tuple[str, str, str, str]] = []
+        atualizacoes: List[Tuple[str, str, str, str, str]] = []
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for nome, flags_json, escolhas_json, help_bruto in linhas:
+        for nome, flags_json, escolhas_json, help_bruto, binario_r, caminho_r, prefixo_json in linhas:
             try:
                 flags_atuais = [str(x) for x in json.loads(flags_json)]
             except (json.JSONDecodeError, TypeError):
                 flags_atuais = []
-            if not any(self._eh_flag_ruido_obsoleta(fl) for fl in flags_atuais):
+            tem_ruido = any(self._eh_flag_ruido_obsoleta(fl) for fl in flags_atuais)
+            precisa_help_all = "--help all" in help_bruto.lower() and bool(caminho_r) and Path(caminho_r).is_file()
+            if not tem_ruido and not precisa_help_all:
                 continue
-            if help_bruto.strip():
+            help_bruto_out = help_bruto
+            if precisa_help_all:
+                try:
+                    pref_args = [str(x) for x in json.loads(prefixo_json or "[]")]
+                except (json.JSONDecodeError, TypeError):
+                    pref_args = []
+                res_all = self.executar_comando(
+                    [binario_r or caminho_r] + pref_args + ["--help", "all"],
+                    timeout_s=2.0,
+                    verificar_politica=False,
+                )
+                help_all_txt = f"{res_all.stdout or ''}\n{res_all.stderr or ''}".strip()
+                flags_all_t, esc_all = self.parsear_help(help_all_txt)
+                if len(flags_all_t) > len(flags_atuais):
+                    help_bruto_out = help_all_txt[:24576]
+                    vistos_up: List[str] = [fl for fl in flags_atuais if not self._eh_flag_ruido_obsoleta(fl)]
+                    vistos_up_set = set(vistos_up)
+                    for fl_a in flags_all_t:
+                        if not self._eh_flag_ruido_obsoleta(fl_a) and fl_a not in vistos_up_set:
+                            vistos_up.append(fl_a)
+                            vistos_up_set.add(fl_a)
+                    novas_flags = vistos_up
+                    try:
+                        esc_base = json.loads(escolhas_json) if escolhas_json else {}
+                    except (json.JSONDecodeError, TypeError):
+                        esc_base = {}
+                    if isinstance(esc_base, dict):
+                        for k_e, v_e in esc_all.items():
+                            esc_base[k_e] = list(v_e)
+                        escolhas_out = json.dumps(esc_base, ensure_ascii=False)
+                    else:
+                        escolhas_out = json.dumps({k: list(v) for k, v in esc_all.items()}, ensure_ascii=False)
+                else:
+                    novas_flags = [fl for fl in flags_atuais if not self._eh_flag_ruido_obsoleta(fl)]
+                    escolhas_out = escolhas_json
+            elif help_bruto.strip():
                 novas_flags_t, novas_escolhas = self.parsear_help(help_bruto)
                 novas_flags = [fl for fl in novas_flags_t if not self._eh_flag_ruido_obsoleta(fl)]
                 novas_esc_ser = {k: list(v) for k, v in novas_escolhas.items()}
@@ -1398,9 +1463,9 @@ class TerminalToolHarness:
             else:
                 novas_flags = [fl for fl in flags_atuais if not self._eh_flag_ruido_obsoleta(fl)]
                 escolhas_out = escolhas_json
-            if novas_flags != flags_atuais:
+            if novas_flags != flags_atuais or help_bruto_out != help_bruto:
                 atualizacoes.append(
-                    (json.dumps(novas_flags, ensure_ascii=False), escolhas_out, agora, nome)
+                    (json.dumps(novas_flags, ensure_ascii=False), escolhas_out, help_bruto_out, agora, nome)
                 )
 
         if not atualizacoes:
@@ -1411,6 +1476,7 @@ class TerminalToolHarness:
                 UPDATE tool_registry
                 SET flags_descobertas_json = ?,
                     escolhas_json = ?,
+                    help_bruto = ?,
                     atualizado_em = ?
                 WHERE nome = ?
                 """,
@@ -1611,6 +1677,41 @@ class TerminalToolHarness:
                 return "[PREREQ-VETO] Pré-requisito ausente para 'hydra': informe credenciais (-l/-L e -p/-P ou -C)."
             return None
 
+        if nome in ("ncat", "nc"):
+            if any(t in ("-h", "--help", "--version", "-l", "--listen") for t in args_s):
+                return None
+            flags_com_valor_nc = {
+                "-w", "-i", "-d", "-m", "-p", "-s", "-o", "-x", "-e", "-c",
+                "--wait", "--idle-timeout", "--delay", "--max-conns",
+                "--source-port", "--source", "--output", "--proxy",
+                "--proxy-type", "--proxy-auth", "--exec", "--sh-exec",
+            }
+            tem_porta_nc = False
+            idx_nc = 0
+            while idx_nc < len(args_s):
+                tok_nc = args_s[idx_nc]
+                if tok_nc in flags_com_valor_nc:
+                    idx_nc += 2
+                    continue
+                if tok_nc.startswith("-"):
+                    idx_nc += 1
+                    continue
+                m_porta_nc = re.fullmatch(r"(\d{1,5})(?:-(\d{1,5}))?", tok_nc)
+                if m_porta_nc:
+                    p1 = int(m_porta_nc.group(1))
+                    p2 = int(m_porta_nc.group(2)) if m_porta_nc.group(2) else p1
+                    if 1 <= p1 <= 65535 and 1 <= p2 <= 65535 and p1 <= p2:
+                        tem_porta_nc = True
+                        break
+                idx_nc += 1
+            if not tem_porta_nc:
+                alvo_h = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
+                return (
+                    f"[PREREQ-VETO] Pré-requisito ausente para '{nome}': informe a porta alvo "
+                    f"(ex.: args=['-v', '-z', '-w', '2', '{alvo_h}', '80'] ou use nmap/curl)."
+                )
+            return None
+
         return None
 
     def autodescobrir_ferramentas_path(
@@ -1702,9 +1803,16 @@ class TerminalToolHarness:
                     if flag_nome not in flags_permitidas:
                         return f"Flag '{flag_nome}' ausente na gramática --help de '{ficha.nome}'"
                 elif tok not in flags_permitidas:
-                    if len(tok) > 2 and tok[:2] in flags_permitidas:
+                    if not tok.startswith("--") and len(tok) > 2 and tok[:2] in flags_permitidas:
                         sufixo = tok[2:]
-                        if (
+                        eh_bundle_posix = (
+                            sufixo.isascii()
+                            and sufixo.isalpha()
+                            and all(f"-{ch}" in flags_permitidas for ch in tok[1:])
+                        )
+                        if eh_bundle_posix:
+                            flag_nome = f"-{tok[-1]}"
+                        elif (
                             sufixo.strip("0123456789TU,:-") != ""
                             or _RE_SUFIXO_CURTO_NUMERICO.fullmatch(sufixo) is None
                         ):
@@ -1712,7 +1820,8 @@ class TerminalToolHarness:
                                 f"Flag combinada inválida/não permitida no --help: "
                                 f"{tok!r} (ferramenta '{ficha.nome}')"
                             )
-                        flag_nome = tok[:2]
+                        else:
+                            flag_nome = tok[:2]
                     else:
                         return f"Flag '{tok}' ausente na gramática --help de '{ficha.nome}'"
                 else:

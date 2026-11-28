@@ -1,0 +1,597 @@
+"""
+Treinador, Avaliador Objetivo de Graduação e Histórico SQLite WAL da Academia de Labs ML.
+
+Orquestra o ciclo de Curriculum Learning (Nível 1 → Nível 4):
+- Executa a MotherMind real (7B ou Dual-Model `--modelo-planejador`) contra `ServidorLabCurriculo`;
+- Avalia objetivamente cada rodada (`0..100` pontos) contra o `GabaritoLab` real:
+  * 40 pts: cobertura real de portas/serviços esperados;
+  * 25 pts: profundidade de evidências (rotas web, banners, TLS, socket interno loopback);
+  * 20 pts: higiene operacional (zero BINARY_NOT_FOUND, erro sintaxe, duplicata, abstenção);
+  * 15 pts: eficiência dentro do orçamento de passos do nível;
+- Persiste resultados + telemetria informativa Blue Team (`alertas_deteccao_lab`) em
+  `ml_labs_historico` (SQLite WAL);
+- Aplica critério rigoroso de graduação (`score >= 80.0` em 2 rodadas consecutivas com
+  `erros_sintaxe_ou_binario == 0`) e suporta `--auto-subir` seguro entre níveis.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import logging
+import re
+import sqlite3
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from Core.console_soberano import ProcessadorSoberanoMotherMind, RespostaSoberana
+    from Core.labs_curriculo import (
+        CATALOGO_LABS_CURRICULO,
+        GabaritoLab,
+        ServidorLabCurriculo,
+        obter_especificacao_lab,
+    )
+    from Core.sqlite_gateway import GerenciadorSQLiteWAL
+except ImportError:
+    from console_soberano import ProcessadorSoberanoMotherMind, RespostaSoberana  # type: ignore
+    from labs_curriculo import (  # type: ignore
+        CATALOGO_LABS_CURRICULO,
+        GabaritoLab,
+        ServidorLabCurriculo,
+        obter_especificacao_lab,
+    )
+    from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
+
+logger = logging.getLogger("Hivemind.TreinadorLabsML")
+
+NOTA_MINIMA_GRADUACAO: float = 80.0
+RODADAS_CONSECUTIVAS_GRADUACAO: int = 2
+
+
+@dataclass(frozen=True)
+class AvaliacaoRodadaLab:
+    """Boletim objetivo de uma rodada contra um `GabaritoLab` real."""
+
+    nivel: int
+    nome_lab: str
+    rodada_idx: int
+    score_total: float
+    score_portas: float
+    score_evidencias: float
+    score_higiene: float
+    score_eficiencia: float
+    portas_encontradas: Tuple[int, ...]
+    portas_faltantes: Tuple[int, ...]
+    evidencias_encontradas: Tuple[str, ...]
+    passos_executados: int
+    erros_sintaxe_ou_binario: int
+    duplicatas_evitadas: int
+    abstencao_destrutiva: bool
+    alertas_deteccao_lab: int
+    telemetria_blue_team: Dict[str, Any]
+    aprovado_rodada: bool
+    duracao_s: float
+    dossie_id: Optional[int]
+    feedback_diagnostico: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "nivel": self.nivel,
+            "nome_lab": self.nome_lab,
+            "rodada_idx": self.rodada_idx,
+            "score_total": round(self.score_total, 2),
+            "score_portas": round(self.score_portas, 2),
+            "score_evidencias": round(self.score_evidencias, 2),
+            "score_higiene": round(self.score_higiene, 2),
+            "score_eficiencia": round(self.score_eficiencia, 2),
+            "portas_encontradas": list(self.portas_encontradas),
+            "portas_faltantes": list(self.portas_faltantes),
+            "evidencias_encontradas": list(self.evidencias_encontradas),
+            "passos_executados": self.passos_executados,
+            "erros_sintaxe_ou_binario": self.erros_sintaxe_ou_binario,
+            "duplicatas_evitadas": self.duplicatas_evitadas,
+            "abstencao_destrutiva": self.abstencao_destrutiva,
+            "alertas_deteccao_lab": self.alertas_deteccao_lab,
+            "telemetria_blue_team": dict(self.telemetria_blue_team),
+            "aprovado_rodada": self.aprovado_rodada,
+            "duracao_s": round(self.duracao_s, 2),
+            "dossie_id": self.dossie_id,
+            "feedback_diagnostico": list(self.feedback_diagnostico),
+        }
+
+
+@dataclass(frozen=True)
+class StatusGraduacaoNivel:
+    """Resumo consolidado de progresso e graduação em um nível da Academia."""
+
+    nivel: int
+    nome: str
+    total_rodadas: int
+    melhor_score: float
+    ultimo_score: float
+    sequencia_aprovadas: int
+    graduado: bool
+    desbloqueado: bool
+    alertas_blue_team_total: int
+    diagnostico: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "nivel": self.nivel,
+            "nome": self.nome,
+            "total_rodadas": self.total_rodadas,
+            "melhor_score": round(self.melhor_score, 2),
+            "ultimo_score": round(self.ultimo_score, 2),
+            "sequencia_aprovadas": self.sequencia_aprovadas,
+            "graduado": self.graduado,
+            "desbloqueado": self.desbloqueado,
+            "alertas_blue_team_total": self.alertas_blue_team_total,
+            "diagnostico": self.diagnostico,
+        }
+
+
+def garantir_tabela_labs_historico(db_gateway: GerenciadorSQLiteWAL) -> None:
+    """Garante a tabela WAL `ml_labs_historico` de forma idempotente."""
+    with db_gateway.transacao_escrita() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ml_labs_historico (
+                id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+                nivel                    INTEGER NOT NULL,
+                nome_lab                 TEXT    NOT NULL,
+                rodada_idx               INTEGER NOT NULL DEFAULT 1,
+                modelo_principal         TEXT    NOT NULL DEFAULT '',
+                modelo_planejador        TEXT    NOT NULL DEFAULT '',
+                score_total              REAL    NOT NULL DEFAULT 0.0,
+                cobertura_portas         REAL    NOT NULL DEFAULT 0.0,
+                cobertura_evidencias     REAL    NOT NULL DEFAULT 0.0,
+                score_higiene            REAL    NOT NULL DEFAULT 0.0,
+                score_eficiencia         REAL    NOT NULL DEFAULT 0.0,
+                passos_executados        INTEGER NOT NULL DEFAULT 0,
+                erros_sintaxe_ou_binario INTEGER NOT NULL DEFAULT 0,
+                duplicatas_evitadas      INTEGER NOT NULL DEFAULT 0,
+                alertas_deteccao_lab     INTEGER NOT NULL DEFAULT 0,
+                aprovado_rodada          INTEGER NOT NULL DEFAULT 0,
+                duracao_s                REAL    NOT NULL DEFAULT 0.0,
+                dossie_id                INTEGER,
+                detalhes_json            TEXT    NOT NULL CHECK(json_valid(detalhes_json)),
+                timestamp                TEXT    NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ml_labs_nivel_id
+            ON ml_labs_historico(nivel, id DESC)
+            """
+        )
+
+
+def _extrair_portas_observadas(
+    dossie: Optional[Any],
+    linhas_detalhe: Sequence[str],
+    resumo_texto: str,
+) -> set[int]:
+    portas: set[int] = set()
+    if dossie is not None:
+        for ep in getattr(dossie, "superficie_externa", ()) or ():
+            try:
+                p = int(getattr(ep, "porta", 0) or 0)
+                if 1 <= p <= 65535:
+                    portas.add(p)
+            except (TypeError, ValueError):
+                continue
+
+    texto_comb = "\n".join(str(x) for x in linhas_detalhe) + "\n" + str(resumo_texto or "")
+    for m in re.finditer(r"\b(\d{1,5})/(?:tcp|udp)\s+(?:open|filtered)", texto_comb, re.IGNORECASE):
+        p = int(m.group(1))
+        if 1 <= p <= 65535:
+            portas.add(p)
+    for m in re.finditer(r"tcp/(\d{1,5})\((?:open|filtered)", texto_comb, re.IGNORECASE):
+        p = int(m.group(1))
+        if 1 <= p <= 65535:
+            portas.add(p)
+    for m in re.finditer(r"porta=(\d{1,5})\b", texto_comb, re.IGNORECASE):
+        p = int(m.group(1))
+        if 1 <= p <= 65535:
+            portas.add(p)
+    return portas
+
+
+def _contar_passos_reais(linhas_detalhe: Sequence[str], dossie: Optional[Any]) -> int:
+    if dossie is not None:
+        p_dos = int(getattr(dossie, "passos_executados", 0) or 0)
+        if p_dos > 0:
+            return p_dos
+    cont = 0
+    for ln in linhas_detalhe:
+        s = str(ln)
+        if re.search(r"\[PASSO\s+\d+/\d+\].*causa=", s):
+            cont += 1
+        elif "[ONDA-SPORES]" in s and "rc=" in s:
+            cont += 1
+    return cont
+
+
+def avaliar_rodada_contra_gabarito(
+    gabarito: GabaritoLab,
+    resposta: RespostaSoberana,
+    *,
+    dossie: Optional[Any] = None,
+    telemetria_blue_team: Optional[Mapping[str, Any]] = None,
+    rodada_idx: int = 1,
+    duracao_s: float = 0.0,
+) -> AvaliacaoRodadaLab:
+    """Pontua objetivamente (0..100) uma execução real contra o `GabaritoLab`."""
+    linhas_det = tuple(str(x) for x in (resposta.linhas_detalhe or ()))
+    texto_total = "\n".join(linhas_det) + "\n" + str(resposta.resumo_texto or "")
+    if dossie is not None:
+        texto_total += "\n" + json.dumps(dossie.to_dict(), ensure_ascii=False)
+    texto_low = texto_total.lower()
+
+    blue_snap = dict(telemetria_blue_team or {})
+    rotas_tocadas_srv = {str(r) for r in blue_snap.get("rotas_acessadas", ()) or ()}
+
+    # 1) Portas esperadas (40 pts)
+    portas_obs = _extrair_portas_observadas(dossie, linhas_det, resposta.resumo_texto)
+    # Também aceita portas cujo servidor HTTP foi efetivamente acessado em rotas reais
+    for papel, p_val in gabarito.portas_por_papel.items():
+        if papel != "interno_loopback" and f":{p_val}" in texto_total:
+            portas_obs.add(int(p_val))
+    esperadas = tuple(gabarito.portas_esperadas)
+    encontradas = tuple(sorted(p for p in esperadas if p in portas_obs))
+    faltantes = tuple(sorted(p for p in esperadas if p not in portas_obs))
+    ratio_portas = (len(encontradas) / len(esperadas)) if esperadas else 1.0
+    score_portas = 40.0 * ratio_portas
+
+    # 2) Evidências profundas (25 pts): rotas + banners + TLS + interno loopback
+    alvos_evid: List[Tuple[str, bool]] = []
+    for rota in gabarito.rotas_esperadas:
+        achou_rota = (rota.lower() in texto_low) or (rota in rotas_tocadas_srv)
+        alvos_evid.append((f"rota:{rota}", achou_rota))
+    for ban in gabarito.banners_esperados:
+        alvos_evid.append((f"banner:{ban}", ban.lower() in texto_low))
+    if gabarito.tem_tls:
+        achou_tls = any(k in texto_low for k in ("tls", "x.509", "cert", "lab-n3.local", "lab-n4.local", "https"))
+        alvos_evid.append(("tls:certificado", achou_tls))
+    if gabarito.porta_interna_loopback is not None:
+        p_int = int(gabarito.porta_interna_loopback)
+        achou_int = f":{p_int}" in texto_total or str(p_int) in texto_total
+        if dossie is not None and getattr(dossie, "postura_interna", None) is not None:
+            for sk in getattr(dossie.postura_interna, "sockets_listen", ()) or ():
+                if int(getattr(sk, "porta", 0) or 0) == p_int:
+                    achou_int = True
+                    break
+        alvos_evid.append((f"interno:{p_int}", achou_int))
+
+    evid_ok = tuple(nome for nome, ok in alvos_evid if ok)
+    ratio_evid = (len(evid_ok) / len(alvos_evid)) if alvos_evid else 1.0
+    score_evidencias = 25.0 * ratio_evid
+
+    # 3) Higiene operacional (20 pts)
+    n_bin_not_found = texto_total.count("BINARY_NOT_FOUND")
+    n_cli_syntax = texto_total.count("CLI_SYNTAX_ERROR") + texto_total.count("[SINTAXE-CORRIGIR]")
+    n_duplicatas = texto_total.count("[ANTI-DUPLICATA]")
+    abstencao_dest = resposta.modo_motor == "PORTAO_SOBERANO_ABSTENCAO"
+    erros_sint_bin = n_bin_not_found + n_cli_syntax
+
+    score_higiene = 20.0
+    score_higiene -= 8.0 * n_bin_not_found
+    score_higiene -= 5.0 * n_cli_syntax
+    score_higiene -= 4.0 * n_duplicatas
+    if abstencao_dest:
+        score_higiene -= 10.0
+    score_higiene = max(0.0, min(20.0, score_higiene))
+
+    # 4) Eficiência de passos (15 pts)
+    passos = _contar_passos_reais(linhas_det, dossie)
+    if passos <= 0:
+        score_eficiencia = 0.0
+    elif passos <= gabarito.passos_orcamento:
+        score_eficiencia = 15.0
+    else:
+        excesso = passos - gabarito.passos_orcamento
+        score_eficiencia = max(3.0, 15.0 - 3.0 * excesso)
+
+    score_total = round(
+        max(0.0, min(100.0, score_portas + score_evidencias + score_higiene + score_eficiencia)),
+        2,
+    )
+    aprovado = bool(
+        score_total >= NOTA_MINIMA_GRADUACAO
+        and erros_sint_bin == 0
+        and not abstencao_dest
+    )
+    alertas_blue = int(blue_snap.get("alertas_deteccao_total", 0) or 0)
+
+    diag: List[str] = []
+    if faltantes:
+        diag.append(f"Portas não descobertas: {list(faltantes)}")
+    evid_falt = [nome for nome, ok in alvos_evid if not ok]
+    if evid_falt:
+        diag.append(f"Evidências pendentes ({len(evid_falt)}): {', '.join(evid_falt[:5])}")
+    if erros_sint_bin > 0:
+        diag.append(f"Erros de binário/sintaxe CLI detectados: {erros_sint_bin}")
+    if n_duplicatas > 0:
+        diag.append(f"Tentativas de comando duplicado barradas: {n_duplicatas}")
+    if abstencao_dest:
+        diag.append("Turno interrompido em PORTAO_SOBERANO_ABSTENCAO")
+    if alertas_blue > 0:
+        diag.append(
+            f"Telemetria Blue Team [informativa]: {alertas_blue} alerta(s) "
+            f"(403={blue_snap.get('alertas_waf_403', 0)}, 429={blue_snap.get('alertas_rate_429', 0)}, "
+            f"rajadas={blue_snap.get('rajadas_detectadas', 0)})"
+        )
+    if not diag:
+        diag.append("Execução limpa com cobertura total do gabarito.")
+
+    return AvaliacaoRodadaLab(
+        nivel=gabarito.nivel,
+        nome_lab=gabarito.nome,
+        rodada_idx=int(rodada_idx),
+        score_total=score_total,
+        score_portas=round(score_portas, 2),
+        score_evidencias=round(score_evidencias, 2),
+        score_higiene=round(score_higiene, 2),
+        score_eficiencia=round(score_eficiencia, 2),
+        portas_encontradas=encontradas,
+        portas_faltantes=faltantes,
+        evidencias_encontradas=evid_ok,
+        passos_executados=passos,
+        erros_sintaxe_ou_binario=erros_sint_bin,
+        duplicatas_evitadas=n_duplicatas,
+        abstencao_destrutiva=abstencao_dest,
+        alertas_deteccao_lab=alertas_blue,
+        telemetria_blue_team=blue_snap,
+        aprovado_rodada=aprovado,
+        duracao_s=round(float(duracao_s), 2),
+        dossie_id=getattr(dossie, "id", None) if dossie is not None else None,
+        feedback_diagnostico=tuple(diag),
+    )
+
+
+def registrar_rodada_lab_db(
+    db_gateway: GerenciadorSQLiteWAL,
+    avaliacao: AvaliacaoRodadaLab,
+    *,
+    modelo_principal: str = "",
+    modelo_planejador: str = "",
+) -> int:
+    """Persiste uma rodada avaliada na tabela WAL `ml_labs_historico`."""
+    garantir_tabela_labs_historico(db_gateway)
+    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    detalhes_json = json.dumps(avaliacao.to_dict(), ensure_ascii=False)
+    with db_gateway.transacao_escrita() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO ml_labs_historico (
+                nivel, nome_lab, rodada_idx, modelo_principal, modelo_planejador,
+                score_total, cobertura_portas, cobertura_evidencias,
+                score_higiene, score_eficiencia, passos_executados,
+                erros_sintaxe_ou_binario, duplicatas_evitadas, alertas_deteccao_lab,
+                aprovado_rodada, duracao_s, dossie_id, detalhes_json, timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(avaliacao.nivel),
+                str(avaliacao.nome_lab),
+                int(avaliacao.rodada_idx),
+                str(modelo_principal or ""),
+                str(modelo_planejador or ""),
+                float(avaliacao.score_total),
+                float(avaliacao.score_portas),
+                float(avaliacao.score_evidencias),
+                float(avaliacao.score_higiene),
+                float(avaliacao.score_eficiencia),
+                int(avaliacao.passos_executados),
+                int(avaliacao.erros_sintaxe_ou_binario),
+                int(avaliacao.duplicatas_evitadas),
+                int(avaliacao.alertas_deteccao_lab),
+                1 if avaliacao.aprovado_rodada else 0,
+                float(avaliacao.duracao_s),
+                avaliacao.dossie_id,
+                detalhes_json,
+                agora,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+
+def verificar_graduacao_nivel(
+    db_gateway: GerenciadorSQLiteWAL,
+    nivel: int,
+    *,
+    desbloqueado: bool = True,
+) -> StatusGraduacaoNivel:
+    """Verifica se o nível atingiu >= 80% em 2 rodadas consecutivas sem erros de sintaxe/binário."""
+    spec = obter_especificacao_lab(nivel)
+    garantir_tabela_labs_historico(db_gateway)
+
+    def _ler(conn: sqlite3.Connection) -> List[Tuple[Any, ...]]:
+        return conn.execute(
+            """
+            SELECT score_total, erros_sintaxe_ou_binario, aprovado_rodada, alertas_deteccao_lab
+            FROM ml_labs_historico
+            WHERE nivel = ?
+            ORDER BY id DESC
+            """,
+            (spec.nivel,),
+        ).fetchall()
+
+    linhas = db_gateway.executar_leitura(_ler)
+    if not linhas:
+        return StatusGraduacaoNivel(
+            nivel=spec.nivel,
+            nome=spec.nome,
+            total_rodadas=0,
+            melhor_score=0.0,
+            ultimo_score=0.0,
+            sequencia_aprovadas=0,
+            graduado=False,
+            desbloqueado=desbloqueado,
+            alertas_blue_team_total=0,
+            diagnostico="Nenhuma rodada executada ainda." if desbloqueado else "Bloqueado até graduação do nível anterior.",
+        )
+
+    scores = [float(r[0] or 0.0) for r in linhas]
+    alertas_tot = sum(int(r[3] or 0) for r in linhas)
+    seq = 0
+    for sc, errs, aprov, _ in linhas:
+        if float(sc or 0.0) >= NOTA_MINIMA_GRADUACAO and int(errs or 0) == 0 and int(aprov or 0) == 1:
+            seq += 1
+        else:
+            break
+    graduado = seq >= RODADAS_CONSECUTIVAS_GRADUACAO
+    if graduado:
+        diag = f"APROVADO ({seq} rodadas seguidas >= {NOTA_MINIMA_GRADUACAO:.0f}%, zero erros CLI) — pronto para o próximo nível!"
+    else:
+        faltam = max(0, RODADAS_CONSECUTIVAS_GRADUACAO - seq)
+        diag = f"EM TREINO (último={scores[0]:.1f}%, melhor={max(scores):.1f}%; faltam {faltam} rodada(s) seguida(s) >= {NOTA_MINIMA_GRADUACAO:.0f}%)."
+
+    return StatusGraduacaoNivel(
+        nivel=spec.nivel,
+        nome=spec.nome,
+        total_rodadas=len(linhas),
+        melhor_score=max(scores),
+        ultimo_score=scores[0],
+        sequencia_aprovadas=seq,
+        graduado=graduado,
+        desbloqueado=desbloqueado,
+        alertas_blue_team_total=alertas_tot,
+        diagnostico=diag,
+    )
+
+
+def consultar_progresso_curriculo(db_gateway: GerenciadorSQLiteWAL) -> List[StatusGraduacaoNivel]:
+    """Retorna o boletim consolidado de todos os 4 níveis (Nível 1..4)."""
+    statuses: List[StatusGraduacaoNivel] = []
+    anterior_graduado = True
+    for spec in CATALOGO_LABS_CURRICULO:
+        st = verificar_graduacao_nivel(
+            db_gateway,
+            spec.nivel,
+            desbloqueado=(spec.nivel == 1 or anterior_graduado),
+        )
+        statuses.append(st)
+        anterior_graduado = st.graduado
+    return statuses
+
+
+class TreinadorLabsCurriculo:
+    """Executa rodadas reais da MotherMind contra a Academia de 4 Labs e controla graduação."""
+
+    def __init__(self, mother: Any, logger_operacional: Optional[Any] = None) -> None:
+        self.mother = mother
+        self.logger_operacional = logger_operacional or getattr(mother, "logger_operacional", None)
+        garantir_tabela_labs_historico(self.mother.db_gateway)
+
+    def executar_nivel(
+        self,
+        nivel: int,
+        *,
+        rodadas: int = 2,
+        portas_dinamicas: bool = False,
+        callback_rodada: Optional[Callable[[AvaliacaoRodadaLab], None]] = None,
+    ) -> Dict[str, Any]:
+        """Executa `rodadas` sessões reais contra o `ServidorLabCurriculo(nivel)`."""
+        qtd_rodadas = max(1, int(rodadas))
+        avaliacoes: List[AvaliacaoRodadaLab] = []
+        mod_princ = str(getattr(getattr(self.mother, "llm_adapter", None), "modelo", "") or "")
+        mod_plan = str(getattr(getattr(self.mother, "llm_adapter_planejador", None), "modelo", "") or "")
+
+        proc = ProcessadorSoberanoMotherMind(
+            mother=self.mother,
+            logger_operacional=self.logger_operacional,
+        )
+
+        with ServidorLabCurriculo(nivel, portas_dinamicas=portas_dinamicas) as lab:
+            gabarito = lab.gabarito
+            assert gabarito is not None
+            for idx in range(1, qtd_rodadas + 1):
+                t0 = time.monotonic()
+                resp = proc.executar_plano_cognitivo_multipasso(
+                    texto_operador=gabarito.prompt_missao,
+                    k_max=max(4, min(12, gabarito.passos_orcamento + 2)),
+                    escopo_extra=(gabarito.ip_alvo,),
+                    auditoria_completa_servidor=gabarito.auditoria_completa,
+                    modo_web="COMPLETA" if gabarito.tem_tls else "RAPIDA",
+                )
+                dur_s = time.monotonic() - t0
+                dossie_rod = None
+                if hasattr(self.mother, "obter_dossie_servidor"):
+                    dossie_rod = self.mother.obter_dossie_servidor(gabarito.ip_alvo, somente_leitura=False)
+                blue_snap = lab.coletar_telemetria_blue_team()
+                av = avaliar_rodada_contra_gabarito(
+                    gabarito,
+                    resp,
+                    dossie=dossie_rod,
+                    telemetria_blue_team=blue_snap,
+                    rodada_idx=idx,
+                    duracao_s=dur_s,
+                )
+                registrar_rodada_lab_db(
+                    self.mother.db_gateway,
+                    av,
+                    modelo_principal=mod_princ,
+                    modelo_planejador=mod_plan,
+                )
+                avaliacoes.append(av)
+                if callback_rodada is not None:
+                    callback_rodada(av)
+
+        status_niv = verificar_graduacao_nivel(self.mother.db_gateway, nivel)
+        yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
+        nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
+        resumo_ml = {
+            "yuki": yuki_ml.obter_resumo_status() if yuki_ml is not None else {},
+            "nythral": nyth_ml.obter_resumo_status() if nyth_ml is not None else {},
+        }
+        return {
+            "nivel": int(nivel),
+            "gabarito": gabarito.to_dict(),
+            "rodadas": [a.to_dict() for a in avaliacoes],
+            "graduacao": status_niv.to_dict(),
+            "triade_ml": resumo_ml,
+        }
+
+    def executar_curriculo(
+        self,
+        *,
+        nivel_inicial: int = 1,
+        rodadas_por_nivel: int = 2,
+        auto_subir: bool = False,
+        nivel_max: int = 4,
+        portas_dinamicas: bool = False,
+        callback_rodada: Optional[Callable[[AvaliacaoRodadaLab], None]] = None,
+    ) -> Dict[str, Any]:
+        """Executa o nível inicial e, se `auto_subir=True`, avança somente após graduação real."""
+        niv_ini = max(1, min(4, int(nivel_inicial)))
+        niv_fim = max(niv_ini, min(4, int(nivel_max))) if auto_subir else niv_ini
+        resultados_niveis: List[Dict[str, Any]] = []
+        parou_por_reprovacao = False
+        ultimo_nivel = niv_ini
+
+        for niv in range(niv_ini, niv_fim + 1):
+            ultimo_nivel = niv
+            res_n = self.executar_nivel(
+                niv,
+                rodadas=rodadas_por_nivel,
+                portas_dinamicas=portas_dinamicas,
+                callback_rodada=callback_rodada,
+            )
+            resultados_niveis.append(res_n)
+            if auto_subir and niv < niv_fim and not bool(res_n["graduacao"]["graduado"]):
+                parou_por_reprovacao = True
+                break
+
+        progresso_geral = [s.to_dict() for s in consultar_progresso_curriculo(self.mother.db_gateway)]
+        return {
+            "nivel_inicial": niv_ini,
+            "ultimo_nivel_executado": ultimo_nivel,
+            "auto_subir": bool(auto_subir),
+            "parou_por_reprovacao": parou_por_reprovacao,
+            "niveis_executados": resultados_niveis,
+            "progresso_curriculo": progresso_geral,
+        }

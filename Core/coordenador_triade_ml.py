@@ -15,6 +15,7 @@ Orquestra o ciclo fechado em < 1 ms na CPU:
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import os
 from pathlib import Path
@@ -99,6 +100,8 @@ class CoordenadorTriadeML:
         tem_ssh = False
         tem_altos = False
         waf_sinal = 0.0
+        porta_http_sel: Optional[int] = None
+        esquema_http_sel = "http"
 
         for ep in eps:
             est = str(getattr(ep, "estado_porta", "open") or "open").lower()
@@ -108,10 +111,16 @@ class CoordenadorTriadeML:
                 n_filt_exp += 1
             else:
                 n_open += 1
-            if porta in (80, 8000, 8080, 8081, 3000, 5000) or ("http" in srv and "https" not in srv):
+            if porta in (80, 8000, 8008, 8080, 8081, 8088, 3000, 5000, 15656, 25656) or ("http" in srv and "https" not in srv):
                 tem_http = True
-            if porta in (443, 8443, 9443) or "https" in srv or "ssl" in srv or "tls" in srv:
+                if est != "filtered" and porta_http_sel is None:
+                    porta_http_sel = porta
+                    esquema_http_sel = "http"
+            if porta in (443, 8443, 8444, 9443) or "https" in srv or "ssl" in srv or "tls" in srv:
                 tem_https = True
+                if est != "filtered" and porta_http_sel is None:
+                    porta_http_sel = porta
+                    esquema_http_sel = "https"
             if porta == 22 or "ssh" in srv:
                 tem_ssh = True
             if porta > 1024:
@@ -185,6 +194,9 @@ class CoordenadorTriadeML:
             caminho_wordlist=wl_path,
             rate_limit_policy=int(rate_limit_policy or 0),
             timeout_max_policy=float(timeout_max_policy or 0.0),
+            portas_conhecidas=n_open + n_filt_exp,
+            porta_http_alvo=porta_http_sel,
+            esquema_http_alvo=esquema_http_sel,
         )
         return estado, ctx
 
@@ -226,7 +238,7 @@ class CoordenadorTriadeML:
             for r in recs_yuki
         ]
         nyth_partes = [
-            f"{r.ferramenta}:{' '.join(r.args_resolvidos) or '(padrao)'}(t={int(r.timeout_sugerido_s)}s,ok={r.taxa_sucesso:.2f})"
+            f"{r.ferramenta}:args={json.dumps(list(r.args_resolvidos), ensure_ascii=False, separators=(',', ':'))}(t={int(r.timeout_sugerido_s)}s,ok={r.taxa_sucesso:.2f})"
             for r in recs_nyth
         ]
         evitar_txt = f" evitar=[{','.join(evitar[:3])}]" if evitar else ""
@@ -337,6 +349,8 @@ class CoordenadorTriadeML:
         )
         sucesso_exec = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
 
+        eh_redundante = bool(t_id in estado.taticas_ja_executadas and evidencias_tot == 0)
+
         res_nyth: Dict[str, Any] = {}
         r_nyth: Optional[float] = None
         nyth_ml = self._obter_nythral_ml()
@@ -350,6 +364,7 @@ class CoordenadorTriadeML:
                 duracao_ms=duracao_ms,
                 evidencias_novas=evidencias_tot,
                 timeout_s=timeout_s,
+                redundante=eh_redundante,
             )
             r_nyth = float(res_nyth.get("recompensa", 0.0))
 
@@ -363,7 +378,7 @@ class CoordenadorTriadeML:
                 novos_banners_ou_rotas=novos_banners_ou_rotas,
                 novos_sockets_internos=novos_sockets_internos,
                 sucesso_execucao=sucesso_exec,
-                redundante=(t_id in estado.taticas_ja_executadas and evidencias_tot == 0),
+                redundante=eh_redundante,
                 bloqueio_waf_ou_prereq=bloqueio_prereq,
             )
             res_yuki = yuki_ml.registrar_episodio(

@@ -349,3 +349,40 @@ Registro permanente de decisões arquiteturais, rotas **rejeitadas** pelo Filtro
     - Prompt estático: `system_prompt_chars=3077` (`<= 3400`), `estado_compacto_chars=157`, `briefing_triade_chars=343`;
     - `mothermind:latest` (7B, passo 2 ReAct): `prompt_tok=2603` (-33.3% vs `#69` `3901`), `cached_tok=2214` (**85.1% KV cache hit**), `eval_tok=75` (-74.8% vs `#68` `298` / -56.1% vs `#69` `171`), `wall_ms=41547` (**41.5s/passo** vs `#68` `137.8s` e `#69` `194.2s` — **3.3x–4.7x mais rápido**);
     - Dual-Model opcional (`--modelo-planejador qwen2.5-coder:3b` + `mothermind` 7B): emitiu aviso `[DUAL-MODEL] ... OLLAMA_MAX_LOADED_MODELS=2` e concluiu missão ReAct `k_max=2` completa em **`36.80s`** (vs `209.69s` em 7B puro — **5.7x mais rápido**).
+
+
+---
+
+## ADR-020: Correção de 5 Bugs Reais do Loop ReAct/Dual-Model, Expansão Agnóstica `--help all` & Academia de Labs Progressivos em 4 Níveis (`127.0.0.10..13`)
+- **Data:** `2026-11-28`
+- **Status:** `ACEITA`
+- **Contexto:**
+  - A auditoria operacional real registrada em `Logs_Operacionais/ultima_sessao.md` contra `10.0.99.150` revelou 5 falhas estruturais no loop cognitivo multi-passo e no roteamento Dual-Model:
+    1. A heurística `eh_geracao_codigo` casava o termo `"analise"` no pedido inicial, desviando todos os passos ReAct do planejador 3B (`qwen2.5-coder:3b`) de volta para o 7B (`mothermind`) e sem aquecer o KV do planejador no boot.
+    2. `tcp_sonda` sem porta explícita era despachado ao `$PATH` (retornando `rc=127 BINARY_NOT_FOUND`), enquanto o Nythral ML sugeria `tcp_sonda` mesmo antes de haver portas abertas conhecidas.
+    3. Comandos idênticos de `nmap` eram repetidos entre passos (`EXECUTAR_PASSO` e `EXECUTAR_ONDA`) sem refresh dinâmico do `[ATUALIZACAO_TRIADE_ML]`, sem sinalização `[FIREWALL-FILTRADO]` quando havia `>= 50` portas filtradas e sem penalidade de redundância no Nythral ML.
+    4. Flags agrupadas por espaço (`["-v -z -w 2"]`) quebravam o `argv` e `ncat` sem porta era disparado sem `[PREREQ-VETO]` (além de um edge-case onde `ncat -v -z -w 2` confundia o valor de `-w` com porta); adicionalmente, em sistemas Linux modernos (`curl 8.x`), `curl --help` retorna um menu resumido instruindo `Use "--help all"`, omitindo `-S`, `-m`, `-k`, `-L` e `-X` do `tool_registry`.
+    5. Erros benignos de sintaxe `--help` no meio/fim da missão acionavam `[ABSTENCAO]` destrutiva descartando descobertas dos passos anteriores, e missões externas livres fora de `/analisar` não persistiam dossiê em `dossie_servidores_alvo`.
+  - Em paralelo, treinar os motores ML **Yuki** e **Nythral** contra servidores de produção endurecidos gerava pouco gradiente positivo de aprendizado; decidiu-se construir uma **Academia de Labs Progressivos em 4 Níveis** 100% em Python stdlib com sockets reais (`127.0.0.10..13`, fallback Windows `127.0.0.1`), sem Docker e sem `sudo`, com avaliador objetivo `0–100`, graduação `>= 80%` em 2 rodadas consecutivas com `0` erros CLI, promoção automática `--auto-subir` e telemetria informativa de detecção Blue Team (preparando dados para futuro hemisfério stealth).
+- **Decisão Arquitetural:**
+  1. **Fase 1 — Correções ReAct, Dual-Model, Harness & Tríade ML (`Core/console_soberano.py`, `Core/coordenador_triade_ml.py`, `Core/ml_nythral_ferramentas.py`, `Core/terminal_harness.py`, `main.py`):**
+     - Roteamento Dual-Model corrigido via `_eh_pedido_geracao_codigo_ou_escrita()` (mantendo 100% dos passos JSON ReAct no planejador 3B e reservando o 7B para síntese final, geração de código e Opção A) + warmup KV no boot para `llm_adapter_planejador` em `ui`/`shell`.
+     - Bloqueio determinístico de `tcp_sonda`/`probe` fora do `$PATH` (`REDE_SONDA` nativo, pré-requisito `requer_porta_conhecida` em `tcp_sonda:probe_porta` no Nythral ML, inferência de porta ou `CLI_SYNTAX_ERROR` controlado com `ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL`).
+     - Guarda `[ANTI-DUPLICATA]`, refresh `[ATUALIZACAO_TRIADE_ML]` com `porta_http_alvo`/`esquema_http_alvo` descobertos (ex.: `:8080`, `:8443` com `-k`) e alerta `[FIREWALL-FILTRADO]` aplicados tanto em `EXECUTAR_PASSO` quanto em `EXECUTAR_ONDA`, somados à penalidade `-0.15` de redundância no Nythral ML (`redundante=True` com `evidencias_novas <= 0`).
+     - Tokenização segura de flags coladas por espaço (apenas sem `_METACARACTERES_INJECTION`), ordenação `alvo` antes de `porta` em `ncat`/`nc` sem confundir valores de flags como `-w 2`, `[PREREQ-VETO]` de porta para `ncat`/`nc`, suporte a bundles POSIX válidos de flags curtas verificadas contra `--help` (`-sS`, `-tulpn`), e **autoexpansão agnóstica `--help all`** em `TerminalToolHarness.registrar_ferramenta()` e `reparsear_flags_cacheadas_se_obsoletas()` (sem hardcoding de nomes de ferramentas).
+     - Recuperação controlada `[SINTAXE_RECUPERADA]` para erro benigno `--help` sem abstenção destrutiva (preservando T1/T2-binário/T3/HAC/Paranoia/$D_{JS}$ e anti-injection hard holds) e auto-persistência de dossiê externo (`_persistir_dossie_externo_se_houver`) em todas as saídas de missão.
+  2. **Fase 2 — Academia de Labs 4 Níveis, Avaliador Objetivo & CLI `lab` (`Core/labs_curriculo.py`, `Core/treinador_labs_ml.py`, `main.py`):**
+     - `Core/labs_curriculo.py`: 4 servidores reais em loopback (`127.0.0.10..13`, ZERO Docker, ZERO `/tmp`, ZERO mocks):
+       - **Nível 1 (`127.0.0.10`):** HTTP `:8080` (`/robots.txt`, `/admin`, `/login`, `/health`, `/info`, banner `nginx/1.18.0-lab1`) + banner SSH `:2222` (`OpenSSH_8.9p1`).
+       - **Nível 2 (`127.0.0.11`):** HTTP `:8000` + API oculta alta `:15656` + SSH alto `:18022` (fora do top-1000).
+       - **Nível 3 (`127.0.0.12`):** HTTPS/TLS real `:8443` (certificado X.509 real gerado via `openssl` em `Artefatos_Lab/labs/certs/`), redirect HTTP `:8088`, WAF `403`, Rate-Limit `429`, cookies/CORS inseguros e contador de alertas Blue Team.
+       - **Nível 4 (`127.0.0.13`):** HTTP `:8081`, HTTPS `:8444`, API oculta `:25656`, tarpit `:19443` e serviço interno exclusivo `127.0.0.1:19090` para correlação Externa × Interna (`LOOPBACK_OCULTO`).
+     - `Core/treinador_labs_ml.py`: persistência SQLite WAL `ml_labs_historico`, pontuação `0–100` (`40` pts portas + `25` pts evidências + `20` pts higiene CLI + `15` pts eficiência), critério de graduação (`>= 80.0%` em 2 rodadas consecutivas com `0` erros CLI), progressão automática `--auto-subir` e registro de telemetria Blue Team (`alertas_blue_team`).
+     - `main.py`: subcomando `main.py lab <list|start|treinar|status>` com `--auto-subir`, `--sem-spoiler`, `--portas-dinamicas`, `--duracao-s` e `--modelo-planejador`.
+     - `Core/tui_colonia.py` mantido **100% intocado** (congelamento visual preservado para o próximo ciclo dedicado à TUI).
+- **Verificação Pós-Última Edição (`100%` observada):**
+  - `python3 -m compileall -q Core Spores Pet Skills scripts tests main.py mother.py yuki_e_nythral.py` → `exit 0`.
+  - Suíte integral (`python3 -X faulthandler -W error::ResourceWarning -u -m unittest discover -s tests -t . -p "test*.py" -v`): **`Ran 301 tests in 195.142s — OK (skipped=76)`** (`0` falhas, `0` erros, `0 ResourceWarning`), incluindo `10/10 OK` em `tests/test_fixes_react_e_labs_curriculo.py` e `9/9 OK` em `tests/test_auditoria_forense_zero_mocks_global.py`.
+  - Autoexpansão `--help all` no host Arch (`hivemind.db`): `curl` expandido de `28` para **`320` flags** (`-S: True`, `-m: True`, `-k: True`).
+  - Rodada ao vivo no **Lab Nível 1** com **Dual-Model** (`mothermind:latest` + `qwen2.5-coder:3b`, `127.0.0.10`): encadeamento autônomo `nmap` (`2222/8080`) → `curl -s -S -I -m 5 http://127.0.0.10:8080/` (`nginx/1.18.0-lab1`) → `ffuf` (`/login`, `/admin`, `/health`, `/info`, `/robots.txt`) → `nmap -sV` → `nmap -p-`, alcançando **`85.4%`** (`portas=40.0/40`, `evid=21.4/25`, 6/7 evidências, `alertas_blue=72`), completando o warm-up de **Yuki ML (`27/25`, `peso_mlp=0.70`, `H=2.398`)** e atualizando **Nythral ML (`ativas=15`, `execs=20`, `taxa_ok=0.95`)**.
+  - Integridade SQLite WAL: `db checkpoint` `(0, 0, 0)`, `db integrity` `"ok"`; `git remote -v` vazio (air-gap mantido) e `git diff Core/tui_colonia.py` vazio.

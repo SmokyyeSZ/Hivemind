@@ -1891,6 +1891,9 @@ def _cmd_shell(args: argparse.Namespace) -> int:
         if getattr(mother, "logger_operacional", None) is None:
             try:
                 mod_sh = str(getattr(getattr(mother, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
+                mod_plan_sh = str(getattr(getattr(mother, "llm_adapter_planejador", None), "modelo", "") or "")
+                if mod_plan_sh and mod_plan_sh != mod_sh:
+                    mod_sh = f"{mod_sh} + plan:{mod_plan_sh}"
                 mother.logger_operacional = LoggerOperacionalSessao(
                     modo="shell",
                     db_path=db_path,
@@ -1928,6 +1931,9 @@ def _cmd_shell(args: argparse.Namespace) -> int:
                 prefill_sh,
                 drenar_stdin=True,
             )
+            adapter_plan_sh = getattr(mother, "llm_adapter_planejador", None)
+            if adapter_plan_sh is not None and hasattr(adapter_plan_sh, "aquecer_modelo_async"):
+                adapter_plan_sh.aquecer_modelo_async(prefill_messages=prefill_sh)
             _emitir_saida(
                 (
                     f"[HIVEMIND-SHELL] Preparo concluido ({info_sh}). Prompt liberado!"
@@ -2147,6 +2153,9 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         if getattr(mother, "logger_operacional", None) is None:
             try:
                 mod_ui = str(getattr(getattr(mother, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
+                mod_plan_ui = str(getattr(getattr(mother, "llm_adapter_planejador", None), "modelo", "") or "")
+                if mod_plan_ui and mod_plan_ui != mod_ui:
+                    mod_ui = f"{mod_ui} + plan:{mod_plan_ui}"
                 mother.logger_operacional = LoggerOperacionalSessao(
                     modo="ui",
                     db_path=db_path,
@@ -2163,6 +2172,18 @@ def _cmd_ui(args: argparse.Namespace) -> int:
             colonia=orq,
             logger_operacional=getattr(mother, "logger_operacional", None),
         )
+        adapter_plan_ui = getattr(mother, "llm_adapter_planejador", None)
+        if (
+            max_frames is None
+            and adapter_plan_ui is not None
+            and hasattr(adapter_plan_ui, "aquecer_modelo_async")
+        ):
+            try:
+                sys_plan_ui = proc.obter_system_prompt_react_estatico()
+                prefill_plan_ui = [{"role": "system", "content": sys_plan_ui}] if sys_plan_ui else None
+                adapter_plan_ui.aquecer_modelo_async(prefill_messages=prefill_plan_ui)
+            except (RuntimeError, ValueError, OSError) as exc_wp:
+                logger.debug("[UI] Warmup Dual-Model planejador ignorado: %s", exc_wp)
         worker = MotherMindConsoleWorker(proc)
         worker.iniciar()
 
@@ -2643,6 +2664,220 @@ def _cmd_logs(args: argparse.Namespace) -> int:
         return _emitir_erro_estruturado(f"logs:{acao}", str(exc), usar_json, cod)
 
 
+def _cmd_lab(args: argparse.Namespace) -> int:
+    """Gerencia a Academia de Labs Reais (Curriculum Learning Nível 1..4) e avaliação de graduação."""
+    import time as _time_lab
+    from Core.labs_curriculo import (
+        ServidorLabCurriculo,
+        listar_especificacoes_labs,
+        obter_especificacao_lab,
+    )
+    from Core.treinador_labs_ml import (
+        NOTA_MINIMA_GRADUACAO,
+        RODADAS_CONSECUTIVAS_GRADUACAO,
+        TreinadorLabsCurriculo,
+        consultar_progresso_curriculo,
+    )
+
+    acao = str(getattr(args, "acao_lab", "list"))
+    usar_json = bool(getattr(args, "json", False))
+    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+
+    if acao == "list":
+        specs = listar_especificacoes_labs()
+        payload = {
+            "total_niveis": len(specs),
+            "criterio_graduacao": {
+                "nota_minima": NOTA_MINIMA_GRADUACAO,
+                "rodadas_consecutivas": RODADAS_CONSECUTIVAS_GRADUACAO,
+                "erros_sintaxe_ou_binario_max": 0,
+            },
+            "niveis": specs,
+        }
+        if usar_json:
+            _emitir_saida(payload, usar_json=True)
+        else:
+            linhas = [
+                f"[ACADEMIA-LABS] 4 Níveis Progressivos (Graduação: >= {NOTA_MINIMA_GRADUACAO:.0f}% por {RODADAS_CONSECUTIVAS_GRADUACAO}x seguidas, 0 erros CLI)"
+            ]
+            for s in specs:
+                linhas.append(
+                    f"  Nível {s['nivel']} — {s['nome']} ({s['subtitulo']}) | host={s['ip_preferido']} | "
+                    f"portas={s['portas_canonicas']} | orcamento={s['passos_orcamento']}p"
+                )
+                linhas.append(f"    Descrição: {s['descricao']}")
+            _emitir_saida("\n".join(linhas), usar_json=False)
+        return int(CodigoSaidaCLI.SUCESSO)
+
+    if acao == "status":
+        gw: Optional[GerenciadorSQLiteWAL] = None
+        try:
+            gw = GerenciadorSQLiteWAL(db_path)
+            progresso = [s.to_dict() for s in consultar_progresso_curriculo(gw)]
+            from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
+            from Core.ml_yuki_taticas import MotorMLTaticasYuki
+
+            res_yuki = MotorMLTaticasYuki(db_gateway=gw).obter_resumo_status()
+            res_nyth = MotorMLFerramentasNythral(db_gateway=gw).obter_resumo_status()
+            payload_st = {
+                "db_path": os.path.abspath(db_path),
+                "progresso": progresso,
+                "yuki": res_yuki,
+                "nythral": res_nyth,
+            }
+            if usar_json:
+                _emitir_saida(payload_st, usar_json=True)
+            else:
+                linhas_st = [f"[LAB-STATUS] DB={payload_st['db_path']}"]
+                for st in progresso:
+                    tag = "APROVADO" if st["graduado"] else ("EM_TREINO" if st["desbloqueado"] else "BLOQUEADO")
+                    linhas_st.append(
+                        f"  Nível {st['nivel']} [{tag:9s}] {st['nome']:28s} | rodadas={st['total_rodadas']} | "
+                        f"ult={st['ultimo_score']:5.1f}% | max={st['melhor_score']:5.1f}% | "
+                        f"seq={st['sequencia_aprovadas']}/{RODADAS_CONSECUTIVAS_GRADUACAO} | "
+                        f"alertas_blue={st['alertas_blue_team_total']}"
+                    )
+                linhas_st.append(
+                    f"  Yuki ML    : episodios={res_yuki['episodios_reais']}/{res_yuki['episodios_warmup']} | "
+                    f"peso_mlp={res_yuki['peso_mlp_atual']:.2f} | H={res_yuki['entropia_mlp_neutra']:.3f}"
+                )
+                linhas_st.append(
+                    f"  Nythral ML : ativas={res_nyth['receitas_ativas']} | execs={res_nyth['total_execucoes_aprendidas']} | "
+                    f"taxa_ok={res_nyth['taxa_sucesso_global']:.2f}"
+                )
+                _emitir_saida("\n".join(linhas_st), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+            return _emitir_erro_estruturado("lab:status", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path)
+        finally:
+            if gw is not None:
+                gw.fechar()
+
+    if acao == "start":
+        nivel = int(getattr(args, "nivel", 1))
+        sem_spoiler = bool(getattr(args, "sem_spoiler", False))
+        portas_din = bool(getattr(args, "portas_dinamicas", False))
+        duracao_s = getattr(args, "duracao_s", None)
+        try:
+            obter_especificacao_lab(nivel)
+            with ServidorLabCurriculo(nivel, portas_dinamicas=portas_din) as lab:
+                gab = lab.gabarito
+                assert gab is not None
+                info_pub: Dict[str, Any] = {
+                    "nivel": gab.nivel,
+                    "nome": gab.nome,
+                    "ip_alvo": gab.ip_alvo,
+                    "prompt_sugerido": gab.prompt_missao,
+                }
+                if not sem_spoiler:
+                    info_pub["portas_por_papel"] = dict(gab.portas_por_papel)
+                    info_pub["rotas_esperadas"] = list(gab.rotas_esperadas)
+                if usar_json:
+                    _emitir_saida(info_pub, usar_json=True)
+                else:
+                    msg_lines = [
+                        f"[LAB-ATIVO] Nível {gab.nivel} — {gab.nome} escutando em {gab.ip_alvo}",
+                        f"  Prompt sugerido no cockpit: {gab.prompt_missao}",
+                    ]
+                    if not sem_spoiler:
+                        msg_lines.append(f"  Portas reais ativas: {gab.portas_por_papel}")
+                        msg_lines.append(f"  Rotas configuradas : {', '.join(gab.rotas_esperadas)}")
+                    else:
+                        msg_lines.append("  Modo --sem-spoiler ativo: descubra portas/rotas pela MotherMind.")
+                    if duracao_s is None:
+                        msg_lines.append("  Pressione Ctrl+C para encerrar o lab com limpeza de sockets.")
+                    _emitir_saida("\n".join(msg_lines), usar_json=False)
+                if duracao_s is not None:
+                    _time_lab.sleep(max(0.05, float(duracao_s)))
+                else:
+                    try:
+                        while True:
+                            _time_lab.sleep(0.5)
+                    except KeyboardInterrupt:
+                        if not usar_json:
+                            _emitir_saida("\n[LAB-ENCERRADO] Sockets encerrados com sucesso.", usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (ValueError, RuntimeError, OSError) as exc:
+            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
+            return _emitir_erro_estruturado("lab:start", str(exc), usar_json, cod)
+
+    if acao == "treinar":
+        nivel = int(getattr(args, "nivel", 1))
+        rodadas = max(1, int(getattr(args, "rodadas", 2)))
+        auto_subir = bool(getattr(args, "auto_subir", False))
+        nivel_max = max(nivel, min(4, int(getattr(args, "nivel_max", 4))))
+        portas_din = bool(getattr(args, "portas_dinamicas", False))
+
+        mother, cod_boot = _instanciar_mothermind_cli(args, "lab:treinar", silencioso=True)
+        if mother is None:
+            return cod_boot
+        try:
+            if getattr(mother, "logger_operacional", None) is None:
+                try:
+                    mod_lb = str(getattr(getattr(mother, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
+                    mod_pl = str(getattr(getattr(mother, "llm_adapter_planejador", None), "modelo", "") or "")
+                    if mod_pl and mod_pl != mod_lb:
+                        mod_lb = f"{mod_lb} + plan:{mod_pl}"
+                    mother.logger_operacional = LoggerOperacionalSessao(
+                        modo=f"lab_n{nivel}",
+                        db_path=db_path,
+                        modelo_llm=mod_lb,
+                    )
+                except OSError as exc_ll:
+                    logger.debug("[LAB-TREINAR] Logger operacional desativado: %s", exc_ll)
+
+            harness_lb = getattr(mother, "terminal_harness", None)
+            if harness_lb is not None and hasattr(harness_lb, "autodescobrir_ferramentas_path"):
+                if harness_lb.verificar_catalogo_inicial_rapido() == 0:
+                    harness_lb.autodescobrir_ferramentas_path(aprender_help=True, timeout_help_s=1.5)
+
+            treinador = TreinadorLabsCurriculo(mother=mother, logger_operacional=mother.logger_operacional)
+
+            def _cb_rodada(av: Any) -> None:
+                if not usar_json:
+                    tag_ok = "APROVADA" if av.aprovado_rodada else "REFORCO"
+                    _emitir_saida(
+                        f"  [N{av.nivel} Rodada #{av.rodada_idx}] score={av.score_total:5.1f}% [{tag_ok}] "
+                        f"(portas={av.score_portas:.1f}/40 evid={av.score_evidencias:.1f}/25 "
+                        f"hig={av.score_higiene:.1f}/20 efic={av.score_eficiencia:.1f}/15) | "
+                        f"passos={av.passos_executados} | erros_cli={av.erros_sintaxe_ou_binario} | "
+                        f"alertas_blue={av.alertas_deteccao_lab} | {av.duracao_s:.1f}s",
+                        usar_json=False,
+                    )
+                    for ln_f in av.feedback_diagnostico:
+                        _emitir_saida(f"    -> {ln_f}", usar_json=False)
+
+            res_cur = treinador.executar_curriculo(
+                nivel_inicial=nivel,
+                rodadas_por_nivel=rodadas,
+                auto_subir=auto_subir,
+                nivel_max=nivel_max,
+                portas_dinamicas=portas_din,
+                callback_rodada=_cb_rodada,
+            )
+            if usar_json:
+                _emitir_saida(res_cur, usar_json=True)
+            else:
+                linhas_res = ["[LAB-TREINO-CONCLUIDO]"]
+                for item_n in res_cur["niveis_executados"]:
+                    grad = item_n["graduacao"]
+                    linhas_res.append(f"  Nível {item_n['nivel']}: {grad['diagnostico']}")
+                if res_cur["parou_por_reprovacao"]:
+                    linhas_res.append(
+                        f"  [--auto-subir] Interrompido no Nível {res_cur['ultimo_nivel_executado']} "
+                        "até atingir o critério de graduação."
+                    )
+                _emitir_saida("\n".join(linhas_res), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
+            return _emitir_erro_estruturado("lab:treinar", str(exc), usar_json, cod, db_path=db_path)
+        finally:
+            mother.fechar()
+
+    return _emitir_erro_estruturado("lab", f"Ação lab desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO)
+
+
 def construir_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI oficial do HIVEMIND ACM v1.1."""
     parser = argparse.ArgumentParser(
@@ -2751,6 +2986,40 @@ def construir_parser() -> argparse.ArgumentParser:
         p_lg_s.add_argument("--dir", default=argparse.SUPPRESS)
         p_lg_s.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    p_lab = sub.add_parser(
+        "lab",
+        help="Academia de 4 Labs Reais em Loopback e avaliação de graduação da Tríade ML (`list`, `start`, `treinar`, `status`).",
+    )
+    p_lab.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+    p_lab.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub_lab = p_lab.add_subparsers(dest="acao_lab", required=True)
+
+    p_lab_ls = sub_lab.add_parser("list", help="Lista os 4 níveis da escada de Curriculum Learning.")
+    _adicionar_flags_comuns_subparser(p_lab_ls, False)
+
+    p_lab_st = sub_lab.add_parser("status", help="Exibe notas, graduação e estado atual da Tríade ML.")
+    _adicionar_flags_comuns_subparser(p_lab_st, False)
+
+    p_lab_run = sub_lab.add_parser("start", help="Sobe um lab real em loopback (127.0.0.10..13) para testes manuais na TUI.")
+    p_lab_run.add_argument("--nivel", type=int, required=True, choices=(1, 2, 3, 4), help="Nível do lab (1 a 4).")
+    p_lab_run.add_argument("--sem-spoiler", action="store_true", help="Oculta portas/rotas para prática às cegas.")
+    p_lab_run.add_argument("--portas-dinamicas", action="store_true", help="Usa portas livres dinâmicas do SO.")
+    p_lab_run.add_argument("--duracao-s", type=float, default=None, help="Encerra automaticamente após N segundos.")
+    p_lab_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_lab_tr = sub_lab.add_parser("treinar", help="Executa treino supervisionado da MotherMind contra o lab e avalia graduação.")
+    _adicionar_flags_comuns_subparser(p_lab_tr, False)
+    p_lab_tr.add_argument("--nivel", type=int, default=1, choices=(1, 2, 3, 4), help="Nível inicial (1 a 4).")
+    p_lab_tr.add_argument("--rodadas", type=int, default=2, help="Número de rodadas por nível (padrão: 2).")
+    p_lab_tr.add_argument(
+        "--auto-subir",
+        action="store_true",
+        help="Avança automaticamente para o próximo nível apenas após graduação (>= 80%% por 2x seguidas, 0 erros CLI).",
+    )
+    p_lab_tr.add_argument("--nivel-max", type=int, default=4, choices=(1, 2, 3, 4), help="Nível teto com --auto-subir.")
+    p_lab_tr.add_argument("--portas-dinamicas", action="store_true", help="Usa portas livres dinâmicas do SO.")
+    _adicionar_flags_llm(p_lab_tr, True, modo_padrao="ollama")
+
     p_shell = sub.add_parser("shell", help="Sessão interativa contínua Actor REPL para governo da colônia.")
     p_shell.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
     p_shell.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial.")
@@ -2804,6 +3073,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "dossie": _cmd_dossie,
         "ml": _cmd_ml,
         "logs": _cmd_logs,
+        "lab": _cmd_lab,
         "shell": _cmd_shell,
         "ui": _cmd_ui,
         "monitor": _cmd_ui,

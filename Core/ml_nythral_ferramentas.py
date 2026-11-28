@@ -57,6 +57,9 @@ class ContextoFerramentaML:
     caminho_wordlist: str = ""
     rate_limit_policy: int = 0
     timeout_max_policy: float = 0.0
+    portas_conhecidas: int = 0
+    porta_http_alvo: Optional[int] = None
+    esquema_http_alvo: str = "http"
 
     def como_vetor(self) -> List[float]:
         return [
@@ -242,7 +245,7 @@ def _receitas_seed_iniciais() -> Tuple[Tuple[str, str, Tuple[str, ...], float, T
         (
             "curl:headers_http",
             "curl",
-            ("-sS", "-I", "-m", "5", "http://{alvo}/"),
+            ("-s", "-S", "-I", "-m", "5", "http://{alvo}/"),
             15.0,
             (),
             [0.30, 0.10, 0.15, -0.05, 0.0, 0.60, 0.0, 0.0, 0.0, 0.15],
@@ -250,7 +253,7 @@ def _receitas_seed_iniciais() -> Tuple[Tuple[str, str, Tuple[str, ...], float, T
         (
             "curl:robots_e_corpo",
             "curl",
-            ("-sS", "-i", "-m", "5", "http://{alvo}/robots.txt"),
+            ("-s", "-S", "-i", "-m", "5", "http://{alvo}/robots.txt"),
             15.0,
             (),
             [0.15, 0.05, 0.10, 0.0, 0.0, 0.45, 0.0, 0.0, 0.0, 0.20],
@@ -308,7 +311,7 @@ def _receitas_seed_iniciais() -> Tuple[Tuple[str, str, Tuple[str, ...], float, T
             "tcp_sonda",
             (),
             15.0,
-            (),
+            ("requer_porta_conhecida",),
             [0.25, 0.10, 0.20, 0.0, 0.25, 0.10, 0.10, 0.0, 0.0, 0.10],
         ),
     )
@@ -471,6 +474,18 @@ class MotorMLFerramentasNythral:
                     )
                     self._receitas[rid] = rec
                     novas.append(rec)
+                else:
+                    rec_ex = self._receitas[rid]
+                    alterada = False
+                    if rec_ex.origem == "seed" and prereqs and tuple(rec_ex.prerequisitos) != tuple(prereqs):
+                        rec_ex.prerequisitos = tuple(prereqs)
+                        alterada = True
+                    if rec_ex.origem == "seed" and "-sS" in rec_ex.args_template and tuple(rec_ex.args_template) != tuple(args_t):
+                        rec_ex.args_template = tuple(args_t)
+                        alterada = True
+                    if alterada:
+                        rec_ex.atualizado_em = agora
+                        novas.append(rec_ex)
         if novas and self.db_gateway is not None:
             for rec in novas:
                 self._persistir_receita(rec)
@@ -559,6 +574,13 @@ class MotorMLFerramentasNythral:
                 return False
             if req == "requer_cidr" and "/" not in str(alvo or ""):
                 return False
+            if (
+                req == "requer_porta_conhecida"
+                and int(ctx.portas_conhecidas) <= 0
+                and ctx.tem_http < 0.5
+                and ctx.tem_ssh < 0.5
+            ):
+                return False
         return True
 
     @staticmethod
@@ -569,10 +591,24 @@ class MotorMLFerramentasNythral:
     ) -> Tuple[str, ...]:
         alvo_s = str(alvo or "127.0.0.1").strip() or "127.0.0.1"
         wl_s = str(ctx.caminho_wordlist or "Artefatos_Lab/wordlists/web_padrao.txt").strip()
+        esquema = str(getattr(ctx, "esquema_http_alvo", "http") or "http").strip().lower()
+        if esquema not in ("http", "https"):
+            esquema = "http"
+        porta_web = getattr(ctx, "porta_http_alvo", None)
+        if porta_web is not None and int(porta_web) not in (80, 443):
+            alvo_http = f"{alvo_s}:{int(porta_web)}"
+        else:
+            alvo_http = alvo_s
         out: List[str] = []
         for tok in args_template:
-            s = str(tok).replace("{alvo}", alvo_s).replace("{wordlist}", wl_s)
+            s = str(tok)
+            if "http://{alvo}" in s:
+                s = s.replace("http://{alvo}", f"{esquema}://{alvo_http}")
+            s = s.replace("{alvo}", alvo_s).replace("{wordlist}", wl_s)
             out.append(s)
+        if esquema == "https" and any(a.startswith("https://") for a in out) and "-k" not in out:
+            if any(a in ("-I", "-i", "-sS") for a in out):
+                out.insert(0, "-k")
         if ctx.rate_limit_policy > 0 and "--min-rate" in out:
             idx_r = out.index("--min-rate")
             if idx_r + 1 < len(out):
@@ -651,6 +687,7 @@ class MotorMLFerramentasNythral:
         duracao_ms: float,
         evidencias_novas: int = 0,
         timeout_s: float = 30.0,
+        redundante: bool = False,
     ) -> float:
         """Calcula recompensa empírica R_nythral em [-1.0, +1.0]."""
         causa_u = str(causa or "").upper()
@@ -660,6 +697,8 @@ class MotorMLFerramentasNythral:
             return -0.55 if evidencias_novas == 0 else -0.10
         if causa_u != "SUCESSO" or (rc is not None and int(rc) != 0):
             return -0.65
+        if redundante and int(evidencias_novas) <= 0:
+            return -0.15
         base = 0.35
         yield_bonus = 0.45 * min(1.0, max(0, int(evidencias_novas)) / 3.0)
         denom_ms = max(1000.0, float(timeout_s) * 1000.0)
@@ -741,6 +780,7 @@ class MotorMLFerramentasNythral:
         receita_id: Optional[str] = None,
         timeout_s: float = 30.0,
         origem_promocao: str = "descoberta_llm",
+        redundante: bool = False,
     ) -> Dict[str, Any]:
         """
         Atualiza LinUCB via Sherman-Morrison + penalidades de flag e promove receitas
@@ -757,6 +797,7 @@ class MotorMLFerramentasNythral:
             duracao_ms=duracao_ms,
             evidencias_novas=evidencias_novas,
             timeout_s=timeout_s,
+            redundante=redundante,
         )
         sucesso = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
         x = ctx.como_vetor()

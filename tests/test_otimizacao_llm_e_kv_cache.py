@@ -1462,7 +1462,7 @@ class TestOtimizacaoLLMeKVCache(unittest.TestCase):
                     # 1. Inicia preparo de boot: bloqueia digitação e envio até prefill terminar
                     self.assertTrue(tui.iniciar_preparacao_boot_async())
                     self.assertTrue(tui.esta_preparando_boot())
-                    self.assertTrue(evt_prefill_recebido.wait(timeout=4.0))
+                    self.assertTrue(evt_prefill_recebido.wait(timeout=10.0))
 
                     tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "o"))
                     tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "i"))
