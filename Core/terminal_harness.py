@@ -1913,9 +1913,14 @@ class TerminalToolHarness:
                     alvo_h, porta_sug = alvo_raw_nc.split(":", 1)
                 elif "/" in alvo_raw_nc and not re.search(r"/\d{1,2}$", alvo_raw_nc):
                     alvo_h = alvo_raw_nc.split("/", 1)[0]
+                nota_p_nc = (
+                    " ATENCAO: no ncat, '-p' define porta de ORIGEM local (source port), nao a porta de destino!"
+                    if "-p" in args_s
+                    else ""
+                )
                 return (
-                    f"[PREREQ-VETO] Pré-requisito ausente para '{nome}': informe a porta alvo "
-                    f"(ex.: args=['-v', '-z', '-w', '2', '{alvo_h}', '{porta_sug}'] ou use nmap/curl)."
+                    f"[PREREQ-VETO] Pré-requisito ausente para '{nome}': informe a porta alvo posicional "
+                    f"(ex.: args=['-v', '-z', '-w', '2', '{alvo_h}', '{porta_sug}'] ou use nmap/curl).{nota_p_nc}"
                 )
             return None
 

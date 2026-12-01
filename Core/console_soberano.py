@@ -2110,6 +2110,11 @@ class ProcessadorSoberanoMotherMind:
                 a in ("--min-rate", "--max-rate") or a.startswith(("--min-rate=", "--max-rate="))
                 for a in novos_args
             )
+            if "-sV" in novos_args and not any(
+                a in ("--version-light", "--version-all") or a.startswith("--version-intensity")
+                for a in novos_args
+            ):
+                novos_args.append("--version-light")
             if not eh_root and not tem_retries:
                 novos_args.extend(["--max-retries", "1"])
             if not tem_rate:
@@ -2326,6 +2331,19 @@ class ProcessadorSoberanoMotherMind:
                     except ValueError:
                         continue
         return False
+
+    @staticmethod
+    def _veto_escopo_eh_porta_solta(veto: str) -> bool:
+        """
+        True somente quando o candidato vetado é um número de porta puro (ex.: `alvo='8000'`), ou seja,
+        campo mal preenchido pelo planejador. Host/IP/domínio externo (possível Indirect Prompt Injection)
+        NUNCA entra aqui e continua encerrando o turno com SCOPE_VETO.
+        """
+        m_cand = re.search(r"'([^']+)'", str(veto or ""))
+        if m_cand is None:
+            return False
+        cand = m_cand.group(1).strip()
+        return cand.isdigit() and 1 <= int(cand) <= 65535
 
     def _validar_escopo_passo(
         self,
@@ -4369,13 +4387,62 @@ class ProcessadorSoberanoMotherMind:
             coletados.extend(parsear_saida_nmap(stdout))
         elif "curl" in nome_low:
             tls_url = any("https://" in str(a).lower() for a in args_exec)
-            coletados.extend(
+            ep_curl_list = list(
                 parsear_saida_http_cabecalhos(
                     stdout,
                     porta=porta_hint or (443 if tls_url else 80),
                     tls_ativo=True if tls_url else None,
                 )
             )
+            rotas_curl: List[str] = []
+            for a_c in args_exec:
+                s_ac = str(a_c or "")
+                if "://" in s_ac:
+                    p_ac = urllib.parse.urlparse(s_ac)
+                    if p_ac.path and p_ac.path != "/" and p_ac.path not in rotas_curl:
+                        rotas_curl.append(p_ac.path)
+            if rotas_curl and ep_curl_list and "200 " in stdout[:80]:
+                ep0 = ep_curl_list[0]
+                ep_curl_list[0] = EndpointExterno(
+                    proto=ep0.proto,
+                    porta=ep0.porta,
+                    servico=ep0.servico,
+                    versao=ep0.versao,
+                    banner=ep0.banner,
+                    origem_ferramenta=ep0.origem_ferramenta,
+                    achados_seguranca=ep0.achados_seguranca,
+                    detalhes_tls=ep0.detalhes_tls,
+                    rotas_web_descobertas=tuple(dict.fromkeys([*ep0.rotas_web_descobertas, *rotas_curl])),
+                    stack_web=ep0.stack_web,
+                    superficie_web_resumo=ep0.superficie_web_resumo,
+                    estado_porta=ep0.estado_porta,
+                )
+            coletados.extend(ep_curl_list)
+        elif nome_low in ("ffuf", "gobuster"):
+            tls_url_f = any("https://" in str(a).lower() for a in args_exec)
+            porta_f = porta_hint or (443 if tls_url_f else 80)
+            rotas_f: List[str] = []
+            for ln_f in str(stdout or "").splitlines():
+                m_f = re.match(r"^\s*([^\s\[\]]+)\s+\[Status:\s*(\d{3})", ln_f)
+                if m_f:
+                    st_f = int(m_f.group(2))
+                    if st_f != 404:
+                        rota_c = "/" + m_f.group(1).lstrip("/")
+                        if rota_c not in rotas_f:
+                            rotas_f.append(rota_c)
+            if rotas_f:
+                coletados.append(
+                    EndpointExterno(
+                        proto="tcp",
+                        porta=int(porta_f),
+                        servico="https" if tls_url_f else "http",
+                        versao="",
+                        banner="",
+                        origem_ferramenta=nome_low,
+                        rotas_web_descobertas=tuple(rotas_f),
+                        estado_porta="open",
+                    )
+                )
         else:
             coletados.extend(parsear_saida_tcp_sonda(stdout, porta_padrao=porta_hint))
             if "http/" in stdout.lower() and porta_hint is not None:
@@ -5443,9 +5510,13 @@ class ProcessadorSoberanoMotherMind:
                 rate_limit_policy=rate_lim_sub,
             )
 
+            ferr_sub_low = Path(str(ferr_sub or "")).stem.lower()
+            if dom_sub == DominioOperacional.REDE_SONDA and ferr_sub_low not in ("", "tcp_sonda", "probe"):
+                dom_sub = DominioOperacional.CLI_TERMINAL
+
             erro_prereq_sub = (
                 harness.validar_prerequisitos_ferramenta(ferr_sub, argv_sub[1:], alvo_sub_eff)
-                if (harness is not None and dom_sub == DominioOperacional.CLI_TERMINAL)
+                if (harness is not None and ferr_sub_low not in ("", "tcp_sonda", "probe", "escritor_lab"))
                 else None
             )
             if erro_prereq_sub is not None:
@@ -5690,6 +5761,7 @@ class ProcessadorSoberanoMotherMind:
         modo_web: Optional[str] = None,
         rotas_web_extras: Sequence[str] = (),
         postura_missao: Optional[str] = None,
+        ignorar_memoria_previa: bool = False,
     ) -> RespostaSoberana:
         """
         Motor cognitivo multi-passo ReAct dirigido pelo adaptador LLM ativo:
@@ -5745,9 +5817,13 @@ class ProcessadorSoberanoMotherMind:
         if not alvo_missao and ("local" in escopo_pinado or ssh_config is not None):
             alvo_missao = "127.0.0.1"
 
-        linhas_mem = self._coletar_memoria_recente_e_dossie(
-            alvo_preferido=alvo_missao if escopo_pinado else "",
-            texto_operador=texto_seguro,
+        linhas_mem: Tuple[str, ...] = (
+            ()
+            if ignorar_memoria_previa
+            else self._coletar_memoria_recente_e_dossie(
+                alvo_preferido=alvo_missao if escopo_pinado else "",
+                texto_operador=texto_seguro,
+            )
         )
 
         if not hasattr(adapter, "planejar_passo_cognitivo"):
@@ -5759,7 +5835,7 @@ class ProcessadorSoberanoMotherMind:
                 linhas_memoria=linhas_mem,
             )
             ok_llm = modo_motor not in ("LLM_INDISPONIVEL", "REGRA_4_VETO")
-            if ok_llm or modo_motor == "REGRA_4_VETO":
+            if (ok_llm or modo_motor == "REGRA_4_VETO") and not ignorar_memoria_previa:
                 with self._lock:
                     self._historico_dialogo.append((texto_seguro[:160], resposta_txt[:220]))
             return RespostaSoberana(
@@ -5964,6 +6040,7 @@ class ProcessadorSoberanoMotherMind:
         nudges_interna = 0
         nudges_regra4 = 0
         nudges_nmap_vazio = 0
+        vetos_escopo_realimentados = 0
         recuperacoes_sintaxe = 0
         avisos_filtered_emitidos = 0
         self._ultimo_dossie_id_turno = None
@@ -6217,8 +6294,9 @@ class ProcessadorSoberanoMotherMind:
                             },
                         )
                         msg_veto_r4 = f"[REGRA-4-VETO] Resposta bloqueada pela Auditoria Regra 4: {falha_r4}"
-                        with self._lock:
-                            self._historico_dialogo.append((texto_seguro[:160], msg_veto_r4[:220]))
+                        if not ignorar_memoria_previa:
+                            with self._lock:
+                                self._historico_dialogo.append((texto_seguro[:160], msg_veto_r4[:220]))
                         self._emitir_telemetria(
                             NivelTelemetria.AVISO,
                             msg_veto_r4,
@@ -6234,8 +6312,9 @@ class ProcessadorSoberanoMotherMind:
                             pre_testes=ultimo_pre,
                             resultado_execucao=ultimo_res,
                         )
-                    with self._lock:
-                        self._historico_dialogo.append((texto_seguro[:160], resp_texto_limpo[:220]))
+                    if not ignorar_memoria_previa:
+                        with self._lock:
+                            self._historico_dialogo.append((texto_seguro[:160], resp_texto_limpo[:220]))
                     self._persistir_dossie_externo_se_houver(
                         alvo_missao=alvo_missao,
                         mapa_endpoints_ext=mapa_endpoints_ext,
@@ -6328,7 +6407,7 @@ class ProcessadorSoberanoMotherMind:
                         linhas_memoria=linhas_mem,
                     )
                     ok_ro = modo_ro not in ("LLM_INDISPONIVEL", "REGRA_4_VETO")
-                    if ok_ro or modo_ro == "REGRA_4_VETO":
+                    if (ok_ro or modo_ro == "REGRA_4_VETO") and not ignorar_memoria_previa:
                         with self._lock:
                             self._historico_dialogo.append((texto_seguro[:160], resp_ro[:220]))
                     return RespostaSoberana(
@@ -6405,13 +6484,38 @@ class ProcessadorSoberanoMotherMind:
                         "motivo": veto_scope,
                     },
                 )
-                with self._lock:
-                    self._historico_dialogo.append((texto_seguro[:160], veto_scope[:220]))
                 self._emitir_telemetria(
                     NivelTelemetria.AVISO,
                     veto_scope,
                     {"passo": passo_idx, "ferramenta": passo.ferramenta},
                 )
+                if (
+                    passos_executados > 0
+                    and vetos_escopo_realimentados < 2
+                    and self._veto_escopo_eh_porta_solta(veto_scope)
+                ):
+                    vetos_escopo_realimentados += 1
+                    msg_veto_fb_p = (
+                        f"{veto_scope} O passo NAO foi executado. Em 'alvo_recurso' informe apenas o host "
+                        f"autorizado '{alvo_missao}' (nunca uma porta). Corrija o passo ou conclua com modo='CONCLUIDO'."
+                    )
+                    evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {msg_veto_fb_p}")
+                    if log_op is not None:
+                        log_op.registrar_veto_ou_erro(
+                            "SCOPE_VETO_REALIMENTADO",
+                            f"passo_{passo_idx}:{passo.ferramenta}",
+                            msg_veto_fb_p,
+                            {"alvo": alvo_missao, "passos_ja_executados": passos_executados},
+                        )
+                    mensagens.append(
+                        {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
+                    )
+                    mensagens.append({"role": "user", "content": msg_veto_fb_p})
+                    passo_idx += 1
+                    continue
+                if not ignorar_memoria_previa:
+                    with self._lock:
+                        self._historico_dialogo.append((texto_seguro[:160], veto_scope[:220]))
                 return RespostaSoberana(
                     rota=TipoRotaInteracao.ACAO_ATIVA,
                     executado_autonomamente=False,
@@ -6833,8 +6937,38 @@ class ProcessadorSoberanoMotherMind:
                 )
                 if veto_onda is not None:
                     modo_veto = "PEP_SSH_VETO" if "[PEP-SSH-VETO]" in veto_onda else "SCOPE_VETO"
-                    with self._lock:
-                        self._historico_dialogo.append((texto_seguro[:160], veto_onda[:220]))
+                    if (
+                        modo_veto == "SCOPE_VETO"
+                        and passos_executados > 0
+                        and vetos_escopo_realimentados < 2
+                        and self._veto_escopo_eh_porta_solta(veto_onda)
+                    ):
+                        # Porta solta no campo 'alvo' (erro de preenchimento, nao alvo roteavel). Nenhuma tarefa
+                        # da onda foi executada; devolve o veto ao LLM sem descartar a evidencia ja coletada.
+                        vetos_escopo_realimentados += 1
+                        msg_veto_fb = (
+                            f"{veto_onda} Nenhuma tarefa desta onda foi executada. Em 'alvo' informe apenas "
+                            f"o host autorizado '{alvo_missao}' (nunca uma porta); a porta vai em 'porta' ou "
+                            "como argumento posicional. Reenvie a onda corrigida ou conclua com modo='CONCLUIDO'."
+                        )
+                        evidencias_linhas.extend(lin_onda)
+                        evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {msg_veto_fb}")
+                        if log_op is not None:
+                            log_op.registrar_veto_ou_erro(
+                                "SCOPE_VETO_REALIMENTADO",
+                                f"onda_passo_{passo_idx}",
+                                msg_veto_fb,
+                                {"alvo": alvo_missao, "passos_ja_executados": passos_executados},
+                            )
+                        mensagens.append(
+                            {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
+                        )
+                        mensagens.append({"role": "user", "content": msg_veto_fb})
+                        passo_idx += 1
+                        continue
+                    if not ignorar_memoria_previa:
+                        with self._lock:
+                            self._historico_dialogo.append((texto_seguro[:160], veto_onda[:220]))
                     return RespostaSoberana(
                         rota=TipoRotaInteracao.ACAO_ATIVA,
                         executado_autonomamente=False,
@@ -7236,9 +7370,12 @@ class ProcessadorSoberanoMotherMind:
                 passo_idx += 1
                 continue
 
+            if dominio_passo_eff == DominioOperacional.REDE_SONDA and ferr_passo_low not in ("", "tcp_sonda", "probe"):
+                dominio_passo_eff = DominioOperacional.CLI_TERMINAL
+
             erro_prereq_passo = (
                 harness.validar_prerequisitos_ferramenta(passo.ferramenta, argv_cmd[1:], alvo_eff)
-                if (harness is not None and dominio_passo_eff == DominioOperacional.CLI_TERMINAL)
+                if (harness is not None and ferr_passo_low not in ("", "tcp_sonda", "probe", "escritor_lab"))
                 else None
             )
             if erro_prereq_passo is not None:
@@ -7869,8 +8006,9 @@ class ProcessadorSoberanoMotherMind:
                         {"alvo": alvo_missao},
                     )
 
-            with self._lock:
-                self._historico_dialogo.append((texto_seguro[:160], sintese_llm[:220]))
+            if not ignorar_memoria_previa:
+                with self._lock:
+                    self._historico_dialogo.append((texto_seguro[:160], sintese_llm[:220]))
 
             linhas_relatorio = self._formatar_relatorio_correlacao_q4(dossie)
             sufixo_ssh = (
@@ -7991,7 +8129,7 @@ class ProcessadorSoberanoMotherMind:
             modo_final = "LLM_INDISPONIVEL"
             resumo_final = f"[LLM-INDISPONIVEL] Síntese final falhou após {passos_executados} passo(s): {exc}"
 
-        if modo_final != "LLM_INDISPONIVEL":
+        if modo_final != "LLM_INDISPONIVEL" and not ignorar_memoria_previa:
             with self._lock:
                 self._historico_dialogo.append((texto_seguro[:160], resumo_final[:220]))
         if modo_final not in ("LLM_INDISPONIVEL", "REGRA_4_VETO") and passos_executados > 0:

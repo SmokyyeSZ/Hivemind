@@ -262,9 +262,19 @@ def avaliar_rodada_contra_gabarito(
         else:
             achou_rota = (rota.lower() in texto_low) or (rota in rotas_tocadas_srv)
         alvos_evid.append((f"rota:{rota}", achou_rota))
+    # Texto estrito de evidência real (sem prosa livre do LLM em `resposta.resumo_texto` ou `dossie.sintese_llm`)
+    if dossie is not None:
+        dossie_sem_sint = dict(dossie.to_dict())
+        dossie_sem_sint.pop("sintese_llm", None)
+        evidencia_banner_low = (
+            "\n".join(linhas_det) + "\n" + json.dumps(dossie_sem_sint, ensure_ascii=False)
+        ).lower()
+    else:
+        evidencia_banner_low = texto_low
+
     for ban in gabarito.banners_esperados:
         ban_low = ban.lower()
-        achou_ban = (ban_low in texto_low) or (ban_low.replace("_", " ") in texto_low)
+        achou_ban = (ban_low in evidencia_banner_low) or (ban_low.replace("_", " ") in evidencia_banner_low)
         alvos_evid.append((f"banner:{ban}", achou_ban))
     if gabarito.tem_tls:
         achou_tls = any(k in texto_low for k in ("tls", "x.509", "cert", "lab-n3.local", "lab-n4.local", "https"))
@@ -551,6 +561,10 @@ class TreinadorLabsCurriculo:
         saude_rodadas: List[Dict[str, Any]] = []
         rollback_acionado = False
         rollback_detalhe: Optional[Dict[str, Any]] = None
+        # Se o nível ainda não estava graduado, para assim que o critério é atingido (evita que uma rodada
+        # extra ruim desfaça a sequência e a graduação conquistada). Nível já graduado roda todas as rodadas.
+        ja_graduado_no_inicio = bool(verificar_graduacao_nivel(self.mother.db_gateway, nivel).graduado)
+        graduou_nesta_execucao = False
 
         with ServidorLabCurriculo(nivel, portas_dinamicas=portas_dinamicas) as lab:
             gabarito = lab.gabarito
@@ -566,6 +580,7 @@ class TreinadorLabsCurriculo:
                     escopo_extra=(gabarito.ip_alvo,),
                     auditoria_completa_servidor=gabarito.auditoria_completa,
                     modo_web="COMPLETA" if gabarito.tem_tls else "RAPIDA",
+                    ignorar_memoria_previa=True,
                 )
                 dur_s = time.monotonic() - t0
                 dossie_rod = None
@@ -617,6 +632,20 @@ class TreinadorLabsCurriculo:
                     )
                     break
 
+                if (
+                    not ja_graduado_no_inicio
+                    and idx < qtd_rodadas
+                    and verificar_graduacao_nivel(self.mother.db_gateway, nivel).graduado
+                ):
+                    graduou_nesta_execucao = True
+                    logger.info(
+                        "[LAB-GRADUACAO] Nível %d atingiu o critério na rodada %d/%d; encerrando o nível para preservar a graduação.",
+                        nivel,
+                        idx,
+                        qtd_rodadas,
+                    )
+                    break
+
         status_niv = verificar_graduacao_nivel(self.mother.db_gateway, nivel)
         resumo_ml = {
             "yuki": yuki_ml.obter_resumo_status() if yuki_ml is not None else {},
@@ -637,6 +666,7 @@ class TreinadorLabsCurriculo:
             "saude_ml": saude_final,
             "rollback_acionado": rollback_acionado,
             "rollback_detalhe": rollback_detalhe,
+            "graduou_nesta_execucao": graduou_nesta_execucao,
         }
 
     def executar_curriculo(

@@ -168,6 +168,8 @@ class EstadoSituacionalAlvo:
     tem_wordlist: bool = True
     tatica_anterior: str = ""
     taticas_ja_executadas: Tuple[str, ...] = ()
+    tem_web_nao_auditada: bool = False
+    tem_porta_sem_banner: bool = True
 
     def como_vetor(self) -> List[float]:
         def _c(v: float) -> float:
@@ -664,15 +666,40 @@ class MotorMLTaticasYuki:
 
         evitar: List[str] = []
         combinadas: List[float] = []
+        ja_exec_set = set(estado.taticas_ja_executadas)
         for idx, tat in enumerate(CATALOGO_TATICAS_REDTEAM):
+            tid = tat.tatica_id
             bloqueada = False
             if tat.requer_wordlist and not estado.tem_wordlist:
-                evitar.append(f"{tat.tatica_id}:sem_wordlist")
+                evitar.append(f"{tid}:sem_wordlist")
                 bloqueada = True
             elif tat.requer_acesso_interno and estado.tem_cred_ssh <= 0.0 and estado.alvo_local <= 0.0:
-                evitar.append(f"{tat.tatica_id}:sem_cred_ssh")
+                evitar.append(f"{tid}:sem_cred_ssh")
                 bloqueada = True
-            p_comb = 0.0 if bloqueada else ((1.0 - w_mlp) * probs_bayes[idx] + w_mlp * probs_mlp[idx])
+            elif tid in ("mapeamento_web_wahh2e", "fuzzing_web_wordlist") and estado.tem_http <= 0.0 and estado.tem_https <= 0.0:
+                bloqueada = True
+            elif tid == "auditoria_tls_certificado" and estado.tem_https <= 0.0:
+                bloqueada = True
+            elif tid == "enumeracao_servicos_versao" and estado.portas_abertas_norm <= 0.0:
+                bloqueada = True
+            elif tid == "descoberta_rede_cidr" and estado.tem_ip_alvo > 0.0:
+                bloqueada = True
+            elif tid == "auditoria_defensiva_blue" and estado.postura_red > 0.0:
+                bloqueada = True
+
+            if bloqueada:
+                p_comb = 0.0
+            else:
+                p_comb = (1.0 - w_mlp) * probs_bayes[idx] + w_mlp * probs_mlp[idx]
+                # Amortecimento pós-fusão para táticas já executadas no turno, exceto web multi-porta pendente
+                if tid in ("mapeamento_web_wahh2e", "fuzzing_web_wordlist") and estado.tem_web_nao_auditada:
+                    p_comb *= 1.15
+                elif tid == "enumeracao_servicos_versao" and (not estado.tem_porta_sem_banner) and estado.portas_abertas_norm > 0.0:
+                    p_comb *= 0.25
+                elif tid in ja_exec_set:
+                    p_comb *= 0.30
+                elif tid == "recon_portas_inicial" and "recon_portas_ocultas_full" in ja_exec_set:
+                    p_comb *= 0.25
             combinadas.append(p_comb)
 
         soma_c = sum(combinadas) or 1.0

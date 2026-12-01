@@ -136,25 +136,34 @@ class CoordenadorTriadeML:
         waf_sinal = 0.0
         porta_http_sel: Optional[int] = None
         esquema_http_sel = "http"
+        portas_http_cands: List[Tuple[int, str, bool]] = []
+        portas_abertas_lista: List[int] = []
+        portas_pendentes_enum: List[int] = []
 
         for ep in eps:
             est = str(getattr(ep, "estado_porta", "open") or "open").lower()
             porta = int(getattr(ep, "porta", 0) or 0)
             srv = str(getattr(ep, "servico", "") or "").lower()
+            versao_ep = str(getattr(ep, "versao", "") or "").strip()
+            banner_ep = str(getattr(ep, "banner", "") or "").strip()
+            rotas_ep = tuple(getattr(ep, "rotas_web_descobertas", ()) or ())
             if est == "filtered":
                 n_filt_exp += 1
             else:
                 n_open += 1
+                if 1 <= porta <= 65535 and porta not in portas_abertas_lista:
+                    portas_abertas_lista.append(porta)
+                if (not versao_ep and not banner_ep) and 1 <= porta <= 65535 and porta not in portas_pendentes_enum:
+                    portas_pendentes_enum.append(porta)
+            ja_audit_web = bool((versao_ep or banner_ep) and rotas_ep)
             if porta in (80, 8000, 8008, 8080, 8081, 8088, 3000, 5000, 15656, 25656) or ("http" in srv and "https" not in srv):
                 tem_http = True
-                if est != "filtered" and porta_http_sel is None:
-                    porta_http_sel = porta
-                    esquema_http_sel = "http"
+                if est != "filtered" and 1 <= porta <= 65535:
+                    portas_http_cands.append((porta, "http", ja_audit_web))
             if porta in (443, 8443, 8444, 9443) or "https" in srv or "ssl" in srv or "tls" in srv:
                 tem_https = True
-                if est != "filtered" and porta_http_sel is None:
-                    porta_http_sel = porta
-                    esquema_http_sel = "https"
+                if est != "filtered" and 1 <= porta <= 65535:
+                    portas_http_cands.append((porta, "https", ja_audit_web))
             if porta == 22 or "ssh" in srv:
                 tem_ssh = True
             if porta > 1024:
@@ -162,6 +171,15 @@ class CoordenadorTriadeML:
             sw = getattr(ep, "superficie_web_resumo", None)
             if isinstance(sw, Mapping) and (sw.get("waf_detectado") or int(sw.get("http_403_count", 0) or 0) >= 3):
                 waf_sinal = 1.0
+
+        # Rotação multi-porta: prioriza porta HTTP/HTTPS ainda sem banner+rotas auditados (ex.: 8000 -> 15656)
+        tem_web_pendente = False
+        if portas_http_cands:
+            nao_audit = [c for c in portas_http_cands if not c[2]]
+            tem_web_pendente = bool(nao_audit)
+            escolhida = nao_audit[0] if nao_audit else portas_http_cands[0]
+            porta_http_sel = escolhida[0]
+            esquema_http_sel = escolhida[1]
 
         fw_info = resumo_firewall_ext or {}
         n_filt_ocultas = int(fw_info.get("filtered_ocultas", 0) or 0)
@@ -213,6 +231,8 @@ class CoordenadorTriadeML:
             tem_wordlist=tem_wl,
             tatica_anterior=str(tatica_anterior or ""),
             taticas_ja_executadas=tuple(str(t) for t in taticas_executadas),
+            tem_web_nao_auditada=tem_web_pendente,
+            tem_porta_sem_banner=bool(portas_pendentes_enum),
         )
         ctx = ContextoFerramentaML(
             alvo_local=1.0 if eh_local else 0.0,
@@ -232,6 +252,8 @@ class CoordenadorTriadeML:
             porta_http_alvo=porta_http_sel,
             esquema_http_alvo=esquema_http_sel,
             acesso_interno_disponivel=bool(eh_local or ssh_disponivel),
+            portas_abertas_alvo=tuple(sorted(portas_abertas_lista)),
+            portas_pendentes_enum=tuple(sorted(portas_pendentes_enum)),
         )
         return estado, ctx
 
@@ -255,17 +277,24 @@ class CoordenadorTriadeML:
             recs_yuki, evitar = yuki_ml.recomendar_taticas(estado, top_k=top_k)
 
         ferramentas_alvo: List[str] = []
+        ferramenta_para_tatica: Dict[str, str] = {}
         for ry in recs_yuki:
             for f_nm in ry.ferramentas_preferidas:
                 if f_nm not in ferramentas_alvo:
                     ferramentas_alvo.append(f_nm)
+                    ferramenta_para_tatica[f_nm] = ry.tatica_id
         if not ferramentas_alvo:
             ferramentas_alvo = ["nmap", "curl"]
 
         recs_nyth: List[RecomendacaoFerramentaNythral] = []
         if nyth_ml is not None:
             for f_nm in ferramentas_alvo[:3]:
-                rn = nyth_ml.recomendar_receita(f_nm, ctx, alvo=alvo_canon)
+                rn = nyth_ml.recomendar_receita(
+                    f_nm,
+                    ctx,
+                    alvo=alvo_canon,
+                    tatica_alvo=ferramenta_para_tatica.get(f_nm, ""),
+                )
                 if rn is not None:
                     recs_nyth.append(rn)
 
@@ -278,8 +307,10 @@ class CoordenadorTriadeML:
             for r in recs_nyth
         ]
         evitar_txt = f" evitar=[{','.join(evitar[:3])}]" if evitar else ""
+        pend_p = getattr(ctx, "portas_pendentes_enum", ()) or ()
+        pend_txt = f" pendentes_banner={list(pend_p[:6])}" if pend_p else ""
         briefing_str = (
-            f"[BRIEFING_TRIADE_ML] yuki=[{'; '.join(yuki_partes)}]{evitar_txt} | "
+            f"[BRIEFING_TRIADE_ML] yuki=[{'; '.join(yuki_partes)}]{evitar_txt}{pend_txt} | "
             f"nythral=[{'; '.join(nyth_partes)}]"
         )
         payload = {

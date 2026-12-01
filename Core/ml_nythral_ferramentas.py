@@ -62,6 +62,8 @@ class ContextoFerramentaML:
     porta_http_alvo: Optional[int] = None
     esquema_http_alvo: str = "http"
     acesso_interno_disponivel: bool = False
+    portas_abertas_alvo: Tuple[int, ...] = ()
+    portas_pendentes_enum: Tuple[int, ...] = ()
 
     def como_vetor(self) -> List[float]:
         return [
@@ -187,7 +189,15 @@ def _normalizar_template_args(ferramenta: str, args: Sequence[str]) -> Tuple[str
         if _RE_IPV4_LIT.match(tok) or tok in ("localhost", "127.0.0.1", "::1"):
             idx += 1
             continue
+        if nome == "nmap" and tok == "-p" and idx + 1 < len(args_s) and "-sV" in args_s:
+            prox_p = args_s[idx + 1]
+            if re.fullmatch(r"\d+(?:,\d+)*", prox_p):
+                idx += 2
+                continue
         if nome == "nmap" and tok.startswith("-p") and len(tok) > 2 and tok != "-p-":
+            if "-sV" in args_s and re.fullmatch(r"-p\d+(?:,\d+)*", tok):
+                idx += 1
+                continue
             out.append(tok)
             idx += 1
             continue
@@ -663,6 +673,16 @@ class MotorMLFerramentasNythral:
             if idx_r + 1 < len(out):
                 out[idx_r] = "--max-rate"
                 out[idx_r + 1] = str(min(500, max(10, int(ctx.rate_limit_policy))))
+        # Para receitas de enumeração de versão (-sV) sem seletor explícito de portas, foca nas portas abertas conhecidas
+        portas_abertas = getattr(ctx, "portas_abertas_alvo", ()) or ()
+        if (
+            portas_abertas
+            and "-sV" in out
+            and not any(a == "-p" or a == "-p-" or a.startswith("-p") or a == "--top-ports" or a.startswith("--top-ports=") for a in out)
+        ):
+            lista_p = ",".join(str(int(p)) for p in portas_abertas[:12])
+            idx_sv = out.index("-sV")
+            out[idx_sv:idx_sv] = ["-p", lista_p]
         return tuple(out)
 
     @staticmethod
@@ -678,6 +698,7 @@ class MotorMLFerramentasNythral:
         ctx: ContextoFerramentaML,
         alvo: str = "",
         flags_permitidas: Optional[Sequence[str]] = None,
+        tatica_alvo: str = "",
     ) -> Optional[RecomendacaoFerramentaNythral]:
         """Seleciona a melhor receita ativa da ferramenta via LinUCB contextual + penalidades."""
         ferr_low = Path(str(ferramenta or "")).stem.lower()
@@ -685,6 +706,7 @@ class MotorMLFerramentasNythral:
             return None
         x = ctx.como_vetor()
         permitidas_set = set(flags_permitidas) if flags_permitidas else None
+        tatica_norm = str(tatica_alvo or "").strip().lower()
 
         melhor: Optional[RecomendacaoFerramentaNythral] = None
         with self._lock:
@@ -710,7 +732,19 @@ class MotorMLFerramentasNythral:
                 a_inv_x = _matvec(rec.A_inv, x)
                 incerteza = math.sqrt(max(0.0, _dot(x, a_inv_x)))
                 pen = self._calcular_penalidade_flags(ferr_low, rec.args_template, ctx)
-                score = media + self.alpha * incerteza - pen
+                bonus_tatica = 0.0
+                if tatica_norm:
+                    tpl_set = set(rec.args_template)
+                    if tatica_norm == "enumeracao_servicos_versao" and ("-sV" in tpl_set or "-sC" in tpl_set):
+                        tem_seletor_amplo = ("--top-ports" in tpl_set) or ("-p-" in tpl_set)
+                        bonus_tatica = 0.15 if (tem_seletor_amplo and getattr(ctx, "portas_abertas_alvo", ())) else 0.75
+                    elif tatica_norm == "recon_portas_ocultas_full" and "-p-" in tpl_set:
+                        bonus_tatica = 0.65
+                    elif tatica_norm == "descoberta_rede_cidr" and "-sn" in tpl_set:
+                        bonus_tatica = 0.65
+                    elif tatica_norm == "recon_portas_inicial" and "--top-ports" in tpl_set:
+                        bonus_tatica = 0.35
+                score = media + self.alpha * incerteza + bonus_tatica - pen
                 args_res = self._resolver_args_template(rec.args_template, alvo=alvo, ctx=ctx)
                 to_res = self._ajustar_timeout_por_politica(rec.timeout_sugerido_s, ctx)
                 cand = RecomendacaoFerramentaNythral(

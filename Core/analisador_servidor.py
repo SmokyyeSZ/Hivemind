@@ -1625,18 +1625,58 @@ def parsear_saida_nmap(texto: str) -> Tuple[EndpointExterno, ...]:
         r"^\s*(\d{1,5})/(tcp|udp)\s+(open(?:\|filtered)?|filtered)\s+(\S+)(?:\s+(.*))?$",
         re.IGNORECASE,
     )
+    re_srv_script = re.compile(
+        r"^\s*\|(?:_|\s+)(?:http-server-header:\s*|Server:\s*)([^\r\n]+)$",
+        re.IGNORECASE,
+    )
+    ultima_chave: Optional[Tuple[str, int]] = None
     for linha in str(texto or "").splitlines():
         m = re_linha.match(linha)
         if not m:
+            if ultima_chave is not None and linha.lstrip().startswith("|"):
+                m_srv = re_srv_script.match(linha)
+                if m_srv:
+                    srv_val = m_srv.group(1).strip()[:160]
+                    ant = resultados.get(ultima_chave)
+                    if ant is not None and srv_val:
+                        novo_srv = (
+                            "http"
+                            if ant.servico.lower() in ("", "unknown", "tcpwrapped")
+                            else ant.servico
+                        )
+                        nova_ver = ant.versao or srv_val
+                        novo_ban = (
+                            srv_val
+                            if not ant.banner
+                            else (ant.banner if srv_val.lower() in ant.banner.lower() else f"{ant.banner} | {srv_val}")
+                        )[:256]
+                        resultados[ultima_chave] = EndpointExterno(
+                            proto=ant.proto,
+                            porta=ant.porta,
+                            servico=novo_srv,
+                            versao=nova_ver,
+                            banner=novo_ban,
+                            origem_ferramenta=ant.origem_ferramenta,
+                            achados_seguranca=ant.achados_seguranca,
+                            detalhes_tls=ant.detalhes_tls,
+                            rotas_web_descobertas=ant.rotas_web_descobertas,
+                            stack_web=ant.stack_web,
+                            superficie_web_resumo=ant.superficie_web_resumo,
+                            estado_porta=ant.estado_porta,
+                        )
+            elif not linha.strip():
+                ultima_chave = None
             continue
         porta = int(m.group(1))
         if not (1 <= porta <= 65535):
+            ultima_chave = None
             continue
         proto = m.group(2).lower()
         estado_porta = m.group(3).lower()
         servico = m.group(4).strip()
         versao = (m.group(5) or "").strip()
         chave = (proto, porta)
+        ultima_chave = chave
         cand = EndpointExterno(
             proto=proto,
             porta=porta,

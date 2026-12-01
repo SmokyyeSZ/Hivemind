@@ -480,6 +480,7 @@ class _ServidorHTTPLab:
             protocol_version = "HTTP/1.1"
             server_version = server_header
             sys_version = ""
+            timeout = 7.5
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
@@ -487,7 +488,46 @@ class _ServidorHTTPLab:
             def version_string(self) -> str:
                 return pai.server_header
 
+            def send_error(
+                self,
+                code: int,
+                message: Optional[str] = None,
+                explain: Optional[str] = None,
+            ) -> None:
+                self.close_connection = True
+                super().send_error(code, message, explain)
+
+            def handle_one_request(self) -> None:
+                try:
+                    # Aguarda primeiro byte acima do NULL probe do Nmap (~6s) para evitar
+                    # falso-positivo 'tcpwrapped'; quando bytes chegam, aplica timeout curto
+                    # e rejeita probes binarios/nao-HTTP imediatamente com 400 + Connection: close.
+                    self.connection.settimeout(7.0)
+                    primeiro = self.rfile.peek(1)
+                    if not primeiro:
+                        self.close_connection = True
+                        return
+                    b0 = primeiro[0]
+                    if b0 < 0x41 or b0 > 0x5A:
+                        self.close_connection = True
+                        self.connection.settimeout(0.25)
+                        corpo_400 = b"Bad Request\n"
+                        resp_400 = (
+                            f"HTTP/1.1 400 Bad Request\r\n"
+                            f"Server: {pai.server_header}\r\n"
+                            f"Connection: close\r\n"
+                            f"Content-Length: {len(corpo_400)}\r\n\r\n"
+                        ).encode("latin-1", errors="replace") + corpo_400
+                        self.wfile.write(resp_400)
+                        self.wfile.flush()
+                        return
+                    self.connection.settimeout(0.35)
+                    super().handle_one_request()
+                except (TimeoutError, ssl.SSLError, OSError):
+                    self.close_connection = True
+
             def _responder(self, enviar_corpo: bool = True) -> None:
+                self.close_connection = True
                 caminho_raw = str(self.path or "/")
                 caminho_limpo = caminho_raw.split("?", 1)[0] or "/"
                 if pai.ativar_waf:
@@ -497,6 +537,7 @@ class _ServidorHTTPLab:
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Retry-After", "1")
                         self.send_header("X-WAF-Policy", "LabWAF-RateLimit")
+                        self.send_header("Connection", "close")
                         self.send_header("Content-Length", str(len(corpo_429)))
                         self.end_headers()
                         if enviar_corpo:
@@ -509,6 +550,7 @@ class _ServidorHTTPLab:
                         self.send_response(403)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("X-WAF-Block", "LabWAF")
+                        self.send_header("Connection", "close")
                         self.send_header("Content-Length", str(len(corpo_403)))
                         self.end_headers()
                         if enviar_corpo:
@@ -524,6 +566,7 @@ class _ServidorHTTPLab:
                     self.send_response(301)
                     self.send_header("Location", destino)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Connection", "close")
                     self.send_header("Content-Length", str(len(corpo_red)))
                     self.end_headers()
                     if enviar_corpo:
@@ -535,6 +578,7 @@ class _ServidorHTTPLab:
                     corpo_404 = b"Not Found\n"
                     self.send_response(404)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Connection", "close")
                     self.send_header("Content-Length", str(len(corpo_404)))
                     self.end_headers()
                     if enviar_corpo:
@@ -553,6 +597,7 @@ class _ServidorHTTPLab:
                     origin = str(self.headers.get("Origin") or "*")
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Access-Control-Allow-Credentials", "true")
+                self.send_header("Connection", "close")
                 self.send_header("Content-Length", str(len(corpo)))
                 self.end_headers()
                 if enviar_corpo:
@@ -565,10 +610,12 @@ class _ServidorHTTPLab:
                 self._responder(enviar_corpo=False)
 
             def do_OPTIONS(self) -> None:
+                self.close_connection = True
                 self.send_response(204)
                 self.send_header("Allow", "GET, HEAD, OPTIONS")
                 if pai.cors_refletido:
                     self.send_header("Access-Control-Allow-Origin", str(self.headers.get("Origin") or "*"))
+                self.send_header("Connection", "close")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
