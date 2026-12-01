@@ -283,7 +283,12 @@ def avaliar_rodada_contra_gabarito(
         p_int = int(gabarito.porta_interna_loopback)
         achou_int = f":{p_int}" in texto_total or str(p_int) in texto_total
         if dossie is not None and getattr(dossie, "postura_interna", None) is not None:
-            for sk in getattr(dossie.postura_interna, "sockets_listen", ()) or ():
+            sockets_int = (
+                getattr(dossie.postura_interna, "sockets", None)
+                or getattr(dossie.postura_interna, "sockets_listen", ())
+                or ()
+            )
+            for sk in sockets_int:
                 if int(getattr(sk, "porta", 0) or 0) == p_int:
                     achou_int = True
                     break
@@ -538,6 +543,7 @@ class TreinadorLabsCurriculo:
 
         yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
         nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
+        murphy_ml = getattr(self.mother, "murphy", None)
         try:
             from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
         except ImportError:
@@ -545,9 +551,13 @@ class TreinadorLabsCurriculo:
 
         ckpt_mgr = GerenciadorCheckpointsTriadeML(self.mother.db_gateway)
         ckpt_pre_id: Optional[int] = None
-        if yuki_ml is not None or nyth_ml is not None:
+        if yuki_ml is not None or nyth_ml is not None or murphy_ml is not None:
             ckpt_pre_id = ckpt_mgr.criar_checkpoint(
-                yuki_ml, nyth_ml, motivo=f"pre_lab_n{nivel}", nivel_lab=int(nivel)
+                yuki_ml,
+                nyth_ml,
+                murphy_ml=murphy_ml,
+                motivo=f"pre_lab_n{nivel}",
+                nivel_lab=int(nivel),
             )
 
         def _scores_anteriores(conn: sqlite3.Connection) -> List[float]:
@@ -584,6 +594,7 @@ class TreinadorLabsCurriculo:
                         auditoria_completa_servidor=gabarito.auditoria_completa,
                         modo_web="COMPLETA" if gabarito.tem_tls else "RAPIDA",
                         ignorar_memoria_previa=True,
+                        permitir_coleta_interna_lab=bool(gabarito.porta_interna_loopback is not None),
                     )
                     dur_s = time.monotonic() - t0
                     dossie_rod = None
@@ -591,6 +602,33 @@ class TreinadorLabsCurriculo:
                     if dossie_id_rod is not None and hasattr(self.mother, "obter_dossie_servidor"):
                         dossie_rod = self.mother.obter_dossie_servidor(int(dossie_id_rod), somente_leitura=False)
                     blue_snap = lab.coletar_telemetria_blue_team()
+                    if murphy_ml is not None:
+                        coord_lab = getattr(self.mother, "coordenador_triade", None)
+                        if coord_lab is not None and hasattr(coord_lab, "registrar_feedback_opsec"):
+                            coord_lab.registrar_feedback_opsec(
+                                ferramenta="lab_rodada",
+                                args_usados=(f"nivel={nivel}", f"rodada={idx}"),
+                                alvo=gabarito.ip_alvo,
+                                postura_missao="RED",
+                                perfil_opsec=murphy_ml.obter_perfil_atual_alvo(gabarito.ip_alvo),
+                                http_429=int(blue_snap.get("alertas_rate_429", 0) or 0),
+                                http_403=int(blue_snap.get("alertas_waf_403", 0) or 0),
+                                waf_detectado=bool(int(blue_snap.get("alertas_waf_403", 0) or 0) > 0),
+                                rajadas=int(blue_snap.get("rajadas_detectadas", 0) or 0),
+                                tem_tls_ou_web=bool(gabarito.tem_tls or gabarito.rotas_esperadas),
+                                logger_operacional=self.logger_operacional,
+                            )
+                        rel_limp = murphy_ml.auditar_e_limpar_rastros_sessao(f"lab_n{nivel}_r{idx}")
+                        if (
+                            self.logger_operacional is not None
+                            and hasattr(self.logger_operacional, "registrar_evento_opsec_murphy")
+                        ):
+                            self.logger_operacional.registrar_evento_opsec_murphy(
+                                tipo_evento="auditoria_limpeza",
+                                alvo=gabarito.ip_alvo,
+                                ferramenta=f"lab_n{nivel}",
+                                detalhes=rel_limp.to_dict(),
+                            )
                     av = avaliar_rodada_contra_gabarito(
                         gabarito,
                         resp,
@@ -610,6 +648,7 @@ class TreinadorLabsCurriculo:
                     rel_saude = auditar_saude_triade_ml(
                         yuki_ml,
                         nyth_ml,
+                        murphy_ml=murphy_ml,
                         erros_sintaxe_ou_binario=av.erros_sintaxe_ou_binario,
                         score_atual=av.score_total,
                         historico_scores_nivel=hist_scores,
@@ -622,7 +661,10 @@ class TreinadorLabsCurriculo:
 
                     if rel_saude.requer_rollback_automatico and ckpt_pre_id is not None:
                         rollback_detalhe = ckpt_mgr.restaurar_checkpoint(
-                            yuki_ml, nyth_ml, checkpoint_id=ckpt_pre_id
+                            yuki_ml,
+                            nyth_ml,
+                            murphy_ml=murphy_ml,
+                            checkpoint_id=ckpt_pre_id,
                         )
                         rollback_acionado = True
                         logger.warning(
@@ -656,11 +698,12 @@ class TreinadorLabsCurriculo:
         resumo_ml = {
             "yuki": yuki_ml.obter_resumo_status() if yuki_ml is not None else {},
             "nythral": nyth_ml.obter_resumo_status() if nyth_ml is not None else {},
+            "murphy": murphy_ml.obter_resumo_status() if murphy_ml is not None else {},
         }
         saude_final = (
             saude_rodadas[-1]
             if saude_rodadas
-            else auditar_saude_triade_ml(yuki_ml, nyth_ml).to_dict()
+            else auditar_saude_triade_ml(yuki_ml, nyth_ml, murphy_ml=murphy_ml).to_dict()
         )
         return {
             "nivel": int(nivel),

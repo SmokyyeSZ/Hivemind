@@ -537,10 +537,11 @@ class ProcessadorSoberanoMotherMind:
         return nivel_ant
 
     def _executar_comando_ml(self, args: Sequence[str]) -> RespostaSoberana:
-        """Executa `/ml [status | inspect <ferramenta>]` diretamente no cockpit."""
+        """Executa `/ml [status | inspect <ferramenta|murphy> | saude | checkpoints | rollback]` no cockpit."""
         sub = str(args[0]).strip().lower() if args else "status"
         yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
         nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
+        murphy_ml = getattr(self.mother, "murphy", None)
         linhas: List[str] = []
 
         if sub in ("saude", "health"):
@@ -548,7 +549,7 @@ class ProcessadorSoberanoMotherMind:
                 from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
             except ImportError:
                 from ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml  # type: ignore
-            rel_s = auditar_saude_triade_ml(yuki_ml, nyth_ml)
+            rel_s = auditar_saude_triade_ml(yuki_ml, nyth_ml, murphy_ml=murphy_ml)
             linhas.append(
                 f"Status Geral : {rel_s.status} | rollback_auto={rel_s.requer_rollback_automatico}"
             )
@@ -559,6 +560,11 @@ class ProcessadorSoberanoMotherMind:
             )
             linhas.append(
                 f"Nythral ML   : receitas_ativas={rel_s.receitas_ativas_nythral} | quarentena={rel_s.episodios_quarentena}"
+            )
+            linhas.append(
+                f"Murphy ML    : ep={rel_s.episodios_murphy} (sinal={rel_s.episodios_sinal_murphy}) | "
+                f"preditivo={rel_s.murphy_preditivo_ativo} | ||W||_2={rel_s.norma_l2_murphy:.3f} | "
+                f"brier={rel_s.brier_murphy:.3f} | sha256_ok={rel_s.sha256_ok_murphy}"
             )
             for ach in rel_s.achados:
                 linhas.append(f"  - {ach}")
@@ -648,7 +654,7 @@ class ProcessadorSoberanoMotherMind:
                     )
             try:
                 res_rb = GerenciadorCheckpointsTriadeML(gw_ml).restaurar_checkpoint(
-                    yuki_ml, nyth_ml, checkpoint_id=ckpt_id_alvo
+                    yuki_ml, nyth_ml, murphy_ml=murphy_ml, checkpoint_id=ckpt_id_alvo
                 )
                 return RespostaSoberana(
                     rota=TipoRotaInteracao.ACAO_ATIVA,
@@ -681,8 +687,43 @@ class ProcessadorSoberanoMotherMind:
                     executado_autonomamente=False,
                     requer_escolha_operador=False,
                     modo_motor="CONSULTA_READONLY",
-                    resumo_texto="[TRIADE-ML] Uso: /ml inspect <ferramenta> (ex.: /ml inspect nmap)",
+                    resumo_texto="[TRIADE-ML] Uso: /ml inspect <ferramenta|murphy> (ex.: /ml inspect nmap ou /ml inspect murphy)",
                     linhas_detalhe=(),
+                )
+            if ferr == "murphy":
+                if murphy_ml is None or not hasattr(murphy_ml, "inspecionar_detalhes"):
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.CONSULTA_READONLY,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="CONSULTA_READONLY",
+                        resumo_texto="[TRIADE-ML] Motor Murphy ML indisponível nesta sessão.",
+                        linhas_detalhe=(),
+                    )
+                det_m = murphy_ml.inspecionar_detalhes()
+                st_m = det_m["status"]
+                linhas.append(
+                    f"Modo={st_m['modo_ml']} | ep={st_m['episodios_totais']} "
+                    f"(sinal={st_m['episodios_com_sinal']}/{st_m['episodios_warmup']}) | "
+                    f"peso_mlp={st_m['peso_mlp_atual']:.2f} | brier={st_m['brier_medio']:.3f} | "
+                    f"||W||_2={st_m['norma_l2_pesos']:.3f} | sha256_ok={st_m['integridade_sha256_ok']}"
+                )
+                for tec in det_m.get("tecnicas") or ():
+                    linhas.append(
+                        f"  [TECNICA] {tec['tecnica_id']} ({tec['categoria']}, nivel>={tec['nivel_minimo']}) tools={tec['ferramentas']}"
+                    )
+                for aud in (det_m.get("auditorias_recentes") or ())[:5]:
+                    linhas.append(
+                        f"  [AUDITORIA] #{aud['id']} {aud['escopo']} limpo={aud['limpo']} "
+                        f"rem={aud['itens_removidos']}/{aud['itens_verificados']}"
+                    )
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto="[TRIADE-ML] Inspeção OPSEC da Murphy ML:",
+                    linhas_detalhe=tuple(linhas),
                 )
             if nyth_ml is None:
                 return RespostaSoberana(
@@ -744,8 +785,19 @@ class ProcessadorSoberanoMotherMind:
             )
         else:
             linhas.append("Nythral ML : indisponivel nesta instancia.")
+        if murphy_ml is not None and hasattr(murphy_ml, "obter_resumo_status"):
+            rm = murphy_ml.obter_resumo_status()
+            linhas.append(
+                f"Murphy ML  : modo={rm.get('modo_ml', 'OBSERVACAO_WARMUP')} | ep={rm.get('episodios_totais', 0)} "
+                f"(sinal={rm.get('episodios_com_sinal', 0)}/{rm.get('episodios_warmup', 20)}) | "
+                f"brier={float(rm.get('brier_medio', 0.0)):.3f} | "
+                f"auditorias={rm.get('auditorias_limpeza_ok', 0)}/{rm.get('auditorias_limpeza_total', 0)} | "
+                f"sha256_ok={rm.get('integridade_sha256_ok', True)}"
+            )
+        else:
+            linhas.append("Murphy ML  : indisponivel nesta instancia.")
         linhas.append(
-            "Dica: use `/ml inspect <ferramenta>`, `/ml saude`, `/ml checkpoints` ou `/ml rollback [id]`."
+            "Dica: use `/ml inspect <ferramenta|murphy>`, `/ml saude`, `/ml checkpoints` ou `/ml rollback [id]`."
         )
 
         return RespostaSoberana(
@@ -1954,8 +2006,12 @@ class ProcessadorSoberanoMotherMind:
         args: Sequence[str],
         alvo_recurso: str,
         timeout_padrao: float = 15.0,
+        decisao_murphy: Optional[Any] = None,
     ) -> float:
-        """Escala timeout dinamicamente para scans amplos respeitando qualquer teto do `PolicyEngine`."""
+        """
+        Escala timeout dinamicamente para scans amplos e para desaceleração OPSEC da Murphy
+        (CAUTELOSO/FURTIVO/FANTASMA), respeitando sempre eventual teto explícito do `PolicyEngine`.
+        """
         timeout_calc = max(1.0, float(timeout_padrao))
         nome_bin = Path(str(ferramenta or "")).stem.lower()
         args_s = [str(a).strip() for a in args if str(a).strip()]
@@ -1978,6 +2034,17 @@ class ProcessadorSoberanoMotherMind:
                     timeout_calc = max(timeout_calc, min(120.0, float(to_nyth)))
             except (ValueError, RuntimeError, AttributeError) as exc_nt:
                 logger.debug("[CONSOLE-SOBERANO] Sugestão timeout Nythral ignorada: %s", exc_nt)
+
+        if decisao_murphy is not None and (
+            bool(getattr(decisao_murphy, "cadencia_reduzida", False))
+            or str(getattr(decisao_murphy, "perfil_opsec", "NORMAL")).upper() != "NORMAL"
+            or bool(getattr(decisao_murphy, "modificado", False))
+        ):
+            fator_m = max(1.0, min(4.0, float(getattr(decisao_murphy, "fator_timeout", 1.0) or 1.0)))
+            min_m = max(0.0, float(getattr(decisao_murphy, "timeout_minimo_sugerido_s", 0.0) or 0.0))
+            jitter_m = max(0.0, float(getattr(decisao_murphy, "jitter_s", 0.0) or 0.0))
+            timeout_opsec = max(timeout_calc * fator_m, min_m) + jitter_m
+            timeout_calc = min(240.0, max(timeout_calc, timeout_opsec))
 
         pe: Optional[PolicyEngine] = getattr(self.mother, "policy_engine", None)
         if pe is not None:
@@ -4888,6 +4955,25 @@ class ProcessadorSoberanoMotherMind:
                     permitido_http = bool(dec_h.permitido)
 
                 chave_web = f"{alvo_limpo}:{int(porta)}"
+                coord_web = getattr(self.mother, "coordenador_triade", None)
+                dec_murphy_web = None
+                delay_web_murphy = 0.0
+                if coord_web is not None and hasattr(coord_web, "modular_opsec_pre_execucao"):
+                    try:
+                        dec_murphy_web = coord_web.modular_opsec_pre_execucao(
+                            ferramenta="web_sonda",
+                            args=(alvo_limpo, str(porta)),
+                            alvo=alvo_limpo,
+                            postura_missao=postura_missao,
+                            tem_tls_ou_web=True,
+                            logger_operacional=self._obter_logger_operacional(),
+                        )
+                        if dec_murphy_web is not None:
+                            delay_web_murphy = float(dec_murphy_web.delay_web_s or 0.0)
+                            if dec_murphy_web.jitter_s > 0.0:
+                                time.sleep(min(0.6, float(dec_murphy_web.jitter_s)))
+                    except (ValueError, RuntimeError, AttributeError) as exc_mw:
+                        logger.debug("[CONSOLE-SOBERANO] Modulação Murphy web_sonda ignorada: %s", exc_mw)
 
                 def _executar_porta_em_spore(ctx_sp: Dict[str, Any]) -> Dict[str, Any]:
                     ep_tls_l: Optional[EndpointExterno] = None
@@ -4920,6 +5006,7 @@ class ProcessadorSoberanoMotherMind:
                             ep_corrente = self._mesclar_endpoint_externo(ep_corrente, ep_http_l)
 
                     fez_web_l = False
+                    sinais_web_murphy: Dict[str, Any] = {"403": 0, "429": 0, "to": 0, "waf": False}
                     if (
                         eh_http
                         and permitido_http
@@ -4936,6 +5023,11 @@ class ProcessadorSoberanoMotherMind:
                             tmo = int(snap.get("timeouts_rede", 0) or 0)
                             rec = int(snap.get("recusas_rede", 0) or 0)
                             waf = bool(snap.get("waf_detectado", False))
+                            sinais_web_murphy["403"] = c403
+                            sinais_web_murphy["429"] = c429
+                            sinais_web_murphy["to"] = tmo
+                            if waf:
+                                sinais_web_murphy["waf"] = True
                             d403 = max(0, c403 - estado_ctrl_web["403"])
                             d429 = max(0, c429 - estado_ctrl_web["429"])
                             dto = max(0, tmo - estado_ctrl_web["to"])
@@ -4994,6 +5086,7 @@ class ProcessadorSoberanoMotherMind:
                             timeout_s=1.5,
                             callback_progresso=_cb_prog_web,
                             controlador_campo=_ctrl_campo_web,
+                            delay_inicial_entre_reqs_s=delay_web_murphy,
                         )
                         achados_web_ep: List[str] = list(resumo_web_l.achados_web)
                         if not resumo_web_l.bloqueado_por_politica:
@@ -5034,10 +5127,18 @@ class ProcessadorSoberanoMotherMind:
                             "ep_atualizado": ep_corrente,
                             "alterou": alterou_l,
                             "resumo_web": resumo_web_l,
+                            "sinais_web_murphy": dict(sinais_web_murphy),
                         },
                     }
 
                 extra_sp: Dict[str, Any] = {}
+                timeout_web_spore = self._calcular_timeout_tarefa(
+                    ferramenta="web_sonda",
+                    args=(alvo_limpo, str(porta)),
+                    alvo_recurso=alvo_limpo,
+                    timeout_padrao=45.0,
+                    decisao_murphy=dec_murphy_web,
+                )
                 if (
                     colonia_exec is not None
                     and colonia_exec.obter_telemetria().ativo
@@ -5050,17 +5151,39 @@ class ProcessadorSoberanoMotherMind:
                         alvo_recurso=alvo_limpo,
                         porta=porta,
                         dominio=DominioOperacional.REDE_SONDA,
-                        timeout_s=45.0,
+                        timeout_s=timeout_web_spore,
                         casta="operador_web",
                         peso_chassi="MEDIO",
                         postura=postura_missao,
                         missao_desc=f"WAHH2e {alvo_limpo}:{porta}",
                         executor_campo=_executar_porta_em_spore,
                     )
-                    _, extra_sp = colonia_exec.executar_tarefa_campo(tarefa_w, timeout_s=60.0)
+                    _, extra_sp = colonia_exec.executar_tarefa_campo(
+                        tarefa_w, timeout_s=max(60.0, timeout_web_spore + 15.0)
+                    )
                 else:
                     out_loc = _executar_porta_em_spore({})
                     extra_sp = dict(out_loc.get("payload") or {})
+
+                if coord_web is not None and hasattr(coord_web, "registrar_feedback_opsec"):
+                    sw_m = extra_sp.get("sinais_web_murphy") if isinstance(extra_sp.get("sinais_web_murphy"), Mapping) else {}
+                    try:
+                        coord_web.registrar_feedback_opsec(
+                            ferramenta="web_sonda",
+                            args_usados=(alvo_limpo, str(porta)),
+                            alvo=alvo_limpo,
+                            postura_missao=postura_missao,
+                            perfil_opsec=dec_murphy_web.perfil_opsec if dec_murphy_web is not None else "NORMAL",
+                            http_429=int(sw_m.get("429", 0) or 0),
+                            http_403=int(sw_m.get("403", 0) or 0),
+                            waf_detectado=bool(sw_m.get("waf", False)),
+                            rajadas=1 if int(sw_m.get("429", 0) or 0) >= 3 else 0,
+                            timeouts=int(sw_m.get("to", 0) or 0),
+                            tem_tls_ou_web=True,
+                            logger_operacional=self._obter_logger_operacional(),
+                        )
+                    except (ValueError, RuntimeError, AttributeError) as exc_fw:
+                        logger.debug("[CONSOLE-SOBERANO] Feedback Murphy web_sonda ignorado: %s", exc_fw)
 
                 ep_atualizado = extra_sp.get("ep_atualizado")
                 alterou = bool(extra_sp.get("alterou", False))
@@ -5112,6 +5235,7 @@ class ProcessadorSoberanoMotherMind:
         motor_tag: str,
         callback_progresso: Optional[Callable[[RespostaSoberana], None]],
         postura_missao: str = "RED",
+        permitir_coleta_local_explicita: bool = False,
     ) -> Tuple[PosturaInternaSnapshot, Tuple[str, ...]]:
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
         if harness is not None and not harness.listar_ferramentas():
@@ -5173,6 +5297,7 @@ class ProcessadorSoberanoMotherMind:
                     alvo_canonico=alvo_canonico,
                     ssh_config=ssh_config,
                     probe_ids=probes_norm,
+                    permitir_coleta_local_explicita=permitir_coleta_local_explicita,
                 )
             except PermissionError as exc:
                 dica = diagnosticar_erro_ssh_amigavel(str(exc), alvo=alvo_canonico)
@@ -5334,6 +5459,7 @@ class ProcessadorSoberanoMotherMind:
         retencoes_out: Optional[List[Dict[str, Any]]] = None,
         postura_missao: str = "RED",
         veio_apos_observacao: bool = True,
+        opsec_meta_out: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[List[ResultadoExecucaoTerminal], List[str], Dict[Tuple[str, int], EndpointExterno], Optional[str]]:
         """
         Executa uma onda paralela de sondas em lote através do OrquestradorColoniaViva (Q2).
@@ -5353,8 +5479,10 @@ class ProcessadorSoberanoMotherMind:
             })
 
         tarefas_colonia: List[TarefaColonia] = []
-        tarefas_meta: List[Tuple[str, Optional[int], Tuple[str, ...]]] = []
+        tarefas_meta: List[Tuple[str, Optional[int], Tuple[str, ...], float, Optional[Any]]] = []
         retencoes: List[Dict[str, Any]] = []
+        coord_onda = getattr(self.mother, "coordenador_triade", None)
+        log_op_onda_pre = self._obter_logger_operacional()
         mapa_endpoints: Dict[Tuple[str, int], EndpointExterno] = {}
         linhas_onda: List[str] = [
             f"[ONDA PARALELA SPORES] Iniciando despacho de {len(tarefas_raw)} sonda(s) concorrente(s)..."
@@ -5512,7 +5640,7 @@ class ProcessadorSoberanoMotherMind:
                         executor_campo=_criar_exec_lab_onda(),
                     )
                 )
-                tarefas_meta.append(("escritor_lab", None, argv_sub))
+                tarefas_meta.append(("escritor_lab", None, argv_sub, 20.0, None))
                 continue
 
             ficha_sub = harness.obter_ferramenta(ferr_sub) if (harness is not None and ferr_sub) else None
@@ -5541,6 +5669,33 @@ class ProcessadorSoberanoMotherMind:
             ferr_sub_low = Path(str(ferr_sub or "")).stem.lower()
             if dom_sub == DominioOperacional.REDE_SONDA and ferr_sub_low not in ("", "tcp_sonda", "probe"):
                 dom_sub = DominioOperacional.CLI_TERMINAL
+
+            args_pre_murphy_sub = tuple(argv_sub[1:]) if len(argv_sub) > 1 else tuple(args_sub)
+            dec_murphy_sub = None
+            if (
+                coord_onda is not None
+                and hasattr(coord_onda, "modular_opsec_pre_execucao")
+                and ferr_sub_low not in ("", "tcp_sonda", "probe", "escritor_lab")
+            ):
+                try:
+                    flags_perm_sub = (
+                        tuple(ficha_sub.flags_descobertas)
+                        if (ficha_sub is not None and getattr(ficha_sub, "flags_descobertas", None))
+                        else None
+                    )
+                    dec_murphy_sub = coord_onda.modular_opsec_pre_execucao(
+                        ferramenta=ferr_sub,
+                        args=argv_sub[1:],
+                        alvo=alvo_sub_eff,
+                        postura_missao=postura_missao,
+                        rate_limit_policy=rate_lim_sub,
+                        flags_permitidas=flags_perm_sub,
+                        logger_operacional=log_op_onda_pre,
+                    )
+                    if dec_murphy_sub is not None and dec_murphy_sub.modificado:
+                        argv_sub = (argv_sub[0], *dec_murphy_sub.args_modulados)
+                except (ValueError, RuntimeError, AttributeError) as exc_mo:
+                    logger.debug("[CONSOLE-SOBERANO] Modulação Murphy onda ignorada: %s", exc_mo)
 
             if ferr_sub_low in ("tcp_sonda", "probe") and porta_sub is None:
                 msg_tcp_pre = "[TCP_SONDA-PREREQ] tcp_sonda é um probe TCP interno e exige 'porta' inteira (1..65535)."
@@ -5605,7 +5760,10 @@ class ProcessadorSoberanoMotherMind:
                 args=argv_sub[1:],
                 alvo_recurso=alvo_sub_eff,
                 timeout_padrao=30.0,
+                decisao_murphy=dec_murphy_sub,
             )
+            if dec_murphy_sub is not None and dec_murphy_sub.jitter_s > 0.0:
+                time.sleep(min(1.0, float(dec_murphy_sub.jitter_s)))
             tarefas_colonia.append(
                 TarefaColonia(
                     tarefa_id=f"onda_{passo.passo_idx}_{idx}",
@@ -5621,7 +5779,7 @@ class ProcessadorSoberanoMotherMind:
                     missao_desc=f"{ferr_sub}@{alvo_sub_eff}",
                 )
             )
-            tarefas_meta.append((ferr_sub, porta_sub, args_sub))
+            tarefas_meta.append((ferr_sub, porta_sub, args_pre_murphy_sub, timeout_sub, dec_murphy_sub))
 
         if retencoes_out is not None and retencoes:
             retencoes_out.extend(retencoes)
@@ -5665,14 +5823,53 @@ class ProcessadorSoberanoMotherMind:
                 colonia_exec.parar(aguardar_s=2.0)
 
         log_op_onda = self._obter_logger_operacional()
+        try:
+            from Core.ml_murphy_opsec import extrair_sinais_deteccao_saida
+        except ImportError:
+            from ml_murphy_opsec import extrair_sinais_deteccao_saida  # type: ignore
+
         for idx_r, res in enumerate(resultados):
             if idx_r < len(tarefas_meta):
-                ferr_meta, porta_meta, args_meta = tarefas_meta[idx_r]
+                ferr_meta, porta_meta, args_meta, to_meta, dec_m_meta = tarefas_meta[idx_r]
             else:
-                ferr_meta, porta_meta, args_meta = res.binario, None, res.comando
+                ferr_meta, porta_meta, args_meta, to_meta, dec_m_meta = res.binario, None, res.comando, 30.0, None
             args_efetivos_sub = (
                 res.comando[1:] if len(res.comando) > 1 else args_meta
             )
+            alvo_log_r = (
+                tarefas_colonia[idx_r].alvo_recurso
+                if idx_r < len(tarefas_colonia)
+                else passo.alvo_recurso
+            )
+            if opsec_meta_out is not None:
+                opsec_meta_out.append(
+                    {
+                        "timeout_s": float(to_meta),
+                        "args_pre_murphy": tuple(args_meta),
+                        "cadencia_reduzida": bool(dec_m_meta and getattr(dec_m_meta, "cadencia_reduzida", False)),
+                        "perfil_opsec": getattr(dec_m_meta, "perfil_opsec", "NORMAL") if dec_m_meta is not None else "NORMAL",
+                    }
+                )
+            if coord_onda is not None and hasattr(coord_onda, "registrar_feedback_opsec"):
+                try:
+                    sin_o = extrair_sinais_deteccao_saida(res.stdout, res.stderr, res.causa.value)
+                    coord_onda.registrar_feedback_opsec(
+                        ferramenta=ferr_meta or res.binario,
+                        args_usados=args_efetivos_sub,
+                        alvo=alvo_log_r,
+                        postura_missao=postura_missao,
+                        perfil_opsec=getattr(dec_m_meta, "perfil_opsec", "NORMAL") if dec_m_meta is not None else "NORMAL",
+                        http_429=int(sin_o["http_429"]),
+                        http_403=int(sin_o["http_403"]),
+                        waf_detectado=bool(sin_o["waf_detectado"]),
+                        rajadas=int(sin_o["rajadas"]),
+                        portas_filtered=int(sin_o["portas_filtered"]),
+                        ssh_rejeitado=bool(sin_o["ssh_rejeitado"]),
+                        timeouts=int(sin_o["timeouts"]),
+                        logger_operacional=log_op_onda,
+                    )
+                except (ValueError, RuntimeError, AttributeError) as exc_fmo:
+                    logger.debug("[CONSOLE-SOBERANO] Feedback Murphy onda ignorado: %s", exc_fmo)
             p_hint = self._inferir_porta_url_ou_args(args_efetivos_sub, porta_meta)
             eps_sub_map: Dict[Tuple[str, int], EndpointExterno] = {}
             self._acumular_endpoints_externos(
@@ -5685,11 +5882,6 @@ class ProcessadorSoberanoMotherMind:
             for k_s, v_s in eps_sub_map.items():
                 mapa_endpoints[k_s] = self._mesclar_endpoint_externo(mapa_endpoints.get(k_s), v_s)
             if log_op_onda is not None:
-                alvo_log_r = (
-                    tarefas_colonia[idx_r].alvo_recurso
-                    if idx_r < len(tarefas_colonia)
-                    else passo.alvo_recurso
-                )
                 log_op_onda.registrar_execucao_ferramenta(
                     ferramenta=ferr_meta or res.binario,
                     argv=res.comando,
@@ -5805,6 +5997,7 @@ class ProcessadorSoberanoMotherMind:
         rotas_web_extras: Sequence[str] = (),
         postura_missao: Optional[str] = None,
         ignorar_memoria_previa: bool = False,
+        permitir_coleta_interna_lab: bool = False,
     ) -> RespostaSoberana:
         """
         Motor cognitivo multi-passo ReAct dirigido pelo adaptador LLM ativo:
@@ -5932,8 +6125,14 @@ class ProcessadorSoberanoMotherMind:
         escopo_auditoria_escalado = False
         motor_tag = self._rotulo_motor_llm(adapter)
 
-        interno_viavel = (ssh_config is not None) or (
-            bool(alvo_missao) and ConectorInternoServidor._eh_alvo_local(alvo_missao)
+        interno_viavel = (
+            (ssh_config is not None)
+            or (bool(alvo_missao) and ConectorInternoServidor._eh_alvo_local(alvo_missao))
+            or (
+                bool(permitir_coleta_interna_lab)
+                and bool(alvo_missao)
+                and ConectorInternoServidor._eh_loopback_validado(alvo_missao)
+            )
         )
         if not interno_viavel and auditoria_ativa and callback_progresso is not None:
             callback_progresso(
@@ -6001,6 +6200,7 @@ class ProcessadorSoberanoMotherMind:
                     tatica_anterior=tatica_anterior_ml,
                     taticas_executadas=(),
                     rate_limit_policy=self._obter_rate_limit_politica(alvo_missao or "local", "*"),
+                    acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                 )
                 briefing_txt, briefing_payload = coord_triade.gerar_briefing_compacto(
                     est_ini_ml, ctx_ini_ml, alvo_missao=alvo_missao, top_k=3
@@ -6800,6 +7000,60 @@ class ProcessadorSoberanoMotherMind:
                         resultado_execucao=ultimo_res,
                     )
                 auditoria_ativa = True
+                sig_int_passo = (
+                    "conector_interno",
+                    tuple(passo.probes_internas or ()),
+                    alvo_int.lower(),
+                    None,
+                )
+                if (
+                    postura_interna_coletada is not None
+                    and postura_interna_coletada.status_coleta in ("OK", "PARCIAL")
+                    and sig_int_passo in comandos_executados_turno
+                ):
+                    brief_int_dup = ""
+                    if coord_triade is not None:
+                        try:
+                            est_idup, ctx_idup = coord_triade.construir_estado_e_contexto(
+                                alvo_missao=alvo_int,
+                                mapa_endpoints_ext=mapa_endpoints_ext,
+                                resumo_firewall_ext=resumo_firewall_ext,
+                                postura_interna=postura_interna_coletada,
+                                ssh_disponivel=(ssh_config is not None),
+                                postura_missao=postura_eff,
+                                tatica_anterior=tatica_anterior_ml,
+                                taticas_executadas=taticas_executadas_ml,
+                                acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                            )
+                            brief_int_dup, _ = coord_triade.gerar_briefing_compacto(
+                                est_idup, ctx_idup, alvo_missao=alvo_int, top_k=3
+                            )
+                        except (ValueError, RuntimeError, AttributeError) as exc_idup:
+                            logger.debug("[CONSOLE-SOBERANO] Briefing duplicata interno ignorado: %s", exc_idup)
+                    msg_dup_int = (
+                        f"[ANTI-DUPLICATA] FASE_INTERNA (conector_interno -> {alvo_int}) já foi coletada "
+                        f"com sucesso neste turno ({len(postura_interna_coletada.sockets)} sockets). "
+                        "NÃO repita conector_interno. Avance para sondas externas pendentes (ex.: nmap -sV, "
+                        "curl ou ffuf nas portas web abertas) ou encerre com modo='CONCLUIDO' para gerar "
+                        "a correlação Externa x Interna."
+                    )
+                    if brief_int_dup:
+                        msg_dup_int += f"\n[ATUALIZACAO_TRIADE_ML] {brief_int_dup}"
+                    if log_op is not None:
+                        log_op.registrar_veto_ou_erro(
+                            "DUPLICATA_EVITADA",
+                            f"passo_{passo_idx}:conector_interno",
+                            msg_dup_int,
+                            {"alvo": alvo_int, "probes": list(passo.probes_internas or ())},
+                        )
+                    evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {msg_dup_int}")
+                    mensagens.append(
+                        {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
+                    )
+                    mensagens.append({"role": "user", "content": msg_dup_int})
+                    passo_idx += 1
+                    continue
+
                 postura_interna_coletada, linhas_int = self._executar_fase_interna_controlada(
                     alvo_canonico=alvo_int,
                     ssh_config=ssh_config,
@@ -6809,8 +7063,11 @@ class ProcessadorSoberanoMotherMind:
                     motor_tag=motor_tag,
                     callback_progresso=callback_progresso,
                     postura_missao=postura_eff,
+                    permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
                 )
                 passos_executados += 1
+                if postura_interna_coletada.status_coleta in ("OK", "PARCIAL"):
+                    comandos_executados_turno.add(sig_int_passo)
                 evidencias_linhas.extend(linhas_int)
                 resumo_obs_int = "\n".join(linhas_int)
                 obs_int_bloco = (
@@ -6820,6 +7077,7 @@ class ProcessadorSoberanoMotherMind:
                     "</OBSERVACAO_STDOUT_NAO_CONFIAVEL>"
                 )
                 observacoes_reais.append(obs_int_bloco)
+                nota_ml_int = ""
                 if coord_triade is not None:
                     try:
                         est_ssh_ml, ctx_ssh_ml = coord_triade.construir_estado_e_contexto(
@@ -6831,6 +7089,7 @@ class ProcessadorSoberanoMotherMind:
                             postura_missao=postura_eff,
                             tatica_anterior=tatica_anterior_ml,
                             taticas_executadas=taticas_executadas_ml,
+                            acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                         )
                         fb_ssh = coord_triade.registrar_feedback_execucao(
                             estado=est_ssh_ml,
@@ -6846,17 +7105,34 @@ class ProcessadorSoberanoMotherMind:
                             timeout_s=60.0,
                             bloqueio_prereq=(postura_interna_coletada.status_coleta == "SEM_CREDENCIAL_SSH"),
                             logger_operacional=log_op,
-                            erro_infra_texto="; ".join(postura_interna_coletada.erros or ()),
+                            erro_infra_texto="; ".join(getattr(postura_interna_coletada, "erros_nao_fatais", ()) or ()),
                         )
                         if not fb_ssh.get("quarentenado"):
                             tatica_anterior_ml = str(fb_ssh.get("tatica_id") or "coleta_interna_ssh_postura")
                             taticas_executadas_ml.append(tatica_anterior_ml)
+                        if passo_idx < k_lim:
+                            est_int_prox, ctx_int_prox = coord_triade.construir_estado_e_contexto(
+                                alvo_missao=alvo_int,
+                                mapa_endpoints_ext=mapa_endpoints_ext,
+                                resumo_firewall_ext=resumo_firewall_ext,
+                                postura_interna=postura_interna_coletada,
+                                ssh_disponivel=(ssh_config is not None),
+                                postura_missao=postura_eff,
+                                tatica_anterior=tatica_anterior_ml,
+                                taticas_executadas=taticas_executadas_ml,
+                                acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                            )
+                            brief_int_prox, _ = coord_triade.gerar_briefing_compacto(
+                                est_int_prox, ctx_int_prox, alvo_missao=alvo_int, top_k=3
+                            )
+                            if brief_int_prox:
+                                nota_ml_int = "\n[ATUALIZACAO_TRIADE_ML] " + brief_int_prox
                     except (ValueError, RuntimeError, AttributeError) as exc_fb_s:
                         logger.debug("[CONSOLE-SOBERANO] Feedback ML SSH ignorado: %s", exc_fb_s)
                 mensagens.append(
                     {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
                 )
-                mensagens.append({"role": "user", "content": obs_int_bloco})
+                mensagens.append({"role": "user", "content": obs_int_bloco + nota_ml_int})
                 if (
                     auditoria_ativa
                     and (not houve_sonda_externa)
@@ -6909,6 +7185,7 @@ class ProcessadorSoberanoMotherMind:
                                 postura_missao=postura_eff,
                                 tatica_anterior=tatica_anterior_ml,
                                 taticas_executadas=taticas_executadas_ml,
+                                acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                             )
                             brief_dup_o, _ = coord_triade.gerar_briefing_compacto(
                                 est_do, ctx_do, alvo_missao=alvo_missao, top_k=2
@@ -6967,6 +7244,7 @@ class ProcessadorSoberanoMotherMind:
                     continue
 
                 retencoes_onda: List[Dict[str, Any]] = []
+                opsec_meta_onda: List[Dict[str, Any]] = []
                 eps_antes_onda = set(mapa_endpoints_ext.keys())
                 res_onda, lin_onda, ep_onda, veto_onda = self._executar_onda_paralela_spores(
                     passo=passo,
@@ -6977,6 +7255,7 @@ class ProcessadorSoberanoMotherMind:
                     retencoes_out=retencoes_onda,
                     postura_missao=postura_eff,
                     veio_apos_observacao=(passos_executados > 0),
+                    opsec_meta_out=opsec_meta_onda,
                 )
                 if veto_onda is not None:
                     modo_veto = "PEP_SSH_VETO" if "[PEP-SSH-VETO]" in veto_onda else "SCOPE_VETO"
@@ -7126,8 +7405,9 @@ class ProcessadorSoberanoMotherMind:
                 )
                 observacoes_reais.append(obs_onda_bloco)
                 if coord_triade is not None:
-                    for r_ml_o in res_onda:
+                    for idx_ro, r_ml_o in enumerate(res_onda):
                         try:
+                            meta_op_o = opsec_meta_onda[idx_ro] if idx_ro < len(opsec_meta_onda) else {}
                             est_o_ml, ctx_o_ml = coord_triade.construir_estado_e_contexto(
                                 alvo_missao=alvo_missao,
                                 mapa_endpoints_ext=mapa_endpoints_ext,
@@ -7137,6 +7417,7 @@ class ProcessadorSoberanoMotherMind:
                                 postura_missao=postura_eff,
                                 tatica_anterior=tatica_anterior_ml,
                                 taticas_executadas=taticas_executadas_ml,
+                                acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                             )
                             n_open_o = sum(
                                 1 for k_no in novas_chaves_onda
@@ -7150,11 +7431,16 @@ class ProcessadorSoberanoMotherMind:
                                 1 for e_o in ep_onda.values()
                                 if e_o.versao or e_o.banner or e_o.rotas_web_descobertas
                             )
+                            args_fb_o = (
+                                (r_ml_o.comando[1:] if len(r_ml_o.comando) > 1 else ())
+                                if r_ml_o.causa == CausaErroTerminal.CLI_SYNTAX_ERROR
+                                else (meta_op_o.get("args_pre_murphy") or (r_ml_o.comando[1:] if len(r_ml_o.comando) > 1 else ()))
+                            )
                             fb_o = coord_triade.registrar_feedback_execucao(
                                 estado=est_o_ml,
                                 ctx=ctx_o_ml,
                                 ferramenta=Path(str(r_ml_o.binario or "nmap")).stem.lower(),
-                                args_usados=r_ml_o.comando[1:] if len(r_ml_o.comando) > 1 else (),
+                                args_usados=args_fb_o,
                                 rc=r_ml_o.returncode,
                                 causa=r_ml_o.causa.value,
                                 duracao_ms=r_ml_o.duracao_ms,
@@ -7162,10 +7448,11 @@ class ProcessadorSoberanoMotherMind:
                                 novas_portas_filtered=n_filt_o,
                                 novos_banners_ou_rotas=novos_ban_o,
                                 tatica_anterior=tatica_anterior_ml,
-                                timeout_s=30.0,
+                                timeout_s=float(meta_op_o.get("timeout_s", 30.0) or 30.0),
                                 logger_operacional=log_op,
                                 erro_infra_texto=(r_ml_o.stderr or r_ml_o.stdout or "")[:300],
                                 flags_culpadas=r_ml_o.flags_invalidas_detectadas,
+                                opsec_cadencia_reduzida=bool(meta_op_o.get("cadencia_reduzida", False)),
                             )
                             tatica_anterior_ml = str(fb_o.get("tatica_id") or tatica_anterior_ml)
                             taticas_executadas_ml.append(tatica_anterior_ml)
@@ -7196,6 +7483,7 @@ class ProcessadorSoberanoMotherMind:
                             postura_missao=postura_eff,
                             tatica_anterior=tatica_anterior_ml,
                             taticas_executadas=taticas_executadas_ml,
+                            acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                         )
                         brief_po, _ = coord_triade.gerar_briefing_compacto(
                             est_po, ctx_po, alvo_missao=alvo_missao, top_k=2
@@ -7310,6 +7598,34 @@ class ProcessadorSoberanoMotherMind:
             if ferr_passo_low in ("tcp_sonda", "probe") and porta_passo_eff is not None:
                 argv_cmd = ("tcp_sonda", alvo_eff, str(int(porta_passo_eff)))
 
+            args_pre_murphy_passo = tuple(argv_cmd[1:]) if len(argv_cmd) > 1 else tuple(passo.args)
+            dec_murphy_passo = None
+            if (
+                coord_triade is not None
+                and hasattr(coord_triade, "modular_opsec_pre_execucao")
+                and ferr_passo_low not in ("", "tcp_sonda", "probe", "escritor_lab")
+            ):
+                try:
+                    flags_perm_p = (
+                        tuple(ficha.flags_descobertas)
+                        if (ficha is not None and getattr(ficha, "flags_descobertas", None))
+                        else None
+                    )
+                    dec_murphy_passo = coord_triade.modular_opsec_pre_execucao(
+                        ferramenta=passo.ferramenta,
+                        args=argv_cmd[1:],
+                        alvo=alvo_missao or alvo_eff,
+                        postura_missao=postura_eff,
+                        paranoia_atual=float(ultimo_pre.t4_paranoia) if ultimo_pre is not None else 0.0,
+                        rate_limit_policy=rate_lim_passo,
+                        flags_permitidas=flags_perm_p,
+                        logger_operacional=log_op,
+                    )
+                    if dec_murphy_passo is not None and dec_murphy_passo.modificado:
+                        argv_cmd = (argv_cmd[0], *dec_murphy_passo.args_modulados)
+                except (ValueError, RuntimeError, AttributeError) as exc_mp:
+                    logger.debug("[CONSOLE-SOBERANO] Modulação Murphy passo ignorada: %s", exc_mp)
+
             assinatura_cmd_passo = (
                 ferr_passo_low,
                 tuple(argv_cmd[1:]),
@@ -7343,6 +7659,7 @@ class ProcessadorSoberanoMotherMind:
                             tatica_anterior=tatica_anterior_ml,
                             taticas_executadas=taticas_executadas_ml,
                             rate_limit_policy=rate_lim_passo,
+                            acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                         )
                         coord_triade.registrar_feedback_execucao(
                             estado=est_dup,
@@ -7385,6 +7702,7 @@ class ProcessadorSoberanoMotherMind:
                             tatica_anterior=tatica_anterior_ml,
                             taticas_executadas=taticas_executadas_ml,
                             rate_limit_policy=rate_lim_passo,
+                            acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                         )
                         brief_dup_f, _ = coord_triade.gerar_briefing_compacto(
                             est_df, ctx_df, alvo_missao=alvo_missao or alvo_eff, top_k=2
@@ -7568,7 +7886,10 @@ class ProcessadorSoberanoMotherMind:
                 args=argv_cmd[1:],
                 alvo_recurso=alvo_eff,
                 timeout_padrao=15.0,
+                decisao_murphy=dec_murphy_passo,
             )
+            if dec_murphy_passo is not None and dec_murphy_passo.jitter_s > 0.0:
+                time.sleep(min(1.0, float(dec_murphy_passo.jitter_s)))
             res = self._despachar_execucao_real(
                 ferramenta=passo.ferramenta,
                 argv_cmd=argv_cmd,
@@ -7637,6 +7958,31 @@ class ProcessadorSoberanoMotherMind:
                 )
             alvo_ml_canon = alvo_missao or alvo_eff
             if coord_triade is not None:
+                if hasattr(coord_triade, "registrar_feedback_opsec"):
+                    try:
+                        try:
+                            from Core.ml_murphy_opsec import extrair_sinais_deteccao_saida
+                        except ImportError:
+                            from ml_murphy_opsec import extrair_sinais_deteccao_saida  # type: ignore
+                        sin_p = extrair_sinais_deteccao_saida(res.stdout, res.stderr, res.causa.value)
+                        coord_triade.registrar_feedback_opsec(
+                            ferramenta=passo.ferramenta,
+                            args_usados=argv_cmd[1:] if len(argv_cmd) > 1 else (),
+                            alvo=alvo_ml_canon,
+                            postura_missao=postura_eff,
+                            paranoia_atual=float(pre.t4_paranoia),
+                            perfil_opsec=dec_murphy_passo.perfil_opsec if dec_murphy_passo is not None else "NORMAL",
+                            http_429=int(sin_p["http_429"]),
+                            http_403=int(sin_p["http_403"]),
+                            waf_detectado=bool(sin_p["waf_detectado"]),
+                            rajadas=int(sin_p["rajadas"]),
+                            portas_filtered=int(sin_p["portas_filtered"]),
+                            ssh_rejeitado=bool(sin_p["ssh_rejeitado"]),
+                            timeouts=int(sin_p["timeouts"]),
+                            logger_operacional=log_op,
+                        )
+                    except (ValueError, RuntimeError, AttributeError) as exc_fmp:
+                        logger.debug("[CONSOLE-SOBERANO] Feedback Murphy passo ignorado: %s", exc_fmp)
                 try:
                     est_p_ml, ctx_p_ml = coord_triade.construir_estado_e_contexto(
                         alvo_missao=alvo_ml_canon,
@@ -7649,12 +7995,18 @@ class ProcessadorSoberanoMotherMind:
                         tatica_anterior=tatica_anterior_ml,
                         taticas_executadas=taticas_executadas_ml,
                         rate_limit_policy=rate_lim_passo,
+                        acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                    )
+                    args_fb_p = (
+                        (argv_cmd[1:] if len(argv_cmd) > 1 else ())
+                        if res.causa == CausaErroTerminal.CLI_SYNTAX_ERROR
+                        else args_pre_murphy_passo
                     )
                     fb_p = coord_triade.registrar_feedback_execucao(
                         estado=est_p_ml,
                         ctx=ctx_p_ml,
                         ferramenta=passo.ferramenta,
-                        args_usados=argv_cmd[1:] if len(argv_cmd) > 1 else (),
+                        args_usados=args_fb_p,
                         rc=res.returncode,
                         causa=res.causa.value,
                         duracao_ms=res.duracao_ms,
@@ -7666,6 +8018,7 @@ class ProcessadorSoberanoMotherMind:
                         logger_operacional=log_op,
                         erro_infra_texto=(res.stderr or res.stdout or "")[:300],
                         flags_culpadas=res.flags_invalidas_detectadas,
+                        opsec_cadencia_reduzida=bool(dec_murphy_passo and dec_murphy_passo.cadencia_reduzida),
                     )
                     if not fb_p.get("quarentenado"):
                         tatica_anterior_ml = str(fb_p.get("tatica_id") or tatica_anterior_ml)
@@ -7744,6 +8097,7 @@ class ProcessadorSoberanoMotherMind:
                         tatica_anterior=tatica_anterior_ml,
                         taticas_executadas=taticas_executadas_ml,
                         rate_limit_policy=rate_lim_passo,
+                        acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                     )
                     brief_prox, _ = coord_triade.gerar_briefing_compacto(
                         est_prox, ctx_prox, alvo_missao=alvo_ml_canon, top_k=2
@@ -7823,6 +8177,7 @@ class ProcessadorSoberanoMotherMind:
                     motor_tag=motor_tag,
                     callback_progresso=callback_progresso,
                     postura_missao=postura_eff,
+                    permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
                 )
                 evidencias_linhas.extend(linhas_int_pos)
 
@@ -7854,6 +8209,39 @@ class ProcessadorSoberanoMotherMind:
                 status_ext = "NAO_EXECUTADA"
 
             correlacao = CorrelatorExternoInterno.correlacionar(superficie_ext, postura_interna_coletada)
+            if permitir_coleta_interna_lab and correlacao.loopback_ocultos:
+                pe_lb: Optional[PolicyEngine] = getattr(self.mother, "policy_engine", None)
+                pid_atual = os.getpid()
+                candidatos_lb = sorted(
+                    correlacao.loopback_ocultos,
+                    key=lambda a: (
+                        0 if getattr(a, "pid", None) == pid_atual else 1,
+                        int(getattr(a, "porta", 0) or 0),
+                    ),
+                )
+                sondados_lb = 0
+                portas_lb_vistas: set[int] = set()
+                for ach_lb in candidatos_lb:
+                    if sondados_lb >= 12:
+                        break
+                    p_lb = int(getattr(ach_lb, "porta", 0) or 0)
+                    if str(getattr(ach_lb, "proto", "tcp") or "tcp").lower() != "tcp" or p_lb < 1024 or p_lb in portas_lb_vistas:
+                        continue
+                    portas_lb_vistas.add(p_lb)
+                    if pe_lb is not None:
+                        dec_lb = pe_lb.avaliar(
+                            alvo_recurso="127.0.0.1",
+                            ferramenta="tcp_sonda",
+                            porta=p_lb,
+                            modo="rede",
+                            consumir_cota=False,
+                        )
+                        if not dec_lb.permitido:
+                            continue
+                    sondados_lb += 1
+                    banner_lb = ConectorInternoServidor._sondar_banner_loopback_passivo(p_lb, timeout_s=0.25)
+                    if banner_lb:
+                        evidencias_linhas.append(f"[LOOPBACK-BANNER] 127.0.0.1:{p_lb} -> {banner_lb}")
             if postura_eff == "BLUE":
                 col_blue, col_blue_tmp = self._obter_colonia_para_execucao()
                 try:

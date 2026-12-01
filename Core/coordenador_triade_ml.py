@@ -25,6 +25,12 @@ from urllib.parse import urlsplit
 
 try:
     from Core.ml_blindagem import avaliar_admissao_experiencia
+    from Core.ml_murphy_opsec import (
+        ContextoOpsecMurphy,
+        DecisaoOpsecMurphy,
+        MotorMLOpsecMurphy,
+        construir_contexto_opsec,
+    )
     from Core.ml_nythral_ferramentas import (
         ContextoFerramentaML,
         MotorMLFerramentasNythral,
@@ -37,6 +43,12 @@ try:
     )
 except ImportError:
     from ml_blindagem import avaliar_admissao_experiencia  # type: ignore
+    from ml_murphy_opsec import (  # type: ignore
+        ContextoOpsecMurphy,
+        DecisaoOpsecMurphy,
+        MotorMLOpsecMurphy,
+        construir_contexto_opsec,
+    )
     from ml_nythral_ferramentas import (  # type: ignore
         ContextoFerramentaML,
         MotorMLFerramentasNythral,
@@ -94,8 +106,19 @@ def _eh_local_ou_privado(alvo: str) -> Tuple[bool, bool]:
         return False, s.endswith((".local", ".lan", ".internal", ".lab"))
 
 
+def _eh_loopback_estrito(alvo: str) -> bool:
+    """Retorna True somente para endereços loopback IPv4/IPv6 válidos (usado em opt-in de lab)."""
+    s = _extrair_host_canonico_ml(alvo).lower()
+    if not s or s in ("local", "localhost"):
+        return True
+    try:
+        return bool(ipaddress.ip_address(s.split("/", 1)[0]).is_loopback)
+    except ValueError:
+        return False
+
+
 class CoordenadorTriadeML:
-    """Ponte operacional entre Yuki ML, Nythral ML e o planejador LLM da MotherMind."""
+    """Ponte operacional entre Yuki ML, Nythral ML, Murphy ML e o planejador LLM da MotherMind."""
 
     def __init__(self, mother: Any) -> None:
         self.mother = mother
@@ -110,6 +133,13 @@ class CoordenadorTriadeML:
         motor = getattr(nyth, "ml_ferramentas", None) if nyth is not None else None
         return motor if isinstance(motor, MotorMLFerramentasNythral) else None
 
+    def _obter_murphy_ml(self) -> Optional[MotorMLOpsecMurphy]:
+        murphy = getattr(self.mother, "murphy", None)
+        if isinstance(murphy, MotorMLOpsecMurphy):
+            return murphy
+        motor = getattr(murphy, "ml_opsec", None) if murphy is not None else None
+        return motor if isinstance(motor, MotorMLOpsecMurphy) else None
+
     def construir_estado_e_contexto(
         self,
         alvo_missao: str = "",
@@ -123,9 +153,11 @@ class CoordenadorTriadeML:
         taticas_executadas: Sequence[str] = (),
         rate_limit_policy: int = 0,
         timeout_max_policy: float = 0.0,
+        acesso_interno_opt_in: bool = False,
     ) -> Tuple[EstadoSituacionalAlvo, ContextoFerramentaML]:
         alvo_s = _extrair_host_canonico_ml(alvo_missao)
         eh_local, eh_priv = _eh_local_ou_privado(alvo_s)
+        eh_local_eff = bool(eh_local or (acesso_interno_opt_in and _eh_loopback_estrito(alvo_s)))
         eps = list((mapa_endpoints_ext or {}).values())
         n_open = 0
         n_filt_exp = 0
@@ -215,7 +247,7 @@ class CoordenadorTriadeML:
 
         estado = EstadoSituacionalAlvo(
             tem_ip_alvo=1.0 if (alvo_s and alvo_s != "local") else 0.0,
-            alvo_local=1.0 if eh_local else 0.0,
+            alvo_local=1.0 if eh_local_eff else 0.0,
             portas_abertas_norm=min(1.0, n_open / 10.0),
             portas_filtered_norm=portas_filt_norm,
             tem_http=1.0 if tem_http else 0.0,
@@ -235,7 +267,7 @@ class CoordenadorTriadeML:
             tem_porta_sem_banner=bool(portas_pendentes_enum),
         )
         ctx = ContextoFerramentaML(
-            alvo_local=1.0 if eh_local else 0.0,
+            alvo_local=1.0 if eh_local_eff else 0.0,
             alvo_remoto_priv=1.0 if eh_priv else 0.0,
             rtt_alto=0.0,
             fw_filtrado=1.0 if fw_det else 0.0,
@@ -251,7 +283,7 @@ class CoordenadorTriadeML:
             portas_conhecidas=n_open + n_filt_exp,
             porta_http_alvo=porta_http_sel,
             esquema_http_alvo=esquema_http_sel,
-            acesso_interno_disponivel=bool(eh_local or ssh_disponivel),
+            acesso_interno_disponivel=bool(eh_local_eff or ssh_disponivel),
             portas_abertas_alvo=tuple(sorted(portas_abertas_lista)),
             portas_pendentes_enum=tuple(sorted(portas_pendentes_enum)),
         )
@@ -405,6 +437,7 @@ class CoordenadorTriadeML:
         logger_operacional: Optional[Any] = None,
         erro_infra_texto: str = "",
         flags_culpadas: Sequence[str] = (),
+        opsec_cadencia_reduzida: bool = False,
     ) -> Dict[str, Any]:
         """Alimenta simultaneamente Yuki ML e Nythral ML após cada execução real (com Admission Gate)."""
         t_id = tatica_id or self.inferir_tatica_de_ferramenta(
@@ -475,6 +508,7 @@ class CoordenadorTriadeML:
                 timeout_s=timeout_s,
                 redundante=eh_redundante,
                 flags_culpadas=flags_culpadas,
+                opsec_cadencia_reduzida=opsec_cadencia_reduzida,
             )
             r_nyth = float(res_nyth.get("recompensa", 0.0))
 
@@ -519,3 +553,133 @@ class CoordenadorTriadeML:
             "nythral": res_nyth,
             "detalhes": detalhes,
         }
+
+    def modular_opsec_pre_execucao(
+        self,
+        *,
+        ferramenta: str,
+        args: Sequence[str],
+        alvo: str,
+        postura_missao: str = "RED",
+        paranoia_atual: float = 0.0,
+        tem_tls_ou_web: bool = False,
+        waf_observado: bool = False,
+        rate_429_observado: int = 0,
+        rate_limit_policy: int = 0,
+        flags_permitidas: Optional[Sequence[str]] = None,
+        tatica_id: Optional[str] = None,
+        logger_operacional: Optional[Any] = None,
+    ) -> Optional[DecisaoOpsecMurphy]:
+        """
+        Modulação silenciosa pré-execução pela Murphy ML (< 1 ms, zero tokens extras no LLM).
+        Retorna `DecisaoOpsecMurphy` com flags moduladas, jitter e timeout proporcional.
+        """
+        murphy_ml = self._obter_murphy_ml()
+        if murphy_ml is None:
+            return None
+        t_id = tatica_id or self.inferir_tatica_de_ferramenta(
+            ferramenta, args, postura_missao=postura_missao
+        )
+        est_alvo = murphy_ml._obter_estado_sessao_alvo(alvo)
+        perfil_ant_nome = murphy_ml.obter_perfil_atual_alvo(alvo)
+        perfil_nivel = {"NORMAL": 0, "CAUTELOSO": 1, "FURTIVO": 2, "FANTASMA": 3}.get(perfil_ant_nome, 0)
+        ctx_opsec = construir_contexto_opsec(
+            ferramenta=ferramenta,
+            args=args,
+            alvo=alvo,
+            tatica_id=t_id,
+            tem_tls_ou_web=tem_tls_ou_web,
+            waf_observado=bool(waf_observado or est_alvo.get("waf_detectado", False)),
+            rate_429_observado=max(int(rate_429_observado or 0), int(est_alvo.get("sinais_429", 0) or 0)),
+            paranoia_campo=max(float(paranoia_atual or 0.0), float(est_alvo.get("paranoia_max", 0.0) or 0.0)),
+            postura_missao=postura_missao,
+            perfil_atual_nivel=perfil_nivel,
+        )
+        dec = murphy_ml.modular_comando_pre_execucao(
+            ferramenta=ferramenta,
+            args=args,
+            alvo=alvo,
+            ctx_opsec=ctx_opsec,
+            rate_limit_policy=rate_limit_policy,
+            flags_permitidas=flags_permitidas,
+        )
+        if (
+            logger_operacional is not None
+            and hasattr(logger_operacional, "registrar_evento_opsec_murphy")
+            and (dec.modificado or dec.perfil_opsec != "NORMAL" or dec.delay_web_s > 0.0)
+        ):
+            logger_operacional.registrar_evento_opsec_murphy(
+                tipo_evento="modulacao_pre_execucao",
+                alvo=alvo,
+                ferramenta=ferramenta,
+                detalhes=dec.to_dict(),
+            )
+        return dec
+
+    def registrar_feedback_opsec(
+        self,
+        *,
+        ferramenta: str,
+        args_usados: Sequence[str],
+        alvo: str,
+        postura_missao: str = "RED",
+        paranoia_atual: float = 0.0,
+        perfil_opsec: str = "NORMAL",
+        http_429: int = 0,
+        http_403: int = 0,
+        waf_detectado: bool = False,
+        rajadas: int = 0,
+        portas_filtered: int = 0,
+        ssh_rejeitado: bool = False,
+        timeouts: int = 0,
+        tem_tls_ou_web: bool = False,
+        tatica_id: Optional[str] = None,
+        logger_operacional: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Alimenta silenciosamente a Murphy ML após execução real em campo."""
+        murphy_ml = self._obter_murphy_ml()
+        if murphy_ml is None:
+            return {"atualizado": False}
+        t_id = tatica_id or self.inferir_tatica_de_ferramenta(
+            ferramenta, args_usados, postura_missao=postura_missao
+        )
+        perfil_nivel = {"NORMAL": 0, "CAUTELOSO": 1, "FURTIVO": 2, "FANTASMA": 3}.get(
+            str(perfil_opsec or "NORMAL").upper(), 0
+        )
+        ctx_opsec: ContextoOpsecMurphy = construir_contexto_opsec(
+            ferramenta=ferramenta,
+            args=args_usados,
+            alvo=alvo,
+            tatica_id=t_id,
+            tem_tls_ou_web=tem_tls_ou_web,
+            waf_observado=bool(waf_detectado),
+            rate_429_observado=int(http_429 or 0),
+            paranoia_campo=float(paranoia_atual or 0.0),
+            postura_missao=postura_missao,
+            perfil_atual_nivel=perfil_nivel,
+        )
+        res = murphy_ml.registrar_observacao_campo(
+            ctx_opsec=ctx_opsec,
+            alvo=alvo,
+            perfil_opsec=perfil_opsec,
+            http_429=http_429,
+            http_403=http_403,
+            waf_detectado=waf_detectado,
+            rajadas=rajadas,
+            portas_filtered=portas_filtered,
+            ssh_rejeitado=ssh_rejeitado,
+            timeouts=timeouts,
+            paranoia_campo=paranoia_atual,
+        )
+        if (
+            logger_operacional is not None
+            and hasattr(logger_operacional, "registrar_evento_opsec_murphy")
+            and bool(res.get("teve_sinal"))
+        ):
+            logger_operacional.registrar_evento_opsec_murphy(
+                tipo_evento="feedback_campo",
+                alvo=alvo,
+                ferramenta=ferramenta,
+                detalhes=res,
+            )
+        return res

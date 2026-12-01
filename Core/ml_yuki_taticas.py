@@ -607,12 +607,18 @@ class MotorMLTaticasYuki:
                 if (estado.tem_cred_ssh > 0.0 or estado.alvo_local > 0.0) and estado.fase_int_feita <= 0.0:
                     sc += 2.2
                     m_tags.append("acesso_interno_viavel")
+                elif estado.fase_int_feita > 0.0:
+                    sc -= 3.5
+                    m_tags.append("fase_int_ja_feita")
                 elif estado.tem_cred_ssh <= 0.0 and estado.alvo_local <= 0.0:
                     sc -= 2.5
             elif tid == "correlacao_externo_interno":
-                if estado.fase_int_feita > 0.0 and (estado.fase_ext_feita > 0.0 or estado.portas_filtered_norm > 0.0):
-                    sc += 2.1
-                    m_tags.append("cruzar_ext_int")
+                if estado.fase_int_feita > 0.0 and estado.fase_ext_feita <= 0.0:
+                    sc += 1.6
+                    m_tags.append("falta_fase_ext")
+                elif estado.fase_int_feita > 0.0 and (estado.tem_web_nao_auditada or estado.tem_porta_sem_banner):
+                    sc -= 2.0
+                    m_tags.append("aprofundar_ext_antes_fechar")
                 elif estado.fase_int_feita <= 0.0:
                     sc -= 1.0
             elif tid == "descoberta_rede_cidr":
@@ -675,6 +681,12 @@ class MotorMLTaticasYuki:
                 bloqueada = True
             elif tat.requer_acesso_interno and estado.tem_cred_ssh <= 0.0 and estado.alvo_local <= 0.0:
                 evitar.append(f"{tid}:sem_cred_ssh")
+                bloqueada = True
+            elif tid == "coleta_interna_ssh_postura" and estado.fase_int_feita >= 0.5:
+                evitar.append(f"{tid}:ja_coletada")
+                bloqueada = True
+            elif tid == "correlacao_externo_interno" and estado.fase_int_feita >= 0.5 and estado.fase_ext_feita >= 0.5:
+                evitar.append(f"{tid}:correlacao_automatica_pronta")
                 bloqueada = True
             elif tid in ("mapeamento_web_wahh2e", "fuzzing_web_wordlist") and estado.tem_http <= 0.0 and estado.tem_https <= 0.0:
                 bloqueada = True

@@ -3088,6 +3088,55 @@ class ConectorInternoServidor:
         return limpo in ("", "local", "localhost", "127.0.0.1", "::1")
 
     @staticmethod
+    def _eh_loopback_validado(alvo: str) -> bool:
+        """Retorna True estritamente para endereços IPv4/IPv6 loopback válidos (opt-in de lab)."""
+        limpo = str(alvo or "").strip().lower()
+        if "@" in limpo:
+            limpo = limpo.rsplit("@", 1)[1].strip()
+        if "://" in limpo:
+            limpo = limpo.split("://", 1)[1].split("/", 1)[0].strip()
+        if limpo.startswith("[") and "]" in limpo:
+            limpo = limpo[1 : limpo.index("]")].strip()
+        elif limpo.count(":") == 1 and limpo.split(":", 1)[1].isdigit():
+            limpo = limpo.split(":", 1)[0].strip()
+        if limpo in ("", "local", "localhost"):
+            return True
+        try:
+            return bool(ipaddress.ip_address(limpo).is_loopback)
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _sondar_banner_loopback_passivo(porta: int, timeout_s: float = 0.4) -> str:
+        """
+        Leitura TCP estritamente passiva em `127.0.0.1:<porta>` (connect + recv(256),
+        zero bytes enviados, fechamento garantido em `finally`, zero ResourceWarning).
+        """
+        p_int = int(porta)
+        if not (1 <= p_int <= 65535):
+            return ""
+        to_eff = max(0.05, min(2.0, float(timeout_s)))
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(to_eff)
+            sock.connect(("127.0.0.1", p_int))
+            dados = sock.recv(256)
+            if not dados:
+                return ""
+            texto = dados.decode("utf-8", errors="replace").replace("\r", " ").replace("\n", " ").strip()
+            return " ".join(texto.split())[:200]
+        except OSError as exc:
+            logger.debug("[LOOPBACK-BANNER] Sondagem passiva em 127.0.0.1:%d sem banner: %s", p_int, exc)
+            return ""
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError as exc_c:
+                    logger.debug("[LOOPBACK-BANNER] Erro ao fechar socket 127.0.0.1:%d: %s", p_int, exc_c)
+
+    @staticmethod
     def _eh_erro_transporte_ssh(probe_id: str, res: ResultadoExecucaoTerminal) -> bool:
         # 1. Exit code 255 é o código de protocolo/autenticação/transporte exclusivo do cliente ssh,
         # salvo comandos remotos como `sshd -T` sem root que também podem sair com 255 localmente.
@@ -3651,6 +3700,7 @@ class ConectorInternoServidor:
         ssh_config: Optional[ConfigConexaoSSH] = None,
         probe_ids: Optional[Sequence[str]] = None,
         consumir_cota_sessao: bool = True,
+        permitir_coleta_local_explicita: bool = False,
     ) -> PosturaInternaSnapshot:
         """
         Coleta o estado interno do sistema operacional por `LOCAL_OS` ou `SSH_BATCHMODE`.
@@ -3701,7 +3751,12 @@ class ConectorInternoServidor:
                         f"Alvo '{alvo_canonico}' vetado pelo PolicyEngine: {dec_alvo.motivo}"
                     )
 
-        if cfg_validada is None and not self._eh_alvo_local(alvo_sessao):
+        eh_loopback_opt_in = bool(
+            cfg_validada is None
+            and permitir_coleta_local_explicita
+            and self._eh_loopback_validado(alvo_sessao)
+        )
+        if cfg_validada is None and not (self._eh_alvo_local(alvo_sessao) or eh_loopback_opt_in):
             return postura_indisponivel_padrao(
                 modo_coleta="SEM_SSH",
                 status_coleta="SEM_CREDENCIAL_SSH",

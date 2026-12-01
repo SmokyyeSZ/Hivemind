@@ -1062,7 +1062,7 @@ class TerminalToolHarness:
             )
             if not dec.permitido:
                 raise PermissionError(f"Execução vetada pelo PolicyEngine: {dec.motivo}")
-            if dec.timeout_efetivo_s > 0:
+            if getattr(dec, "regra_aplicada", None) is not None and dec.timeout_efetivo_s > 0:
                 timeout_s = min(float(timeout_s), float(dec.timeout_efetivo_s))
 
         bin_resolvido = self._resolver_executavel(binario_orig)
@@ -1821,7 +1821,11 @@ class TerminalToolHarness:
                     faltas.append(f"wordlist inexistente '{wl_path}' (use -w {wl_sug})")
             if not url:
                 alvo_h = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
-                faltas.append(f"URL ausente (use -u http://{alvo_h}/FUZZ)")
+                url_sug = alvo_h if re.match(r"^https?://", alvo_h, re.IGNORECASE) else f"http://{alvo_h}"
+                url_sug = re.sub(r"^(https?://)+", r"\1", url_sug, flags=re.IGNORECASE)
+                if "FUZZ" not in url_sug:
+                    url_sug = url_sug.rstrip("/") + "/FUZZ"
+                faltas.append(f"URL ausente (use -u {url_sug})")
             elif re.search(r"https?://https?://", url, re.IGNORECASE):
                 url_corr = re.sub(r"^(https?://)+", r"\1", url, flags=re.IGNORECASE)
                 faltas.append(f"URL malformada com esquema duplicado '{url}' (use -u {url_corr})")
@@ -1844,7 +1848,9 @@ class TerminalToolHarness:
                     faltas_g.append(f"wordlist válida ausente (use -w {wl_sug})")
                 if subcmd in ("", "dir", "vhost", "fuzz") and not url:
                     alvo_h = str(alvo_recurso or "<alvo>").strip() or "<alvo>"
-                    faltas_g.append(f"URL ausente (use -u http://{alvo_h})")
+                    url_sug_g = alvo_h if re.match(r"^https?://", alvo_h, re.IGNORECASE) else f"http://{alvo_h}"
+                    url_sug_g = re.sub(r"^(https?://)+", r"\1", url_sug_g, flags=re.IGNORECASE)
+                    faltas_g.append(f"URL ausente (use -u {url_sug_g})")
                 elif url and re.search(r"https?://https?://", url, re.IGNORECASE):
                     url_corr_g = re.sub(r"^(https?://)+", r"\1", url, flags=re.IGNORECASE)
                     faltas_g.append(f"URL malformada com esquema duplicado '{url}' (use -u {url_corr_g})")

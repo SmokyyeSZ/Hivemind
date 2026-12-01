@@ -1099,6 +1099,7 @@ def analisar_superficie_web_alvo(
     profundidade_override: Optional[int] = None,
     callback_progresso: Optional[Callable[[Dict[str, Any]], None]] = None,
     controlador_campo: Optional[Callable[[Dict[str, Any]], str]] = None,
+    delay_inicial_entre_reqs_s: float = 0.0,
 ) -> ResumoSuperficieWeb:
     """
     Executa mapeamento de superfície web WAHH 2e em modo somente-leitura.
@@ -1191,7 +1192,9 @@ def analisar_superficie_web_alvo(
     timeouts_total = 0
     recusas_total = 0
     waf_detectado = False
-    modo_cauteloso_ativo = False
+    delay_init_eff = max(0.0, min(0.50, float(delay_inicial_entre_reqs_s or 0.0)))
+    delay_cauteloso_s = max(0.10, delay_init_eff) if delay_init_eff > 0.0 else 0.10
+    modo_cauteloso_ativo = bool(delay_init_eff > 0.0)
     retentativas_429: Set[str] = set()
     sni_alvo = hostname_sni or host
     assinatura_404_soft: Optional[Tuple[int, str]] = None
@@ -1253,7 +1256,7 @@ def analisar_superficie_web_alvo(
 
         req_timeout = min(timeout_eff, to_req) if to_req > 0.0 else timeout_eff
         if modo_cauteloso_ativo:
-            time.sleep(0.10)
+            time.sleep(delay_cauteloso_s)
         t0_req = time.monotonic()
         try:
             status_http, headers, corpo_bytes = _requisicao_http_bruta(

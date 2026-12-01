@@ -33,6 +33,8 @@ _RE_URL_DUPLICADA = re.compile(r"https?://https?://", re.IGNORECASE)
 ENTROPIA_CRITICA_YUKI: float = 0.70
 ENTROPIA_ATENCAO_YUKI: float = 1.10
 NORMA_L2_MAX_YUKI: float = 50.0
+NORMA_L2_MAX_MURPHY: float = 40.0
+BRIER_ATENCAO_MURPHY: float = 0.45
 QUEDA_SCORE_ATENCAO: float = 25.0
 MAX_CHECKPOINTS_PADRAO: int = 20
 
@@ -146,6 +148,12 @@ class RelatorioSaudeML:
     achados: Tuple[str, ...]
     recomendacao: str
     entropia_yuki_contextual: float = 0.0
+    episodios_murphy: int = 0
+    episodios_sinal_murphy: int = 0
+    norma_l2_murphy: float = 0.0
+    brier_murphy: float = 0.0
+    sha256_ok_murphy: bool = True
+    murphy_preditivo_ativo: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -159,6 +167,12 @@ class RelatorioSaudeML:
             "episodios_yuki": int(self.episodios_yuki),
             "receitas_ativas_nythral": int(self.receitas_ativas_nythral),
             "episodios_quarentena": int(self.episodios_quarentena),
+            "episodios_murphy": int(self.episodios_murphy),
+            "episodios_sinal_murphy": int(self.episodios_sinal_murphy),
+            "norma_l2_murphy": round(float(self.norma_l2_murphy), 4),
+            "brier_murphy": round(float(self.brier_murphy), 4),
+            "sha256_ok_murphy": bool(self.sha256_ok_murphy),
+            "murphy_preditivo_ativo": bool(self.murphy_preditivo_ativo),
             "achados": list(self.achados),
             "recomendacao": self.recomendacao,
         }
@@ -168,6 +182,7 @@ def auditar_saude_triade_ml(
     yuki_ml: Optional[Any],
     nythral_ml: Optional[Any],
     *,
+    murphy_ml: Optional[Any] = None,
     episodios_quarentena: int = 0,
     erros_sintaxe_ou_binario: int = 0,
     score_atual: Optional[float] = None,
@@ -175,9 +190,10 @@ def auditar_saude_triade_ml(
     entropia_critica: float = ENTROPIA_CRITICA_YUKI,
     entropia_atencao: float = ENTROPIA_ATENCAO_YUKI,
     norma_l2_max: float = NORMA_L2_MAX_YUKI,
+    norma_l2_max_murphy: float = NORMA_L2_MAX_MURPHY,
 ) -> RelatorioSaudeML:
     """
-    Audita invariantes numéricas e operacionais de Yuki ML e Nythral ML em < 1 ms.
+    Audita invariantes numéricas e operacionais de Yuki ML, Nythral ML e Murphy ML em < 1 ms.
     Sinaliza `CORRUPCAO_CRITICA` apenas para falhas objetivas de integridade/colapso
     que justifiquem rollback automático seguro.
     """
@@ -191,6 +207,12 @@ def auditar_saude_triade_ml(
     finitos_ok = True
     ep_yuki = 0
     recs_ativas = 0
+    ep_murphy = 0
+    ep_sinal_murphy = 0
+    norma_murphy = 0.0
+    brier_murphy = 0.0
+    sha_ok_murphy = True
+    murphy_pred = False
 
     if yuki_ml is not None and hasattr(yuki_ml, "obter_resumo_status"):
         st_y = yuki_ml.obter_resumo_status()
@@ -241,6 +263,30 @@ def auditar_saude_triade_ml(
                         f"Receita '{rec.get('receita_id')}' com 0/{usos_r} sucessos mas r_med={rmed_r:+.2f}."
                     )
 
+    if murphy_ml is not None and hasattr(murphy_ml, "obter_resumo_status"):
+        st_m = murphy_ml.obter_resumo_status()
+        ep_murphy = int(st_m.get("episodios_totais", 0) or 0)
+        ep_sinal_murphy = int(st_m.get("episodios_com_sinal", 0) or 0)
+        norma_murphy = float(st_m.get("norma_l2_pesos", 0.0) or 0.0)
+        brier_murphy = float(st_m.get("brier_medio", 0.0) or 0.0)
+        sha_ok_murphy = bool(st_m.get("integridade_sha256_ok", True))
+        pesos_fin_m = bool(st_m.get("pesos_finitos", True))
+        murphy_pred = bool(st_m.get("preditivo_ativo", False))
+
+        if not sha_ok_murphy:
+            criticos.append("Integridade SHA-256 do crítico OPSEC Murphy ML violada.")
+        if (not pesos_fin_m) or (not math.isfinite(norma_murphy)) or (not math.isfinite(brier_murphy)):
+            finitos_ok = False
+            criticos.append("Pesos não-finitos (NaN/Inf) detectados no MLP da Murphy ML.")
+        elif norma_murphy > float(norma_l2_max_murphy):
+            criticos.append(
+                f"Explosão de norma L2 nos pesos da Murphy ML ({norma_murphy:.2f} > {norma_l2_max_murphy:.1f})."
+            )
+        if murphy_pred and math.isfinite(brier_murphy) and brier_murphy > BRIER_ATENCAO_MURPHY:
+            atencoes.append(
+                f"Calibração Brier score elevada na Murphy ML ({brier_murphy:.3f} > {BRIER_ATENCAO_MURPHY:.2f})."
+            )
+
     if int(episodios_quarentena) > 0:
         atencoes.append(
             f"{int(episodios_quarentena)} episódio(s) de erro de infraestrutura isolado(s) em quarentena (pesos preservados)."
@@ -280,6 +326,12 @@ def auditar_saude_triade_ml(
         achados=tuple(criticos + atencoes),
         recomendacao=rec_txt,
         entropia_yuki_contextual=ent_yuki_ctx,
+        episodios_murphy=ep_murphy,
+        episodios_sinal_murphy=ep_sinal_murphy,
+        norma_l2_murphy=norma_murphy,
+        brier_murphy=brier_murphy,
+        sha256_ok_murphy=sha_ok_murphy,
+        murphy_preditivo_ativo=murphy_pred,
     )
 
 
@@ -330,15 +382,17 @@ class GerenciadorCheckpointsTriadeML:
         yuki_ml: Optional[Any],
         nythral_ml: Optional[Any],
         *,
+        murphy_ml: Optional[Any] = None,
         motivo: str = "manual",
         nivel_lab: int = 0,
     ) -> int:
-        """Persiste snapshot completo assinado de Yuki ML + Nythral ML na tabela WAL."""
+        """Persiste snapshot completo assinado de Yuki ML + Nythral ML (+ Murphy ML) na tabela WAL."""
         if self.db_gateway is None:
             raise RuntimeError("db_gateway obrigatório para persistir checkpoint da Tríade ML.")
 
         snap_yuki = yuki_ml.exportar_estado_snapshot() if (yuki_ml is not None and hasattr(yuki_ml, "exportar_estado_snapshot")) else None
         snap_nyth = nythral_ml.exportar_estado_snapshot() if (nythral_ml is not None and hasattr(nythral_ml, "exportar_estado_snapshot")) else None
+        snap_murphy = murphy_ml.exportar_estado_snapshot() if (murphy_ml is not None and hasattr(murphy_ml, "exportar_estado_snapshot")) else None
 
         ep_y = int(snap_yuki.get("episodios_reais", 0)) if isinstance(snap_yuki, Mapping) else 0
         ent_y = 0.0
@@ -351,13 +405,15 @@ class GerenciadorCheckpointsTriadeML:
         if nythral_ml is not None and hasattr(nythral_ml, "obter_resumo_status"):
             ex_n = int(nythral_ml.obter_resumo_status().get("total_execucoes_aprendidas", 0) or 0)
 
-        payload = {
-            "versao": 1,
+        payload: Dict[str, Any] = {
+            "versao": 2 if snap_murphy is not None else 1,
             "motivo": str(motivo or "manual").strip() or "manual",
             "nivel_lab": int(nivel_lab or 0),
             "yuki": snap_yuki,
             "nythral": snap_nyth,
         }
+        if snap_murphy is not None:
+            payload["murphy"] = snap_murphy
         payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -430,9 +486,10 @@ class GerenciadorCheckpointsTriadeML:
         yuki_ml: Optional[Any],
         nythral_ml: Optional[Any],
         *,
+        murphy_ml: Optional[Any] = None,
         checkpoint_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Valida SHA-256 e restaura atomicamente Yuki ML + Nythral ML (memória + WAL)."""
+        """Valida SHA-256 e restaura atomicamente Yuki ML + Nythral ML (+ Murphy ML) em memória + WAL."""
         if self.db_gateway is None:
             raise RuntimeError("db_gateway obrigatório para restaurar checkpoint da Tríade ML.")
 
@@ -481,6 +538,9 @@ class GerenciadorCheckpointsTriadeML:
         if nythral_ml is not None and isinstance(payload.get("nythral"), Mapping) and hasattr(nythral_ml, "restaurar_estado_snapshot"):
             nythral_ml.restaurar_estado_snapshot(payload["nythral"])
             restaurados.append("nythral")
+        if murphy_ml is not None and isinstance(payload.get("murphy"), Mapping) and hasattr(murphy_ml, "restaurar_estado_snapshot"):
+            murphy_ml.restaurar_estado_snapshot(payload["murphy"])
+            restaurados.append("murphy")
 
         return {
             "checkpoint_id": cid,

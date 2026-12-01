@@ -311,11 +311,13 @@ class MotherMind:
             )
             self.logger_operacional: Optional[Any] = None
             from Core.coordenador_triade_ml import CoordenadorTriadeML
+            from Core.ml_murphy_opsec import MotorMLOpsecMurphy
             from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
             from Core.ml_yuki_taticas import MotorMLTaticasYuki
 
             self.yuki.vincular_ml_taticas(MotorMLTaticasYuki(db_gateway=self.db_gateway))
             self.nythral.vincular_ml_ferramentas(MotorMLFerramentasNythral(db_gateway=self.db_gateway))
+            self.murphy = MotorMLOpsecMurphy(db_gateway=self.db_gateway)
             self.coordenador_triade = CoordenadorTriadeML(self)
         except Exception:
             self.fechar()
@@ -3235,6 +3237,9 @@ class MotherMind:
                     glob.chave_recurso == pref or glob.chave_recurso.startswith(f"{pref}:")
                 ):
                     self._ultima_decisao_escudo_global = None
+            murphy_inst = getattr(self, "murphy", None)
+            if murphy_inst is not None and hasattr(murphy_inst, "resetar_estado_sessao_alvo"):
+                murphy_inst.resetar_estado_sessao_alvo(pref or None)
             return removidos
 
     def obter_telemetria_escudo(

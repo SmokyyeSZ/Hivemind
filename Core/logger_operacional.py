@@ -601,6 +601,34 @@ class LoggerOperacionalSessao:
             sincronizar_ponteiros=True,
         )
 
+    def registrar_evento_opsec_murphy(
+        self,
+        tipo_evento: str,
+        alvo: str,
+        ferramenta: str = "",
+        detalhes: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Registra modulações silenciosas de cadência e auditorias determinísticas da Murphy ML."""
+        extras = self._extras()
+        alvo_seg = sanitizar_texto_operacional(str(alvo or ""), extras_sensiveis=extras)
+        det_limpo = sanitizar_estrutura_operacional(dict(detalhes or {}), extras_sensiveis=extras)
+        perfil = det_limpo.get("perfil_opsec", det_limpo.get("perfil_recomendado_alvo", "-"))
+        md = (
+            f"\n### Murphy OPSEC (`{tipo_evento}` | `{ferramenta or 'sessao'}` → `{alvo_seg}`)\n"
+            f"- **Perfil:** `{perfil}` | **Detalhes:** `{json.dumps(det_limpo, ensure_ascii=False)[:600]}`\n"
+        )
+        self._emitir_evento_bruto(
+            "murphy_opsec",
+            {
+                "tipo_evento": str(tipo_evento),
+                "alvo": alvo_seg,
+                "ferramenta": str(ferramenta or ""),
+                "detalhes": det_limpo,
+            },
+            md_bloco=md,
+            sincronizar_ponteiros=True,
+        )
+
     def registrar_veto_ou_erro(
         self,
         tipo_veto: str,

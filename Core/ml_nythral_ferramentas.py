@@ -823,12 +823,15 @@ class MotorMLFerramentasNythral:
         evidencias_novas: int = 0,
         timeout_s: float = 30.0,
         redundante: bool = False,
+        opsec_cadencia_reduzida: bool = False,
     ) -> float:
         """Calcula recompensa empírica R_nythral em [-1.0, +1.0]."""
         causa_u = str(causa or "").upper()
         if causa_u == "CLI_SYNTAX_ERROR":
             return -0.85
         if causa_u == "TIMEOUT_OR_STALL":
+            if opsec_cadencia_reduzida:
+                return 0.0 if evidencias_novas == 0 else 0.15
             return -0.55 if evidencias_novas == 0 else -0.10
         if causa_u != "SUCESSO" or (rc is not None and int(rc) != 0):
             return -0.65
@@ -917,6 +920,7 @@ class MotorMLFerramentasNythral:
         origem_promocao: str = "descoberta_llm",
         redundante: bool = False,
         flags_culpadas: Sequence[str] = (),
+        opsec_cadencia_reduzida: bool = False,
     ) -> Dict[str, Any]:
         """
         Atualiza LinUCB via Sherman-Morrison + penalidades de flag e promove receitas
@@ -934,6 +938,7 @@ class MotorMLFerramentasNythral:
             evidencias_novas=evidencias_novas,
             timeout_s=timeout_s,
             redundante=redundante,
+            opsec_cadencia_reduzida=opsec_cadencia_reduzida,
         )
         sucesso = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
         x = ctx.como_vetor()
@@ -1003,6 +1008,8 @@ class MotorMLFerramentasNythral:
 
             for fl in flags_alvo_pen:
                 if not sucesso:
+                    if causa_u == "TIMEOUT_OR_STALL" and opsec_cadencia_reduzida:
+                        continue
                     if causa_u == "TIMEOUT_OR_STALL" and fl in _FLAGS_BASE_NAO_PENALIZAR_TIMEOUT:
                         continue
                     if (

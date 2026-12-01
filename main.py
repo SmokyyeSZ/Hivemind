@@ -2514,24 +2514,28 @@ def _cmd_ml(args: argparse.Namespace) -> int:
     usar_json = bool(getattr(args, "json", False))
     gw: Optional[GerenciadorSQLiteWAL] = None
     try:
+        from Core.ml_murphy_opsec import MotorMLOpsecMurphy
         from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
         from Core.ml_yuki_taticas import MotorMLTaticasYuki
 
         gw = GerenciadorSQLiteWAL(db_path)
         yuki_ml = MotorMLTaticasYuki(db_gateway=gw)
         nyth_ml = MotorMLFerramentasNythral(db_gateway=gw)
+        murphy_ml = MotorMLOpsecMurphy(db_gateway=gw)
 
         if acao == "status":
             payload = {
                 "db_path": os.path.abspath(db_path),
                 "yuki": yuki_ml.obter_resumo_status(),
                 "nythral": nyth_ml.obter_resumo_status(),
+                "murphy": murphy_ml.obter_resumo_status(),
             }
             if usar_json:
                 _emitir_saida(payload, usar_json=True)
             else:
                 yk = payload["yuki"]
                 ny = payload["nythral"]
+                mp = payload["murphy"]
                 linhas = [
                     f"[ML-STATUS] DB={payload['db_path']}",
                     f"  Yuki ML    : episodios={yk['episodios_reais']} | peso_mlp={yk['peso_mlp_atual']:.2f} "
@@ -2541,23 +2545,56 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                     f"  Nythral ML : ativas={ny['receitas_ativas']} (teto={ny['teto_receitas_por_ferramenta']}/tool) | "
                     f"arquivadas={ny['receitas_arquivadas']} | execs={ny['total_execucoes_aprendidas']} | "
                     f"taxa_ok={ny['taxa_sucesso_global']:.2f} | penalidades={ny['penalidades_flags_ativas']}",
+                    f"  Murphy ML  : modo={mp['modo_ml']} | ep={mp['episodios_totais']} "
+                    f"(sinal={mp['episodios_com_sinal']}/{mp['episodios_warmup']}) | peso_mlp={mp['peso_mlp_atual']:.2f} | "
+                    f"brier={mp['brier_medio']:.3f} | auditorias={mp['auditorias_limpeza_ok']}/{mp['auditorias_limpeza_total']} | "
+                    f"sha256_ok={mp['integridade_sha256_ok']}",
                 ]
                 _emitir_saida("\n".join(linhas), usar_json=False)
             return int(CodigoSaidaCLI.SUCESSO)
 
         if acao == "inspect":
             ferr = getattr(args, "ferramenta", None)
+            if ferr and str(ferr).strip().lower() == "murphy":
+                det_m = murphy_ml.inspecionar_detalhes()
+                payload_im = {
+                    "db_path": os.path.abspath(db_path),
+                    "murphy": det_m,
+                }
+                if usar_json:
+                    _emitir_saida(payload_im, usar_json=True)
+                else:
+                    st_m = det_m["status"]
+                    linhas_m = [
+                        f"[ML-INSPECT] Murphy ML | modo={st_m['modo_ml']} | ep={st_m['episodios_totais']} "
+                        f"(sinal={st_m['episodios_com_sinal']}/{st_m['episodios_warmup']}) | brier={st_m['brier_medio']:.3f} | "
+                        f"||W||_2={st_m['norma_l2_pesos']:.3f} | sha256_ok={st_m['integridade_sha256_ok']}",
+                        f"  Técnicas OPSEC registradas: {len(det_m['tecnicas'])}",
+                    ]
+                    for tec in det_m["tecnicas"]:
+                        linhas_m.append(
+                            f"  - {tec['tecnica_id']} [{tec['categoria']}] nivel>={tec['nivel_minimo']} tools={tec['ferramentas']}"
+                        )
+                    for aud in det_m["auditorias_recentes"][:5]:
+                        linhas_m.append(
+                            f"  * auditoria #{aud['id']} {aud['escopo']} limpo={aud['limpo']} "
+                            f"rem={aud['itens_removidos']}/{aud['itens_verificados']} ({aud['duracao_ms']:.2f}ms)"
+                        )
+                    _emitir_saida("\n".join(linhas_m), usar_json=False)
+                return int(CodigoSaidaCLI.SUCESSO)
             if ferr:
                 payload_i = {
                     "db_path": os.path.abspath(db_path),
                     "nythral_ferramenta": nyth_ml.inspecionar_ferramenta(str(ferr)),
                     "yuki": yuki_ml.obter_resumo_status(),
+                    "murphy": murphy_ml.obter_resumo_status(),
                 }
             else:
                 payload_i = {
                     "db_path": os.path.abspath(db_path),
                     "receitas_ativas": nyth_ml.listar_receitas(apenas_ativas=True),
                     "yuki": yuki_ml.obter_resumo_status(),
+                    "murphy": murphy_ml.obter_resumo_status(),
                 }
             if usar_json:
                 _emitir_saida(payload_i, usar_json=True)
@@ -2590,7 +2627,7 @@ def _cmd_ml(args: argparse.Namespace) -> int:
         if acao == "saude":
             from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
 
-            rel = auditar_saude_triade_ml(yuki_ml, nyth_ml)
+            rel = auditar_saude_triade_ml(yuki_ml, nyth_ml, murphy_ml=murphy_ml)
             ckpts = GerenciadorCheckpointsTriadeML(gw).listar_checkpoints(limite=5)
             payload_s = {
                 "db_path": os.path.abspath(db_path),
@@ -2604,6 +2641,7 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                     f"[ML-SAUDE] status={rel.status} | rollback_auto={rel.requer_rollback_automatico} | DB={payload_s['db_path']}",
                     f"  Yuki ML    : ep={rel.episodios_yuki} | H={rel.entropia_yuki:.3f} (ctx={rel.entropia_yuki_contextual:.3f}) | ||W||_2={rel.norma_l2_yuki:.3f} | sha256_ok={rel.sha256_ok_yuki} | finitos={rel.pesos_finitos_ok}",
                     f"  Nythral ML : receitas_ativas={rel.receitas_ativas_nythral} | checkpoints={len(ckpts)}",
+                    f"  Murphy ML  : ep={rel.episodios_murphy} (sinal={rel.episodios_sinal_murphy}) | preditivo={rel.murphy_preditivo_ativo} | ||W||_2={rel.norma_l2_murphy:.3f} | brier={rel.brier_murphy:.3f} | sha256_ok={rel.sha256_ok_murphy}",
                 ]
                 for ach in rel.achados:
                     linhas.append(f"  ! {ach}")
@@ -2633,7 +2671,7 @@ def _cmd_ml(args: argparse.Namespace) -> int:
 
             ckpt_id = getattr(args, "checkpoint_id", None)
             res_rb = GerenciadorCheckpointsTriadeML(gw).restaurar_checkpoint(
-                yuki_ml, nyth_ml, checkpoint_id=ckpt_id
+                yuki_ml, nyth_ml, murphy_ml=murphy_ml, checkpoint_id=ckpt_id
             )
             payload_rb = {"db_path": os.path.abspath(db_path), **res_rb}
             if usar_json:
@@ -2649,12 +2687,15 @@ def _cmd_ml(args: argparse.Namespace) -> int:
         if acao == "reset":
             alvo_res = str(getattr(args, "alvo", "ambos") or "ambos").lower()
             resetados: List[str] = []
-            if alvo_res in ("yuki", "ambos"):
+            if alvo_res in ("yuki", "ambos", "todos"):
                 yuki_ml.resetar()
                 resetados.append("yuki")
-            if alvo_res in ("nythral", "ambos"):
+            if alvo_res in ("nythral", "ambos", "todos"):
                 nyth_ml.resetar()
                 resetados.append("nythral")
+            if alvo_res in ("murphy", "todos"):
+                murphy_ml.resetar()
+                resetados.append("murphy")
             payload_r = {"resetados": resetados, "db_path": os.path.abspath(db_path)}
             _emitir_saida(
                 payload_r if usar_json else f"[ML-RESET] Motores reiniciados: {', '.join(resetados)}",
@@ -2773,16 +2814,19 @@ def _cmd_lab(args: argparse.Namespace) -> int:
         try:
             gw = GerenciadorSQLiteWAL(db_path)
             progresso = [s.to_dict() for s in consultar_progresso_curriculo(gw)]
+            from Core.ml_murphy_opsec import MotorMLOpsecMurphy
             from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
             from Core.ml_yuki_taticas import MotorMLTaticasYuki
 
             res_yuki = MotorMLTaticasYuki(db_gateway=gw).obter_resumo_status()
             res_nyth = MotorMLFerramentasNythral(db_gateway=gw).obter_resumo_status()
+            res_murphy = MotorMLOpsecMurphy(db_gateway=gw).obter_resumo_status()
             payload_st = {
                 "db_path": os.path.abspath(db_path),
                 "progresso": progresso,
                 "yuki": res_yuki,
                 "nythral": res_nyth,
+                "murphy": res_murphy,
             }
             if usar_json:
                 _emitir_saida(payload_st, usar_json=True)
@@ -2804,6 +2848,11 @@ def _cmd_lab(args: argparse.Namespace) -> int:
                 linhas_st.append(
                     f"  Nythral ML : ativas={res_nyth['receitas_ativas']} | execs={res_nyth['total_execucoes_aprendidas']} | "
                     f"taxa_ok={res_nyth['taxa_sucesso_global']:.2f}"
+                )
+                linhas_st.append(
+                    f"  Murphy ML  : modo={res_murphy['modo_ml']} | ep={res_murphy['episodios_totais']} "
+                    f"(sinal={res_murphy['episodios_com_sinal']}/{res_murphy['episodios_warmup']}) | "
+                    f"brier={res_murphy['brier_medio']:.3f} | sha256_ok={res_murphy['integridade_sha256_ok']}"
                 )
                 _emitir_saida("\n".join(linhas_st), usar_json=False)
             return int(CodigoSaidaCLI.SUCESSO)
@@ -3034,9 +3083,9 @@ def construir_parser() -> argparse.ArgumentParser:
     p_ml_rb = sub_ml.add_parser("rollback", help="Restaura Yuki ML e Nythral ML para um checkpoint WAL assinado.")
     _adicionar_flags_comuns_subparser(p_ml_rb, False)
     p_ml_rb.add_argument("--id", dest="checkpoint_id", type=int, default=None, help="ID do checkpoint (padrão: mais recente).")
-    p_ml_rs = sub_ml.add_parser("reset", help="Reinicia pesos/receitas de yuki, nythral ou ambos.")
+    p_ml_rs = sub_ml.add_parser("reset", help="Reinicia pesos/receitas de yuki, nythral, murphy, ambos ou todos.")
     _adicionar_flags_comuns_subparser(p_ml_rs, False)
-    p_ml_rs.add_argument("--alvo", default="ambos", choices=("yuki", "nythral", "ambos"))
+    p_ml_rs.add_argument("--alvo", default="ambos", choices=("yuki", "nythral", "murphy", "ambos", "todos"))
 
     p_logs = sub.add_parser("logs", help="Lista e exibe logs operacionais unificados (`list`, `show`, `tail`).")
     p_logs.add_argument("--dir", default=None, help="Diretório de logs (padrão: Logs_Operacionais/).")
