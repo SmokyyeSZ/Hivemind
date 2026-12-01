@@ -810,6 +810,7 @@ class EscudoSimplexRTA:
         ttl_token_ms: int = 15000,
     ) -> None:
         self.modo_contingencia_hac: bool = False
+        self._hac_origem_delirio: bool = False
         self.ciclos_estaveis_consecutivos: int = 0
         self.k_estavel_requerido: int = max(1, int(k_estavel_requerido))
         self.tau_divergencia_js: float = float(tau_divergencia_js)
@@ -820,6 +821,35 @@ class EscudoSimplexRTA:
     def obter_estado_campo_sprt(self, chave_recurso: str) -> Optional[EstadoCampoSPRT]:
         """Retorna o estado SPRT incremental de campo para o recurso, se houver."""
         return self._estados_campo_sprt.get(str(chave_recurso or "").strip())
+
+    def resetar_estado_campo_alvo(
+        self,
+        chave_prefixo: Optional[str] = None,
+        *,
+        resetar_hac_campo: bool = False,
+    ) -> int:
+        """
+        Limpa o estado SPRT de campo para um alvo/prefixo (ou global se `None`).
+        Quando `resetar_hac_campo=True`, encerra contingência HAC **exclusivamente**
+        se originada por sinais de campo (ex.: 429/WAF em rodada isolada de Lab),
+        preservando intacto qualquer HAC originado por delírio sináptico/bicameral.
+        """
+        pref = str(chave_prefixo or "").strip()
+        if not pref:
+            removidos = len(self._estados_campo_sprt)
+            self._estados_campo_sprt.clear()
+        else:
+            chaves_rm = [
+                k for k in self._estados_campo_sprt
+                if k == pref or k.startswith(f"{pref}:")
+            ]
+            for k in chaves_rm:
+                self._estados_campo_sprt.pop(k, None)
+            removidos = len(chaves_rm)
+        if resetar_hac_campo and self.modo_contingencia_hac and not self._hac_origem_delirio:
+            self.modo_contingencia_hac = False
+            self.ciclos_estaveis_consecutivos = 0
+        return removidos
 
     def avaliar_sinais_campo_sprt(
         self,
@@ -885,6 +915,7 @@ class EscudoSimplexRTA:
             self.ciclos_estaveis_consecutivos += 1
             if self.ciclos_estaveis_consecutivos >= self.k_estavel_requerido:
                 self.modo_contingencia_hac = False
+                self._hac_origem_delirio = False
                 self.ciclos_estaveis_consecutivos = 0
                 estado_hac = "NORMAL"
             else:
@@ -912,6 +943,7 @@ class EscudoSimplexRTA:
         """Atualiza histerese reverse-switching ao encerrar um ciclo operacional."""
         if delirio_detectado:
             self.modo_contingencia_hac = True
+            self._hac_origem_delirio = True
             self.ciclos_estaveis_consecutivos = 0
             return
         if self.modo_contingencia_hac:
@@ -919,6 +951,7 @@ class EscudoSimplexRTA:
                 self.ciclos_estaveis_consecutivos += 1
                 if self.ciclos_estaveis_consecutivos >= self.k_estavel_requerido:
                     self.modo_contingencia_hac = False
+                    self._hac_origem_delirio = False
                     self.ciclos_estaveis_consecutivos = 0
             else:
                 self.ciclos_estaveis_consecutivos = 0
@@ -1250,6 +1283,7 @@ class EscudoSimplexRTA:
         # 2. Portão de Delírio Sináptico e Conflito Bicameral (somente ataque RED / CLI / REDE; BLUE é determinístico)
         if modo_efetivo != ModoOperacaoSpore.BLUE_CONTER_REVERTER and proposta_yuki.em_delirio:
             self.modo_contingencia_hac = True
+            self._hac_origem_delirio = True
             self.ciclos_estaveis_consecutivos = 0
             return DecisaoEscudo(
                 aprovado=False,
@@ -1269,6 +1303,7 @@ class EscudoSimplexRTA:
             decisao_llm = str(getattr(resposta_llm, "decisao", "")).upper() if resposta_llm else ""
             if op_llm.incerteza >= 1.0:
                 self.modo_contingencia_hac = True
+                self._hac_origem_delirio = True
                 self.ciclos_estaveis_consecutivos = 0
                 return DecisaoEscudo(
                     aprovado=False,
@@ -1288,6 +1323,7 @@ class EscudoSimplexRTA:
                 or op_llm.descrenca > op_llm.crenca
             ):
                 self.modo_contingencia_hac = True
+                self._hac_origem_delirio = True
                 self.ciclos_estaveis_consecutivos = 0
                 return DecisaoEscudo(
                     aprovado=False,
@@ -1367,6 +1403,7 @@ class EscudoSimplexRTA:
                         token=None,
                     )
                 self.modo_contingencia_hac = False
+                self._hac_origem_delirio = False
                 self.ciclos_estaveis_consecutivos = 0
 
         snapshot_epi = tuple(

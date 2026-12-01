@@ -912,7 +912,17 @@ class IntelligenceGatherer:
         erro_msg = ""
         tipo_det = tipo_recurso
 
-        if ferramenta:
+        ferr_low_chk = str(ferramenta or "").strip().lower()
+        eh_cap_interna = ferr_low_chk in (
+            "tcp_sonda",
+            "probe",
+            "escritor_lab",
+            "web_sonda",
+            "tls_sonda",
+            "http_sonda",
+            "conector_interno",
+        )
+        if ferramenta and not eh_cap_interna:
             bin_res = shutil.which(ferramenta)
             if bin_res is None and not os.path.isfile(ferramenta):
                 erro_msg = f"Binário '{ferramenta}' não localizado no PATH."

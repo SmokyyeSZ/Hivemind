@@ -3208,6 +3208,35 @@ class MotherMind:
             self._ultima_decisao_escudo_global = tel_escudo
             return est_campo
 
+    def resetar_estado_campo_sessao_isolada(self, alvo_prefixo: Optional[str] = None) -> int:
+        """
+        Reinicia o estado transiente SPRT/paranoia de campo e contingência HAC
+        de campo para um alvo/prefixo entre rodadas independentes (ex.: Academia
+        de Labs Regra 4), sem nunca desligar HAC originado por delírio sináptico.
+        """
+        pref = str(alvo_prefixo or "").strip()
+        with self._state_lock:
+            removidos = self.escudo_rta.resetar_estado_campo_alvo(
+                pref or None,
+                resetar_hac_campo=True,
+            )
+            if not pref:
+                self._ultimas_decisoes_escudo.clear()
+                self._ultima_decisao_escudo_global = None
+            else:
+                chaves_rm = [
+                    k for k in self._ultimas_decisoes_escudo
+                    if k == pref or k.startswith(f"{pref}:")
+                ]
+                for k in chaves_rm:
+                    self._ultimas_decisoes_escudo.pop(k, None)
+                glob = self._ultima_decisao_escudo_global
+                if glob is not None and (
+                    glob.chave_recurso == pref or glob.chave_recurso.startswith(f"{pref}:")
+                ):
+                    self._ultima_decisao_escudo_global = None
+            return removidos
+
     def obter_telemetria_escudo(
         self, chave_recurso: Optional[str] = None
     ) -> Optional[TelemetriaDecisaoEscudo]:

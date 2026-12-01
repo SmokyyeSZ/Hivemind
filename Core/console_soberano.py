@@ -1628,9 +1628,20 @@ class ProcessadorSoberanoMotherMind:
             and (
                 len(argv_tupla) <= 1
                 or (
-                    len(argv_tupla) == 3
-                    and argv_tupla[0] in ("tcp_sonda", "probe")
-                    and argv_tupla[2].isdigit()
+                    argv_tupla[0] in ("tcp_sonda", "probe")
+                    and (
+                        (
+                            len(argv_tupla) == 2
+                            and (
+                                argv_tupla[1].isdigit()
+                                or (
+                                    ":" in argv_tupla[1]
+                                    and argv_tupla[1].rsplit(":", 1)[1].isdigit()
+                                )
+                            )
+                        )
+                        or (len(argv_tupla) == 3 and argv_tupla[2].isdigit())
+                    )
                 )
             )
         )
@@ -1753,9 +1764,13 @@ class ProcessadorSoberanoMotherMind:
             porta=porta,
             tipo_recurso=modo_str,
             ferramenta=(
-                argv_tupla[0]
-                if (argv_tupla and dominio == DominioOperacional.CLI_TERMINAL)
-                else (ferr_nome or None)
+                None
+                if (eh_sonda_rede_interna or eh_escritor_lab)
+                else (
+                    argv_tupla[0]
+                    if (argv_tupla and dominio == DominioOperacional.CLI_TERMINAL)
+                    else (ferr_nome or None)
+                )
             ),
             historico_epigenetico=historico_anti,
             circuit_breaker_aberto=t3_cb_aberto,
@@ -3973,6 +3988,7 @@ class ProcessadorSoberanoMotherMind:
         pre: ResultadoPreTestes,
         motivos_retencao: Sequence[str],
         linhas_evidencias_previas: Sequence[str] = (),
+        registrar_historico: bool = True,
     ) -> RespostaSoberana:
         """Grava DeliberacaoPendente + auditoria `MOTHER_ABSTENTION` e retorna abstenção Chow-Simplex."""
         justificativa = " ; ".join(motivos_retencao) if motivos_retencao else "Deliberação solicitada pelo planejador cognitivo."
@@ -3997,7 +4013,8 @@ class ProcessadorSoberanoMotherMind:
         )
         with self._lock:
             self._deliberacao_pendente = pend
-            self._historico_dialogo.append((str(texto)[:160], f"[ABSTENCAO/VETO] {justificativa[:200]}"))
+            if registrar_historico:
+                self._historico_dialogo.append((str(texto)[:160], f"[ABSTENCAO/VETO] {justificativa[:200]}"))
 
         self._auditar_soberania(
             "MOTHER_ABSTENTION",
@@ -4828,11 +4845,13 @@ class ProcessadorSoberanoMotherMind:
                     continue
                 srv_low = ep.servico.lower()
                 ban_low = ep.banner.lower()
-                eh_tls = (porta in (443, 8443, 9443, 465, 993, 995)) or any(
-                    tok in srv_low or tok in ban_low for tok in ("https", "ssl", "tls")
+                eh_tls = (
+                    (porta in (443, 8443, 8444, 9443, 465, 993, 995))
+                    or any(tok in srv_low for tok in ("https", "ssl", "tls"))
+                    or any(tok in ban_low for tok in ("tlsv1", "sslv", "cadeia="))
                 )
                 eh_http = (
-                    (porta in (80, 443, 8000, 8080, 8081, 8443, 8888, 9000, 3000, 5000))
+                    (porta in (80, 443, 8000, 8080, 8081, 8088, 8443, 8444, 8888, 9000, 3000, 5000))
                     or ("http" in srv_low)
                     or ("http/" in ban_low)
                 )
@@ -4877,17 +4896,25 @@ class ProcessadorSoberanoMotherMind:
                     ep_corrente = ep
                     chassis_l = ctx_sp.get("chassis")
 
+                    tentou_tls = False
                     if eh_tls and not ep_corrente.detalhes_tls and permitido_tls:
+                        tentou_tls = True
                         ep_tls_l = inspecionar_tls_alvo(alvo_limpo, porta=porta, timeout_s=1.5)
                         if ep_tls_l is not None:
                             ep_corrente = self._mesclar_endpoint_externo(ep_corrente, ep_tls_l)
+
+                    usar_tls_eff = (
+                        bool(ep_corrente.detalhes_tls or ep_tls_l is not None)
+                        if tentou_tls
+                        else bool(eh_tls or ep_corrente.detalhes_tls)
+                    )
 
                     if eh_http and permitido_http and not ja_tem_http_auditado:
                         ep_http_l = inspecionar_http_cabecalhos_alvo(
                             alvo_limpo,
                             porta=porta,
                             timeout_s=1.5,
-                            usar_tls=bool(eh_tls or ep_tls_l is not None),
+                            usar_tls=usar_tls_eff,
                         )
                         if ep_http_l is not None:
                             ep_corrente = self._mesclar_endpoint_externo(ep_corrente, ep_http_l)
@@ -4959,7 +4986,7 @@ class ProcessadorSoberanoMotherMind:
                         resumo_web_l = analisar_superficie_web_alvo(
                             alvo_limpo,
                             porta=porta,
-                            usar_tls=bool(eh_tls or ep_tls_l is not None),
+                            usar_tls=usar_tls_eff,
                             modo_web=modo_web_norm,
                             rotas_extras=rotas_web_extras,
                             policy_engine=policy,
@@ -5345,13 +5372,14 @@ class ProcessadorSoberanoMotherMind:
             else:
                 porta_sub = passo.porta
 
+            ferr_sub_stem = Path(ferr_sub).stem.lower()
             dom_raw = t_info.get("dominio")
-            if dom_raw in ("rede", "rede_sonda", "network") or (
-                dom_raw is None
-                and (
-                    passo.dominio == DominioOperacional.REDE_SONDA
-                    or Path(ferr_sub).stem.lower() in ("tcp_sonda", "probe")
-                )
+            if ferr_sub_stem in ("tcp_sonda", "probe"):
+                dom_sub = DominioOperacional.REDE_SONDA
+                if porta_sub is None and args_sub:
+                    porta_sub = self._inferir_porta_url_ou_args(args_sub, None)
+            elif dom_raw in ("rede", "rede_sonda", "network") or (
+                dom_raw is None and passo.dominio == DominioOperacional.REDE_SONDA
             ):
                 dom_sub = DominioOperacional.REDE_SONDA
             else:
@@ -5513,6 +5541,21 @@ class ProcessadorSoberanoMotherMind:
             ferr_sub_low = Path(str(ferr_sub or "")).stem.lower()
             if dom_sub == DominioOperacional.REDE_SONDA and ferr_sub_low not in ("", "tcp_sonda", "probe"):
                 dom_sub = DominioOperacional.CLI_TERMINAL
+
+            if ferr_sub_low in ("tcp_sonda", "probe") and porta_sub is None:
+                msg_tcp_pre = "[TCP_SONDA-PREREQ] tcp_sonda é um probe TCP interno e exige 'porta' inteira (1..65535)."
+                linhas_onda.append(f"[ONDA-PREREQ-VETO] Tarefa {idx} ({ferr_sub}->{alvo_sub_eff}): {msg_tcp_pre}")
+                log_op_o_pre = self._obter_logger_operacional()
+                if log_op_o_pre is not None:
+                    log_op_o_pre.registrar_veto_ou_erro(
+                        "PREREQ_VETO",
+                        f"onda:{ferr_sub}",
+                        msg_tcp_pre,
+                        {"alvo": alvo_sub_eff, "argv": list(argv_sub)},
+                    )
+                continue
+            if ferr_sub_low in ("tcp_sonda", "probe") and porta_sub is not None:
+                argv_sub = ("tcp_sonda", alvo_sub_eff, str(int(porta_sub)))
 
             erro_prereq_sub = (
                 harness.validar_prerequisitos_ferramenta(ferr_sub, argv_sub[1:], alvo_sub_eff)
@@ -7025,6 +7068,7 @@ class ProcessadorSoberanoMotherMind:
                         pre=ref_ret["pre"],
                         motivos_retencao=motivos_unicos,
                         linhas_evidencias_previas=evidencias_linhas + lin_onda,
+                        registrar_historico=(not ignorar_memoria_previa),
                     )
                 passos_executados += 1
                 houve_sonda_externa = True
@@ -7477,6 +7521,7 @@ class ProcessadorSoberanoMotherMind:
                     pre=pre,
                     motivos_retencao=motivos_retencao,
                     linhas_evidencias_previas=evidencias_linhas,
+                    registrar_historico=(not ignorar_memoria_previa),
                 )
 
             self._auditar_soberania(

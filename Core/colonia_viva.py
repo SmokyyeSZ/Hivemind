@@ -625,10 +625,19 @@ class OrquestradorColoniaViva:
         pedir_sonda: Optional[Tuple[str, int]] = None
         if (
             tarefa.dominio == DominioOperacional.REDE_SONDA
-            and tarefa.porta is not None
             and (not tarefa.argv or tarefa.argv[0] in ("tcp_sonda", "probe"))
         ):
-            pedir_sonda = (tarefa.alvo_recurso, int(tarefa.porta))
+            porta_sonda_eff = tarefa.porta
+            if porta_sonda_eff is None and len(tarefa.argv) >= 2:
+                ult_tok = str(tarefa.argv[-1] or "").strip()
+                if ult_tok.isdigit() and 1 <= int(ult_tok) <= 65535:
+                    porta_sonda_eff = int(ult_tok)
+                elif ":" in ult_tok and ult_tok.rsplit(":", 1)[1].isdigit():
+                    p_colon = int(ult_tok.rsplit(":", 1)[1])
+                    if 1 <= p_colon <= 65535:
+                        porta_sonda_eff = p_colon
+            if porta_sonda_eff is not None:
+                pedir_sonda = (tarefa.alvo_recurso, int(porta_sonda_eff))
 
         timeout_eff = tarefa.timeout_s if (tarefa.timeout_s is not None and tarefa.timeout_s > 0.0) else self._default_timeout_s
         inicio_ns = time.monotonic_ns()

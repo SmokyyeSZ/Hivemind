@@ -163,27 +163,79 @@ def _dot(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(a[i] * b[i] for i in range(len(a)))
 
 
+_FERRAMENTAS_FLAG_W_WORDLIST = frozenset({
+    "ffuf",
+    "gobuster",
+    "feroxbuster",
+    "wfuzz",
+    "dirsearch",
+    "hydra",
+})
+_FLAGS_VALOR_NCAT = frozenset({
+    "-w", "-i", "-d", "-m", "-p", "-s", "-o", "-x", "-e", "-c",
+    "--wait", "--idle-timeout", "--delay", "--max-conns",
+    "--source-port", "--source", "--output", "--proxy",
+})
+
+
+def _parece_caminho_wordlist(valor: str) -> bool:
+    v = str(valor or "").strip().lower()
+    if not v or v.isdigit():
+        return False
+    return (
+        "/" in v
+        or "\\" in v
+        or "wordlist" in v
+        or v.endswith((".txt", ".lst", ".dic", ".wordlist"))
+    )
+
+
 def _normalizar_template_args(ferramenta: str, args: Sequence[str]) -> Tuple[str, ...]:
     """Generaliza argumentos concretos (IPs, URLs, caminhos de wordlist) em template reutilizável."""
     nome = Path(str(ferramenta or "")).stem.lower()
     out: List[str] = []
     args_s = [str(a).strip() for a in args if str(a).strip()]
     idx = 0
+    ffuf_ja_tem_url = False
     while idx < len(args_s):
         tok = args_s[idx]
-        if tok in ("-w", "--wordlist") and idx + 1 < len(args_s):
+        if tok == "--wordlist" and idx + 1 < len(args_s):
             out.extend([tok, "{wordlist}"])
             idx += 2
             continue
+        if tok == "-w" and idx + 1 < len(args_s):
+            nxt_w = args_s[idx + 1]
+            if nome in _FERRAMENTAS_FLAG_W_WORDLIST or _parece_caminho_wordlist(nxt_w):
+                out.extend([tok, "{wordlist}"])
+                idx += 2
+                continue
         if tok.startswith("--wordlist="):
             out.append("--wordlist={wordlist}")
             idx += 1
             continue
+        if nome in ("tcp_sonda", "probe"):
+            if re.fullmatch(r"\d{1,5}", tok) or (":" in tok and tok.rsplit(":", 1)[1].isdigit()):
+                idx += 1
+                continue
+        if nome in ("ncat", "nc") and re.fullmatch(r"\d{1,5}(?:-\d{1,5})?", tok):
+            ant_nc = args_s[idx - 1] if idx > 0 else ""
+            if ant_nc not in _FLAGS_VALOR_NCAT:
+                idx += 1
+                continue
         if _RE_URL_LIT.match(tok):
-            if "FUZZ" in tok:
-                out.append("http://{alvo}/FUZZ")
+            url_norm = "http://{alvo}/FUZZ" if "FUZZ" in tok else "http://{alvo}/"
+            if nome == "ffuf":
+                ant_ff = args_s[idx - 1] if idx > 0 else ""
+                if ant_ff in ("-u", "--url"):
+                    ffuf_ja_tem_url = True
+                    out.append(url_norm)
+                elif ffuf_ja_tem_url:
+                    idx += 1
+                    continue
+                else:
+                    out.append(url_norm)
             else:
-                out.append("http://{alvo}/")
+                out.append(url_norm)
             idx += 1
             continue
         if _RE_IPV4_LIT.match(tok) or tok in ("localhost", "127.0.0.1", "::1"):
@@ -905,10 +957,12 @@ class MotorMLFerramentasNythral:
                 ).hexdigest()[:8]
                 novo_id = f"{ferr_low}:auto_{digest}"
                 prereqs_auto: List[str] = []
-                if "{wordlist}" in template or "-w" in template:
+                if "{wordlist}" in template:
                     prereqs_auto.append("requer_wordlist")
                 if "-sS" in template:
                     prereqs_auto.append("requer_root")
+                if ferr_low in ("tcp_sonda", "probe"):
+                    prereqs_auto.append("requer_porta_conhecida")
                 rec_alvo = ReceitaFerramentaML(
                     receita_id=novo_id,
                     ferramenta=ferr_low,

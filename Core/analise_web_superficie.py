@@ -1191,6 +1191,8 @@ def analisar_superficie_web_alvo(
     timeouts_total = 0
     recusas_total = 0
     waf_detectado = False
+    modo_cauteloso_ativo = False
+    retentativas_429: Set[str] = set()
     sni_alvo = hostname_sni or host
     assinatura_404_soft: Optional[Tuple[int, str]] = None
 
@@ -1250,6 +1252,8 @@ def analisar_superficie_web_alvo(
             break
 
         req_timeout = min(timeout_eff, to_req) if to_req > 0.0 else timeout_eff
+        if modo_cauteloso_ativo:
+            time.sleep(0.10)
         t0_req = time.monotonic()
         try:
             status_http, headers, corpo_bytes = _requisicao_http_bruta(
@@ -1305,16 +1309,35 @@ def analisar_superficie_web_alvo(
         if status_http == 0:
             continue
 
+        retry_after_429_s = 0.0
         if status_http == 403:
             http_403_total += 1
         elif status_http == 429:
             http_429_total += 1
+            modo_cauteloso_ativo = True
+            ra_hdr = next((v for k, v in headers if k.lower() == "retry-after"), "").strip()
+            try:
+                ra_val = float(ra_hdr) if ra_hdr else 0.5
+            except ValueError:
+                ra_val = 0.5
+            retry_after_429_s = max(0.35, min(1.2, ra_val))
         elif status_http == 503:
             http_503_total += 1
 
         hdrs_low = " ".join(f"{k}:{v}".lower() for k, v in headers)
         if any(mk in hdrs_low for mk in ("cloudflare", "cf-ray", "mod_security", "x-sucuri", "awswaf", "incapsula", "akamai")):
             waf_detectado = True
+
+        # Retenta rota atingida por 429 puramente de rate-limit (sem assinatura WAF), após backoff
+        if (
+            status_http == 429
+            and not waf_detectado
+            and caminho not in retentativas_429
+            and len(retentativas_429) < 2
+        ):
+            retentativas_429.add(caminho)
+            visitadas.discard(caminho)
+            fila.appendleft((caminho, profundidade))
 
         content_type = next((v for k, v in headers if k.lower() == "content-type"), "")
         location = next((v for k, v in headers if k.lower() == "location"), "")
@@ -1451,9 +1474,10 @@ def analisar_superficie_web_alvo(
                 if ext not in externos_ignorados:
                     externos_ignorados.append(ext)
             if profundidade + 1 <= prof_max:
-                for cr in rotas_rb:
-                    if cr not in visitadas:
-                        fila.append((cr, profundidade + 1))
+                em_fila_rb = {c for c, _ in fila}
+                for cr in reversed(rotas_rb):
+                    if cr not in visitadas and cr not in em_fila_rb:
+                        fila.appendleft((cr, profundidade + 1))
 
         elif caminho_base == "/sitemap.xml" and status_http == 200 and "<" in corpo_texto:
             sitemap_ok = True
@@ -1549,7 +1573,11 @@ def analisar_superficie_web_alvo(
                     )
                     break
                 if acao_ctrl == "MODO_CAUTELOSO":
-                    time.sleep(0.08)
+                    modo_cauteloso_ativo = True
+                    if retry_after_429_s <= 0.0:
+                        time.sleep(0.08)
+        if retry_after_429_s > 0.0:
+            time.sleep(retry_after_429_s)
 
     # Consolida achados agregados de corpo/formulários/comentários
     if debug_traces and not any(a.startswith("[WEB-DEBUG-TRACE-EXPOSTO]") for a in achados):

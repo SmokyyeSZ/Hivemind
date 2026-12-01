@@ -569,82 +569,88 @@ class TreinadorLabsCurriculo:
         with ServidorLabCurriculo(nivel, portas_dinamicas=portas_dinamicas) as lab:
             gabarito = lab.gabarito
             assert gabarito is not None
-            for idx in range(1, qtd_rodadas + 1):
-                lab.resetar_telemetria_rodada()
-                proc._ultimo_dossie_id_turno = None
-                t0 = time.monotonic()
-                resp = proc.executar_plano_cognitivo_multipasso(
-                    texto_operador=gabarito.prompt_missao,
-                    k_max=max(4, min(12, gabarito.passos_orcamento + 2)),
-                    callback_progresso=callback_progresso,
-                    escopo_extra=(gabarito.ip_alvo,),
-                    auditoria_completa_servidor=gabarito.auditoria_completa,
-                    modo_web="COMPLETA" if gabarito.tem_tls else "RAPIDA",
-                    ignorar_memoria_previa=True,
-                )
-                dur_s = time.monotonic() - t0
-                dossie_rod = None
-                dossie_id_rod = getattr(proc, "_ultimo_dossie_id_turno", None)
-                if dossie_id_rod is not None and hasattr(self.mother, "obter_dossie_servidor"):
-                    dossie_rod = self.mother.obter_dossie_servidor(int(dossie_id_rod), somente_leitura=False)
-                blue_snap = lab.coletar_telemetria_blue_team()
-                av = avaliar_rodada_contra_gabarito(
-                    gabarito,
-                    resp,
-                    dossie=dossie_rod,
-                    telemetria_blue_team=blue_snap,
-                    rodada_idx=idx,
-                    duracao_s=dur_s,
-                )
-                registrar_rodada_lab_db(
-                    self.mother.db_gateway,
-                    av,
-                    modelo_principal=mod_princ,
-                    modelo_planejador=mod_plan,
-                )
-                avaliacoes.append(av)
-
-                rel_saude = auditar_saude_triade_ml(
-                    yuki_ml,
-                    nyth_ml,
-                    erros_sintaxe_ou_binario=av.erros_sintaxe_ou_binario,
-                    score_atual=av.score_total,
-                    historico_scores_nivel=hist_scores,
-                )
-                saude_rodadas.append(rel_saude.to_dict())
-                hist_scores = [av.score_total] + hist_scores[:4]
-
-                if callback_rodada is not None:
-                    callback_rodada(av)
-
-                if rel_saude.requer_rollback_automatico and ckpt_pre_id is not None:
-                    rollback_detalhe = ckpt_mgr.restaurar_checkpoint(
-                        yuki_ml, nyth_ml, checkpoint_id=ckpt_pre_id
+            try:
+                for idx in range(1, qtd_rodadas + 1):
+                    lab.resetar_telemetria_rodada()
+                    if hasattr(self.mother, "resetar_estado_campo_sessao_isolada"):
+                        self.mother.resetar_estado_campo_sessao_isolada(gabarito.ip_alvo)
+                    proc._ultimo_dossie_id_turno = None
+                    t0 = time.monotonic()
+                    resp = proc.executar_plano_cognitivo_multipasso(
+                        texto_operador=gabarito.prompt_missao,
+                        k_max=max(4, min(12, gabarito.passos_orcamento + 2)),
+                        callback_progresso=callback_progresso,
+                        escopo_extra=(gabarito.ip_alvo,),
+                        auditoria_completa_servidor=gabarito.auditoria_completa,
+                        modo_web="COMPLETA" if gabarito.tem_tls else "RAPIDA",
+                        ignorar_memoria_previa=True,
                     )
-                    rollback_acionado = True
-                    logger.warning(
-                        "[LAB-ML-ROLLBACK] Corrupção crítica detectada na rodada %d do Nível %d (%s); "
-                        "checkpoint #%d restaurado automaticamente.",
-                        idx,
-                        nivel,
-                        "; ".join(rel_saude.achados),
-                        ckpt_pre_id,
+                    dur_s = time.monotonic() - t0
+                    dossie_rod = None
+                    dossie_id_rod = getattr(proc, "_ultimo_dossie_id_turno", None)
+                    if dossie_id_rod is not None and hasattr(self.mother, "obter_dossie_servidor"):
+                        dossie_rod = self.mother.obter_dossie_servidor(int(dossie_id_rod), somente_leitura=False)
+                    blue_snap = lab.coletar_telemetria_blue_team()
+                    av = avaliar_rodada_contra_gabarito(
+                        gabarito,
+                        resp,
+                        dossie=dossie_rod,
+                        telemetria_blue_team=blue_snap,
+                        rodada_idx=idx,
+                        duracao_s=dur_s,
                     )
-                    break
+                    registrar_rodada_lab_db(
+                        self.mother.db_gateway,
+                        av,
+                        modelo_principal=mod_princ,
+                        modelo_planejador=mod_plan,
+                    )
+                    avaliacoes.append(av)
 
-                if (
-                    not ja_graduado_no_inicio
-                    and idx < qtd_rodadas
-                    and verificar_graduacao_nivel(self.mother.db_gateway, nivel).graduado
-                ):
-                    graduou_nesta_execucao = True
-                    logger.info(
-                        "[LAB-GRADUACAO] Nível %d atingiu o critério na rodada %d/%d; encerrando o nível para preservar a graduação.",
-                        nivel,
-                        idx,
-                        qtd_rodadas,
+                    rel_saude = auditar_saude_triade_ml(
+                        yuki_ml,
+                        nyth_ml,
+                        erros_sintaxe_ou_binario=av.erros_sintaxe_ou_binario,
+                        score_atual=av.score_total,
+                        historico_scores_nivel=hist_scores,
                     )
-                    break
+                    saude_rodadas.append(rel_saude.to_dict())
+                    hist_scores = [av.score_total] + hist_scores[:4]
+
+                    if callback_rodada is not None:
+                        callback_rodada(av)
+
+                    if rel_saude.requer_rollback_automatico and ckpt_pre_id is not None:
+                        rollback_detalhe = ckpt_mgr.restaurar_checkpoint(
+                            yuki_ml, nyth_ml, checkpoint_id=ckpt_pre_id
+                        )
+                        rollback_acionado = True
+                        logger.warning(
+                            "[LAB-ML-ROLLBACK] Corrupção crítica detectada na rodada %d do Nível %d (%s); "
+                            "checkpoint #%d restaurado automaticamente.",
+                            idx,
+                            nivel,
+                            "; ".join(rel_saude.achados),
+                            ckpt_pre_id,
+                        )
+                        break
+
+                    if (
+                        not ja_graduado_no_inicio
+                        and idx < qtd_rodadas
+                        and verificar_graduacao_nivel(self.mother.db_gateway, nivel).graduado
+                    ):
+                        graduou_nesta_execucao = True
+                        logger.info(
+                            "[LAB-GRADUACAO] Nível %d atingiu o critério na rodada %d/%d; encerrando o nível para preservar a graduação.",
+                            nivel,
+                            idx,
+                            qtd_rodadas,
+                        )
+                        break
+            finally:
+                if hasattr(self.mother, "resetar_estado_campo_sessao_isolada"):
+                    self.mother.resetar_estado_campo_sessao_isolada(gabarito.ip_alvo)
 
         status_niv = verificar_graduacao_nivel(self.mother.db_gateway, nivel)
         resumo_ml = {
