@@ -703,18 +703,27 @@ export class OpsTabController {
       body.appendChild(el("div", { className: "muted-text", text: "Nenhum slot de Spore registrado." }));
       return;
     }
+    const shortSlotState = (estadoRaw) => {
+      const st = String(estadoRaw || "DORMINDO").toUpperCase();
+      if (st === "DORMINDO") return "DORM";
+      if (st === "EXECUTANDO") return "EXEC";
+      if (st === "PAUSADO") return "PAUS";
+      if (st === "BLOQUEADO_POLICY") return "VETO";
+      if (st === "ENCERRADO") return "FIM";
+      return st.slice(0, 4);
+    };
     for (const s of slots.slice(0, 12)) {
       const idStr = `S${String(s.slot_id).padStart(2, "0")}`;
       const infoTxt = s.ferramenta
         ? `${s.ferramenta}${s.alvo_recurso ? `@${s.alvo_recurso}` : ""}`
-        : s.casta || s.estado;
+        : s.casta || "ocioso";
       body.appendChild(
         el(
           "div",
-          { className: `spore-slot-row ${slotToneClass(s.estado)}` },
+          { className: `spore-slot-row ${slotToneClass(s.estado)}`, title: `${idStr} · ${s.estado} · ${infoTxt}` },
           el("span", { className: "spore-slot-id", text: idStr }),
           el("span", { className: "spore-slot-info", text: infoTxt }),
-          el("span", { className: "spore-slot-state", text: s.estado.slice(0, 6) })
+          el("span", { className: "spore-slot-state", text: shortSlotState(s.estado) })
         )
       );
     }
@@ -790,6 +799,14 @@ export class OpsTabController {
           text: th.justificativa || th.texto || "Raciocinando próximo passo...",
         })
       );
+      if (th.justificativa && th.texto && th.texto !== th.justificativa) {
+        this.refs.cardThoughtBody.appendChild(
+          el("div", {
+            className: "mono-dim react-card-sub",
+            text: th.texto,
+          })
+        );
+      }
     }
 
     // ACTION
@@ -871,7 +888,13 @@ export class OpsTabController {
     host.classList.remove("hidden");
 
     const pre = delib.pre_testes || {};
-    const preTxt = `T1:${pre.t1_policy_ok ? "OK" : "VETO"} · T2:${pre.t2_ferramenta_cadastrada ? "OK" : "NO"} · T3:${pre.t3_alvo_alcancavel ? "OK" : "NO"} · T4:P=${Number(pre.t4_confianca_sprt || 0).toFixed(2)} Par=${Number(pre.t4_paranoia || 0).toFixed(2)}`;
+    const t2Ok = pre.t2_ok !== undefined
+      ? Boolean(pre.t2_ok)
+      : Boolean(pre.t2_binario_ok !== false && pre.t2_cadastrado_registry !== false && pre.t2_anti_injection_ok !== false);
+    const t3Ok = pre.t3_ok !== undefined
+      ? Boolean(pre.t3_ok)
+      : Boolean(pre.t3_colonia_saudavel !== false && !pre.t3_cb_aberto);
+    const preTxt = `T1:${pre.t1_policy_ok ? "OK" : "VETO"} · T2:${t2Ok ? "OK" : "NO"} · T3:${t3Ok ? "OK" : "NO"} · T4:P=${Number(pre.t4_confianca_sprt || 0).toFixed(2)} Par=${Number(pre.t4_paranoia || 0).toFixed(2)} Djs=${Number(pre.t4_divergencia_js || 0).toFixed(2)}${pre.t4_hac_ativo ? " HAC" : ""}`;
 
     const btnRow = el("div", { className: "action-row delib-buttons" });
     for (const op of delib.opcoes || []) {
@@ -1132,7 +1155,11 @@ export class OpsTabController {
       body.appendChild(el("div", { className: "muted-text", text: "Nenhum alvo auditado ainda." }));
       return;
     }
-    this.refs.rightSurfTarget.textContent = sup.dossie_id ? `#${sup.dossie_id} · ${sup.alvo || ""}` : sup.alvo || "-";
+    this.refs.rightSurfTarget.textContent = sup.dossie_id
+      ? sup.alvo
+        ? `#${sup.dossie_id} · ${sup.alvo}`
+        : `#${sup.dossie_id}`
+      : sup.alvo || "-";
 
     body.appendChild(
       el(

@@ -28,12 +28,18 @@ RAIZ_PROJETO = Path(__file__).resolve().parent.parent
 if str(RAIZ_PROJETO) not in sys.path:
     sys.path.insert(0, str(RAIZ_PROJETO))
 
-from Core.console_soberano import ProcessadorSoberanoMotherMind
+from Core.console_soberano import (
+    ProcessadorSoberanoMotherMind,
+    RespostaSoberana,
+    ResultadoPreTestes,
+    TipoRotaInteracao,
+)
 from Core.llm_factory import ConfiguracaoLLM
 from Core.ollama_adapter import EstadoCircuitBreaker
 from Core.web_command_center import criar_servidor_command_center
-from Core.web_ops_bridge import BridgeOperacionalWeb
+from Core.web_ops_bridge import BridgeOperacionalWeb, _serializar_pre_testes
 from mother import MotherMind
+from tests.test_adr028_web_command_center import _popular_banco_real_teste
 
 SHA256_SYSTEM_PROMPT_BASELINE = "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4"
 
@@ -1051,6 +1057,165 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         )
         self.assertEqual(proc_diff.returncode, 0)
         self.assertEqual(proc_diff.stdout.strip(), "", f"Core/tui_colonia.py foi modificada: {proc_diff.stdout}")
+
+    def test_hidratacao_superficie_viva_pre_testes_reais_e_preservacao_thought(self) -> None:
+        """Valida hidratação real da LIVE ATTACK SURFACE (ativo + RO), ResultadoPreTestes e THOUGHT."""
+        # 1) Serialização real de ResultadoPreTestes (nunca mascara falhas T2/T3)
+        pre_falho = ResultadoPreTestes(
+            t1_policy_ok=True,
+            t1_motivo="OK",
+            t1_decisao=None,
+            t2_binario_ok=False,
+            t2_cadastrado_registry=False,
+            t2_anti_injection_ok=True,
+            t2_motivo="binário ausente",
+            t3_colonia_saudavel=True,
+            t3_cb_aberto=True,
+            t3_motivo="circuit breaker aberto",
+            t4_confianca_sprt=0.62,
+            t4_divergencia_js=0.41,
+            t4_paranoia=0.55,
+            t4_hac_ativo=True,
+            t4_motivo="HAC ativo",
+            ambiguidade_alvo=False,
+        )
+        pre_ser = _serializar_pre_testes(pre_falho)
+        self.assertIsNotNone(pre_ser)
+        assert pre_ser is not None
+        self.assertFalse(pre_ser["t2_ok"])
+        self.assertFalse(pre_ser["t2_binario_ok"])
+        self.assertFalse(pre_ser["t3_ok"])
+        self.assertTrue(pre_ser["t3_cb_aberto"])
+        self.assertTrue(pre_ser["t4_hac_ativo"])
+
+        # 2) Hidratação real de dossiê em banco WAL (modo ativo + modo --somente-leitura)
+        td = tempfile.TemporaryDirectory(prefix="hm_adr029_surf_")
+        self.addCleanup(td.cleanup)
+        base_dir = Path(td.name)
+        db_surf = str(base_dir / "hivemind_surface.db")
+        logs_dir = base_dir / "logs"
+        ids_seed = _popular_banco_real_teste(db_surf)
+
+        # Modo --somente-leitura
+        srv_ro = criar_servidor_command_center(
+            host="127.0.0.1",
+            port=0,
+            porta_explicita=True,
+            db_path=db_surf,
+            modo_somente_leitura=True,
+            logs_dir=logs_dir,
+        )
+        t_ro = threading.Thread(target=srv_ro.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_ro.start()
+        self.addCleanup(lambda: (srv_ro.encerrar(), t_ro.join(timeout=2.5)))
+        cli_ro = _ClienteHTTP(srv_ro.url_base)
+        cli_ro.autenticar(srv_ro.boot_token)
+        st_ro, data_ro = cli_ro.request("GET", "/api/ops/state")
+        self.assertEqual(st_ro, 200)
+        sup_ro = data_ro["superficie_viva"]
+        self.assertEqual(sup_ro["dossie_id"], ids_seed["d2"])
+        self.assertEqual(sup_ro["alvo"], "127.0.0.13")
+        self.assertEqual(sup_ro["portas_open"], 2)
+        self.assertEqual(sup_ro["banners"], 2)
+        self.assertGreater(sup_ro["cves"], 0)
+        self.assertGreaterEqual(sup_ro["alertas_403"], 1)
+
+        # Modo ativo (BridgeOperacionalWeb) + preservação de justificativa no card THOUGHT
+        ollama = ServidorOllamaLoopbackTeste()
+        self.addCleanup(ollama.fechar)
+        mother = MotherMind(
+            db_path=db_surf,
+            silencioso=True,
+            config_llm=ConfiguracaoLLM(
+                modo="ollama",
+                endpoint_url=ollama.url,
+                modelo="mothermind:latest",
+                timeout_segundos=10.0,
+                exigir_disponibilidade=True,
+                validar_tags_boot=True,
+            ),
+        )
+        srv_at = criar_servidor_command_center(
+            host="127.0.0.1",
+            port=0,
+            porta_explicita=True,
+            db_path=db_surf,
+            modo_somente_leitura=False,
+            logs_dir=logs_dir,
+        )
+        bridge = BridgeOperacionalWeb(
+            mother=mother,
+            sse=srv_at.sse,
+            db_path=db_surf,
+            logs_dir=logs_dir,
+            possui_mother=True,
+            habilitar_warmup=False,
+            descobrir_tools_no_boot=False,
+        )
+        srv_at.bridge_ops = bridge
+        bridge.iniciar()
+        t_at = threading.Thread(target=srv_at.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_at.start()
+        self.addCleanup(lambda: (srv_at.encerrar(), t_at.join(timeout=2.5)))
+
+        cli_at = _ClienteHTTP(srv_at.url_base)
+        cli_at.autenticar(srv_at.boot_token)
+        st_at, data_at = cli_at.request("GET", "/api/ops/state")
+        self.assertEqual(st_at, 200)
+        sup_at = data_at["superficie_viva"]
+        self.assertEqual(sup_at["dossie_id"], ids_seed["d2"])
+        self.assertEqual(sup_at["alvo"], "127.0.0.13")
+        self.assertEqual(sup_at["portas_open"], 2)
+        self.assertEqual(sup_at["banners"], 2)
+        self.assertGreater(sup_at["cves"], 0)
+        self.assertGreaterEqual(sup_at["alertas_403"], 1)
+
+        # Heartbeat streaming sem justificativa no mesmo turno preserva justificativa anterior no card THOUGHT
+        with bridge._ops_lock:
+            bridge._turno_atual_id = 77
+            resp_thought = RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="LLM_LOCAL_OLLAMA",
+                resumo_texto="[PASSO 1/4] Planejado nmap -> 127.0.0.13",
+                linhas_detalhe=(),
+                eh_parcial=True,
+                metadados_react={
+                    "fase": "THOUGHT",
+                    "passo": 1,
+                    "k_max": 4,
+                    "tatica_yuki": "recon_portas_inicial (T1046)",
+                    "justificativa": "Mapear portas TCP abertas em 127.0.0.13 antes de enumerar banners.",
+                },
+            )
+            bridge._traduzir_e_publicar_resposta_locked(resp_thought)
+            resp_hb = RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="LLM_LOCAL_OLLAMA",
+                resumo_texto="[MOTHER] raciocinando (48t · 3.1s)...",
+                linhas_detalhe=(),
+                eh_parcial=True,
+                metadados_react={
+                    "fase": "THOUGHT",
+                    "passo": 2,
+                    "k_max": 4,
+                    "tokens_stream": 48,
+                    "elapsed_s": 3.1,
+                },
+            )
+            bridge._traduzir_e_publicar_resposta_locked(resp_hb)
+            th_card = dict(bridge._cards_react["thought"] or {})
+            bridge._turno_atual_id = None
+
+        self.assertEqual(
+            th_card["justificativa"],
+            "Mapear portas TCP abertas em 127.0.0.13 antes de enumerar banners.",
+        )
+        self.assertEqual(th_card["tatica_yuki"], "recon_portas_inicial (T1046)")
+        self.assertEqual(th_card["tokens_stream"], 48)
 
 
 if __name__ == "__main__":

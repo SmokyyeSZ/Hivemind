@@ -113,10 +113,12 @@ function renderTopbarAndSidebar(ov) {
   const badgeMode = document.getElementById("badge-mode");
   if (badgeMode) {
     if (ov.modo_somente_leitura) {
-      badgeMode.textContent = "SOMENTE LEITURA";
+      badgeMode.textContent = "READ-ONLY";
+      badgeMode.title = "Somente leitura (?mode=ro · LLM desativado)";
       badgeMode.className = "status-badge badge-amber";
     } else if (stateSession.opsAtivo || ov.ops_ativo) {
-      badgeMode.textContent = "OPERACIONAL AO VIVO";
+      badgeMode.textContent = "ACTIVE";
+      badgeMode.title = "Operacional ao vivo (ReAct + SSE + [× ABORT])";
       badgeMode.className = "status-badge badge-emerald";
     } else {
       badgeMode.textContent = "WAL RO+CRUD";
@@ -126,7 +128,17 @@ function renderTopbarAndSidebar(ov) {
   const mlEl = document.getElementById("top-ml-status");
   if (mlEl) mlEl.textContent = sd.status || "OK";
   const mpEl = document.getElementById("top-murphy-status");
-  if (mpEl) mpEl.textContent = `${mp.modo_ml || "WARMUP"} · b=${Number(mp.brier_medio || 0).toFixed(3)}`;
+  if (mpEl) {
+    const modoMpRaw = String(mp.modo_ml || "WARMUP");
+    const modoMpCurto =
+      modoMpRaw === "PREDITIVO_ATIVO"
+        ? "PRED"
+        : modoMpRaw === "OBSERVACAO_WARMUP"
+          ? "WARMUP"
+          : modoMpRaw;
+    mpEl.textContent = `${modoMpCurto} · ${Number(mp.brier_medio || 0).toFixed(3)}`;
+    mpEl.title = `${modoMpRaw} · brier=${Number(mp.brier_medio || 0).toFixed(4)}`;
+  }
   const dosEl = document.getElementById("top-dossiers-count");
   if (dosEl) dosEl.textContent = String(ov.total_dossies || 0);
   const cveEl = document.getElementById("top-cve-count");
@@ -134,9 +146,9 @@ function renderTopbarAndSidebar(ov) {
   const spEl = document.getElementById("top-spores-cap");
   if (spEl) {
     if (ov.ops_resumo) {
-      spEl.textContent = `${ov.ops_resumo.spores_executando}/${ov.ops_resumo.max_spores}${ov.ops_resumo.colonia_pausada ? " PAUS" : ""} · POL ${pol.ativas || 0}`;
+      spEl.textContent = `${ov.ops_resumo.spores_executando}/${ov.ops_resumo.max_spores}${ov.ops_resumo.colonia_pausada ? " PAUS" : ""} · P${pol.ativas || 0}`;
     } else {
-      spEl.textContent = `MAX ${cfg.max_spores || 4} · POL ${pol.ativas || 0}`;
+      spEl.textContent = `MAX ${cfg.max_spores || 4} · P${pol.ativas || 0}`;
     }
   }
   const dbEl = document.getElementById("top-db-status");
@@ -282,18 +294,18 @@ function updateTopbarKvAndAbort(tick) {
       const tok = tick && tick.modelos && Number(tick.modelos.tok_s_ultimo || 0) > 0
         ? ` · ${Number(tick.modelos.tok_s_ultimo).toFixed(1)}t/s`
         : "";
-      kvEl.textContent = `PRONTO${tok}`;
+      kvEl.textContent = `OK${tok}`;
     } else if (stWu === "aviso") {
       kvEl.textContent = "AVISO";
     } else {
-      kvEl.textContent = "AQUECENDO…";
+      kvEl.textContent = "WARMUP…";
     }
   }
 
   if (spEl && tick && tick.colonia) {
     const c = tick.colonia;
     const polN = (tick.escudo_rta && tick.escudo_rta.politicas_ativas) || 0;
-    spEl.textContent = `${c.spores_executando}/${c.max_spores}${c.pausado ? " PAUS" : ""} · POL ${polN}`;
+    spEl.textContent = `${c.spores_executando}/${c.max_spores}${c.pausado ? " PAUS" : ""} · P${polN}`;
   }
 
   if (abortBtn) {

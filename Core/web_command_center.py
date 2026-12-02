@@ -754,8 +754,19 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 }
                 if ult_d.get("id") is not None:
                     try:
-                        dos_ro = obter_dossie_completo_ro(self.server.db_path, str(ult_d["id"]))
+                        resp_dos_ro = obter_dossie_completo_ro(self.server.db_path, str(ult_d["id"]))
+                        dos_ro = (
+                            resp_dos_ro.get("dossie")
+                            if isinstance(resp_dos_ro.get("dossie"), dict)
+                            else resp_dos_ro
+                        )
+                        grafo_ro = obter_grafo_dossie_ro(
+                            self.server.db_path, str(ult_d["id"]), max_nos=48
+                        )
                         sup_ext = dos_ro.get("superficie_externa") or []
+                        sup_passiva["alvo"] = str(
+                            dos_ro.get("alvo_canonico") or grafo_ro.get("alvo_canonico") or ult_d.get("alvo") or ""
+                        )
                         sup_passiva["portas_open"] = sum(
                             1 for ep in sup_ext if str(ep.get("estado_porta") or "open").lower() != "filtered"
                         )
@@ -766,10 +777,16 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                         sup_passiva["rotas_web"] = sum(
                             len(ep.get("rotas_web_descobertas") or []) for ep in sup_ext
                         )
-                        sup_passiva["cves"] = len(dos_ro.get("cves_detectadas") or [])
-                        sup_passiva["grafo"] = obter_grafo_dossie_ro(
-                            self.server.db_path, str(ult_d["id"]), max_nos=48
-                        )
+                        cves_ro = resp_dos_ro.get("cves_offline")
+                        if cves_ro is None:
+                            cves_ro = grafo_ro.get("cves_offline") or []
+                        sup_passiva["cves"] = len(cves_ro)
+                        for ep in sup_ext:
+                            sw = ep.get("superficie_web_resumo")
+                            if isinstance(sw, dict):
+                                sup_passiva["alertas_429"] += int(sw.get("http_429_count") or 0)
+                                sup_passiva["alertas_403"] += int(sw.get("http_403_count") or 0)
+                        sup_passiva["grafo"] = grafo_ro
                     except Exception as exc_sp:
                         logger.debug("[WEB-OPS-STATE] Hidratação passiva RO ignorada: %s", exc_sp)
                 self._enviar_json(

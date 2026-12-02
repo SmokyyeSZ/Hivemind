@@ -1760,6 +1760,44 @@ body {
   overflow-y: auto;
   min-width: 0;
   font-size: 11px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-panel) #080710;
+}
+
+.react-card-sub {
+  font-size: 9.5px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.scroll-y,
+.ops-turns-scroll,
+.mini-term-drawer {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-panel) #080710;
+}
+
+.react-card-body::-webkit-scrollbar,
+.scroll-y::-webkit-scrollbar,
+.ops-turns-scroll::-webkit-scrollbar,
+.mini-term-drawer::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.react-card-body::-webkit-scrollbar-track,
+.scroll-y::-webkit-scrollbar-track,
+.ops-turns-scroll::-webkit-scrollbar-track,
+.mini-term-drawer::-webkit-scrollbar-track {
+  background: #080710;
+}
+
+.react-card-body::-webkit-scrollbar-thumb,
+.scroll-y::-webkit-scrollbar-thumb,
+.ops-turns-scroll::-webkit-scrollbar-thumb,
+.mini-term-drawer::-webkit-scrollbar-thumb {
+  background: var(--border-panel);
+  border-radius: 3px;
 }
 
 .react-inline-badge {
@@ -2133,6 +2171,9 @@ body {
 .spore-slot-state {
   color: var(--text-muted);
   font-size: 9.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  text-align: right;
 }
 
 /* Telemetria Stream & Mini-Grafo Coluna Direita */

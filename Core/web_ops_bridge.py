@@ -75,17 +75,29 @@ def _ts_agora() -> str:
 def _serializar_pre_testes(pre: Any) -> Optional[Dict[str, Any]]:
     if pre is None:
         return None
+    t2_bin = bool(getattr(pre, "t2_binario_ok", True))
+    t2_reg = bool(getattr(pre, "t2_cadastrado_registry", True))
+    t2_inj = bool(getattr(pre, "t2_anti_injection_ok", True))
+    t3_sau = bool(getattr(pre, "t3_colonia_saudavel", True))
+    t3_cb = bool(getattr(pre, "t3_cb_aberto", False))
     return {
         "t1_policy_ok": bool(getattr(pre, "t1_policy_ok", True)),
         "t1_motivo": str(getattr(pre, "t1_motivo", "") or ""),
-        "t2_ferramenta_cadastrada": bool(getattr(pre, "t2_ferramenta_cadastrada", True)),
-        "t3_alvo_alcancavel": bool(getattr(pre, "t3_alvo_alcancavel", True)),
-        "t4_aprovado": bool(getattr(pre, "t4_aprovado", True)),
+        "t2_binario_ok": t2_bin,
+        "t2_cadastrado_registry": t2_reg,
+        "t2_anti_injection_ok": t2_inj,
+        "t2_ok": bool(t2_bin and t2_reg and t2_inj),
+        "t2_motivo": str(getattr(pre, "t2_motivo", "") or ""),
+        "t3_colonia_saudavel": t3_sau,
+        "t3_cb_aberto": t3_cb,
+        "t3_ok": bool(t3_sau and (not t3_cb)),
+        "t3_motivo": str(getattr(pre, "t3_motivo", "") or ""),
         "t4_confianca_sprt": round(float(getattr(pre, "t4_confianca_sprt", 0.0) or 0.0), 4),
         "t4_paranoia": round(float(getattr(pre, "t4_paranoia", 0.0) or 0.0), 4),
         "t4_divergencia_js": round(float(getattr(pre, "t4_divergencia_js", 0.0) or 0.0), 4),
         "t4_hac_ativo": bool(getattr(pre, "t4_hac_ativo", False)),
         "t4_motivo": str(getattr(pre, "t4_motivo", "") or ""),
+        "ambiguidade_alvo": bool(getattr(pre, "ambiguidade_alvo", False)),
     }
 
 
@@ -334,7 +346,8 @@ class BridgeOperacionalWeb:
 
     def _atualizar_superficie_de_dossie(self, dossie_id: int) -> None:
         try:
-            dos = obter_dossie_completo_ro(self._db_path, str(dossie_id))
+            resp_dos = obter_dossie_completo_ro(self._db_path, str(dossie_id))
+            dos = resp_dos.get("dossie") if isinstance(resp_dos.get("dossie"), dict) else resp_dos
             grafo = obter_grafo_dossie_ro(self._db_path, str(dossie_id), max_nos=48)
             sup_ext = dos.get("superficie_externa") or []
             abertas = sum(
@@ -345,18 +358,29 @@ class BridgeOperacionalWeb:
             )
             banners = sum(1 for ep in sup_ext if ep.get("versao") or ep.get("banner"))
             rotas = sum(len(ep.get("rotas_web_descobertas") or []) for ep in sup_ext)
-            cves = len(dos.get("cves_detectadas") or [])
+            cves_lista = resp_dos.get("cves_offline")
+            if cves_lista is None:
+                cves_lista = grafo.get("cves_offline") or []
+            cves = len(cves_lista)
+            al_429_dos = 0
+            al_403_dos = 0
+            for ep in sup_ext:
+                sw = ep.get("superficie_web_resumo")
+                if isinstance(sw, dict):
+                    al_429_dos += int(sw.get("http_429_count") or 0)
+                    al_403_dos += int(sw.get("http_403_count") or 0)
+            alvo_dos = str(dos.get("alvo_canonico") or grafo.get("alvo_canonico") or "")
             with self._ops_lock:
                 self._superficie_viva = {
-                    "alvo": str(dos.get("alvo_canonico") or ""),
+                    "alvo": alvo_dos,
                     "dossie_id": int(dossie_id),
                     "portas_open": int(abertas),
                     "portas_filtered": int(filtradas),
                     "banners": int(banners),
                     "rotas_web": int(rotas),
                     "cves": int(cves),
-                    "alertas_429": int(self._superficie_viva.get("alertas_429", 0)),
-                    "alertas_403": int(self._superficie_viva.get("alertas_403", 0)),
+                    "alertas_429": max(al_429_dos, int(self._superficie_viva.get("alertas_429", 0))),
+                    "alertas_403": max(al_403_dos, int(self._superficie_viva.get("alertas_403", 0))),
                     "grafo": grafo,
                 }
         except Exception as exc:
@@ -491,7 +515,8 @@ class BridgeOperacionalWeb:
                 duracao_ms=dur_total,
             )
         else:
-            detalhe = msgs[0] if msgs else "Warmup concluído com aviso."
+            falhas_msg = [m for ok, m in resultados if (not ok) and m]
+            detalhe = falhas_msg[0] if falhas_msg else (msgs[0] if msgs else "Warmup concluído com aviso.")
             self._publicar_warmup("aviso", "aviso", detalhe, duracao_ms=dur_total)
 
     def _drenar_sinais_telemetria_residuais(self) -> None:
@@ -621,22 +646,26 @@ class BridgeOperacionalWeb:
                 fase = "OBSERVATION" if resp.resultado_execucao is not None else "THOUGHT"
 
             if fase == "THOUGHT":
+                prev_th = self._cards_react.get("thought")
+                mesmo_turno = isinstance(prev_th, dict) and prev_th.get("turno_id") == tid
+                just_nova = str(meta.get("justificativa") or "")
+                tatica_nova = str(meta.get("tatica_yuki") or "")
                 ev_payload = {
                     "turno_id": tid,
-                    "passo": int(meta.get("passo") or 1),
-                    "k_max": int(meta.get("k_max") or 1),
-                    "tatica_yuki": str(meta.get("tatica_yuki") or ""),
-                    "justificativa": str(meta.get("justificativa") or ""),
-                    "modo_passo": str(meta.get("modo_passo") or ""),
-                    "ferramenta": str(meta.get("ferramenta") or ""),
-                    "alvo": str(meta.get("alvo") or ""),
+                    "passo": int(meta.get("passo") or (prev_th.get("passo", 1) if mesmo_turno else 1)),
+                    "k_max": int(meta.get("k_max") or (prev_th.get("k_max", 1) if mesmo_turno else 1)),
+                    "tatica_yuki": tatica_nova or (str(prev_th.get("tatica_yuki") or "") if mesmo_turno else ""),
+                    "justificativa": just_nova or (str(prev_th.get("justificativa") or "") if mesmo_turno else ""),
+                    "modo_passo": str(meta.get("modo_passo") or (prev_th.get("modo_passo", "") if mesmo_turno else "")),
+                    "ferramenta": str(meta.get("ferramenta") or (prev_th.get("ferramenta", "") if mesmo_turno else "")),
+                    "alvo": str(meta.get("alvo") or (prev_th.get("alvo", "") if mesmo_turno else "")),
                     "tokens_stream": int(meta.get("tokens_stream") or 0),
                     "elapsed_s": float(meta.get("elapsed_s") or 0.0),
                     "texto": str(resp.resumo_texto or ""),
                     "ts": ts,
                 }
                 self._cards_react["thought"] = ev_payload
-                if rec is not None and ev_payload["justificativa"]:
+                if rec is not None and just_nova:
                     rec["passos"].append({"fase": "THOUGHT", **ev_payload})
                 eventos_out.append(("react_thought", ev_payload))
             elif fase == "ACTION":
@@ -891,6 +920,7 @@ class BridgeOperacionalWeb:
                 dossies_refresh: List[int] = []
                 forcar_tick = False
 
+                reacionar_aborto = False
                 with self._ops_lock:
                     evs, dos_ids = self._drenar_respostas_worker_locked()
                     eventos_pub.extend(evs)
@@ -901,9 +931,20 @@ class BridgeOperacionalWeb:
                             self._concluir_desarme_aborto_locked()
                             forcar_tick = True
                         elif (time.monotonic() - self._aborto_iniciado_mono) >= 6.0:
-                            logger.warning("[WEB-OPS] Watchdog de desarme de aborto atingido após 6s.")
-                            self._concluir_desarme_aborto_locked()
-                            forcar_tick = True
+                            logger.warning(
+                                "[WEB-OPS] Turno abortado ainda em unwind após 6s; reacionando desbloqueio cooperativo."
+                            )
+                            self._aborto_iniciado_mono = time.monotonic()
+                            reacionar_aborto = True
+
+                if reacionar_aborto:
+                    harness = getattr(self._mother, "terminal_harness", None)
+                    if harness is not None and hasattr(harness, "abortar_execucoes_ativas"):
+                        try:
+                            harness.abortar_execucoes_ativas()
+                        except Exception as exc_ha:
+                            logger.debug("[WEB-OPS] Reacionamento de aborto no harness ignorado: %s", exc_ha)
+                    self._abortar_adaptadores_llm()
 
                 for d_id in dossies_refresh:
                     self._atualizar_superficie_de_dossie(d_id)
