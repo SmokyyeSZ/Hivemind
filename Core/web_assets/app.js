@@ -72,6 +72,12 @@ function setActiveTab(tabId, { forceReload = false } = {}) {
     if (tabId === "tab-ml" && mlCtrl) mlCtrl.load();
     if (tabId === "tab-cve" && cveCtrl) cveCtrl.load();
     if (tabId === "tab-gov" && govCtrl) govCtrl.load();
+  } else if (
+    tabId === "tab-dossiers" &&
+    dossiersCtrl &&
+    (dossiersCtrl.dossies.length !== appState.dossiesList.length || !dossiersCtrl.activeDetail)
+  ) {
+    dossiersCtrl.load();
   }
 }
 
@@ -79,6 +85,24 @@ async function openDossierInTab3(dossieId) {
   setActiveTab("tab-dossiers");
   appState.loadedTabs.add("tab-dossiers");
   await dossiersCtrl.load(dossieId);
+  if (dossiersCtrl.dossies.length > 0) {
+    appState.dossiesList = [...dossiersCtrl.dossies];
+    const dosEl = document.getElementById("top-dossiers-count");
+    if (dosEl) dosEl.textContent = String(dossiersCtrl.dossies.length);
+    const sel = document.getElementById("graph-dossier-select");
+    if (sel) {
+      clearNode(sel);
+      for (const d of appState.dossiesList) {
+        sel.appendChild(
+          el("option", {
+            value: d.id,
+            selected: Number(d.id) === Number(appState.currentGraphId),
+            text: `#${d.id} · ${d.alvo_canonico} (R=${Number(d.risco_score || 0).toFixed(2)}, CVEs=${d.cves_count})`,
+          })
+        );
+      }
+    }
+  }
 }
 
 async function openDossierInGraph(dossieId) {
@@ -248,13 +272,20 @@ function renderTopbarAndSidebar(ov) {
   }
 }
 
-async function refreshGlobalData({ reloadGraph = false, selectGraphId = null } = {}) {
+async function refreshGlobalData({ reloadGraph = false, selectGraphId = null, createdDossierId = null } = {}) {
   const [ov, dList] = await Promise.all([
     apiRequest("/api/overview"),
-    apiRequest("/api/dossies?limit=120"),
+    apiRequest("/api/dossies?limit=200"),
   ]);
   appState.dossiesList = dList.dossies || [];
   renderTopbarAndSidebar(ov);
+
+  // Sincroniza imediatamente Aba 3 (lista, contador e seletores Diff A→B) sem precisar de F5
+  if (dossiersCtrl) {
+    dossiersCtrl.syncDossiers(appState.dossiesList, {
+      createdId: createdDossierId || selectGraphId,
+    });
+  }
 
   // Atualiza seletor de dossiês da Aba 2
   const sel = document.getElementById("graph-dossier-select");
@@ -712,7 +743,12 @@ async function bootstrap() {
     onOpenDossierInGraph: (id) => openDossierInGraph(id),
     onOpenDossierInTab3: (id) => openDossierInTab3(id),
     onTelemetryUpdated: (tick) => updateTopbarKvAndAbort(tick),
-    onDossierCreated: (id) => refreshGlobalData({ reloadGraph: true, selectGraphId: id }),
+    onDossierCreated: async (id) => {
+      await refreshGlobalData({ reloadGraph: true, selectGraphId: id, createdDossierId: id });
+      if (dossiersCtrl && appState.activeTab === "tab-dossiers") {
+        await dossiersCtrl.load(id);
+      }
+    },
     onMiniUpdated: (summary) => renderMiniTerminalDrawer(summary),
   });
 

@@ -17,6 +17,7 @@ from collections import deque
 from datetime import datetime
 import logging
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -58,6 +59,45 @@ MAX_PROMPT_CHARS: int = 8192
 MAX_TURNOS_HISTORICO: int = 40
 MAX_SPARKLINE_PONTOS: int = 30
 MAX_SAIDA_PREVIEW_CHARS: int = 12000
+
+_RE_LOG_POS_PROCESSAMENTO = re.compile(
+    r"^\s*\[(?:CORRELACAO|FASE[\s_-]|AVISO-SSH|LAB-|DEFENSOR_BLUE|POS-PROCESS)",
+    re.IGNORECASE,
+)
+
+
+def _eh_log_pos_processamento_ou_status(resp: RespostaSoberana, meta: Dict[str, Any]) -> bool:
+    """Identifica logs parciais de progresso/pós-processamento que não devem sobrescrever o card THOUGHT."""
+    fase_meta = str(meta.get("fase") or "").strip().upper()
+    if fase_meta in ("STATUS", "POST_PROCESS", "CORRELACAO", "PROGRESSO"):
+        return True
+    if not fase_meta and resp.resultado_execucao is None:
+        return True
+    just_meta = str(meta.get("justificativa") or "").strip()
+    toks_stream = int(meta.get("tokens_stream") or 0)
+    if not just_meta and toks_stream == 0 and _RE_LOG_POS_PROCESSAMENTO.match(str(resp.resumo_texto or "")):
+        return True
+    return False
+
+
+def _registrar_passo_thought_dedup(rec: Dict[str, Any], ev_payload: Dict[str, Any]) -> None:
+    """Registra ou atualiza in-place passo THOUGHT em `rec['passos']` sem duplicar linhas idênticas."""
+    just_norm = str(ev_payload.get("justificativa") or "").strip()
+    if not just_norm:
+        return
+    passo_alvo = int(ev_payload.get("passo") or 1)
+    passos = rec.setdefault("passos", [])
+    for prev in reversed(passos):
+        if prev.get("fase") != "THOUGHT":
+            continue
+        if int(prev.get("passo") or 0) != passo_alvo:
+            continue
+        prev_txt = str(prev.get("justificativa") or prev.get("texto") or "").strip()
+        if prev_txt == just_norm:
+            prev.update({"fase": "THOUGHT", **ev_payload})
+            return
+        break
+    passos.append({"fase": "THOUGHT", **ev_payload})
 
 
 class ErroConflitoOperacionalWeb(RuntimeError):
@@ -641,6 +681,32 @@ class BridgeOperacionalWeb:
         if resp.eh_parcial:
             tid = self._obter_turno_ativo_para_resposta_locked(eh_final=False)
             rec = self._turnos_por_id.get(tid)
+
+            if _eh_log_pos_processamento_ou_status(resp, meta):
+                texto_st = str(resp.resumo_texto or "").strip()
+                detalhes_st = [str(l) for l in (resp.linhas_detalhe or ())[:30] if str(l).strip()]
+                if rec is not None:
+                    linhas_rec = rec.setdefault("linhas_detalhe", [])
+                    if texto_st and (not linhas_rec or linhas_rec[-1] != texto_st):
+                        linhas_rec.append(texto_st)
+                    for dl in detalhes_st:
+                        if not linhas_rec or linhas_rec[-1] != dl:
+                            linhas_rec.append(dl)
+                    if len(linhas_rec) > 120:
+                        del linhas_rec[:-120]
+                eventos_out.append(
+                    (
+                        "react_status",
+                        {
+                            "turno_id": tid,
+                            "texto": texto_st,
+                            "linhas_detalhe": detalhes_st,
+                            "ts": ts,
+                        },
+                    )
+                )
+                return eventos_out, None
+
             fase = str(meta.get("fase") or "").upper()
             if not fase:
                 fase = "OBSERVATION" if resp.resultado_execucao is not None else "THOUGHT"
@@ -648,17 +714,21 @@ class BridgeOperacionalWeb:
             if fase == "THOUGHT":
                 prev_th = self._cards_react.get("thought")
                 mesmo_turno = isinstance(prev_th, dict) and prev_th.get("turno_id") == tid
-                just_nova = str(meta.get("justificativa") or "")
-                tatica_nova = str(meta.get("tatica_yuki") or "")
+                passo_prev = int(prev_th.get("passo") or 0) if mesmo_turno else 0
+                passo_novo = int(meta.get("passo") or 0)
+                passo_eff = passo_novo or (passo_prev if mesmo_turno else 1)
+                mesmo_passo = mesmo_turno and (passo_eff == passo_prev)
+                just_nova = str(meta.get("justificativa") or "").strip()
+                tatica_nova = str(meta.get("tatica_yuki") or "").strip()
                 ev_payload = {
                     "turno_id": tid,
-                    "passo": int(meta.get("passo") or (prev_th.get("passo", 1) if mesmo_turno else 1)),
+                    "passo": passo_eff,
                     "k_max": int(meta.get("k_max") or (prev_th.get("k_max", 1) if mesmo_turno else 1)),
-                    "tatica_yuki": tatica_nova or (str(prev_th.get("tatica_yuki") or "") if mesmo_turno else ""),
-                    "justificativa": just_nova or (str(prev_th.get("justificativa") or "") if mesmo_turno else ""),
-                    "modo_passo": str(meta.get("modo_passo") or (prev_th.get("modo_passo", "") if mesmo_turno else "")),
-                    "ferramenta": str(meta.get("ferramenta") or (prev_th.get("ferramenta", "") if mesmo_turno else "")),
-                    "alvo": str(meta.get("alvo") or (prev_th.get("alvo", "") if mesmo_turno else "")),
+                    "tatica_yuki": tatica_nova or (str(prev_th.get("tatica_yuki") or "") if mesmo_passo else ""),
+                    "justificativa": just_nova or (str(prev_th.get("justificativa") or "") if mesmo_passo else ""),
+                    "modo_passo": str(meta.get("modo_passo") or (prev_th.get("modo_passo", "") if mesmo_passo else "")),
+                    "ferramenta": str(meta.get("ferramenta") or (prev_th.get("ferramenta", "") if mesmo_passo else "")),
+                    "alvo": str(meta.get("alvo") or (prev_th.get("alvo", "") if mesmo_passo else "")),
                     "tokens_stream": int(meta.get("tokens_stream") or 0),
                     "elapsed_s": float(meta.get("elapsed_s") or 0.0),
                     "texto": str(resp.resumo_texto or ""),
@@ -666,7 +736,7 @@ class BridgeOperacionalWeb:
                 }
                 self._cards_react["thought"] = ev_payload
                 if rec is not None and just_nova:
-                    rec["passos"].append({"fase": "THOUGHT", **ev_payload})
+                    _registrar_passo_thought_dedup(rec, ev_payload)
                 eventos_out.append(("react_thought", ev_payload))
             elif fase == "ACTION":
                 ev_payload = {

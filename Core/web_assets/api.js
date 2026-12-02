@@ -168,6 +168,7 @@ export function conectarSSE(handlers = {}) {
       "react_thought",
       "react_action",
       "react_observation",
+      "react_status",
       "react_deliberation",
       "react_final",
       "telemetry_tick",

@@ -654,7 +654,11 @@ export class OpsTabController {
       el(
         "div",
         { className: "shield-kpi-strip" },
-        el("span", { className: "shield-kpi-pill", text: `Lat: ${latMs.toFixed(0)}ms` }),
+        el("span", {
+          className: "shield-kpi-pill",
+          text: `Exec Méd: ${latMs.toFixed(0)}ms`,
+          title: "Latência média de execução dos comandos CLI despachados pelos Spores",
+        }),
         el("span", { className: "shield-kpi-pill", text: `Pol: ${polAtivas}` }),
         esc && esc.chave_recurso
           ? el("span", { className: "shield-kpi-pill mono-dim", text: esc.chave_recurso.slice(0, 18) })
@@ -1027,14 +1031,19 @@ export class OpsTabController {
 
       if (passos.length > 0 || linhas.length > 0 || (resExec && (resExec.stdout || resExec.stderr))) {
         const detBody = el("div", { className: "turn-details-body" });
+        const stepLinesRendered = [];
         if (passos.length > 0) {
-          for (const p of passos.slice(-12)) {
+          for (const p of passos.slice(-16)) {
             const pLine =
               p.fase === "ACTION"
                 ? `[ACTION P${p.passo}] ${(p.argv || []).join(" ") || p.ferramenta}`
                 : p.fase === "OBSERVATION"
                   ? `[OBS P${p.passo}] ${p.ferramenta} rc=${p.rc} (${Number(p.duracao_ms || 0).toFixed(0)}ms)`
                   : `[THOUGHT P${p.passo}] ${p.justificativa || p.texto || ""}`;
+            if (p.fase === "THOUGHT" && stepLinesRendered.length > 0 && stepLinesRendered[stepLinesRendered.length - 1] === pLine) {
+              continue;
+            }
+            stepLinesRendered.push(pLine);
             detBody.appendChild(el("div", { className: "turn-step-line mono", text: pLine }));
           }
         }
@@ -1054,7 +1063,7 @@ export class OpsTabController {
           { className: "turn-details" },
           el("summary", {
             className: "turn-details-summary",
-            text: `Detalhes & Saída (${passos.length} evento(s) · ${linhas.length} linha(s))`,
+            text: `Detalhes & Saída (${stepLinesRendered.length} evento(s) · ${linhas.length} linha(s))`,
           }),
           detBody
         );
@@ -1181,7 +1190,7 @@ export class OpsTabController {
     };
     const miniSvg = renderMiniAttackGraphSVG(sup.grafo, {
       width: 264,
-      height: 138,
+      height: 148,
       onOpenFull: sup.dossie_id ? openFull : null,
     });
     body.appendChild(el("div", { className: "mini-graph-box" }, miniSvg));
@@ -1328,11 +1337,64 @@ export class OpsTabController {
       return;
     }
 
+    if (evName === "react_status") {
+      const txtSt = String(payload.texto || "").trim();
+      const detsSt = Array.isArray(payload.linhas_detalhe) ? payload.linhas_detalhe : [];
+      this._upsertTurn(payload.turno_id, (r) => {
+        if (!Array.isArray(r.linhas_detalhe)) r.linhas_detalhe = [];
+        if (txtSt && r.linhas_detalhe[r.linhas_detalhe.length - 1] !== txtSt) {
+          r.linhas_detalhe.push(txtSt);
+        }
+        for (const dl of detsSt) {
+          const s = String(dl || "").trim();
+          if (s && r.linhas_detalhe[r.linhas_detalhe.length - 1] !== s) {
+            r.linhas_detalhe.push(s);
+          }
+        }
+      });
+      this._renderTurnsHistory();
+      return;
+    }
+
     if (evName === "react_thought") {
+      const justNorm = String(payload.justificativa || "").trim();
+      const txtNorm = String(payload.texto || "").trim();
+      const ehLogPosProc =
+        !justNorm &&
+        Number(payload.tokens_stream || 0) === 0 &&
+        /^\[(?:CORRELACAO|FASE[\s_-]|AVISO-SSH|LAB-|DEFENSOR_BLUE|POS-PROCESS)/i.test(txtNorm);
+      if (ehLogPosProc) {
+        this._upsertTurn(payload.turno_id, (r) => {
+          if (!Array.isArray(r.linhas_detalhe)) r.linhas_detalhe = [];
+          if (txtNorm && r.linhas_detalhe[r.linhas_detalhe.length - 1] !== txtNorm) {
+            r.linhas_detalhe.push(txtNorm);
+          }
+        });
+        this._renderTurnsHistory();
+        return;
+      }
+
       this.cards.thought = payload;
       this._upsertTurn(payload.turno_id, (r) => {
         r.status = "executando";
-        if (payload.justificativa) r.passos.push({ fase: "THOUGHT", ...payload });
+        if (justNorm) {
+          const passoAlvo = Number(payload.passo || 1);
+          let atualizado = false;
+          for (let idx = r.passos.length - 1; idx >= 0; idx -= 1) {
+            const prev = r.passos[idx];
+            if (prev.fase !== "THOUGHT") continue;
+            if (Number(prev.passo || 0) !== passoAlvo) continue;
+            const prevTxt = String(prev.justificativa || prev.texto || "").trim();
+            if (prevTxt === justNorm) {
+              Object.assign(prev, { fase: "THOUGHT", ...payload });
+              atualizado = true;
+            }
+            break;
+          }
+          if (!atualizado) {
+            r.passos.push({ fase: "THOUGHT", ...payload });
+          }
+        }
       });
       this._renderReactCards();
       this._renderTurnsHistory();

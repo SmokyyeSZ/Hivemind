@@ -67,6 +67,8 @@ def _sanitizar_rotulo_mermaid(texto: Any, limite: int = 86) -> str:
     """
     s = str(texto if texto is not None else "")
     s = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    s = re.sub(r"ão\(ões\)", "ões", s, flags=re.IGNORECASE)
+    s = re.sub(r"m\(ns\)", "ns", s, flags=re.IGNORECASE)
     s = re.sub(r"\(s\)", "s", s, flags=re.IGNORECASE)
     for ch_sub, rep in (
         ('"', "'"),
@@ -88,6 +90,59 @@ def _sanitizar_rotulo_mermaid(texto: Any, limite: int = 86) -> str:
     if len(s) > limite:
         s = s[: max(4, limite - 3)].rstrip() + "..."
     return s or "item"
+
+
+def _extrair_tag_alerta(texto: str) -> str:
+    m = re.match(r"^\s*\[([^\]]{1,48})\]", str(texto or ""))
+    return m.group(1).strip() if m else ""
+
+
+def _classificar_severidade_alerta_hardening(texto: str) -> str:
+    up = str(texto or "").upper()
+    if any(
+        k in up
+        for k in (
+            "WRITABLE-PRIVESC",
+            "SUDO",
+            "EXPOSICAO-ADMIN",
+            "DOCKER-SOCKET",
+            "PERMITROOTLOGIN",
+            "EMPTYPASSWORDS",
+            "CRITIC",
+        )
+    ):
+        return "critica"
+    if any(
+        k in up
+        for k in (
+            "SSHD-",
+            "WEB-TOKEN",
+            "FIREWALL-INEXISTENTE",
+            "MAC-INATIVO",
+            "T1548",
+            "PACKET-SOCKET",
+            "AF_PACKET",
+            "HTTP-CORS",
+            "HTTP-COOKIE",
+            "LD_PRELOAD",
+            "PTRACE",
+        )
+    ):
+        return "alta"
+    return "media"
+
+
+def _normalizar_bind_para_chave(ip_bind: str) -> str:
+    raw = str(ip_bind or "").strip().lower()
+    if not raw:
+        return "any"
+    if raw == "::1":
+        return "ipv6_lo"
+    if raw == "::":
+        return "ipv6_any"
+    if ":" in raw:
+        return f"ipv6_{raw}"
+    return f"ipv4_{raw}"
 
 
 @dataclass(frozen=True)
@@ -298,13 +353,14 @@ def construir_grafo_superficie(
         metadados={"alvo": alvo_can, "risco_score": risco_score},
     )
 
-    porta_ext_ids: Dict[int, str] = {}
-    servico_ext_ids: Dict[int, str] = {}
+    porta_ext_ids: Dict[Tuple[str, int], str] = {}
+    servico_ext_ids: Dict[Tuple[str, int], str] = {}
     web_refs_por_porta_interna: Dict[int, List[str]] = {}
-    achados_web_postura: List[Tuple[str, str, Optional[str]]] = []
+    achados_web_postura: List[Tuple[str, str, Optional[str], str]] = []
 
     # 1) Portas externas & Serviços/Versões
-    for ep in getattr(dossie, "superficie_externa", ()) or ():
+    superficie_externa = tuple(getattr(dossie, "superficie_externa", ()) or ())
+    for ep in superficie_externa:
         porta = int(getattr(ep, "porta", 0) or 0)
         proto = str(getattr(ep, "proto", "tcp") or "tcp").lower()
         if porta <= 0:
@@ -326,7 +382,7 @@ def construir_grafo_superficie(
         )
         _add_aresta(id_alvo, id_porta, "expoe", sev_ep)
         if id_porta:
-            porta_ext_ids[porta] = id_porta
+            porta_ext_ids[(proto, porta)] = id_porta
 
         desc_serv = f"{serv} {ver}".strip() if ver else (ban[:48] if ban else f"{serv} :{porta}")
         if tls_det:
@@ -337,25 +393,73 @@ def construir_grafo_superficie(
             "SERVICO_VERSAO",
             desc_serv,
             severidade=sev_ep,
-            metadados={"porta": porta, "servico": serv, "versao": ver, "banner": ban[:120]},
+            metadados={"proto": proto, "porta": porta, "servico": serv, "versao": ver, "banner": ban[:120]},
         )
         _add_aresta(id_porta, id_serv, "servico", sev_ep)
         if id_serv:
-            servico_ext_ids[porta] = id_serv
+            servico_ext_ids[(proto, porta)] = id_serv
 
         for ach in ach_ep[:4]:
             if any(tag in ach for tag in ("[HTTP-COOKIE", "[HTTP-CORS", "[HTTP-HEADER", "[TLS-")):
-                achados_web_postura.append((ach, "media", id_serv))
+                achados_web_postura.append((str(ach), "media", id_serv, "superficie_web"))
 
-    # 2) Listeners Internos (Expostos E∩I, Loopback Oculto, Filtrados)
-    listener_int_ids: Dict[int, str] = {}
+    # Pré-coleta de Permissões/Hardening para reservar orçamento e evitar starvation em hosts com muitos sockets
+    perm_itens: List[Tuple[str, str, Optional[str], str]] = []
+    perm_vistos: Set[str] = set()
+
+    def _coletar_perm(desc: str, sev: str, pai: Optional[str], origem: str) -> None:
+        limpo = " ".join(str(desc or "").split()).strip()
+        if not limpo:
+            return
+        chave_norm = limpo.lower()
+        if chave_norm in perm_vistos:
+            return
+        perm_vistos.add(chave_norm)
+        perm_itens.append((limpo, sev, pai, origem))
+
+    if post is not None:
+        if getattr(post, "sudo_nopasswd", None) is True:
+            _coletar_perm("sudo_nopasswd ativo no hospedeiro", "critica", id_alvo, "postura_interna")
+        for cfg_p in list(getattr(post, "configs_e_perms_locais", ()) or ())[:8]:
+            if any(tag in cfg_p for tag in ("[WRITABLE-PRIVESC]", "[SUDOERS-PERM]", "[WEB-CONFIG-LEGIVEL]")):
+                _coletar_perm(
+                    cfg_p,
+                    "critica" if "WRITABLE-PRIVESC" in cfg_p else "alta",
+                    id_alvo,
+                    "postura_interna",
+                )
+        suids = list(getattr(post, "suid_e_caps", ()) or ())
+        if suids:
+            _coletar_perm(f"SUID/Caps detectados: {len(suids)} binario(s)", "media", id_alvo, "postura_interna")
+    if corr is not None:
+        for al in list(getattr(corr, "alertas_hardening", ()) or ()):
+            al_txt = str(al or "").strip()
+            if not al_txt:
+                continue
+            _coletar_perm(al_txt, _classificar_severidade_alerta_hardening(al_txt), id_alvo, "alertas_hardening")
+    for desc_w, sev_w, pai_w, orig_w in achados_web_postura[:6]:
+        _coletar_perm(desc_w, sev_w, pai_w, orig_w)
+
+    reserva_cves = min(12, len(matches_cve))
+    reserva_perm = min(16, len(perm_itens))
+    tem_fluxo_web = any(
+        isinstance(getattr(ep, "superficie_web_resumo", None), Mapping) for ep in superficie_externa
+    )
+    reserva_web = 6 if tem_fluxo_web else 0
+    reserva_fases_finais = reserva_cves + reserva_perm + reserva_web
+
+    # 2) Listeners Internos (Expostos E∩I, Loopback Oculto, Filtrados) — correlação estrita por (proto, porta) e bind único
+    listener_int_ids: Dict[Tuple[str, int], List[str]] = {}
+    listener_int_ids_por_porta: Dict[int, List[str]] = {}
     if corr is not None:
         for grp_nome, lista_a, rel_padrao in (
             ("E_INTER_I", getattr(corr, "expostos", ()) or (), "E_inter_I"),
             ("LOOPBACK_OCULTO", getattr(corr, "loopback_ocultos", ()) or (), "loopback_oculto"),
             ("FILTRADO", getattr(corr, "filtrados", ()) or (), "filtrado"),
         ):
-            for ach in list(lista_a)[:10]:
+            for ach in list(lista_a):
+                if len(nos) + reserva_fases_finais >= cap and len(nos) >= max(4, cap - reserva_fases_finais):
+                    break
                 p_int = int(getattr(ach, "porta", 0) or 0)
                 pr_int = str(getattr(ach, "proto", "tcp") or "tcp").lower()
                 proc_int = str(getattr(ach, "processo_interno", "") or "listener").strip()
@@ -370,24 +474,32 @@ def construir_grafo_superficie(
                 elif grp_nome == "LOOPBACK_OCULTO" and serv_int:
                     extra_ban = " - " + serv_int[:36]
 
-                rot_int = f"{grp_nome} {bind_int}:{p_int} {proc_int}{extra_ban}"
+                bind_chave = _normalizar_bind_para_chave(bind_int)
+                rot_int = f"{grp_nome} {pr_int} {bind_int}:{p_int} {proc_int}{extra_ban}"
                 id_int = _add_no(
                     "int",
-                    f"{grp_nome}_{pr_int}_{p_int}",
+                    f"{grp_nome}_{pr_int}_{p_int}_{bind_chave}",
                     "LISTENER_INTERNO",
                     rot_int,
                     severidade=sev_int,
                     metadados={
                         "categoria": grp_nome,
+                        "proto": pr_int,
                         "porta": p_int,
                         "ip_bind": bind_int,
                         "processo": proc_int,
                     },
                 )
                 if id_int:
-                    listener_int_ids[p_int] = id_int
-                    if p_int in porta_ext_ids:
-                        _add_aresta(porta_ext_ids[p_int], id_int, rel_padrao, sev_int)
+                    chave_pp = (pr_int, p_int)
+                    listener_int_ids.setdefault(chave_pp, [])
+                    if id_int not in listener_int_ids[chave_pp]:
+                        listener_int_ids[chave_pp].append(id_int)
+                    listener_int_ids_por_porta.setdefault(p_int, [])
+                    if id_int not in listener_int_ids_por_porta[p_int]:
+                        listener_int_ids_por_porta[p_int].append(id_int)
+                    if chave_pp in porta_ext_ids:
+                        _add_aresta(porta_ext_ids[chave_pp], id_int, rel_padrao, sev_int)
                     else:
                         _add_aresta(id_alvo, id_int, rel_padrao, sev_int)
 
@@ -405,22 +517,27 @@ def construir_grafo_superficie(
         )
         if not id_cve:
             continue
-        if "loopback" in m_cve.origem_evidencia and m_cve.porta in listener_int_ids:
-            _add_aresta(listener_int_ids[m_cve.porta], id_cve, "cve_offline", m_cve.severidade)
-        elif m_cve.porta in servico_ext_ids:
-            _add_aresta(servico_ext_ids[m_cve.porta], id_cve, "cve_offline", m_cve.severidade)
-        elif m_cve.porta in listener_int_ids:
-            _add_aresta(listener_int_ids[m_cve.porta], id_cve, "cve_offline", m_cve.severidade)
+        pr_cve = str(getattr(m_cve, "proto", "tcp") or "tcp").lower()
+        ch_cve = (pr_cve, int(m_cve.porta))
+        if "loopback" in m_cve.origem_evidencia and ch_cve in listener_int_ids:
+            for lid in listener_int_ids[ch_cve]:
+                _add_aresta(lid, id_cve, "cve_offline", m_cve.severidade)
+        elif ch_cve in servico_ext_ids:
+            _add_aresta(servico_ext_ids[ch_cve], id_cve, "cve_offline", m_cve.severidade)
+        elif ch_cve in listener_int_ids:
+            for lid in listener_int_ids[ch_cve]:
+                _add_aresta(lid, id_cve, "cve_offline", m_cve.severidade)
         else:
             _add_aresta(id_alvo, id_cve, "cve_pacote_local", m_cve.severidade)
 
     # 4) Fluxo Web Profundo (Endpoints JS, Formulários/Params, Comentários Dev, Tokens Redigidos)
-    for ep in getattr(dossie, "superficie_externa", ()) or ():
+    for ep in superficie_externa:
         porta = int(getattr(ep, "porta", 0) or 0)
+        proto = str(getattr(ep, "proto", "tcp") or "tcp").lower()
         sw = getattr(ep, "superficie_web_resumo", None)
         if not isinstance(sw, Mapping):
             continue
-        id_pai_web = servico_ext_ids.get(porta) or porta_ext_ids.get(porta) or id_alvo
+        id_pai_web = servico_ext_ids.get((proto, porta)) or porta_ext_ids.get((proto, porta)) or id_alvo
         fp = sw.get("fluxo_profundo") if isinstance(sw.get("fluxo_profundo"), Mapping) else {}
 
         # Tokens expostos (sempre redigidos)
@@ -501,9 +618,10 @@ def construir_grafo_superficie(
             m_port = re.search(r":(\d{2,5})\b", str(ref_i))
             if m_port:
                 p_ref = int(m_port.group(1))
-                if p_ref in listener_int_ids:
+                destinos_ref = listener_int_ids.get(("tcp", p_ref)) or listener_int_ids_por_porta.get(p_ref) or []
+                for id_dest_ref in destinos_ref:
                     web_refs_por_porta_interna.setdefault(p_ref, []).append(id_pai_web)
-                    _add_aresta(id_pai_web, listener_int_ids[p_ref], "ref_interna_web", "alta")
+                    _add_aresta(id_pai_web, id_dest_ref, "ref_interna_web", "alta")
 
         # Comentários dev relevantes (resumo compacto de 1 nó por porta se houver)
         coms_dev = list(fp.get("comentarios_dev") or ())
@@ -520,43 +638,20 @@ def construir_grafo_superficie(
             )
             _add_aresta(id_pai_web, id_com, "comentario_dev", "info")
 
-    # 5) Permissões, Hardening e Postura
-    perm_itens: List[Tuple[str, str, Optional[str]]] = []
-    if post is not None:
-        if getattr(post, "sudo_nopasswd", None) is True:
-            perm_itens.append(("sudo_nopasswd ativo no hospedeiro", "critica", id_alvo))
-        for cfg_p in list(getattr(post, "configs_e_perms_locais", ()) or ())[:4]:
-            if any(tag in cfg_p for tag in ("[WRITABLE-PRIVESC]", "[SUDOERS-PERM]", "[WEB-CONFIG-LEGIVEL]")):
-                perm_itens.append((cfg_p[:72], "critica" if "WRITABLE-PRIVESC" in cfg_p else "alta", id_alvo))
-        suids = list(getattr(post, "suid_e_caps", ()) or ())
-        if suids:
-            perm_itens.append((f"SUID/Caps detectados: {len(suids)} binario(s)", "media", id_alvo))
-    if corr is not None:
-        for al in list(getattr(corr, "alertas_hardening", ()) or ())[:6]:
-            if any(
-                tag in al
-                for tag in (
-                    "[WRITABLE-PRIVESC]",
-                    "[SUDO",
-                    "[HTTP-COOKIE",
-                    "[HTTP-CORS",
-                    "[WEB-TOKEN",
-                    "[EXPOSICAO-ADMIN",
-                    "[SSHD-",
-                )
-            ):
-                sev_al = "critica" if any(k in al for k in ("WRITABLE-PRIVESC", "SUDO", "EXPOSICAO-ADMIN")) else "alta"
-                perm_itens.append((al[:74], sev_al, id_alvo))
-    perm_itens.extend(achados_web_postura[:4])
-
-    for idx_p, (desc_p, sev_p, pai_p) in enumerate(perm_itens[:8]):
+    # 5) Permissões, Hardening e Postura (inclui todos os alertas estruturados em Interna_Perms)
+    for idx_p, (desc_p, sev_p, pai_p, orig_p) in enumerate(perm_itens[:16]):
+        tag_al = _extrair_tag_alerta(desc_p)
         id_pm = _add_no(
             "perm",
-            f"{idx_p}_{desc_p[:24]}",
+            f"{idx_p}_{desc_p}",
             "PERMISSAO_POSTURA",
-            desc_p,
+            desc_p[:84],
             severidade=sev_p,
-            metadados={"descricao": desc_p},
+            metadados={
+                "tag": tag_al,
+                "origem": orig_p,
+                "descricao": desc_p,
+            },
         )
         _add_aresta(pai_p or id_alvo, id_pm, "postura", sev_p)
 

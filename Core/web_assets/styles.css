@@ -1392,6 +1392,9 @@ body {
 
 /* ---- Rodapé Global ---- */
 .footer-bar {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -1604,12 +1607,14 @@ body {
 .ops-workspace {
   display: grid;
   grid-template-columns: 268px minmax(0, 1fr) 292px;
+  grid-template-rows: minmax(0, 1fr);
   gap: 8px;
   flex: 1 1 auto;
-  height: calc(100vh - 82px);
-  min-height: 540px;
+  height: calc(100vh - 86px);
+  min-height: 0;
   min-width: 0;
   width: 100%;
+  overflow: hidden;
 }
 
 .ops-workspace.ops-left-collapsed {
@@ -1641,6 +1646,27 @@ body {
   height: 100%;
   max-height: 100%;
   min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-panel) #080710;
+}
+
+.ops-left-col::-webkit-scrollbar,
+.ops-right-col::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.ops-left-col::-webkit-scrollbar-track,
+.ops-right-col::-webkit-scrollbar-track {
+  background: #080710;
+}
+
+.ops-left-col::-webkit-scrollbar-thumb,
+.ops-right-col::-webkit-scrollbar-thumb {
+  background: var(--border-panel);
+  border-radius: 3px;
 }
 
 .ops-left-col > .panel:not(.panel-grow),
@@ -1650,8 +1676,26 @@ body {
 
 .ops-left-col > .panel.panel-grow,
 .ops-right-col > .panel.panel-grow {
+  flex: 1 0 132px;
+  min-height: 132px;
+}
+
+.ops-left-col > .panel.panel-grow > .panel-body.scroll-y,
+.ops-right-col > .panel.panel-grow > .panel-body.scroll-y {
   flex: 1 1 0;
-  min-height: 120px;
+  min-height: 0;
+}
+
+.ops-left-col .panel-body {
+  padding: 7px 8px;
+}
+
+.ops-left-col .triad-row {
+  margin-bottom: 6px;
+}
+
+.ops-left-col .shield-metric-row {
+  margin-bottom: 5px;
 }
 
 .ops-left-col .panel-header,
@@ -1671,7 +1715,9 @@ body {
   gap: 8px;
   min-width: 0;
   height: 100%;
+  max-height: 100%;
   min-height: 0;
+  overflow: hidden;
 }
 
 .ops-toolbar-panel {
@@ -2306,18 +2352,22 @@ body {
 @media (max-width: 1180px) {
   .ops-workspace {
     grid-template-columns: 232px minmax(0, 1fr);
+    grid-template-rows: auto;
     height: auto;
     min-height: auto;
+    overflow: visible;
   }
   .ops-left-col,
   .ops-center-col {
     height: auto;
     max-height: none;
+    overflow: visible;
   }
   .ops-right-col {
     grid-column: 1 / -1;
     height: auto;
     max-height: none;
+    overflow: visible;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

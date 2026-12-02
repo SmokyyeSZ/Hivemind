@@ -546,14 +546,27 @@ export function renderSparklineSVG(
     )
   );
 
+  const vMin = Math.min(...ys);
+  const vMax = Math.max(...ys);
   svg.appendChild(
     svgEl("text", {
       x: padL,
       y: height - 3,
-      fill: "#7c759a",
+      fill: "#9b95b6",
       "font-family": "monospace",
       "font-size": "9",
-      text: `min ${Math.min(...ys).toFixed(2)}${unit}`,
+      text: `min ${vMin.toFixed(2)}${unit}`,
+    })
+  );
+  svg.appendChild(
+    svgEl("text", {
+      x: (width / 2).toFixed(1),
+      y: height - 3,
+      "text-anchor": "middle",
+      fill: "#c4b5fd",
+      "font-family": "monospace",
+      "font-size": "9",
+      text: `max ${vMax.toFixed(2)}${unit}`,
     })
   );
   svg.appendChild(
@@ -583,7 +596,7 @@ export function renderMiniAttackGraphSVG(grafoPayload, { width = 264, height = 1
   }
 
   const grafo = (grafoPayload && grafoPayload.grafo) || grafoPayload || null;
-  const nos = (grafo && Array.isArray(grafo.nos) ? grafo.nos : []).slice(0, 32);
+  const nos = grafo && Array.isArray(grafo.nos) ? grafo.nos : [];
   const arestas = grafo && Array.isArray(grafo.arestas) ? grafo.arestas : [];
 
   svg.appendChild(
@@ -605,7 +618,7 @@ export function renderMiniAttackGraphSVG(grafoPayload, { width = 264, height = 1
         x: width / 2,
         y: height / 2 + 3,
         "text-anchor": "middle",
-        fill: "#696387",
+        fill: "#9b95b6",
         "font-family": "monospace",
         "font-size": "10",
         text: "Sem superfície mapeada neste alvo.",
@@ -623,42 +636,95 @@ export function renderMiniAttackGraphSVG(grafoPayload, { width = 264, height = 1
     LISTENER_INTERNO: 3,
     PERMISSAO_POSTURA: 3,
   };
+  const sevRank = { critica: 0, alta: 1, media: 2, info: 3 };
   const sevColor = {
     critica: "#ef4444",
     alta: "#f59e0b",
     media: "#eab308",
     info: "#a855f7",
   };
-  const colNames = ["EXT", "SVC/CVE", "WEB", "INT"];
+  const colNames = ["EXT", "SVC", "WEB", "INT"];
   const buckets = [[], [], [], []];
   for (const n of nos) {
     const col = catToCol[n.categoria] ?? 0;
     buckets[col].push(n);
   }
+  for (const b of buckets) {
+    b.sort((a, z) => {
+      if (a.categoria === "ALVO" && z.categoria !== "ALVO") return -1;
+      if (z.categoria === "ALVO" && a.categoria !== "ALVO") return 1;
+      const ra = sevRank[String(a.severidade || "info").toLowerCase()] ?? 3;
+      const rz = sevRank[String(z.severidade || "info").toLowerCase()] ?? 3;
+      return ra - rz;
+    });
+  }
 
   const pos = new Map();
-  const padX = 24;
+  const padX = 28;
   const topY = 22;
-  const usableH = height - topY - 12;
+  const bottomPad = 14;
+  const usableH = Math.max(40, height - topY - bottomPad);
   const stepX = (width - padX * 2) / 3;
+  const maxPerCol = 14;
 
   buckets.forEach((b, colIdx) => {
     const cx = padX + colIdx * stepX;
+    svg.appendChild(
+      svgEl("line", {
+        x1: cx.toFixed(1),
+        y1: String(topY - 3),
+        x2: cx.toFixed(1),
+        y2: String(height - bottomPad + 2),
+        stroke: "rgba(92,68,148,0.22)",
+        "stroke-width": "1",
+        "stroke-dasharray": "2,3",
+      })
+    );
     svg.appendChild(
       svgEl("text", {
         x: cx.toFixed(1),
         y: "13",
         "text-anchor": "middle",
-        fill: "#696387",
+        fill: b.length > 0 ? "#d8ccf9" : "#9b95b6",
         "font-family": "monospace",
-        "font-size": "8",
+        "font-size": "8.5",
+        "font-weight": "700",
+        "letter-spacing": "0.05em",
         text: colNames[colIdx],
       })
     );
-    const lim = Math.min(b.length, 9);
-    for (let i = 0; i < lim; i += 1) {
-      const cy = lim === 1 ? topY + usableH / 2 : topY + 6 + (i / (lim - 1)) * (usableH - 12);
-      pos.set(b[i].no_id, { x: cx, y: cy, node: b[i] });
+
+    const lim = Math.min(b.length, maxPerCol);
+    if (lim <= 6) {
+      for (let i = 0; i < lim; i += 1) {
+        const cy = topY + ((i + 0.5) / lim) * usableH;
+        pos.set(b[i].no_id, { x: cx, y: cy, node: b[i] });
+      }
+    } else {
+      const rows = Math.ceil(lim / 2);
+      const xOffset = 10;
+      for (let i = 0; i < lim; i += 1) {
+        const subCol = i % 2;
+        const rowIdx = Math.floor(i / 2);
+        const nx = subCol === 0 ? cx - xOffset : cx + xOffset;
+        const ny = topY + ((rowIdx + 0.5) / rows) * usableH + (subCol === 1 ? 2.0 : -2.0);
+        const nyClamped = Math.max(topY + 4, Math.min(height - bottomPad - 2, ny));
+        pos.set(b[i].no_id, { x: nx, y: nyClamped, node: b[i] });
+      }
+    }
+
+    if (b.length > lim) {
+      svg.appendChild(
+        svgEl("text", {
+          x: cx.toFixed(1),
+          y: String(height - 3),
+          "text-anchor": "middle",
+          fill: "#b8b1d6",
+          "font-family": "monospace",
+          "font-size": "8",
+          text: `+${b.length - lim}`,
+        })
+      );
     }
   });
 

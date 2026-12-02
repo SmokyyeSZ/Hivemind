@@ -1170,7 +1170,7 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertGreater(sup_at["cves"], 0)
         self.assertGreaterEqual(sup_at["alertas_403"], 1)
 
-        # Heartbeat streaming sem justificativa no mesmo turno preserva justificativa anterior no card THOUGHT
+        # Heartbeat streaming no MESMO passo preserva justificativa; em NOVO passo nunca herda do passo anterior
         with bridge._ops_lock:
             bridge._turno_atual_id = 77
             resp_thought = RespostaSoberana(
@@ -1190,7 +1190,7 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
                 },
             )
             bridge._traduzir_e_publicar_resposta_locked(resp_thought)
-            resp_hb = RespostaSoberana(
+            resp_hb_mesmo = RespostaSoberana(
                 rota=TipoRotaInteracao.ACAO_ATIVA,
                 executado_autonomamente=True,
                 requer_escolha_operador=False,
@@ -1200,22 +1200,44 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
                 eh_parcial=True,
                 metadados_react={
                     "fase": "THOUGHT",
-                    "passo": 2,
+                    "passo": 1,
                     "k_max": 4,
                     "tokens_stream": 48,
                     "elapsed_s": 3.1,
                 },
             )
-            bridge._traduzir_e_publicar_resposta_locked(resp_hb)
-            th_card = dict(bridge._cards_react["thought"] or {})
+            bridge._traduzir_e_publicar_resposta_locked(resp_hb_mesmo)
+            th_card_p1 = dict(bridge._cards_react["thought"] or {})
+
+            resp_hb_p2 = RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="LLM_LOCAL_OLLAMA",
+                resumo_texto="[MOTHER] raciocinando passo 2 (24t · 1.2s)...",
+                linhas_detalhe=(),
+                eh_parcial=True,
+                metadados_react={
+                    "fase": "THOUGHT",
+                    "passo": 2,
+                    "k_max": 4,
+                    "tokens_stream": 24,
+                    "elapsed_s": 1.2,
+                },
+            )
+            bridge._traduzir_e_publicar_resposta_locked(resp_hb_p2)
+            th_card_p2 = dict(bridge._cards_react["thought"] or {})
             bridge._turno_atual_id = None
 
         self.assertEqual(
-            th_card["justificativa"],
+            th_card_p1["justificativa"],
             "Mapear portas TCP abertas em 127.0.0.13 antes de enumerar banners.",
         )
-        self.assertEqual(th_card["tatica_yuki"], "recon_portas_inicial (T1046)")
-        self.assertEqual(th_card["tokens_stream"], 48)
+        self.assertEqual(th_card_p1["tatica_yuki"], "recon_portas_inicial (T1046)")
+        self.assertEqual(th_card_p1["tokens_stream"], 48)
+        self.assertEqual(th_card_p2["passo"], 2)
+        self.assertEqual(th_card_p2["justificativa"], "")
+        self.assertEqual(th_card_p2["tokens_stream"], 24)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ export class DossiersTabController {
   }
 
   async load(selectId = null) {
+    const prevNewestId = this.dossies.length > 0 ? Number(this.dossies[0].id) : null;
     const data = await apiRequest("/api/dossies?limit=200");
     this.dossies = data.dossies || [];
     if (selectId !== null && selectId !== undefined) {
@@ -38,14 +39,56 @@ export class DossiersTabController {
     } else if (!this.selectedId && this.dossies.length > 0) {
       this.selectedId = Number(this.dossies[0].id);
     }
-    if (this.dossies.length >= 2 && (!this.diffA || !this.diffB)) {
-      this.diffB = Number(this.dossies[0].id);
-      this.diffA = Number(this.dossies[1].id);
-    }
+    this._syncDiffSelectors({
+      prevNewestId,
+      preferredNewId: selectId !== null && selectId !== undefined ? Number(selectId) : null,
+    });
     if (this.selectedId && !this.showDiffMode) {
       await this._loadDetail(this.selectedId);
     }
     this.render();
+  }
+
+  _syncDiffSelectors({ prevNewestId = null, preferredNewId = null } = {}) {
+    if (this.dossies.length < 2) {
+      this.diffA = null;
+      this.diffB = null;
+      return;
+    }
+    const idsSet = new Set(this.dossies.map((d) => Number(d.id)));
+    const newestId = Number(this.dossies[0].id);
+    const secondId = Number(this.dossies[1].id);
+    const invalidCurrent = !this.diffA || !this.diffB || !idsSet.has(Number(this.diffA)) || !idsSet.has(Number(this.diffB));
+    const novoDossieChegou =
+      prevNewestId !== null && Number.isFinite(prevNewestId) && newestId > prevNewestId;
+    const preferredValido =
+      preferredNewId !== null &&
+      Number.isFinite(Number(preferredNewId)) &&
+      idsSet.has(Number(preferredNewId));
+
+    if (invalidCurrent) {
+      this.diffB = newestId;
+      this.diffA = secondId;
+    } else if (!this.showDiffMode && novoDossieChegou) {
+      this.diffB = newestId;
+      this.diffA = prevNewestId !== newestId && idsSet.has(prevNewestId) ? prevNewestId : secondId;
+    } else if (!this.showDiffMode && preferredValido && Number(preferredNewId) === newestId && Number(this.diffB) !== newestId) {
+      const prevB = Number(this.diffB);
+      this.diffB = newestId;
+      this.diffA = prevB !== newestId && idsSet.has(prevB) ? prevB : secondId;
+    }
+  }
+
+  syncDossiers(dossiesList, { createdId = null } = {}) {
+    const prevNewestId = this.dossies.length > 0 ? Number(this.dossies[0].id) : null;
+    this.dossies = Array.isArray(dossiesList) ? [...dossiesList] : [];
+    if (!this.selectedId && this.dossies.length > 0) {
+      this.selectedId = Number(createdId || this.dossies[0].id);
+    }
+    this._syncDiffSelectors({ prevNewestId, preferredNewId: createdId });
+    if (this.root && this.root.childNodes.length > 0) {
+      this.render();
+    }
   }
 
   async openDossier(id) {
