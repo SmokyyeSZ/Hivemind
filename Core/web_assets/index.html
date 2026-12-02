@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HIVEMIND Command Center</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Topbar Global Persistente (Estilo Triad Vantablack) -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <span class="brand-pill">HIVEMIND</span>
+        <span class="brand-title">COMMAND CENTER</span>
+        <span id="badge-mode" class="status-badge badge-emerald">WAL RO+CRUD</span>
+      </div>
+
+      <div class="topbar-metrics" aria-label="Telemetria global">
+        <button type="button" class="metric-chip" data-jump-tab="tab-ml" id="chip-ml-health" title="Saúde da Tríade ML">
+          <span class="metric-label">ML:</span>
+          <span class="metric-value" id="top-ml-status">...</span>
+        </button>
+        <button type="button" class="metric-chip" data-jump-tab="tab-ml" id="chip-murphy" title="Murphy ML OPSEC">
+          <span class="metric-label">MURPHY:</span>
+          <span class="metric-value" id="top-murphy-status">...</span>
+        </button>
+        <button type="button" class="metric-chip" data-jump-tab="tab-dossiers" title="Total de Dossiês">
+          <span class="metric-label">DOSSIÊS:</span>
+          <span class="metric-value" id="top-dossiers-count">0</span>
+        </button>
+        <button type="button" class="metric-chip" data-jump-tab="tab-cve" title="Base CVE Offline">
+          <span class="metric-label">CVEs:</span>
+          <span class="metric-value" id="top-cve-count">0</span>
+        </button>
+        <button type="button" class="metric-chip" data-jump-tab="tab-gov" title="Políticas e Colônia">
+          <span class="metric-label">SPORES:</span>
+          <span class="metric-value" id="top-spores-cap">0</span>
+        </button>
+        <span class="metric-chip metric-static" title="Integridade SQLite WAL">
+          <span class="metric-label">DB:</span>
+          <span class="metric-value" id="top-db-status">...</span>
+        </span>
+        <span class="metric-chip metric-static" title="Conexão SSE Local">
+          <span class="sse-dot" id="top-sse-dot"></span>
+          <span class="metric-value" id="top-sse-label">SSE</span>
+        </span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" id="btn-refresh-all" class="btn btn-ghost btn-sm" title="Atualizar dados do banco (?mode=ro)">
+          Atualizar
+        </button>
+        <button type="button" id="btn-cmd-palette" class="btn btn-purple btn-sm" title="Abrir Command Palette (Ctrl+K)">
+          Ctrl+K
+        </button>
+      </div>
+    </header>
+
+    <!-- Corpo Principal: Rail 52px + Palco da Aba Ativa -->
+    <div class="workspace-body">
+      <nav class="nav-rail" aria-label="Navegação das abas">
+        <button type="button" class="rail-btn rail-btn-deferred" data-tab="tab-ops" title="1 · Operações ReAct (ADR-029)">
+          <span class="rail-key">1</span>
+          <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 17l6-5-6-5M12 19h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="rail-tag">029</span>
+        </button>
+
+        <button type="button" class="rail-btn active" data-tab="tab-graph" title="2 · Grafo & Superfície">
+          <span class="rail-key">2</span>
+          <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="5" cy="12" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <circle cx="19" cy="6" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <circle cx="19" cy="18" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <circle cx="12" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M7.5 12h2.3M14.1 11.1l2.7-3.6M14.1 12.9l2.7 3.6" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          </svg>
+        </button>
+
+        <button type="button" class="rail-btn" data-tab="tab-dossiers" title="3 · Dossiês & Análise Profunda">
+          <span class="rail-key">3</span>
+          <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6 3h9l4 4v14H6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M15 3v4h4M9 12h7M9 16h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+
+        <button type="button" class="rail-btn" data-tab="tab-ml" title="4 · Cérebros ML & Academia">
+          <span class="rail-key">4</span>
+          <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 4a4 4 0 0 0-4 4v1a3 3 0 0 0-2 5.2A3.5 3.5 0 0 0 9.5 20H12V4zm0 0a4 4 0 0 1 4 4v1a3 3 0 0 1 2 5.2A3.5 3.5 0 0 1 14.5 20H12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+          </svg>
+        </button>
+
+        <button type="button" class="rail-btn" data-tab="tab-cve" title="5 · Base CVE Offline & Arsenal">
+          <span class="rail-key">5</span>
+          <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M12 8v4M12 15.5h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+
+        <button type="button" class="rail-btn" data-tab="tab-gov" title="6 · Governança CRUD & Logs">
+          <span class="rail-key">6</span>
+          <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="9" cy="7" r="2" fill="currentColor"/>
+            <circle cx="15" cy="12" r="2" fill="currentColor"/>
+            <circle cx="11" cy="17" r="2" fill="currentColor"/>
+          </svg>
+        </button>
+      </nav>
+
+      <main class="main-stage" id="main-stage">
+        <!-- ABA 1: Operações ReAct (Reservada para ADR-029 — Honestidade Regra 9) -->
+        <section id="tab-ops" class="tab-view" aria-label="Operações ReAct (ADR-029)">
+          <div class="deferred-shell">
+            <div class="panel deferred-card">
+              <div class="panel-header">
+                <span class="panel-title">1 : OPERAÇÕES REACT AO VIVO</span>
+                <span class="status-badge badge-purple">PLANEJADO · ADR-029</span>
+              </div>
+              <div class="panel-body deferred-body">
+                <h2>Console Soberano ReAct Ao Vivo &amp; [× ABORT] chegam na ADR-029</h2>
+                <p class="muted-text">
+                  Conforme o escopo aprovado para a <strong>ADR-028 (Opção B)</strong>, esta versão entrega toda a base
+                  hardened air-gapped e as <strong>Abas 2 a 6</strong> (Grafo Interativo, Dossiês &amp; Diff, Cérebros ML &amp; Academia,
+                  Base CVE Offline &amp; Arsenal e Governança Policy CRUD &amp; Logs). Sob a <strong>Regra 9</strong>, nenhum terminal
+                  simulado ou telemetria fictícia é exibido aqui.
+                </p>
+                <div class="code-box">
+                  <div class="code-box-label">Para executar missões ReAct ativas com Ollama agora (TUI congelada):</div>
+                  <code id="tui-cmd-text">python3 main.py ui --modelo mothermind --modelo-planejador qwen2.5-coder:3b</code>
+                </div>
+                <div class="action-row">
+                  <button type="button" class="btn btn-purple" data-jump-tab="tab-graph">Explorar Grafo &amp; Superfície (Aba 2)</button>
+                  <button type="button" class="btn btn-ghost" data-jump-tab="tab-dossiers">Abrir Dossiês &amp; Diff (Aba 3)</button>
+                  <button type="button" class="btn btn-ghost" data-jump-tab="tab-ml">Auditar Cérebros ML (Aba 4)</button>
+                  <button type="button" class="btn btn-ghost" id="btn-copy-tui-cmd">Copiar comando TUI</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ABA 2: Grafo & Superfície (Destaque Visual — Referência 1) -->
+        <section id="tab-graph" class="tab-view active" aria-label="Grafo e Superfície de Ataque">
+          <div class="graph-workspace" id="graph-workspace">
+            <!-- Coluna Esquerda: Tríade ML + Colônia/Labs + Audit WAL -->
+            <aside class="graph-left-col" id="graph-left-col" aria-label="Painéis laterais da Tríade">
+              <div class="panel">
+                <div class="panel-header">
+                  <span class="panel-title">1 : TRÍADE ML</span>
+                  <span class="mono-dim" id="side-ml-badge">...</span>
+                </div>
+                <div class="panel-body" id="side-triade-body"></div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-header">
+                  <span class="panel-title">2 : COLÔNIA &amp; ACADEMIA LABS</span>
+                  <span class="mono-dim" id="side-colony-badge">...</span>
+                </div>
+                <div class="panel-body" id="side-colony-body"></div>
+              </div>
+
+              <div class="panel panel-grow">
+                <div class="panel-header">
+                  <span class="panel-title">3 : TELEMETRIA &amp; AUDIT WAL</span>
+                  <button type="button" class="btn-link" data-jump-tab="tab-gov">Ver logs →</button>
+                </div>
+                <div class="panel-body scroll-y" id="side-audit-body"></div>
+              </div>
+            </aside>
+
+            <!-- Coluna Central: Interactive Surface Attack Graph + Barra Rápida -->
+            <div class="graph-center-col">
+              <div class="panel graph-panel">
+                <div class="panel-header graph-toolbar">
+                  <div class="toolbar-group">
+                    <span class="panel-title">INTERACTIVE SURFACE ATTACK GRAPH</span>
+                    <select id="graph-dossier-select" class="input-select" aria-label="Selecionar dossiê"></select>
+                    <input type="search" id="graph-search-input" class="input-field input-sm" placeholder="Buscar nó, porta, CVE, rota..." aria-label="Buscar nó no grafo">
+                  </div>
+                  <div class="toolbar-group">
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-left-col" title="Alternar painel esquerdo">Painel Esq</button>
+                    <button type="button" class="btn btn-ghost btn-xs active-toggle" id="btn-layout-lr" title="Layout em camadas esquerda-direita">Camadas LR</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-layout-radial" title="Layout radial centrado no alvo">Radial</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-graph-copy-mermaid">Mermaid</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-graph-export-svg">SVG</button>
+                    <button type="button" class="btn btn-purple btn-xs" id="btn-graph-export-obsidian">Obsidian</button>
+                  </div>
+                </div>
+
+                <div class="graph-filter-bar">
+                  <div class="pill-group" id="graph-cat-filters" role="group" aria-label="Filtrar categorias">
+                    <button type="button" class="filter-pill active" data-cat="EXTERNA">Externa</button>
+                    <button type="button" class="filter-pill active" data-cat="SERVICOS_CVES">Serviços &amp; CVEs</button>
+                    <button type="button" class="filter-pill active" data-cat="FLUXO_WEB">Fluxo Web/JS</button>
+                    <button type="button" class="filter-pill active" data-cat="INTERNA_PERMS">Interna &amp; Perms</button>
+                  </div>
+                  <div class="pill-group" id="graph-sev-filters" role="group" aria-label="Filtrar severidades">
+                    <button type="button" class="filter-pill sev-critica active" data-sev="critica">CRÍTICA</button>
+                    <button type="button" class="filter-pill sev-alta active" data-sev="alta">ALTA</button>
+                    <button type="button" class="filter-pill sev-media active" data-sev="media">MÉDIA</button>
+                    <button type="button" class="filter-pill sev-info active" data-sev="info">INFO</button>
+                  </div>
+                  <div class="graph-stats-inline" id="graph-stats-inline"></div>
+                </div>
+
+                <div class="graph-canvas-wrap" id="graph-canvas-wrap">
+                  <div class="graph-zoom-controls">
+                    <button type="button" class="zoom-btn" id="btn-zoom-in" title="Aproximar (+)">+</button>
+                    <button type="button" class="zoom-btn" id="btn-zoom-out" title="Afastar (-)">−</button>
+                    <button type="button" class="zoom-btn" id="btn-zoom-fit" title="Ajustar à tela (Fit)">◎</button>
+                  </div>
+                  <svg id="attack-graph-svg" class="attack-graph-svg" role="img" aria-label="Grafo interativo de superfície de ataque"></svg>
+                </div>
+              </div>
+
+              <!-- Barra Inferior Compacta (Referência 1 — Navegação Rápida / Command Jump) -->
+              <div class="panel quickbar-panel">
+                <div class="quickbar-row">
+                  <span class="quickbar-prefix">4 : NAVEGAÇÃO RÁPIDA</span>
+                  <button type="button" class="quickbar-trigger" id="quickbar-cmd-trigger">
+                    command&gt; clique ou pressione Ctrl+K para saltar para dossiê, CVE, nó do grafo ou política...
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-graph-open-dossier">Abrir Dossiê Completo →</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Coluna Direita: Inspector / Forensic Metadata (Fechável ×) -->
+            <aside class="panel graph-inspector" id="graph-inspector" aria-label="Inspetor Forense de Metadados">
+              <div class="panel-header">
+                <span class="panel-title">INSPECTOR / FORENSIC METADATA</span>
+                <button type="button" class="btn-icon-close" id="btn-close-inspector" title="Fechar Inspetor (Esc)">×</button>
+              </div>
+              <div class="panel-body scroll-y" id="graph-inspector-body"></div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- ABA 3: Dossiês & Análise Profunda (+ Diff) -->
+        <section id="tab-dossiers" class="tab-view" aria-label="Dossiês e Análise Profunda">
+          <div id="dossiers-root" class="tab-container"></div>
+        </section>
+
+        <!-- ABA 4: Cérebros ML & Academia -->
+        <section id="tab-ml" class="tab-view" aria-label="Cérebros ML e Academia de Labs">
+          <div id="ml-root" class="tab-container"></div>
+        </section>
+
+        <!-- ABA 5: Base CVE Offline & Arsenal -->
+        <section id="tab-cve" class="tab-view" aria-label="Base CVE Offline e Arsenal">
+          <div id="cve-root" class="tab-container"></div>
+        </section>
+
+        <!-- ABA 6: Governança CRUD & Logs Forenses -->
+        <section id="tab-gov" class="tab-view" aria-label="Governança PolicyEngine e Logs Forenses">
+          <div id="gov-root" class="tab-container"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Rodapé Global de Atalhos -->
+    <footer class="footer-bar" role="contentinfo">
+      <span>1-6:Abas</span>
+      <span class="sep">|</span>
+      <span>Ctrl+K:Command Palette</span>
+      <span class="sep">|</span>
+      <span>F2:Expandir Grafo</span>
+      <span class="sep">|</span>
+      <span>Esc:Fechar Modal/Inspetor</span>
+      <span class="sep">|</span>
+      <span id="footer-db-path" class="footer-path">DB: ...</span>
+    </footer>
+  </div>
+
+  <!-- Modal Command Palette (Ctrl+K) -->
+  <div id="cmd-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="modal-card cmd-card">
+      <div class="cmd-input-wrap">
+        <span class="cmd-prompt">&gt;</span>
+        <input type="text" id="cmd-input" class="cmd-input" placeholder="Ir para aba, abrir dossiê (#35), buscar CVE, exportar Obsidian..." autocomplete="off">
+        <span class="kbd-hint">ESC</span>
+      </div>
+      <div id="cmd-results" class="cmd-results scroll-y"></div>
+    </div>
+  </div>
+
+  <!-- Modal de Confirmação Explícita -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-card confirm-card">
+      <div class="panel-header">
+        <span class="panel-title" id="confirm-title">CONFIRMAÇÃO NECESSÁRIA</span>
+        <button type="button" class="btn-icon-close" id="confirm-close">×</button>
+      </div>
+      <div class="panel-body">
+        <p id="confirm-message" class="confirm-message"></p>
+        <div class="action-row action-end">
+          <button type="button" class="btn btn-ghost" id="confirm-cancel">Cancelar</button>
+          <button type="button" class="btn btn-crimson" id="confirm-ok">Confirmar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Editor de Regra de Política -->
+  <div id="policy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="policy-modal-title">
+    <div class="modal-card policy-card">
+      <div class="panel-header">
+        <span class="panel-title" id="policy-modal-title">REGRA DE POLÍTICA</span>
+        <button type="button" class="btn-icon-close" id="policy-modal-close">×</button>
+      </div>
+      <form id="policy-form" class="panel-body policy-form">
+        <input type="hidden" id="pol-id">
+        <div class="form-grid">
+          <label class="form-field">
+            <span>Nome único</span>
+            <input type="text" id="pol-nome" class="input-field" required placeholder="ex: bloquear_porta_23">
+          </label>
+          <label class="form-field">
+            <span>Efeito</span>
+            <select id="pol-efeito" class="input-select">
+              <option value="ALLOW">ALLOW</option>
+              <option value="DENY">DENY</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>Prioridade (maior vence)</span>
+            <input type="number" id="pol-prioridade" class="input-field" value="100">
+          </label>
+          <label class="form-field">
+            <span>Status</span>
+            <select id="pol-ativa" class="input-select">
+              <option value="true">Ativa</option>
+              <option value="false">Inativa</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>Escopo de Alvos (CSV, ex: 127.0.0.0/8, *)</span>
+            <input type="text" id="pol-alvos" class="input-field" value="*">
+          </label>
+          <label class="form-field">
+            <span>Portas (CSV opcional, ex: 80,443)</span>
+            <input type="text" id="pol-portas" class="input-field" placeholder="vazio = todas">
+          </label>
+          <label class="form-field">
+            <span>Ferramentas (CSV, ex: nmap,curl ou *)</span>
+            <input type="text" id="pol-ferramentas" class="input-field" value="*">
+          </label>
+          <label class="form-field">
+            <span>Rate Limit (req/min, 0=ilimitado)</span>
+            <input type="number" id="pol-rate" class="input-field" min="0" value="0">
+          </label>
+          <label class="form-field">
+            <span>Timeout Máximo (s, 0=padrão)</span>
+            <input type="number" id="pol-timeout" class="input-field" min="0" step="0.5" value="0">
+          </label>
+          <label class="form-field form-field-full">
+            <span>Descrição</span>
+            <input type="text" id="pol-descricao" class="input-field" placeholder="Justificativa operacional da política">
+          </label>
+        </div>
+        <div class="action-row action-end">
+          <button type="button" class="btn btn-ghost" id="policy-form-cancel">Cancelar</button>
+          <button type="submit" class="btn btn-purple" id="policy-form-submit">Salvar Regra</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Pilha de Toasts -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

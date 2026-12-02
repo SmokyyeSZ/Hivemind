@@ -1141,17 +1141,18 @@ class BaseCVEOffline:
             return SEED_CVES_AIRGAP_VERIFICAVEIS
         return self.db_gateway.executar_leitura(_carregar_catalogo_de_conexao_ro)
 
-    def importar_json_local(self, caminho_arquivo: str | os.PathLike[str]) -> Dict[str, Any]:
-        """Importa CVEs de um arquivo JSON local (HIVEMIND ou NVD JSON 2.0) sob transação WAL."""
+    def importar_payload_dict(
+        self,
+        payload: Any,
+        *,
+        fonte: str = "import_local:web",
+        origem_rotulo: str = "payload_json",
+    ) -> Dict[str, Any]:
+        """Importa CVEs a partir de um payload JSON já parseado (HIVEMIND ou NVD JSON 2.0) sob WAL."""
         if self.db_gateway is None:
             raise RuntimeError("db_gateway obrigatório para importar entradas CVE no SQLite WAL.")
-        caminho_p = Path(os.path.abspath(os.path.expanduser(str(caminho_arquivo))))
-        if not caminho_p.is_file():
-            raise FileNotFoundError(f"Arquivo JSON CVE offline não encontrado: {caminho_p}")
-        raw_txt = caminho_p.read_text(encoding="utf-8")
-        payload = json.loads(raw_txt)
-        fonte_arq = f"import_local:{caminho_p.name}"
-        entradas, ignorados = _parsear_entradas_nvd_ou_hivemind(payload, fonte_padrao=fonte_arq)
+        fonte_norm = str(fonte or "import_local:web").strip() or "import_local:web"
+        entradas, ignorados = _parsear_entradas_nvd_ou_hivemind(payload, fonte_padrao=fonte_norm)
 
         with self.db_gateway.transacao_escrita() as conn:
             for ent in entradas:
@@ -1180,13 +1181,25 @@ class BaseCVEOffline:
             total_cat = int(row_tot[0] or 0) if row_tot is not None else len(entradas)
 
         return {
-            "arquivo": str(caminho_p),
-            "fonte": fonte_arq,
+            "arquivo": str(origem_rotulo),
+            "fonte": fonte_norm,
             "importados": len(entradas),
             "ignorados": ignorados,
             "total_catalogo": total_cat,
             "cves_importadas": [e.cve_id for e in entradas],
         }
+
+    def importar_json_local(self, caminho_arquivo: str | os.PathLike[str]) -> Dict[str, Any]:
+        """Importa CVEs de um arquivo JSON local (HIVEMIND ou NVD JSON 2.0) sob transação WAL."""
+        if self.db_gateway is None:
+            raise RuntimeError("db_gateway obrigatório para importar entradas CVE no SQLite WAL.")
+        caminho_p = Path(os.path.abspath(os.path.expanduser(str(caminho_arquivo))))
+        if not caminho_p.is_file():
+            raise FileNotFoundError(f"Arquivo JSON CVE offline não encontrado: {caminho_p}")
+        raw_txt = caminho_p.read_text(encoding="utf-8")
+        payload = json.loads(raw_txt)
+        fonte_arq = f"import_local:{caminho_p.name}"
+        return self.importar_payload_dict(payload, fonte=fonte_arq, origem_rotulo=str(caminho_p))
 
     def correlacionar_texto(
         self,

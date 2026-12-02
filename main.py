@@ -17,6 +17,7 @@ Subcomandos canônicos:
   - dossie : Auditoria completa Externa+Interna (`list`, `show`, `run`).
   - shell  : REPL Actor interativo contínuo para governo da Colônia Viva.
   - ui     : Cockpit TUI estilo btop++ (alias `monitor`) + Mini-Terminal Soberano.
+  - web    : HIVEMIND Command Center Web Local Air-Gapped em `127.0.0.1` (alias `studio`).
 ========================================================================================
 """
 
@@ -3329,6 +3330,129 @@ def _cmd_lab(args: argparse.Namespace) -> int:
     return _emitir_erro_estruturado("lab", f"Ação lab desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO)
 
 
+def _cmd_web(args: argparse.Namespace) -> int:
+    """Inicia o servidor local hardened (127.0.0.1) do HIVEMIND Command Center (ADR-028)."""
+    import threading
+    import webbrowser
+    from Core.web_api_dados import resolver_caminho_db_padrao
+    from Core.web_command_center import PORTA_PADRAO_WEB, criar_servidor_command_center
+
+    usar_json = bool(getattr(args, "json", False))
+    host = str(getattr(args, "host", "127.0.0.1") or "127.0.0.1").strip()
+    porta_arg = getattr(args, "port", None)
+    porta_explicita = porta_arg is not None
+    porta = int(porta_arg) if porta_arg is not None else PORTA_PADRAO_WEB
+    db_resolvido = resolver_caminho_db_padrao(getattr(args, "db", None))
+    somente_leitura = bool(getattr(args, "somente_leitura", False))
+    sem_abrir = bool(getattr(args, "sem_abrir_navegador", False))
+    vault_dir = getattr(args, "vault", None)
+    logs_dir = getattr(args, "logs_dir", None)
+    duracao_s = getattr(args, "duracao_s", None)
+
+    if not os.path.isfile(db_resolvido):
+        return _emitir_erro_estruturado(
+            "web",
+            f"Banco SQLite não encontrado em '{db_resolvido}'. Informe --db ou execute na raiz do HIVEMIND.",
+            usar_json,
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+            db_path=db_resolvido,
+        )
+
+    srv = None
+    timer_abrir: Optional[threading.Timer] = None
+    timer_fim: Optional[threading.Timer] = None
+    sigterm_antigo = None
+
+    try:
+        srv = criar_servidor_command_center(
+            host=host,
+            port=porta,
+            porta_explicita=porta_explicita,
+            db_path=db_resolvido,
+            modo_somente_leitura=somente_leitura,
+            logs_dir=logs_dir,
+            vault_dir=vault_dir,
+        )
+    except ValueError as exc:
+        return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO)
+    except OSError as exc:
+        return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+    info_boot = {
+        "status": "ONLINE",
+        "escopo": "ADR-028 (Abas 2-6 · Base Hardened)",
+        "host": srv.host_bind,
+        "port": srv.porta_ativa,
+        "url_base": srv.url_base,
+        "url_autenticada": srv.url_autenticada,
+        "db_path": srv.db_path,
+        "modo_somente_leitura": srv.modo_somente_leitura,
+    }
+
+    if usar_json:
+        _emitir_saida(info_boot, usar_json=True)
+    else:
+        modo_lbl = "SOMENTE-LEITURA (?mode=ro)" if somente_leitura else "WAL RO + CRUD AUDITADO"
+        _emitir_saida(
+            "\n".join(
+                [
+                    "======================================================================",
+                    "  HIVEMIND COMMAND CENTER — LOCAL AIR-GAPPED HARDENED (ADR-028)",
+                    "======================================================================",
+                    f"  URL Autenticada : {srv.url_autenticada}",
+                    f"  Banco SQLite    : {srv.db_path}",
+                    f"  Modo            : {modo_lbl}",
+                    "  Segurança       : 127.0.0.1 | Cookie HttpOnly+Strict | CSRF | CSP",
+                    "  Atalho          : Pressione Ctrl+C para encerrar com segurança.",
+                    "======================================================================",
+                ]
+            ),
+            usar_json=False,
+        )
+
+    def _abrir_browser() -> None:
+        try:
+            webbrowser.open(srv.url_autenticada, new=2)
+        except OSError as exc_br:
+            logger.debug("[WEB] Abertura automática do navegador indisponível: %s", exc_br)
+
+    if not sem_abrir and not usar_json:
+        timer_abrir = threading.Timer(0.25, _abrir_browser)
+        timer_abrir.daemon = True
+        timer_abrir.start()
+
+    if duracao_s is not None and float(duracao_s) > 0.0:
+        timer_fim = threading.Timer(float(duracao_s), srv.encerrar)
+        timer_fim.daemon = True
+        timer_fim.start()
+
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _tratar_sigterm(_signum: int, _frame: Any) -> None:
+            threading.Thread(target=srv.encerrar, daemon=True).start()
+
+        sigterm_antigo = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _tratar_sigterm)
+
+    try:
+        srv.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        if not usar_json:
+            _emitir_saida("\n[HIVEMIND-WEB] Encerrando servidor com segurança...", usar_json=False)
+    finally:
+        if timer_abrir is not None:
+            timer_abrir.cancel()
+        if timer_fim is not None:
+            timer_fim.cancel()
+        if sigterm_antigo is not None and hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, sigterm_antigo)
+            except ValueError as exc_sig:
+                logger.debug("[WEB] Restauração SIGTERM ignorada fora da main thread: %s", exc_sig)
+        if srv is not None:
+            srv.encerrar()
+    return int(CodigoSaidaCLI.SUCESSO)
+
+
 def construir_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI oficial do HIVEMIND ACM v1.1."""
     parser = argparse.ArgumentParser(
@@ -3535,6 +3659,29 @@ def construir_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--sem-mouse", action="store_true", help="Desativa captura de cliques SGR do mouse.")
     _adicionar_flags_llm(p_ui, True, modo_padrao="ollama")
 
+    p_web = sub.add_parser(
+        "web",
+        aliases=("studio",),
+        help="HIVEMIND Command Center (Web Local Air-Gapped em 127.0.0.1 — ADR-028).",
+    )
+    p_web.add_argument("--host", default="127.0.0.1", help="Endereço IPv4 loopback estrito (padrão: 127.0.0.1).")
+    p_web.add_argument("--port", type=int, default=None, help="Porta TCP local (padrão inteligente: 18787..18807).")
+    p_web.add_argument("--db", default=None, help="Caminho do banco SQLite WAL (padrão: hivemind.db local).")
+    p_web.add_argument(
+        "--somente-leitura",
+        action="store_true",
+        help="Bloqueia todas as mutações (Policy CRUD, importação CVE, rollback e calibração).",
+    )
+    p_web.add_argument(
+        "--sem-abrir-navegador",
+        action="store_true",
+        help="Não abre automaticamente o navegador após iniciar o servidor.",
+    )
+    p_web.add_argument("--vault", default=None, help="Diretório do Vault Obsidian para exportações.")
+    p_web.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
+    p_web.add_argument("--duracao-s", dest="duracao_s", type=float, default=None, help="Encerra automaticamente após N segundos.")
+    p_web.add_argument("--json", action="store_true", help="Emite JSON de inicialização sem abrir o navegador.")
+
     return parser
 
 
@@ -3567,6 +3714,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "shell": _cmd_shell,
         "ui": _cmd_ui,
         "monitor": _cmd_ui,
+        "web": _cmd_web,
+        "studio": _cmd_web,
     }
     handler = despacho.get(args.subcomando)
     if handler is None:
