@@ -58,7 +58,9 @@ function setActiveTab(tabId, { forceReload = false } = {}) {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
   });
   if (tabId === "tab-graph" && graphCtrl) {
-    window.requestAnimationFrame(() => graphCtrl.fitToView());
+    window.requestAnimationFrame(() => {
+      if (!graphCtrl._userMoved) graphCtrl.fitToView({ animate: false });
+    });
   }
   if (!appState.loadedTabs.has(tabId) || forceReload) {
     appState.loadedTabs.add(tabId);
@@ -380,11 +382,11 @@ function bindGlobalUi(palette) {
   });
   document.getElementById("btn-toggle-left-col").addEventListener("click", () => {
     ws.classList.toggle("left-collapsed");
-    window.requestAnimationFrame(() => graphCtrl.fitToView());
+    window.requestAnimationFrame(() => graphCtrl.fitToView({ animate: true }));
   });
   document.getElementById("btn-close-inspector").addEventListener("click", () => {
     ws.classList.add("inspector-closed");
-    window.requestAnimationFrame(() => graphCtrl.fitToView());
+    window.requestAnimationFrame(() => graphCtrl.fitToView({ animate: true }));
   });
 
   const btnLr = document.getElementById("btn-layout-lr");
@@ -400,9 +402,9 @@ function bindGlobalUi(palette) {
     graphCtrl.setLayout("RADIAL");
   });
 
-  document.getElementById("btn-zoom-in").addEventListener("click", () => graphCtrl.zoomBy(1.2));
-  document.getElementById("btn-zoom-out").addEventListener("click", () => graphCtrl.zoomBy(0.83));
-  document.getElementById("btn-zoom-fit").addEventListener("click", () => graphCtrl.fitToView());
+  document.getElementById("btn-zoom-in").addEventListener("click", () => graphCtrl.zoomBy(1.24, { animate: true }));
+  document.getElementById("btn-zoom-out").addEventListener("click", () => graphCtrl.zoomBy(0.8, { animate: true }));
+  document.getElementById("btn-zoom-fit").addEventListener("click", () => graphCtrl.fitToView({ animate: true }));
 
   document.querySelectorAll("#graph-cat-filters .filter-pill").forEach((pill) => {
     pill.addEventListener("click", () => {
@@ -504,6 +506,7 @@ async function bootstrap() {
     wrapElRef: document.getElementById("graph-canvas-wrap"),
     inspectorElRef: document.getElementById("graph-inspector-body"),
     statsElRef: document.getElementById("graph-stats-inline"),
+    zoomReadoutElRef: document.getElementById("graph-zoom-level"),
     onSelectNode: () => {
       ws.classList.remove("inspector-closed");
     },

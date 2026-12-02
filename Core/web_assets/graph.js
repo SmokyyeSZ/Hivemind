@@ -45,11 +45,12 @@ function truncar(str, maxLen = 30) {
 }
 
 export class AttackGraphController {
-  constructor({ svgElRef, wrapElRef, inspectorElRef, statsElRef, onSelectNode, onJumpDossier }) {
+  constructor({ svgElRef, wrapElRef, inspectorElRef, statsElRef, zoomReadoutElRef, onSelectNode, onJumpDossier }) {
     this.svg = svgElRef;
     this.wrap = wrapElRef;
     this.inspectorBody = inspectorElRef;
     this.statsEl = statsElRef;
+    this.zoomReadoutEl = zoomReadoutElRef || null;
     this.onSelectNode = onSelectNode || null;
     this.onJumpDossier = onJumpDossier || null;
 
@@ -59,111 +60,294 @@ export class AttackGraphController {
     this.activeCats = new Set(["EXTERNA", "SERVICOS_CVES", "FLUXO_WEB", "INTERNA_PERMS"]);
     this.activeSevs = new Set(["critica", "alta", "media", "info"]);
     this.selectedNodeId = null;
+    this.inspectedNodeId = null;
+    this.highlightSelection = false;
 
     this.scale = 1.0;
     this.tx = 24;
     this.ty = 24;
-    this.bounds = { w: 1120, h: 640 };
+    this.bounds = { w: 1040, h: 640 };
+    this._lastPositions = new Map();
+    this._userMoved = false;
+    this._rafTransform = 0;
+    this._animRaf = 0;
+    this._suppressNextClick = false;
+    this._lastWrapW = 0;
+    this._lastWrapH = 0;
 
     this.viewportGroup = null;
     this._bindInteractions();
+    this._bindResizeObserver();
+  }
+
+  _cancelAnimation() {
+    if (this._animRaf) {
+      window.cancelAnimationFrame(this._animRaf);
+      this._animRaf = 0;
+    }
+  }
+
+  _scheduleTransform() {
+    if (this._rafTransform) return;
+    this._rafTransform = window.requestAnimationFrame(() => {
+      this._rafTransform = 0;
+      this._applyTransform();
+    });
+  }
+
+  _animateTo(targetTx, targetTy, targetScale, durationMs = 175) {
+    this._cancelAnimation();
+    const startTx = this.tx;
+    const startTy = this.ty;
+    const startScale = this.scale;
+    const dTx = targetTx - startTx;
+    const dTy = targetTy - startTy;
+    const dScale = targetScale - startScale;
+
+    if (
+      durationMs <= 0 ||
+      (Math.abs(dTx) < 0.5 && Math.abs(dTy) < 0.5 && Math.abs(dScale) < 0.002)
+    ) {
+      this.tx = targetTx;
+      this.ty = targetTy;
+      this.scale = targetScale;
+      this._applyTransform();
+      return;
+    }
+
+    const t0 = performance.now();
+    const step = (now) => {
+      const elapsed = now - t0;
+      const t = Math.min(1, elapsed / durationMs);
+      const ease = 1 - Math.pow(1 - t, 3);
+      this.tx = startTx + dTx * ease;
+      this.ty = startTy + dTy * ease;
+      this.scale = startScale + dScale * ease;
+      this._applyTransform();
+      if (t < 1) {
+        this._animRaf = window.requestAnimationFrame(step);
+      } else {
+        this._animRaf = 0;
+      }
+    };
+    this._animRaf = window.requestAnimationFrame(step);
+  }
+
+  _bindResizeObserver() {
+    if (typeof window.ResizeObserver !== "function") return;
+    this._resizeObserver = new window.ResizeObserver((entries) => {
+      const entry = entries && entries[0];
+      if (!entry) return;
+      const w = entry.contentRect.width;
+      const h = entry.contentRect.height;
+      if (w < 40 || h < 40) return;
+      if (Math.abs(w - this._lastWrapW) < 2 && Math.abs(h - this._lastWrapH) < 2) return;
+      this._lastWrapW = w;
+      this._lastWrapH = h;
+      if (this.payload && !this._userMoved) {
+        this.fitToView({ animate: false });
+      }
+    });
+    this._resizeObserver.observe(this.wrap);
   }
 
   _bindInteractions() {
-    let dragging = false;
+    const DRAG_THRESHOLD = 4;
+    let pointerActive = false;
+    let activePointerId = null;
+    let didDrag = false;
     let startX = 0;
     let startY = 0;
     let origTx = 0;
     let origTy = 0;
+    let startedOnNode = false;
 
-    this.wrap.addEventListener("mousedown", (e) => {
-      if (e.button !== 0) return;
-      if (e.target.closest && e.target.closest(".graph-node")) return;
+    this.wrap.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 && e.button !== 1) return;
       if (e.target.closest && e.target.closest(".graph-zoom-controls")) return;
-      dragging = true;
+      if (e.button === 1) e.preventDefault();
+      pointerActive = true;
+      activePointerId = e.pointerId;
+      didDrag = false;
       startX = e.clientX;
       startY = e.clientY;
       origTx = this.tx;
       origTy = this.ty;
-      this.wrap.classList.add("dragging");
+      startedOnNode = Boolean(e.target.closest && e.target.closest(".graph-node"));
     });
 
-    window.addEventListener("mousemove", (e) => {
-      if (!dragging) return;
-      this.tx = origTx + (e.clientX - startX);
-      this.ty = origTy + (e.clientY - startY);
-      this._applyTransform();
+    this.wrap.addEventListener("pointermove", (e) => {
+      if (!pointerActive || e.pointerId !== activePointerId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!didDrag) {
+        if (Math.hypot(dx, dy) <= DRAG_THRESHOLD) return;
+        didDrag = true;
+        this._cancelAnimation();
+        this._userMoved = true;
+        this.wrap.classList.add("dragging");
+        try {
+          if (typeof this.wrap.setPointerCapture === "function") {
+            this.wrap.setPointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignora captura quando evento for sintético
+        }
+      }
+      this.tx = origTx + dx;
+      this.ty = origTy + dy;
+      this._scheduleTransform();
     });
 
-    window.addEventListener("mouseup", () => {
-      if (!dragging) return;
-      dragging = false;
-      this.wrap.classList.remove("dragging");
+    const finishPointer = (e) => {
+      if (!pointerActive || e.pointerId !== activePointerId) return;
+      pointerActive = false;
+      const wasDrag = didDrag;
+      didDrag = false;
+      activePointerId = null;
+
+      if (wasDrag) {
+        this.wrap.classList.remove("dragging");
+        try {
+          if (
+            typeof this.wrap.hasPointerCapture === "function" &&
+            this.wrap.hasPointerCapture(e.pointerId)
+          ) {
+            this.wrap.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Sem captura ativa
+        }
+        this._suppressNextClick = true;
+        window.setTimeout(() => {
+          this._suppressNextClick = false;
+        }, 0);
+      } else if (e.type === "pointerup" && e.button === 0 && !startedOnNode) {
+        if (this.highlightSelection) {
+          this.clearSelection();
+        }
+      }
+    };
+
+    this.wrap.addEventListener("pointerup", finishPointer);
+    this.wrap.addEventListener("pointercancel", finishPointer);
+
+    this.wrap.addEventListener("dblclick", (e) => {
+      if (e.target.closest && e.target.closest(".graph-zoom-controls")) return;
+      if (e.target.closest && e.target.closest(".graph-node")) return;
+      this.fitToView({ animate: true });
     });
 
     this.wrap.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
+        this._cancelAnimation();
+        this._userMoved = true;
         const rect = this.wrap.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
-        const factor = e.deltaY < 0 ? 1.12 : 0.89;
-        this.zoomAt(factor, mx, my);
+        const rawDelta =
+          e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY;
+        const clamped = Math.max(-140, Math.min(140, rawDelta));
+        const factor = Math.exp(-clamped * 0.0022);
+        this.zoomAt(factor, mx, my, { animate: false });
       },
       { passive: false }
     );
   }
 
-  zoomAt(factor, cx, cy) {
-    const next = Math.max(0.28, Math.min(2.6, this.scale * factor));
+  zoomAt(factor, cx, cy, { animate = false } = {}) {
+    const next = Math.max(0.18, Math.min(3.2, this.scale * factor));
     const ratio = next / this.scale;
-    this.tx = cx - (cx - this.tx) * ratio;
-    this.ty = cy - (cy - this.ty) * ratio;
-    this.scale = next;
-    this._applyTransform();
+    const nextTx = cx - (cx - this.tx) * ratio;
+    const nextTy = cy - (cy - this.ty) * ratio;
+    if (animate) {
+      this._animateTo(nextTx, nextTy, next, 150);
+    } else {
+      this.tx = nextTx;
+      this.ty = nextTy;
+      this.scale = next;
+      this._scheduleTransform();
+    }
   }
 
-  zoomBy(factor) {
+  zoomBy(factor, { animate = true } = {}) {
+    this._userMoved = true;
     const rect = this.wrap.getBoundingClientRect();
-    this.zoomAt(factor, rect.width / 2, rect.height / 2);
+    this.zoomAt(factor, rect.width / 2, rect.height / 2, { animate });
   }
 
-  fitToView() {
+  fitToView({ animate = false } = {}) {
     const rect = this.wrap.getBoundingClientRect();
-    const vw = Math.max(320, rect.width || 800);
-    const vh = Math.max(260, rect.height || 520);
-    const bw = Math.max(300, this.bounds.w);
-    const bh = Math.max(240, this.bounds.h);
-    const s = Math.min((vw - 44) / bw, (vh - 44) / bh, 1.15);
-    this.scale = Math.max(0.35, s);
-    this.tx = (vw - bw * this.scale) / 2;
-    this.ty = Math.max(16, (vh - bh * this.scale) / 2);
-    this._applyTransform();
+    if (!rect || rect.width < 40 || rect.height < 40) return;
+    const vw = rect.width;
+    const vh = rect.height;
+    const bw = Math.max(240, this.bounds.w);
+    const bh = Math.max(180, this.bounds.h);
+    const padX = Math.min(36, vw * 0.06);
+    const padTop = 14;
+    const padBottom = 34;
+    const usableH = Math.max(120, vh - padTop - padBottom);
+    const s = Math.max(0.18, Math.min((vw - padX) / bw, usableH / bh, 1.15));
+    const nextTx = (vw - bw * s) / 2;
+    const nextTy = padTop + (usableH - bh * s) / 2;
+    this._userMoved = false;
+    if (animate) {
+      this._animateTo(nextTx, nextTy, s, 190);
+    } else {
+      this._cancelAnimation();
+      this.scale = s;
+      this.tx = nextTx;
+      this.ty = nextTy;
+      this._applyTransform();
+    }
+  }
+
+  focusNode(nodeId, { animate = true } = {}) {
+    const p = this._lastPositions.get(nodeId);
+    if (!p) return;
+    const rect = this.wrap.getBoundingClientRect();
+    if (!rect || rect.width < 40 || rect.height < 40) return;
+    const targetScale = Math.max(this.scale, 0.82);
+    const nextTx = rect.width / 2 - p.x * targetScale;
+    const nextTy = rect.height / 2 - p.y * targetScale;
+    this._userMoved = true;
+    this._animateTo(nextTx, nextTy, targetScale, animate ? 210 : 0);
   }
 
   _applyTransform() {
     if (this.viewportGroup) {
       this.viewportGroup.setAttribute(
         "transform",
-        `translate(${this.tx.toFixed(1)}, ${this.ty.toFixed(1)}) scale(${this.scale.toFixed(3)})`
+        `translate(${this.tx.toFixed(1)}, ${this.ty.toFixed(1)}) scale(${this.scale.toFixed(4)})`
       );
+    }
+    if (this.zoomReadoutEl) {
+      this.zoomReadoutEl.textContent = `${Math.round(this.scale * 100)}%`;
     }
   }
 
   setData(payload) {
     this.payload = payload;
     this.selectedNodeId = null;
+    this.inspectedNodeId = null;
+    this.highlightSelection = false;
+    this._userMoved = false;
     this.render();
-    this.fitToView();
+    this.fitToView({ animate: false });
+    window.requestAnimationFrame(() => {
+      if (!this._userMoved) this.fitToView({ animate: false });
+    });
     const nos = (payload && payload.grafo && payload.grafo.nos) || [];
     if (nos.length > 0) {
-      // Seleciona nó mais crítico (CVE/critica/alta) ou o nó ALVO como visão inicial no Inspetor
+      // Pré-carrega o nó de maior prioridade no Inspetor SEM escurecer o restante do grafo
       const prioritario =
         nos.find((n) => n.categoria === "CVE_OFFLINE") ||
         nos.find((n) => n.severidade === "critica") ||
         nos[0];
-      this.selectNode(prioritario.no_id, { openInspector: false });
+      this.inspectedNodeId = prioritario.no_id;
+      this._renderInspector(prioritario);
     } else {
       this._renderEmptyInspector();
     }
@@ -171,25 +355,40 @@ export class AttackGraphController {
 
   setLayout(mode) {
     this.layoutMode = mode === "RADIAL" ? "RADIAL" : "LR";
+    this._userMoved = false;
     this.render();
-    this.fitToView();
+    this.fitToView({ animate: true });
   }
 
   setSearch(term) {
     this.searchTerm = String(term || "").trim().toLowerCase();
     this.render();
+    this.fitToView({ animate: false });
   }
 
   toggleCategory(catKey) {
     if (this.activeCats.has(catKey)) this.activeCats.delete(catKey);
     else this.activeCats.add(catKey);
     this.render();
+    this.fitToView({ animate: false });
   }
 
   toggleSeverity(sevKey) {
     if (this.activeSevs.has(sevKey)) this.activeSevs.delete(sevKey);
     else this.activeSevs.add(sevKey);
     this.render();
+    this.fitToView({ animate: false });
+  }
+
+  clearSelection() {
+    this.selectedNodeId = null;
+    this.highlightSelection = false;
+    this.render();
+    if (this.inspectedNodeId) {
+      const nos = (this.payload && this.payload.grafo && this.payload.grafo.nos) || [];
+      const node = nos.find((n) => n.no_id === this.inspectedNodeId);
+      if (node) this._renderInspector(node);
+    }
   }
 
   _computeVisible() {
@@ -250,8 +449,8 @@ export class AttackGraphController {
 
   _layoutNodes(nodes) {
     const pos = new Map();
-    const nodeW = 216;
-    const nodeH = 52;
+    const nodeW = 204;
+    const nodeH = 44;
 
     if (this.layoutMode === "RADIAL") {
       const center = nodes.find((n) => n.categoria === "ALVO") || nodes[0];
@@ -271,7 +470,7 @@ export class AttackGraphController {
 
       const placeRing = (arr, radius, offsetAng = 0) => {
         if (!arr.length) return;
-        const rEff = Math.max(radius, (arr.length * 92) / (2 * Math.PI));
+        const rEff = Math.max(radius, (arr.length * 86) / (2 * Math.PI));
         arr.forEach((n, idx) => {
           const ang = offsetAng + (idx / arr.length) * Math.PI * 2;
           pos.set(n.no_id, {
@@ -282,11 +481,11 @@ export class AttackGraphController {
           });
         });
       };
-      placeRing(ring1, 210, -Math.PI / 2);
-      placeRing(ring2, 395, -Math.PI / 3);
-      placeRing(ring3, 575, -Math.PI / 6);
+      placeRing(ring1, 195, -Math.PI / 2);
+      placeRing(ring2, 365, -Math.PI / 3);
+      placeRing(ring3, 535, -Math.PI / 6);
 
-      // Normaliza para origem positiva
+      // Normaliza para origem positiva simétrica
       let minX = Infinity;
       let minY = Infinity;
       let maxX = -Infinity;
@@ -298,13 +497,13 @@ export class AttackGraphController {
         maxY = Math.max(maxY, p.y + p.h / 2);
       }
       if (Number.isFinite(minX)) {
-        const dx = 36 - minX;
-        const dy = 36 - minY;
+        const dx = 28 - minX;
+        const dy = 28 - minY;
         for (const p of pos.values()) {
           p.x += dx;
           p.y += dy;
         }
-        this.bounds = { w: maxX - minX + 72, h: maxY - minY + 72 };
+        this.bounds = { w: maxX - minX + 56, h: maxY - minY + 56 };
       }
       return { pos, colMeta: [] };
     }
@@ -337,21 +536,22 @@ export class AttackGraphController {
       });
     }
 
-    const colGap = 280;
-    const rowGap = 72;
-    const startX = 140;
-    const startY = 74;
+    const colGap = 252;
+    const rowGap = 54;
+    const headerY = 12;
+    const headerH = 22;
+    const bodyTop = headerY + headerH + 34;
     const maxRows = Math.max(1, ...buckets.map((b) => b.length));
-    const totalH = Math.max(360, startY + maxRows * rowGap + 40);
+    const maxBlockH = maxRows * rowGap;
 
     const colMeta = [];
     let visibleColIdx = 0;
     buckets.forEach((b, origCol) => {
       if (b.length === 0) return;
-      const colX = startX + visibleColIdx * colGap;
+      const colX = 124 + visibleColIdx * colGap;
       const blockH = b.length * rowGap;
-      const offsetY = startY + Math.max(0, (totalH - startY - blockH) / 2);
-      colMeta.push({ x: colX, title: COLUMN_DEFS[origCol].title, count: b.length });
+      const offsetY = bodyTop + Math.max(0, (maxBlockH - blockH) / 2);
+      colMeta.push({ x: colX, y: headerY, title: COLUMN_DEFS[origCol].title, count: b.length });
       b.forEach((n, rIdx) => {
         pos.set(n.no_id, {
           x: colX,
@@ -363,8 +563,36 @@ export class AttackGraphController {
       visibleColIdx += 1;
     });
 
-    const totalW = Math.max(600, startX + Math.max(1, visibleColIdx) * colGap + 40);
-    this.bounds = { w: totalW, h: totalH };
+    // Normaliza caixa delimitadora exata (cabeçalhos + nós) para centralização simétrica perfeita
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const cm of colMeta) {
+      minX = Math.min(minX, cm.x - 108);
+      maxX = Math.max(maxX, cm.x + 108);
+      minY = Math.min(minY, cm.y);
+      maxY = Math.max(maxY, cm.y + headerH);
+    }
+    for (const p of pos.values()) {
+      minX = Math.min(minX, p.x - p.w / 2);
+      maxX = Math.max(maxX, p.x + p.w / 2);
+      minY = Math.min(minY, p.y - p.h / 2);
+      maxY = Math.max(maxY, p.y + p.h / 2);
+    }
+    if (Number.isFinite(minX)) {
+      const dx = 24 - minX;
+      const dy = 18 - minY;
+      for (const cm of colMeta) {
+        cm.x += dx;
+        cm.y += dy;
+      }
+      for (const p of pos.values()) {
+        p.x += dx;
+        p.y += dy;
+      }
+      this.bounds = { w: maxX - minX + 48, h: maxY - minY + 36 };
+    }
     return { pos, colMeta };
   }
 
@@ -379,6 +607,7 @@ export class AttackGraphController {
     }
 
     if (visibleNodes.length === 0) {
+      this._lastPositions = new Map();
       this.svg.appendChild(
         svgEl("text", {
           x: "50%",
@@ -424,20 +653,21 @@ export class AttackGraphController {
     this.svg.appendChild(vp);
 
     const { pos, colMeta } = this._layoutNodes(visibleNodes);
-    const chain = this._computeChainSet(this.selectedNodeId, visibleEdges);
-    const hasSelection = Boolean(this.selectedNodeId && pos.has(this.selectedNodeId));
+    this._lastPositions = pos;
+    const hasSelection = Boolean(this.highlightSelection && this.selectedNodeId && pos.has(this.selectedNodeId));
+    const chain = hasSelection ? this._computeChainSet(this.selectedNodeId, visibleEdges) : { nodes: new Set(), edges: new Set() };
 
     // Cabeçalhos sutis de coluna no modo LR
     if (this.layoutMode === "LR") {
       for (const cm of colMeta) {
         vp.appendChild(
           svgEl("rect", {
-            x: (cm.x - 116).toFixed(1),
-            y: "12",
-            width: "232",
-            height: "24",
+            x: (cm.x - 108).toFixed(1),
+            y: cm.y.toFixed(1),
+            width: "216",
+            height: "22",
             rx: "4",
-            fill: "rgba(18, 14, 34, 0.85)",
+            fill: "rgba(18, 14, 34, 0.9)",
             stroke: "#2d1d4f",
             "stroke-width": "1",
           })
@@ -445,11 +675,11 @@ export class AttackGraphController {
         vp.appendChild(
           svgEl("text", {
             x: cm.x.toFixed(1),
-            y: "28",
+            y: (cm.y + 15).toFixed(1),
             "text-anchor": "middle",
             fill: "#a78bfa",
             "font-family": "monospace",
-            "font-size": "10",
+            "font-size": "9.5",
             "font-weight": "700",
             text: `${cm.title} (${cm.count})`,
           })
@@ -485,24 +715,24 @@ export class AttackGraphController {
         const dist = Math.max(1, Math.hypot(dx, dy));
         const ux = dx / dist;
         const uy = dy / dist;
-        x1 += ux * 28;
-        y1 += uy * 20;
-        x2 -= ux * 28;
-        y2 -= uy * 20;
+        x1 += ux * 26;
+        y1 += uy * 18;
+        x2 -= ux * 26;
+        y2 -= uy * 18;
         dPath = `M${x1.toFixed(1)},${y1.toFixed(1)} L${x2.toFixed(1)},${y2.toFixed(1)}`;
       }
 
       const sev = String(edge.severidade || "info").toLowerCase();
-      let stroke = "#4b327a";
+      let stroke = "#55388a";
       let marker = "url(#arrow-default)";
       if (isHl) {
         stroke = sev === "critica" ? "#ef4444" : sev === "alta" ? "#f59e0b" : "#c084fc";
         marker = sev === "critica" ? "url(#arrow-critica)" : sev === "alta" ? "url(#arrow-alta)" : "url(#arrow-highlight)";
       } else if (sev === "critica") {
-        stroke = "rgba(239,68,68,0.65)";
+        stroke = "rgba(239,68,68,0.72)";
         marker = "url(#arrow-critica)";
       } else if (sev === "alta") {
-        stroke = "rgba(245,158,11,0.58)";
+        stroke = "rgba(245,158,11,0.66)";
         marker = "url(#arrow-alta)";
       }
 
@@ -545,7 +775,7 @@ export class AttackGraphController {
       if (!p) continue;
       const sev = String(node.severidade || "info").toLowerCase();
       const st = SEV_STYLE[sev] || SEV_STYLE.info;
-      const isSelected = node.no_id === this.selectedNodeId;
+      const isSelected = hasSelection && node.no_id === this.selectedNodeId;
       const isHl = hasSelection && chain.nodes.has(node.no_id);
       const isDim = hasSelection && !isHl;
 
@@ -554,7 +784,8 @@ export class AttackGraphController {
         transform: `translate(${(p.x - p.w / 2).toFixed(1)}, ${(p.y - p.h / 2).toFixed(1)})`,
         onClick: (ev) => {
           ev.stopPropagation();
-          this.selectNode(node.no_id, { openInspector: true });
+          if (this._suppressNextClick) return;
+          this.selectNode(node.no_id, { openInspector: true, focus: false });
         },
       });
 
@@ -565,7 +796,7 @@ export class AttackGraphController {
           y: "0",
           width: p.w,
           height: p.h,
-          rx: "6",
+          rx: "5",
           fill: st.fill,
           stroke: st.stroke,
           "stroke-width": isSelected ? "2.4" : "1.4",
@@ -587,11 +818,11 @@ export class AttackGraphController {
       const tagTxt = CAT_SHORT[node.categoria] || node.categoria;
       gNode.appendChild(
         svgEl("text", {
-          x: "13",
-          y: "17",
+          x: "12",
+          y: "15",
           fill: st.badge,
           "font-family": "monospace",
-          "font-size": "9.5",
+          "font-size": "9",
           "font-weight": "700",
           text: `${tagTxt} · ${sev.toUpperCase()}`,
         })
@@ -599,12 +830,12 @@ export class AttackGraphController {
 
       gNode.appendChild(
         svgEl("text", {
-          x: "13",
-          y: "35",
+          x: "12",
+          y: "31",
           fill: "#f1effa",
           "font-family": "monospace",
-          "font-size": "11",
-          text: truncar(node.rotulo, 27),
+          "font-size": "10.5",
+          text: truncar(node.rotulo, 26),
         })
       );
 
@@ -616,8 +847,10 @@ export class AttackGraphController {
     this._applyTransform();
   }
 
-  selectNode(nodeId, { openInspector = true } = {}) {
+  selectNode(nodeId, { openInspector = true, focus = false } = {}) {
     this.selectedNodeId = nodeId;
+    this.inspectedNodeId = nodeId;
+    this.highlightSelection = true;
     this.render();
     const nos = (this.payload && this.payload.grafo && this.payload.grafo.nos) || [];
     const node = nos.find((n) => n.no_id === nodeId);
@@ -625,6 +858,9 @@ export class AttackGraphController {
       this._renderInspector(node);
       if (openInspector && this.onSelectNode) {
         this.onSelectNode(node);
+      }
+      if (focus) {
+        window.requestAnimationFrame(() => this.focusNode(nodeId, { animate: true }));
       }
     }
   }
@@ -661,6 +897,29 @@ export class AttackGraphController {
         : null
     );
     this.inspectorBody.appendChild(badges);
+
+    const isFocused = Boolean(this.highlightSelection && this.selectedNodeId === node.no_id);
+    this.inspectorBody.appendChild(
+      el(
+        "div",
+        { className: "action-row inspector-section" },
+        el("button", {
+          type: "button",
+          className: isFocused ? "btn btn-ghost btn-xs" : "btn btn-purple btn-xs",
+          text: isFocused ? "Mostrar grafo completo" : "Destacar cadeia e focar",
+          onClick: () => {
+            if (isFocused) this.clearSelection();
+            else this.selectNode(node.no_id, { openInspector: true, focus: true });
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs",
+          text: "Ajustar tela (Fit)",
+          onClick: () => this.fitToView({ animate: true }),
+        })
+      )
+    );
 
     // Alerta explícito de Backport Distro (Regra 4) quando for CVE
     if (node.categoria === "CVE_OFFLINE" && meta.confianca_match === "POTENCIAL_BACKPORT_DISTRO") {
@@ -717,7 +976,7 @@ export class AttackGraphController {
           {
             type: "button",
             className: "cmd-item",
-            onClick: () => this.selectNode(orig.no_id, { openInspector: true }),
+            onClick: () => this.selectNode(orig.no_id, { openInspector: true, focus: true }),
           },
           el("span", { text: `← ${truncar(orig.rotulo, 26)}` }),
           el("span", { className: "mono-dim", text: e.relacao })
@@ -733,7 +992,7 @@ export class AttackGraphController {
           {
             type: "button",
             className: "cmd-item",
-            onClick: () => this.selectNode(dest.no_id, { openInspector: true }),
+            onClick: () => this.selectNode(dest.no_id, { openInspector: true, focus: true }),
           },
           el("span", { text: `→ ${truncar(dest.rotulo, 26)}` }),
           el("span", { className: "mono-dim", text: e.relacao })
