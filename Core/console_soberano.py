@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 import inspect
@@ -537,12 +537,75 @@ class ProcessadorSoberanoMotherMind:
         return nivel_ant
 
     def _executar_comando_ml(self, args: Sequence[str]) -> RespostaSoberana:
-        """Executa `/ml [status | inspect <ferramenta|murphy> | saude | checkpoints | rollback]` no cockpit."""
+        """Executa `/ml [status | inspect <ferramenta|murphy> | saude | checkpoints | rollback | calibrar]` no cockpit."""
         sub = str(args[0]).strip().lower() if args else "status"
         yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
         nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
         murphy_ml = getattr(self.mother, "murphy", None)
         linhas: List[str] = []
+
+        if sub in ("calibrar", "calibrar-murphy"):
+            gw_ml = getattr(self.mother, "db_gateway", None)
+            if gw_ml is None:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto="[MURPHY-CALIBRAR] Banco SQLite WAL indisponível.",
+                    linhas_detalhe=(),
+                )
+            alvo_sinais = 20
+            if len(args) >= 2:
+                try:
+                    alvo_sinais = max(1, min(100, int(str(args[1]).strip())))
+                except ValueError:
+                    return RespostaSoberana(
+                        rota=TipoRotaInteracao.CONSULTA_READONLY,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="CONSULTA_READONLY",
+                        resumo_texto="[MURPHY-CALIBRAR] Uso: /ml calibrar [alvo_sinais] (ex.: /ml calibrar 20)",
+                        linhas_detalhe=(),
+                    )
+            try:
+                from Core.treinador_labs_ml import calibrar_murphy_em_loopback
+            except ImportError:
+                from treinador_labs_ml import calibrar_murphy_em_loopback  # type: ignore
+            res_cal = calibrar_murphy_em_loopback(
+                gw_ml,
+                alvo_sinais=alvo_sinais,
+                max_ciclos=max(24, alvo_sinais + 4),
+                portas_dinamicas=True,
+                logger_operacional=self._obter_logger_operacional(),
+            )
+            # Recarrega o estado persistido na instância ativa da MotherMind
+            if murphy_ml is not None and hasattr(murphy_ml, "_carregar_do_banco"):
+                murphy_ml._carregar_do_banco()
+            st_f = res_cal.get("status_final") or {}
+            diag_f = res_cal.get("diagnostico_freio_preditivo") or {}
+            saude_f = res_cal.get("saude_ml") or {}
+            brier_rec = st_f.get("brier_recente")
+            brier_rec_txt = f" (rec20={float(brier_rec):.3f})" if brier_rec is not None else ""
+            linhas_cal = [
+                f"Modo={st_f.get('modo_ml', '?')} | ep={st_f.get('episodios_totais', 0)} "
+                f"(sinal={st_f.get('episodios_com_sinal', 0)}/{st_f.get('episodios_warmup', 20)}) | "
+                f"brier={float(st_f.get('brier_medio', 0.0)):.3f}{brier_rec_txt} | sha256_ok={st_f.get('integridade_sha256_ok')}",
+                f"Ciclos loopback reais={res_cal.get('ciclos_executados', 0)} | reqs_http={res_cal.get('requisicoes_reais_totais', 0)} | "
+                f"duracao={float(res_cal.get('duracao_s', 0.0)):.2f}s | ckpt_pre=#{res_cal.get('checkpoint_pre_id')}",
+                f"Freio Preditivo Camada 2: aprovado={diag_f.get('aprovado')} | "
+                f"P(alto)={float(diag_f.get('prob_alto_risco', 0.0)):.3f} ({diag_f.get('perfil_alto_risco')}) vs "
+                f"P(baixo)={float(diag_f.get('prob_baixo_risco', 0.0)):.3f} ({diag_f.get('perfil_baixo_risco')})",
+                f"Saude Triade={saude_f.get('status', '?')} | yuki_intocada={res_cal.get('yuki_intocada')} | nythral_intocada={res_cal.get('nythral_intocada')}",
+            ]
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="MURPHY_CALIBRACAO_LOOPBACK",
+                resumo_texto=f"[MURPHY-CALIBRAR] Calibração real concluída -> {st_f.get('modo_ml', '?')}:",
+                linhas_detalhe=tuple(linhas_cal),
+            )
 
         if sub in ("saude", "health"):
             try:
@@ -702,10 +765,12 @@ class ProcessadorSoberanoMotherMind:
                     )
                 det_m = murphy_ml.inspecionar_detalhes()
                 st_m = det_m["status"]
+                br_rec_m = st_m.get("brier_recente")
+                br_rec_txt = f" (rec20={float(br_rec_m):.3f})" if br_rec_m is not None else ""
                 linhas.append(
                     f"Modo={st_m['modo_ml']} | ep={st_m['episodios_totais']} "
                     f"(sinal={st_m['episodios_com_sinal']}/{st_m['episodios_warmup']}) | "
-                    f"peso_mlp={st_m['peso_mlp_atual']:.2f} | brier={st_m['brier_medio']:.3f} | "
+                    f"peso_mlp={st_m['peso_mlp_atual']:.2f} | brier={st_m['brier_medio']:.3f}{br_rec_txt} | "
                     f"||W||_2={st_m['norma_l2_pesos']:.3f} | sha256_ok={st_m['integridade_sha256_ok']}"
                 )
                 for tec in det_m.get("tecnicas") or ():
@@ -787,17 +852,19 @@ class ProcessadorSoberanoMotherMind:
             linhas.append("Nythral ML : indisponivel nesta instancia.")
         if murphy_ml is not None and hasattr(murphy_ml, "obter_resumo_status"):
             rm = murphy_ml.obter_resumo_status()
+            br_rec_st = rm.get("brier_recente")
+            br_rec_suf = f" (rec20={float(br_rec_st):.3f})" if br_rec_st is not None else ""
             linhas.append(
                 f"Murphy ML  : modo={rm.get('modo_ml', 'OBSERVACAO_WARMUP')} | ep={rm.get('episodios_totais', 0)} "
                 f"(sinal={rm.get('episodios_com_sinal', 0)}/{rm.get('episodios_warmup', 20)}) | "
-                f"brier={float(rm.get('brier_medio', 0.0)):.3f} | "
+                f"brier={float(rm.get('brier_medio', 0.0)):.3f}{br_rec_suf} | "
                 f"auditorias={rm.get('auditorias_limpeza_ok', 0)}/{rm.get('auditorias_limpeza_total', 0)} | "
                 f"sha256_ok={rm.get('integridade_sha256_ok', True)}"
             )
         else:
             linhas.append("Murphy ML  : indisponivel nesta instancia.")
         linhas.append(
-            "Dica: use `/ml inspect <ferramenta|murphy>`, `/ml saude`, `/ml checkpoints` ou `/ml rollback [id]`."
+            "Dica: use `/ml inspect <ferramenta|murphy>`, `/ml calibrar [20]`, `/ml saude`, `/ml checkpoints` ou `/ml rollback [id]`."
         )
 
         return RespostaSoberana(
@@ -807,6 +874,114 @@ class ProcessadorSoberanoMotherMind:
             modo_motor="CONSULTA_READONLY",
             resumo_texto="[TRIADE-ML] Estado atual dos motores de aprendizado contínuo:",
             linhas_detalhe=tuple(linhas),
+        )
+
+    def _executar_comando_cve(self, args: Sequence[str]) -> RespostaSoberana:
+        """Executa `/cve <status | search <termo> [versao] | match <id|alvo>>` em modo offline air-gapped."""
+        try:
+            from Core.base_cve_offline import BaseCVEOffline
+        except ImportError:
+            from base_cve_offline import BaseCVEOffline  # type: ignore
+
+        base_cve = getattr(self.mother, "base_cve_offline", None)
+        if base_cve is None:
+            gw_cve = getattr(self.mother, "db_gateway", None)
+            base_cve = BaseCVEOffline(db_gateway=gw_cve, popular_seed=bool(gw_cve is not None))
+
+        sub = str(args[0]).strip().lower() if args else "status"
+        if sub == "status":
+            st = base_cve.obter_status()
+            linhas_st = [
+                f"Air-Gap=True | Total CVEs offline={st['total_cves']} | Correlacoes em dossies={st['total_correlacoes_dossies']}",
+                f"Produtos cobertos ({len(st['produtos_cobertos'])}): {', '.join(st['produtos_cobertos'])}",
+                f"Por severidade: {st['por_severidade']}",
+                "Uso: /cve status | /cve search <produto|CVE> [versao] | /cve match <dossie_id|alvo>",
+            ]
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto="[CVE-OFFLINE] Estado da Base CVE Air-Gapped (Regra 4):",
+                linhas_detalhe=tuple(linhas_st),
+            )
+
+        if sub == "search":
+            if len(args) < 2:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto="[CVE-OFFLINE] Uso: /cve search <termo|produto/versao> [versao]",
+                    linhas_detalhe=(),
+                )
+            termo = str(args[1]).strip()
+            versao = str(args[2]).strip() if len(args) >= 3 else ""
+            res_b = base_cve.buscar(termo=termo, versao=versao)
+            itens = res_b.get("resultados") or []
+            linhas_b: List[str] = []
+            for it in itens[:20]:
+                if "confianca_match" in it:
+                    linhas_b.append(
+                        f"  - {it['cve_id']} | {it['produto']} {it['versao_detectada']} | "
+                        f"CVSS {float(it['cvss_v3']):.1f} [{it['severidade']}] ({it['confianca_match']}) - {it['resumo'][:90]}"
+                    )
+                else:
+                    linhas_b.append(
+                        f"  - {it['cve_id']} | {it['produto']} | CVSS {float(it['cvss_v3']):.1f} "
+                        f"[{it['severidade']}] {it.get('cwe', '')} - {it['resumo'][:90]}"
+                    )
+            if not linhas_b:
+                linhas_b.append("  (nenhum match verificável na base CVE offline — Regra 4)")
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto=f"[CVE-OFFLINE] Busca '{termo}'{(' v=' + versao) if versao else ''} ({len(itens)} resultado(s)):",
+                linhas_detalhe=tuple(linhas_b),
+            )
+
+        if sub in ("match", "match-dossie"):
+            if len(args) < 2 or not hasattr(self.mother, "obter_dossie_servidor"):
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto="[CVE-OFFLINE] Uso: /cve match <dossie_id|alvo>",
+                    linhas_detalhe=(),
+                )
+            ident = str(args[1]).strip()
+            dos = self.mother.obter_dossie_servidor(ident)
+            if dos is None:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONSULTA_READONLY",
+                    resumo_texto=f"[CVE-OFFLINE] Dossiê '{ident}' não encontrado.",
+                    linhas_detalhe=(),
+                )
+            matches = base_cve.correlacionar_dossie(dos)
+            linhas_m = self._formatar_relatorio_correlacao_q4(dos, secao="cve", cves_offline=matches)
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONSULTA_READONLY",
+                resumo_texto=f"[CVE-OFFLINE] Dossiê #{dos.id} ({dos.alvo_canonico}) -> {len(matches)} match(es):",
+                linhas_detalhe=linhas_m,
+            )
+
+        return RespostaSoberana(
+            rota=TipoRotaInteracao.CONSULTA_READONLY,
+            executado_autonomamente=False,
+            requer_escolha_operador=False,
+            modo_motor="CONSULTA_READONLY",
+            resumo_texto="[CVE-OFFLINE] Subcomando inválido. Use: /cve status | /cve search <termo> [versao] | /cve match <id|alvo>",
+            linhas_detalhe=(),
         )
 
     def _executar_comando_logs(self, args: Sequence[str]) -> RespostaSoberana:
@@ -4540,10 +4715,101 @@ class ProcessadorSoberanoMotherMind:
     def _formatar_relatorio_correlacao_q4(
         dossie: DossieServidorAlvo,
         secao: Optional[str] = None,
+        *,
+        cves_offline: Optional[Sequence[Any]] = None,
     ) -> Tuple[str, ...]:
         corr = dossie.correlacao
         post = dossie.postura_interna
         sec = str(secao or "").strip().lower()
+
+        if sec == "deep":
+            linhas_deep: List[str] = [
+                f"[DOSSIE #{dossie.id or '-'} | SECAO ANALISE PROFUNDA WEB (HTML/CSS/JS)] alvo={dossie.alvo_canonico}"
+            ]
+            encontrou_fp = False
+            for ep in dossie.superficie_externa:
+                sw = ep.superficie_web_resumo if isinstance(ep.superficie_web_resumo, Mapping) else {}
+                fp = sw.get("fluxo_profundo") if isinstance(sw.get("fluxo_profundo"), Mapping) else None
+                if not fp:
+                    continue
+                encontrou_fp = True
+                eps_js = fp.get("endpoints_js") or ()
+                params_fp = fp.get("parametros_entrada") or ()
+                coms_fp = fp.get("comentarios_dev") or ()
+                segs_fp = fp.get("segredos_redigidos") or ()
+                refs_int = fp.get("referencias_loopback_ou_internas") or ()
+                linhas_deep.append(
+                    f"  * {ep.proto}/{ep.porta} | paginas={int(fp.get('paginas_analisadas', 0))} | "
+                    f"js_endpoints={len(eps_js)} | params={len(params_fp)} | "
+                    f"comentarios={len(coms_fp)} | tokens_redigidos={len(segs_fp)}"
+                )
+                for ej in list(eps_js)[:12]:
+                    if isinstance(ej, Mapping):
+                        linhas_deep.append(
+                            f"    - [JS] {ej.get('metodo_inferido', 'GET')} {ej.get('rota', '')} "
+                            f"(via {ej.get('contexto', 'js')} em {ej.get('origem_pagina', '/')})"
+                        )
+                for sg in list(segs_fp)[:8]:
+                    if isinstance(sg, Mapping):
+                        linhas_deep.append(
+                            f"    ! [TOKEN-REDIGIDO] {sg.get('tipo', 'TOKEN')} ({sg.get('chave_contexto', '')}): "
+                            f"{sg.get('valor_redigido', '***')} len={sg.get('tamanho', 0)} sha256={sg.get('sha256_prefix', '')}"
+                        )
+                for cf in list(coms_fp)[:6]:
+                    if isinstance(cf, Mapping):
+                        linhas_deep.append(
+                            f"    - [DEV/{cf.get('linguagem', 'html')}/{cf.get('categoria', 'dev')}] {cf.get('trecho', '')}"
+                        )
+                for ri in list(refs_int)[:6]:
+                    linhas_deep.append(f"    - [REF-INTERNA] {ri}")
+            if not encontrou_fp:
+                linhas_deep.append("  (nenhum dado de análise profunda HTML/CSS/JS registrado neste dossiê)")
+            return tuple(linhas_deep)
+
+        if sec == "cve":
+            try:
+                from Core.base_cve_offline import BaseCVEOffline
+            except ImportError:
+                from base_cve_offline import BaseCVEOffline  # type: ignore
+            matches_q4 = (
+                BaseCVEOffline.correlacionar_dossie_em_memoria(dossie)
+                if cves_offline is None
+                else tuple(cves_offline)
+            )
+            linhas_cve: List[str] = [
+                f"[DOSSIE #{dossie.id or '-'} | SECAO CVE OFFLINE (REGRA 4)] alvo={dossie.alvo_canonico} matches={len(matches_q4)}"
+            ]
+            if matches_q4:
+                for mc in matches_q4[:25]:
+                    md = mc.to_dict() if hasattr(mc, "to_dict") else dict(mc)
+                    p_m = int(md.get("porta", 0) or 0)
+                    p_txt = f"{md.get('proto', 'tcp')}/{p_m}" if p_m > 0 else "local"
+                    linhas_cve.append(
+                        f"  - {md.get('cve_id')} | {md.get('produto')} {md.get('versao_detectada')} ({p_txt}) | "
+                        f"CVSS {float(md.get('cvss_v3', 0.0)):.1f} [{md.get('severidade')}] "
+                        f"({md.get('confianca_match')}) | {md.get('origem_evidencia')}"
+                    )
+            else:
+                linhas_cve.append("  (nenhum match verificável na base CVE offline — Regra 4)")
+            return tuple(linhas_cve)
+
+        if sec == "grafo":
+            try:
+                from Core.grafo_superficie import construir_grafo_superficie
+            except ImportError:
+                from grafo_superficie import construir_grafo_superficie  # type: ignore
+            grafo_q4 = construir_grafo_superficie(dossie, cves_offline=cves_offline)
+            mermaid_txt = grafo_q4.renderizar_mermaid(direcao="LR", max_nos=48)
+            est_g = grafo_q4.estatisticas
+            linhas_gr: List[str] = [
+                f"[DOSSIE #{dossie.id or '-'} | GRAFO DE SUPERFICIE (MERMAID)] alvo={dossie.alvo_canonico} "
+                f"nos={est_g.get('total_nos', 0)} arestas={est_g.get('total_arestas', 0)} "
+                f"cves={est_g.get('total_cves_correlacionadas', 0)}",
+                "```mermaid",
+                *mermaid_txt.splitlines(),
+                "```",
+            ]
+            return tuple(linhas_gr)
 
         if sec == "web":
             linhas_web: List[str] = [
@@ -8221,6 +8487,7 @@ class ProcessadorSoberanoMotherMind:
                 )
                 sondados_lb = 0
                 portas_lb_vistas: set[int] = set()
+                banners_lb_capturados: Dict[int, str] = {}
                 for ach_lb in candidatos_lb:
                     if sondados_lb >= 12:
                         break
@@ -8241,7 +8508,24 @@ class ProcessadorSoberanoMotherMind:
                     sondados_lb += 1
                     banner_lb = ConectorInternoServidor._sondar_banner_loopback_passivo(p_lb, timeout_s=0.25)
                     if banner_lb:
+                        banners_lb_capturados[p_lb] = banner_lb
                         evidencias_linhas.append(f"[LOOPBACK-BANNER] 127.0.0.1:{p_lb} -> {banner_lb}")
+                if banners_lb_capturados:
+                    novos_lb = tuple(
+                        replace(
+                            a,
+                            servico_externo=a.servico_externo or banners_lb_capturados[int(a.porta)],
+                            motivo=(
+                                a.motivo
+                                if "banner=" in str(a.motivo)
+                                else f"{a.motivo} | banner={banners_lb_capturados[int(a.porta)]}"
+                            ),
+                        )
+                        if (str(a.proto).lower() == "tcp" and int(a.porta) in banners_lb_capturados)
+                        else a
+                        for a in correlacao.loopback_ocultos
+                    )
+                    correlacao = replace(correlacao, loopback_ocultos=novos_lb)
             if postura_eff == "BLUE":
                 col_blue, col_blue_tmp = self._obter_colonia_para_execucao()
                 try:
@@ -9145,7 +9429,21 @@ class ProcessadorSoberanoMotherMind:
                     resumo_texto=f"[DOSSIE-EXPORT] Nenhum dossiê encontrado ({ident_exp or 'vazio'}).",
                     linhas_detalhe=(),
                 )
-            gerados = [str(exportar_dossie_obsidian_md(d, pasta_vault=vault_dir)) for d in alvos_exp]
+            base_cve_exp = getattr(self.mother, "base_cve_offline", None)
+            gerados = [
+                str(
+                    exportar_dossie_obsidian_md(
+                        d,
+                        pasta_vault=vault_dir,
+                        cves_offline=(
+                            base_cve_exp.correlacionar_dossie(d)
+                            if base_cve_exp is not None
+                            else None
+                        ),
+                    )
+                )
+                for d in alvos_exp
+            ]
             return RespostaSoberana(
                 rota=TipoRotaInteracao.CONSULTA_READONLY,
                 executado_autonomamente=True,
@@ -9153,6 +9451,39 @@ class ProcessadorSoberanoMotherMind:
                 modo_motor="CONTROLE_LOCAL",
                 resumo_texto=f"[DOSSIE-EXPORT] {len(gerados)} nota(s) exportada(s) para Obsidian:",
                 linhas_detalhe=tuple(gerados),
+            )
+
+        if sub and sub[0].lower() == "grafo":
+            if len(sub) < 2:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONTROLE_LOCAL",
+                    resumo_texto="[DOSSIE-GRAFO] Uso: /dossie grafo <id|alvo>",
+                    linhas_detalhe=(),
+                )
+            ident_g = str(sub[1]).strip()
+            dos_g = self.mother.obter_dossie_servidor(ident_g)
+            if dos_g is None:
+                return RespostaSoberana(
+                    rota=TipoRotaInteracao.CONSULTA_READONLY,
+                    executado_autonomamente=False,
+                    requer_escolha_operador=False,
+                    modo_motor="CONTROLE_LOCAL",
+                    resumo_texto=f"[DOSSIE-GRAFO] Nenhum dossiê encontrado para '{ident_g}'.",
+                    linhas_detalhe=(),
+                )
+            base_cve_g = getattr(self.mother, "base_cve_offline", None)
+            cves_g = base_cve_g.correlacionar_dossie(dos_g) if base_cve_g is not None else None
+            linhas_g = self._formatar_relatorio_correlacao_q4(dos_g, secao="grafo", cves_offline=cves_g)
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.CONSULTA_READONLY,
+                executado_autonomamente=True,
+                requer_escolha_operador=False,
+                modo_motor="CONTROLE_LOCAL",
+                resumo_texto=f"[DOSSIE #{dos_g.id}] Grafo Mermaid de '{dos_g.alvo_canonico}':",
+                linhas_detalhe=linhas_g,
             )
 
         ident = sub[0].strip()
@@ -9167,7 +9498,7 @@ class ProcessadorSoberanoMotherMind:
                         executado_autonomamente=False,
                         requer_escolha_operador=False,
                         modo_motor="CONTROLE_LOCAL",
-                        resumo_texto="[DOSSIE-SECAO-ERRO] Uso: /dossie <id|alvo> --secao <web|proto|win|forense|defesa>.",
+                        resumo_texto="[DOSSIE-SECAO-ERRO] Uso: /dossie <id|alvo> --secao <web|proto|win|forense|defesa|deep|cve|grafo>.",
                         linhas_detalhe=(),
                     )
                 secao_val = str(sub[idx_s + 1]).strip().lower()
@@ -9182,17 +9513,17 @@ class ProcessadorSoberanoMotherMind:
                 executado_autonomamente=False,
                 requer_escolha_operador=False,
                 modo_motor="CONTROLE_LOCAL",
-                resumo_texto=f"[DOSSIE-SINTAXE] Argumento desconhecido '{tok_s}'. Uso: /dossie <id|alvo> [--secao web|proto|win|forense|defesa].",
+                resumo_texto=f"[DOSSIE-SINTAXE] Argumento desconhecido '{tok_s}'. Uso: /dossie <id|alvo> [--secao web|proto|win|forense|defesa|deep|cve|grafo].",
                 linhas_detalhe=(),
             )
 
-        if secao_val is not None and secao_val not in ("web", "proto", "win", "forense", "defesa"):
+        if secao_val is not None and secao_val not in ("web", "proto", "win", "forense", "defesa", "deep", "cve", "grafo"):
             return RespostaSoberana(
                 rota=TipoRotaInteracao.CONSULTA_READONLY,
                 executado_autonomamente=False,
                 requer_escolha_operador=False,
                 modo_motor="CONTROLE_LOCAL",
-                resumo_texto=f"[DOSSIE-SECAO-ERRO] Seção '{secao_val}' inválida. Use: web, proto, win, forense ou defesa.",
+                resumo_texto=f"[DOSSIE-SECAO-ERRO] Seção '{secao_val}' inválida. Use: web, proto, win, forense, defesa, deep, cve ou grafo.",
                 linhas_detalhe=(),
             )
 
@@ -9206,7 +9537,9 @@ class ProcessadorSoberanoMotherMind:
                 resumo_texto=f"[DOSSIE] Nenhum dossiê encontrado para '{ident}'.",
                 linhas_detalhe=(),
             )
-        linhas_det = self._formatar_relatorio_correlacao_q4(dossie, secao=secao_val)
+        base_cve_s = getattr(self.mother, "base_cve_offline", None)
+        cves_s = base_cve_s.correlacionar_dossie(dossie) if base_cve_s is not None else None
+        linhas_det = self._formatar_relatorio_correlacao_q4(dossie, secao=secao_val, cves_offline=cves_s)
         sufixo_sec = f" [secao={secao_val}]" if secao_val else ""
         return RespostaSoberana(
             rota=TipoRotaInteracao.CONSULTA_READONLY,
@@ -9701,7 +10034,7 @@ class ProcessadorSoberanoMotherMind:
                     "Guia Rapido: /guia (ou /exemplos) -> exemplos praticos de uso | /especialidades -> mapa curricular dos livros",
                     "Controle: /help | /status | /spores | /recon <pid> | /pause | /resume | /spawn <N> | /quit",
                     "TUI: /layout (F4 COCKPIT<->2x2) | /expand (F2 tela cheia Q4) | /mouse (F3) | /clear | F1 (modal ajuda)",
-                    "ML & Labs: /ml [status|inspect <tool>] | /lab [list|status|start N|stop|treinar N [R] [--auto-subir]] | /logs [list|tail N]",
+                    "ML & Labs: /ml [status|inspect <tool|murphy>|calibrar [20]|saude] | /cve [status|search|match] | /lab [list|status|start N|stop|treinar N [R] [--auto-subir]] | /logs [list|tail N]",
                     "Swarm/DB: /swarm <start|pause|resume|stop|scale N|status|run> | /db <checkpoint|snapshot|integrity>",
                     "Governanca: /policy <list|create|get|update|enable|disable|delete|clear-all|config-get|config-set>",
                     "Ferramentas: /tools | /tool <list|info|forget|learn|add|run> | /exec ... | Linguagem natural (LLM ReAct)",
@@ -9729,8 +10062,19 @@ class ProcessadorSoberanoMotherMind:
                 ),
             )
 
-        if head == "ml" and (tem_barra or not rest or rest[0].lower() in ("status", "inspect")):
+        if head == "ml" and (
+            tem_barra
+            or not rest
+            or rest[0].lower() in ("status", "inspect", "saude", "health", "checkpoints", "checkpoint", "rollback", "calibrar", "calibrar-murphy")
+        ):
             return self._executar_comando_ml(rest)
+
+        if head == "cve" and (
+            tem_barra
+            or not rest
+            or rest[0].lower() in ("status", "search", "match", "match-dossie")
+        ):
+            return self._executar_comando_cve(rest)
 
         if head in ("logs", "log") and (tem_barra or not rest or rest[0].lower() in ("list", "tail", "ultima", "show") or rest[0].isdigit()):
             return self._executar_comando_logs(rest)

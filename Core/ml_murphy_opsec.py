@@ -645,6 +645,7 @@ class MotorMLOpsecMurphy:
         self.episodios_totais: int = 0
         self.episodios_com_sinal: int = 0
         self.soma_brier: float = 0.0
+        self._brier_recentes: List[float] = []
         self.sha256_ultimo: str = ""
         self._priors: Dict[str, Tuple[float, float]] = {}
         self._replay_buffer: List[Tuple[List[float], float]] = []
@@ -688,6 +689,7 @@ class MotorMLOpsecMurphy:
         self.episodios_totais = 0
         self.episodios_com_sinal = 0
         self.soma_brier = 0.0
+        self._brier_recentes = []
         self._resetar_momentos_adam()
         self.sha256_ultimo = self._calcular_sha256_pesos()
 
@@ -1376,6 +1378,9 @@ class MotorMLOpsecMurphy:
             if teve_sinal:
                 self.episodios_com_sinal += 1
             self.soma_brier += brier_ep
+            self._brier_recentes.append(brier_ep)
+            if len(self._brier_recentes) > 20:
+                self._brier_recentes = self._brier_recentes[-20:]
 
             self._replay_buffer.append((vec, y_det))
             if len(self._replay_buffer) > JANELA_REPLAY_MURPHY:
@@ -1723,6 +1728,117 @@ class MotorMLOpsecMurphy:
 
         return self.db_gateway.executar_leitura(_ler)
 
+    def _calcular_brier_recente(self, janela: int = 20) -> Optional[float]:
+        """Calcula o Brier score deslizante das últimas `janela` experiências registradas."""
+        lim = max(1, int(janela))
+        if self.db_gateway is not None:
+            def _ler(conn: sqlite3.Connection) -> List[Tuple[Any, Any]]:
+                return conn.execute(
+                    """
+                    SELECT prob_prevista, deteccao_real
+                    FROM ml_murphy_experiencias
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+
+            rows = self.db_gateway.executar_leitura(_ler)
+            if rows:
+                soma = sum((float(r[0] or 0.0) - float(r[1] or 0.0)) ** 2 for r in rows)
+                return round(soma / float(len(rows)), 4)
+            return None
+        if not self._brier_recentes:
+            return None
+        ult = self._brier_recentes[-lim:]
+        return round(sum(ult) / float(len(ult)), 4)
+
+    def diagnosticar_freio_preditivo(
+        self,
+        ctx_alto_risco: ContextoOpsecMurphy,
+        ctx_baixo_risco: ContextoOpsecMurphy,
+        *,
+        alvo_teste: str = "127.0.0.250",
+    ) -> Dict[str, Any]:
+        """
+        Diagnóstico puro (sem mutar pesos, priors nem estado volátil de sessão) comprovando
+        que, em `PREDITIVO_ATIVO`, um contexto de alto risco eleva o perfil via Camada 2
+        antes de qualquer 429 da Camada 1 enquanto um contexto limpo permanece em `NORMAL`.
+        """
+        with self._lock:
+            alvo_chave = _normalizar_alvo_chave(alvo_teste) or "127.0.0.250"
+            snapshot_prev = (
+                dict(self._estado_alvo_sessao[alvo_chave])
+                if alvo_chave in self._estado_alvo_sessao
+                else None
+            )
+            self._estado_alvo_sessao.pop(alvo_chave, None)
+            try:
+                ferr_alto = ctx_alto_risco.ferramenta or "ffuf"
+                args_alto = (
+                    ["-w", "web_padrao.txt", "-u", f"http://{alvo_chave}:8081/FUZZ", "-t", "20"]
+                    if ferr_alto == "ffuf"
+                    else ["-t", "20"]
+                )
+                ferr_baixo = ctx_baixo_risco.ferramenta or "curl"
+                args_baixo = ["-I", f"http://{alvo_chave}:8081/"] if ferr_baixo == "curl" else []
+
+                # Avalia ambos sobre estado de sessão limpo (Camada 1 = NORMAL)
+                ctx_alto_limpo = ContextoOpsecMurphy(
+                    bias=ctx_alto_risco.bias,
+                    alvo_remoto=ctx_alto_risco.alvo_remoto,
+                    eh_fuzzer_web=ctx_alto_risco.eh_fuzzer_web,
+                    eh_scanner_portas=ctx_alto_risco.eh_scanner_portas,
+                    eh_full_scan=ctx_alto_risco.eh_full_scan,
+                    intensidade_concorrencia=ctx_alto_risco.intensidade_concorrencia,
+                    tem_tls_ou_web=ctx_alto_risco.tem_tls_ou_web,
+                    waf_observado_alvo=ctx_alto_risco.waf_observado_alvo,
+                    rate_429_observado_alvo=ctx_alto_risco.rate_429_observado_alvo,
+                    paranoia_campo=min(0.25, float(ctx_alto_risco.paranoia_campo)),
+                    postura_red=ctx_alto_risco.postura_red,
+                    evasao_ativa_norm=ctx_alto_risco.evasao_ativa_norm,
+                    ferramenta=ferr_alto,
+                    tatica_id=ctx_alto_risco.tatica_id,
+                )
+                dec_alto = self.modular_comando_pre_execucao(
+                    ferramenta=ferr_alto,
+                    args=args_alto,
+                    alvo=alvo_chave,
+                    ctx_opsec=ctx_alto_limpo,
+                )
+                self._estado_alvo_sessao.pop(alvo_chave, None)
+                dec_baixo = self.modular_comando_pre_execucao(
+                    ferramenta=ferr_baixo,
+                    args=args_baixo,
+                    alvo=alvo_chave,
+                    ctx_opsec=ctx_baixo_risco,
+                )
+            finally:
+                if snapshot_prev is not None:
+                    self._estado_alvo_sessao[alvo_chave] = snapshot_prev
+                else:
+                    self._estado_alvo_sessao.pop(alvo_chave, None)
+
+            p_alto = float(dec_alto.prob_deteccao_prevista)
+            p_baixo = float(dec_baixo.prob_deteccao_prevista)
+            freio_c2 = any("camada2_preditivo=" in m for m in dec_alto.motivos)
+            baixo_normal = dec_baixo.perfil_opsec == "NORMAL"
+            pred_ok = dec_alto.modo_ml == "PREDITIVO_ATIVO"
+            return {
+                "modo_ml": dec_alto.modo_ml,
+                "preditivo_ativo": pred_ok,
+                "prob_alto_risco": round(p_alto, 4),
+                "prob_baixo_risco": round(p_baixo, 4),
+                "margem_discriminacao": round(p_alto - p_baixo, 4),
+                "perfil_alto_risco": dec_alto.perfil_opsec,
+                "perfil_baixo_risco": dec_baixo.perfil_opsec,
+                "motivos_alto_risco": list(dec_alto.motivos),
+                "motivos_baixo_risco": list(dec_baixo.motivos),
+                "freio_preditivo_acionado": freio_c2,
+                "baixo_risco_preservado_normal": baixo_normal,
+                "aprovado": bool(pred_ok and p_alto > p_baixo and freio_c2 and baixo_normal),
+            }
+
     def obter_resumo_status(self) -> Dict[str, Any]:
         with self._lock:
             norma_l2, finitos = self.calcular_norma_l2_pesos()
@@ -1731,6 +1847,7 @@ class MotorMLOpsecMurphy:
                 if self.episodios_totais > 0
                 else 0.0
             )
+            brier_recente = self._calcular_brier_recente(20)
             tot_aud, limpas_aud = self._contar_auditorias_wal()
             return {
                 "taxa_aprendizado": self.taxa_aprendizado,
@@ -1742,6 +1859,7 @@ class MotorMLOpsecMurphy:
                 "modo_ml": self.modo_ml_atual(),
                 "preditivo_ativo": self.episodios_com_sinal >= self.episodios_warmup,
                 "brier_medio": brier_medio,
+                "brier_recente": brier_recente,
                 "norma_l2_pesos": norma_l2,
                 "pesos_finitos": finitos,
                 "buffer_replay": len(self._replay_buffer),

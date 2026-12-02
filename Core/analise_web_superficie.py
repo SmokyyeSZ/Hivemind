@@ -287,6 +287,7 @@ class ResumoSuperficieWeb:
     bloqueado_por_politica: bool = False
     motivo_bloqueio: str = ""
     erros_nao_fatais: Tuple[str, ...] = ()
+    fluxo_profundo: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -312,10 +313,12 @@ class ResumoSuperficieWeb:
             "bloqueado_por_politica": bool(self.bloqueado_por_politica),
             "motivo_bloqueio": self.motivo_bloqueio,
             "erros_nao_fatais": list(self.erros_nao_fatais),
+            "fluxo_profundo": dict(self.fluxo_profundo) if isinstance(self.fluxo_profundo, Mapping) else None,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "ResumoSuperficieWeb":
+        raw_fp = raw.get("fluxo_profundo")
         return cls(
             alvo=str(raw.get("alvo", "")),
             porta=int(raw.get("porta", 80)),
@@ -345,6 +348,7 @@ class ResumoSuperficieWeb:
             bloqueado_por_politica=bool(raw.get("bloqueado_por_politica", False)),
             motivo_bloqueio=str(raw.get("motivo_bloqueio", "")),
             erros_nao_fatais=tuple(str(x) for x in raw.get("erros_nao_fatais", ())),
+            fluxo_profundo=dict(raw_fp) if isinstance(raw_fp, Mapping) else None,
         )
 
 
@@ -1181,6 +1185,11 @@ def analisar_superficie_web_alvo(
     externos_ignorados: List[str] = []
     achados: List[str] = []
     erros: List[str] = []
+    try:
+        from Core.analisador_fluxo_web import AnalisadorFluxoWebPassivo
+    except ImportError:
+        from analisador_fluxo_web import AnalisadorFluxoWebPassivo  # type: ignore
+    analisador_fluxo = AnalisadorFluxoWebPassivo()
 
     robots_ok = False
     sitemap_ok = False
@@ -1355,6 +1364,15 @@ def analisar_superficie_web_alvo(
             and corpo_texto[:256] == assinatura_404_soft[1]
         ):
             continue
+
+        # Análise Profunda Passiva em RAM (HTML/CSS/JS — 0 requisições extras ao alvo)
+        analisador_fluxo.alimentar_resposta(
+            caminho=caminho,
+            status_http=status_http,
+            content_type=content_type,
+            headers=headers,
+            corpo_texto=corpo_texto,
+        )
 
         if location and status_http in (301, 302, 303, 307, 308):
             c_red, ext_red = _avaliar_link_same_origin(
@@ -1600,6 +1618,12 @@ def analisar_superficie_web_alvo(
             f"({', '.join(uploads)})."
         )
 
+    rel_fluxo = analisador_fluxo.consolidar()
+    fluxo_profundo_dict = rel_fluxo.to_dict()
+    for ach_prof in rel_fluxo.achados_profundos:
+        if ach_prof.startswith(("[WEB-JS-ENDPOINT-OCULTO]", "[WEB-TOKEN-EXPOSTO]")):
+            achados.append(ach_prof)
+
     # Deduplica achados preservando ordem
     achados_unicos: List[str] = []
     for a in achados:
@@ -1629,6 +1653,7 @@ def analisar_superficie_web_alvo(
         bloqueado_por_politica=False,
         motivo_bloqueio="",
         erros_nao_fatais=tuple(erros[:15]),
+        fluxo_profundo=fluxo_profundo_dict,
     )
 
 

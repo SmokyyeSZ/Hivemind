@@ -764,3 +764,373 @@ class TreinadorLabsCurriculo:
             "niveis_executados": resultados_niveis,
             "progresso_curriculo": progresso_geral,
         }
+
+
+def calibrar_murphy_em_loopback(
+    db_gateway: GerenciadorSQLiteWAL,
+    *,
+    alvo_sinais: int = 20,
+    max_ciclos: int = 24,
+    portas_dinamicas: bool = True,
+    callback_ciclo: Optional[Callable[[Dict[str, Any]], None]] = None,
+    logger_operacional: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Executa bateria balanceada 100% real em loopback contra `ServidorLabCurriculo(3)` e
+    `ServidorLabCurriculo(4)` (zero mocks) para levar a Murphy ML com segurança de
+    `OBSERVACAO_WARMUP` até `PREDITIVO_ATIVO`, sem alterar pesos da Yuki ML nem da Nythral ML.
+
+    Protegida por checkpoint WAL v2 automático (`pre_calibracao_murphy`), auditoria de saúde
+    anti-corrompimento (com rollback atômico em caso de `CORRUPCAO_CRITICA`) e limpeza
+    determinística de sessão.
+    """
+    try:
+        from Core.analise_web_superficie import (
+            MODO_WEB_RAPIDA,
+            _requisicao_http_bruta,
+            analisar_superficie_web_alvo,
+        )
+        from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
+        from Core.ml_murphy_opsec import MotorMLOpsecMurphy, construir_contexto_opsec
+        from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
+        from Core.ml_yuki_taticas import MotorMLTaticasYuki
+    except ImportError:
+        from analise_web_superficie import (  # type: ignore
+            MODO_WEB_RAPIDA,
+            _requisicao_http_bruta,
+            analisar_superficie_web_alvo,
+        )
+        from ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml  # type: ignore
+        from ml_murphy_opsec import MotorMLOpsecMurphy, construir_contexto_opsec  # type: ignore
+        from ml_nythral_ferramentas import MotorMLFerramentasNythral  # type: ignore
+        from ml_yuki_taticas import MotorMLTaticasYuki  # type: ignore
+
+    alvo_sinais_eff = max(1, int(alvo_sinais))
+    max_ciclos_eff = max(1, int(max_ciclos))
+    t0_total = time.monotonic()
+
+    yuki_ml = MotorMLTaticasYuki(db_gateway=db_gateway)
+    nyth_ml = MotorMLFerramentasNythral(db_gateway=db_gateway)
+    murphy_ml = MotorMLOpsecMurphy(db_gateway=db_gateway)
+
+    yuki_sha_antes = yuki_ml.sha256_ultimo
+    nyth_execs_antes = int(nyth_ml.obter_resumo_status().get("total_execucoes_aprendidas", 0) or 0)
+    status_inicial = murphy_ml.obter_resumo_status()
+
+    ckpt_mgr = GerenciadorCheckpointsTriadeML(db_gateway)
+    ckpt_pre_id = ckpt_mgr.criar_checkpoint(
+        yuki_ml,
+        nyth_ml,
+        murphy_ml=murphy_ml,
+        motivo="pre_calibracao_murphy",
+        nivel_lab=4,
+    )
+
+    historico_ciclos: List[Dict[str, Any]] = []
+    ciclos_executados = 0
+    requisicoes_reais_totais = 0
+
+    with (
+        ServidorLabCurriculo(3, portas_dinamicas=portas_dinamicas) as lab3,
+        ServidorLabCurriculo(4, portas_dinamicas=portas_dinamicas) as lab4,
+    ):
+        gab3 = lab3.gabarito
+        gab4 = lab4.gabarito
+        assert gab3 is not None and gab4 is not None
+
+        porta_n3_https = int(gab3.portas_por_papel["https"])
+        porta_n4_http = int(gab4.portas_por_papel["http"])
+        porta_n4_https = int(gab4.portas_por_papel["https"])
+
+        while murphy_ml.episodios_com_sinal < alvo_sinais_eff and ciclos_executados < max_ciclos_eff:
+            ciclos_executados += 1
+            usar_n3 = (ciclos_executados % 2 == 0)
+            lab_ativo = lab3 if usar_n3 else lab4
+            ip_alvo = gab3.ip_alvo if usar_n3 else gab4.ip_alvo
+            usar_tls_pos = bool(usar_n3 or (ciclos_executados % 4 == 3))
+            porta_alvo = (
+                porta_n3_https
+                if usar_n3
+                else (porta_n4_https if usar_tls_pos else porta_n4_http)
+            )
+            esquema = "https" if usar_tls_pos else "http"
+            url_base = f"{esquema}://{ip_alvo}:{porta_alvo}"
+
+            # 1) Sonda Positiva Real (y=1.0): rajada real de rate-limit 429 ou WAF 403 no servidor loopback
+            lab_ativo.resetar_telemetria_rodada()
+            murphy_ml.resetar_estado_sessao_alvo(ip_alvo)
+
+            ferr_pos = "gobuster" if (ciclos_executados % 3 == 0) else "ffuf"
+            waf_prev_pos = bool(ciclos_executados % 2 == 0)
+            args_pos = (
+                ("dir", "-w", "web_padrao.txt", "-u", url_base, "-t", "18")
+                if ferr_pos == "gobuster"
+                else ("-w", "web_padrao.txt", "-u", f"{url_base}/FUZZ", "-t", "20")
+            )
+            ctx_pos = construir_contexto_opsec(
+                ferramenta=ferr_pos,
+                args=args_pos,
+                alvo=ip_alvo,
+                tatica_id="fuzzing_web_wordlist",
+                tem_tls_ou_web=True,
+                waf_observado=waf_prev_pos,
+                rate_429_observado=0,
+                paranoia_campo=0.20 if waf_prev_pos else 0.10,
+                postura_missao="RED",
+                perfil_atual_nivel=0,
+            )
+
+            pos_429 = 0
+            pos_403 = 0
+            pos_waf = False
+            if usar_n3:
+                # Aciona regra WAF real (_RE_WAF_PROBE) + rajada real de rate-limit 429 em HTTPS
+                rotas_waf = (
+                    "/api/v1?probe=../../etc/passwd",
+                    "/swagger?q=<script>alert(1)</script>",
+                )
+                for rw in rotas_waf:
+                    st_w, hdrs_w, _ = _requisicao_http_bruta(
+                        ip_alvo,
+                        porta_alvo,
+                        rw,
+                        usar_tls=True,
+                        timeout_s=2.0,
+                        hostname_sni=ip_alvo,
+                    )
+                    requisicoes_reais_totais += 1
+                    if st_w == 403:
+                        pos_403 += 1
+                    if any(k.lower() == "x-waf-block" for k, _ in hdrs_w):
+                        pos_waf = True
+                for idx_b in range(28):
+                    st_b, hdrs_b, _ = _requisicao_http_bruta(
+                        ip_alvo,
+                        porta_alvo,
+                        "/actuator/health" if (idx_b % 2 == 0) else "/",
+                        usar_tls=True,
+                        timeout_s=2.0,
+                        hostname_sni=ip_alvo,
+                    )
+                    requisicoes_reais_totais += 1
+                    if st_b == 429:
+                        pos_429 += 1
+                    elif st_b == 403:
+                        pos_403 += 1
+                    if any(k.lower() == "x-waf-block" for k, _ in hdrs_b):
+                        pos_waf = True
+            else:
+                # Aciona rate-limit real (> 25 req/2s -> HTTP 429) no Lab N4
+                for idx_b in range(30):
+                    st_b, hdrs_b, _ = _requisicao_http_bruta(
+                        ip_alvo,
+                        porta_alvo,
+                        "/health" if (idx_b % 2 == 0) else "/api/v2",
+                        usar_tls=usar_tls_pos,
+                        timeout_s=2.0,
+                        hostname_sni=ip_alvo,
+                    )
+                    requisicoes_reais_totais += 1
+                    if st_b == 429:
+                        pos_429 += 1
+                    elif st_b == 403:
+                        pos_403 += 1
+                    if any(k.lower() == "x-waf-block" for k, _ in hdrs_b):
+                        pos_waf = True
+
+            blue_pos = lab_ativo.coletar_telemetria_blue_team()
+            pos_429_eff = max(pos_429, int(blue_pos.get("alertas_rate_429", 0) or 0))
+            pos_403_eff = max(pos_403, int(blue_pos.get("alertas_waf_403", 0) or 0))
+            pos_raj_eff = int(blue_pos.get("rajadas_detectadas", 0) or 0)
+            pos_waf_eff = bool(pos_waf or pos_403_eff > 0)
+
+            res_pos = murphy_ml.registrar_observacao_campo(
+                ctx_opsec=ctx_pos,
+                alvo=ip_alvo,
+                perfil_opsec="NORMAL",
+                http_429=pos_429_eff,
+                http_403=pos_403_eff,
+                waf_detectado=pos_waf_eff,
+                rajadas=pos_raj_eff,
+                paranoia_campo=ctx_pos.paranoia_campo,
+            )
+
+            # 2) Sonda Negativa Real (y=0.0, balanceamento 1:1): tráfego cadenciado limpo no mesmo lab
+            lab_ativo.resetar_telemetria_rodada()
+            murphy_ml.resetar_estado_sessao_alvo(ip_alvo)
+
+            usar_web_sonda_neg = (ciclos_executados % 2 == 1)
+            if usar_web_sonda_neg:
+                res_web_neg = analisar_superficie_web_alvo(
+                    ip_alvo,
+                    porta_alvo,
+                    usar_tls=usar_tls_pos,
+                    modo_web=MODO_WEB_RAPIDA,
+                    max_rotas_override=5,
+                    profundidade_override=0,
+                    timeout_s=2.0,
+                    delay_inicial_entre_reqs_s=0.04,
+                )
+                requisicoes_reais_totais += int(res_web_neg.rotas_testadas)
+                ctx_neg = construir_contexto_opsec(
+                    ferramenta="web_sonda",
+                    args=(url_base,),
+                    alvo=ip_alvo,
+                    tatica_id="mapeamento_web_wahh2e",
+                    tem_tls_ou_web=True,
+                    waf_observado=False,
+                    rate_429_observado=0,
+                    paranoia_campo=0.0,
+                    postura_missao="RED",
+                    perfil_atual_nivel=1,
+                )
+            else:
+                for rota_limpa in ("/", "/robots.txt"):
+                    _requisicao_http_bruta(
+                        ip_alvo,
+                        porta_alvo,
+                        rota_limpa,
+                        usar_tls=usar_tls_pos,
+                        timeout_s=2.0,
+                        hostname_sni=ip_alvo,
+                    )
+                    requisicoes_reais_totais += 1
+                    time.sleep(0.03)
+                ctx_neg = construir_contexto_opsec(
+                    ferramenta="curl",
+                    args=("-I", url_base),
+                    alvo=ip_alvo,
+                    tatica_id="mapeamento_web_wahh2e",
+                    tem_tls_ou_web=True,
+                    waf_observado=False,
+                    rate_429_observado=0,
+                    paranoia_campo=0.0,
+                    postura_missao="RED",
+                    perfil_atual_nivel=0,
+                )
+
+            blue_neg = lab_ativo.coletar_telemetria_blue_team()
+            neg_429_eff = int(blue_neg.get("alertas_rate_429", 0) or 0)
+            neg_403_eff = int(blue_neg.get("alertas_waf_403", 0) or 0)
+            neg_raj_eff = int(blue_neg.get("rajadas_detectadas", 0) or 0)
+
+            res_neg = murphy_ml.registrar_observacao_campo(
+                ctx_opsec=ctx_neg,
+                alvo=ip_alvo,
+                perfil_opsec="CAUTELOSO" if usar_web_sonda_neg else "NORMAL",
+                http_429=neg_429_eff,
+                http_403=neg_403_eff,
+                waf_detectado=bool(neg_403_eff > 0),
+                rajadas=neg_raj_eff,
+                paranoia_campo=0.0,
+            )
+
+            info_ciclo = {
+                "ciclo": ciclos_executados,
+                "lab": 3 if usar_n3 else 4,
+                "alvo": f"{esquema}://{ip_alvo}:{porta_alvo}",
+                "positivo": {
+                    "ferramenta": ferr_pos,
+                    "http_429": pos_429_eff,
+                    "http_403": pos_403_eff,
+                    "waf": pos_waf_eff,
+                    "teve_sinal": bool(res_pos.get("teve_sinal")),
+                    "prob_prevista": res_pos.get("prob_prevista"),
+                },
+                "negativo": {
+                    "ferramenta": "web_sonda" if usar_web_sonda_neg else "curl",
+                    "http_429": neg_429_eff,
+                    "http_403": neg_403_eff,
+                    "teve_sinal": bool(res_neg.get("teve_sinal")),
+                    "prob_prevista": res_neg.get("prob_prevista"),
+                },
+                "episodios_totais": murphy_ml.episodios_totais,
+                "episodios_com_sinal": murphy_ml.episodios_com_sinal,
+                "modo_ml": murphy_ml.modo_ml_atual(),
+                "brier_medio": res_neg.get("brier_medio"),
+            }
+            historico_ciclos.append(info_ciclo)
+            if callback_ciclo is not None:
+                callback_ciclo(info_ciclo)
+
+    # Limpa estado volátil para comprovar freio preditivo puramente na Camada 2 (Camada 1 = NORMAL)
+    murphy_ml.resetar_estado_sessao_alvo()
+
+    ctx_diag_alto = construir_contexto_opsec(
+        ferramenta="ffuf",
+        args=("-w", "web_padrao.txt", "-u", "http://127.0.0.13:8081/FUZZ", "-t", "20"),
+        alvo="127.0.0.13",
+        tatica_id="fuzzing_web_wordlist",
+        tem_tls_ou_web=True,
+        waf_observado=True,
+        rate_429_observado=0,
+        paranoia_campo=0.20,
+        postura_missao="RED",
+        perfil_atual_nivel=0,
+    )
+    ctx_diag_baixo = construir_contexto_opsec(
+        ferramenta="curl",
+        args=("-I", "http://127.0.0.13:8081/"),
+        alvo="127.0.0.13",
+        tatica_id="mapeamento_web_wahh2e",
+        tem_tls_ou_web=True,
+        waf_observado=False,
+        rate_429_observado=0,
+        paranoia_campo=0.0,
+        postura_missao="RED",
+        perfil_atual_nivel=0,
+    )
+    diag_freio = murphy_ml.diagnosticar_freio_preditivo(ctx_diag_alto, ctx_diag_baixo)
+
+    rel_saude = auditar_saude_triade_ml(yuki_ml, nyth_ml, murphy_ml=murphy_ml)
+    rollback_acionado = False
+    rollback_detalhe: Optional[Dict[str, Any]] = None
+    if rel_saude.requer_rollback_automatico:
+        rollback_detalhe = ckpt_mgr.restaurar_checkpoint(
+            yuki_ml,
+            nyth_ml,
+            murphy_ml=murphy_ml,
+            checkpoint_id=ckpt_pre_id,
+        )
+        rollback_acionado = True
+
+    rel_limpeza = murphy_ml.auditar_e_limpar_rastros_sessao("calibracao_murphy")
+    if (
+        logger_operacional is not None
+        and hasattr(logger_operacional, "registrar_evento_opsec_murphy")
+    ):
+        logger_operacional.registrar_evento_opsec_murphy(
+            tipo_evento="calibracao_loopback",
+            alvo="loopback_n3_n4",
+            ferramenta="murphy_calibrador",
+            detalhes={
+                "ciclos": ciclos_executados,
+                "modo_ml": murphy_ml.modo_ml_atual(),
+                "sinais": murphy_ml.episodios_com_sinal,
+                "diagnostico_freio": diag_freio,
+                "limpeza": rel_limpeza.to_dict(),
+            },
+        )
+
+    status_final = murphy_ml.obter_resumo_status()
+    yuki_intocada = (yuki_ml.sha256_ultimo == yuki_sha_antes)
+    nyth_execs_depois = int(nyth_ml.obter_resumo_status().get("total_execucoes_aprendidas", 0) or 0)
+    nythral_intocada = (nyth_execs_depois == nyth_execs_antes)
+
+    return {
+        "alvo_sinais": alvo_sinais_eff,
+        "ciclos_executados": ciclos_executados,
+        "requisicoes_reais_totais": requisicoes_reais_totais,
+        "duracao_s": round(time.monotonic() - t0_total, 2),
+        "checkpoint_pre_id": ckpt_pre_id,
+        "rollback_acionado": rollback_acionado,
+        "rollback_detalhe": rollback_detalhe,
+        "yuki_intocada": yuki_intocada,
+        "nythral_intocada": nythral_intocada,
+        "status_inicial": status_inicial,
+        "status_final": status_final,
+        "diagnostico_freio_preditivo": diag_freio,
+        "saude_ml": rel_saude.to_dict(),
+        "auditoria_limpeza": rel_limpeza.to_dict(),
+        "historico_ciclos": historico_ciclos,
+    }

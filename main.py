@@ -1386,12 +1386,24 @@ def _emitir_exportacao_obsidian(
     db_path: str,
     usar_json: bool,
     modo_ro: bool,
+    *,
+    conn_ro: Optional[sqlite3.Connection] = None,
+    base_cve: Optional[Any] = None,
 ) -> int:
-    """Exporta dossiês para notas `.md` do Vault Obsidian e emite resposta estruturada."""
-    arquivos_gerados = [
-        str(exportar_dossie_obsidian_md(d, pasta_vault=vault_dest))
-        for d in dossies
-    ]
+    """Exporta dossiês para notas `.md` do Vault Obsidian (com CVEs offline + Mermaid) e emite resposta estruturada."""
+    from Core.base_cve_offline import BaseCVEOffline
+
+    arquivos_gerados: List[str] = []
+    for d in dossies:
+        if base_cve is not None:
+            cves_d = base_cve.correlacionar_dossie(d)
+        elif conn_ro is not None:
+            cves_d = BaseCVEOffline.correlacionar_dossie_somente_leitura(d, conn_ro=conn_ro)
+        else:
+            cves_d = BaseCVEOffline.correlacionar_dossie_em_memoria(d)
+        arquivos_gerados.append(
+            str(exportar_dossie_obsidian_md(d, pasta_vault=vault_dest, cves_offline=cves_d))
+        )
     vault_resolvido = str(resolver_diretorio_vault_hivemind(vault_dest))
     db_str = os.path.abspath(db_path) if db_path != ":memory:" else ":memory:"
     payload: Dict[str, Any] = {
@@ -1422,7 +1434,10 @@ def _executar_dossie_acao(
     acao = str(args.acao_dossie)
     usar_json = bool(getattr(args, "json", False))
 
-    if acao in ("list", "show", "export-md"):
+    if acao in ("list", "show", "export-md", "grafo"):
+        from Core.base_cve_offline import BaseCVEOffline
+        from Core.grafo_superficie import construir_grafo_superficie
+
         if mother_aberto is not None:
             if acao == "list":
                 lim = max(1, min(500, int(getattr(args, "limit", 20))))
@@ -1468,21 +1483,67 @@ def _executar_dossie_acao(
                         db_path=db_path,
                     )
                 return _emitir_exportacao_obsidian(
-                    alvos_dos, vault_dest, db_path, usar_json, modo_ro=False
+                    alvos_dos,
+                    vault_dest,
+                    db_path,
+                    usar_json,
+                    modo_ro=False,
+                    base_cve=getattr(mother_aberto, "base_cve_offline", None),
                 )
 
             ident = str(args.identificador).strip()
-            secao = getattr(args, "secao", None)
             dos = mother_aberto.obter_dossie_servidor(ident)
             if dos is None:
                 return _emitir_erro_estruturado(
-                    "dossie:show",
+                    f"dossie:{acao}",
                     f"Dossiê '{ident}' não encontrado.",
                     usar_json,
                     CodigoSaidaCLI.ERRO_OPERACIONAL,
                     db_path=db_path,
                 )
-            linhas_q4 = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(dos, secao=secao)
+            base_cve_m = getattr(mother_aberto, "base_cve_offline", None)
+            cves_m = base_cve_m.correlacionar_dossie(dos) if base_cve_m is not None else BaseCVEOffline.correlacionar_dossie_em_memoria(dos)
+            if acao == "grafo":
+                max_nos = max(8, int(getattr(args, "max_nos", 48) or 48))
+                grafo = construir_grafo_superficie(dos, cves_offline=cves_m, max_nos=max_nos)
+                mermaid_txt = grafo.renderizar_mermaid(direcao="LR", max_nos=max_nos)
+                out_raw = getattr(args, "out", None)
+                out_salvo: Optional[str] = None
+                if out_raw and str(out_raw).strip():
+                    dest_p = Path(os.path.abspath(os.path.expanduser(str(out_raw).strip())))
+                    dest_p.parent.mkdir(parents=True, exist_ok=True)
+                    dest_p.write_text(
+                        f"# Grafo de Superfície — Dossiê #{dos.id} (`{dos.alvo_canonico}`)\n\n"
+                        f"```mermaid\n{mermaid_txt}\n```\n",
+                        encoding="utf-8",
+                    )
+                    out_salvo = str(dest_p)
+                payload_g = {
+                    "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
+                    "dossie_id": dos.id,
+                    "alvo": dos.alvo_canonico,
+                    "grafo": grafo.to_dict(),
+                    "cves_offline": [c.to_dict() for c in cves_m],
+                    "mermaid": mermaid_txt,
+                    "out_path": out_salvo,
+                }
+                if usar_json:
+                    _emitir_saida(payload_g, usar_json=True)
+                else:
+                    cab_g = (
+                        f"[DOSSIE-GRAFO] #{dos.id} alvo={dos.alvo_canonico} "
+                        f"nos={grafo.estatisticas['total_nos']} arestas={grafo.estatisticas['total_arestas']} "
+                        f"cves={len(cves_m)}"
+                    )
+                    if out_salvo:
+                        cab_g += f" -> salvo em '{out_salvo}'"
+                    _emitir_saida(f"{cab_g}\n```mermaid\n{mermaid_txt}\n```", usar_json=False)
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            secao = getattr(args, "secao", None)
+            linhas_q4 = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(
+                dos, secao=secao, cves_offline=cves_m
+            )
             if usar_json:
                 payload_show = (
                     {"dossie_id": dos.id, "alvo": dos.alvo_canonico, "secao": secao, "linhas": list(linhas_q4)}
@@ -1600,13 +1661,13 @@ def _executar_dossie_acao(
                     )
                 dossies_ro = [MotherMind._row_para_dossie_servidor(r) for r in rows_exp]
                 return _emitir_exportacao_obsidian(
-                    dossies_ro, vault_dest, db_path, usar_json, modo_ro=True
+                    dossies_ro, vault_dest, db_path, usar_json, modo_ro=True, conn_ro=conn
                 )
 
             ident = str(args.identificador).strip()
             if "dossie_servidores_alvo" not in tabs:
                 return _emitir_erro_estruturado(
-                    "dossie:show",
+                    f"dossie:{acao}",
                     f"Tabela 'dossie_servidores_alvo' ausente em '{db_path}'.",
                     usar_json,
                     CodigoSaidaCLI.ERRO_OPERACIONAL,
@@ -1625,15 +1686,56 @@ def _executar_dossie_acao(
                 ).fetchone()
             if row is None:
                 return _emitir_erro_estruturado(
-                    "dossie:show",
+                    f"dossie:{acao}",
                     f"Dossiê '{ident}' não encontrado em '{db_path}'.",
                     usar_json,
                     CodigoSaidaCLI.ERRO_OPERACIONAL,
                     db_path=db_path,
                 )
             dos_ro = MotherMind._row_para_dossie_servidor(row)
+            cves_ro = BaseCVEOffline.correlacionar_dossie_somente_leitura(dos_ro, conn_ro=conn)
+            if acao == "grafo":
+                max_nos_ro = max(8, int(getattr(args, "max_nos", 48) or 48))
+                grafo_ro = construir_grafo_superficie(dos_ro, cves_offline=cves_ro, max_nos=max_nos_ro)
+                mermaid_ro = grafo_ro.renderizar_mermaid(direcao="LR", max_nos=max_nos_ro)
+                out_raw_ro = getattr(args, "out", None)
+                out_salvo_ro: Optional[str] = None
+                if out_raw_ro and str(out_raw_ro).strip():
+                    dest_p_ro = Path(os.path.abspath(os.path.expanduser(str(out_raw_ro).strip())))
+                    dest_p_ro.parent.mkdir(parents=True, exist_ok=True)
+                    dest_p_ro.write_text(
+                        f"# Grafo de Superfície — Dossiê #{dos_ro.id} (`{dos_ro.alvo_canonico}`)\n\n"
+                        f"```mermaid\n{mermaid_ro}\n```\n",
+                        encoding="utf-8",
+                    )
+                    out_salvo_ro = str(dest_p_ro)
+                payload_gro = {
+                    "db_path": os.path.abspath(db_path),
+                    "modo_leitura": "ro",
+                    "dossie_id": dos_ro.id,
+                    "alvo": dos_ro.alvo_canonico,
+                    "grafo": grafo_ro.to_dict(),
+                    "cves_offline": [c.to_dict() for c in cves_ro],
+                    "mermaid": mermaid_ro,
+                    "out_path": out_salvo_ro,
+                }
+                if usar_json:
+                    _emitir_saida(payload_gro, usar_json=True)
+                else:
+                    cab_gro = (
+                        f"[DOSSIE-GRAFO RO] #{dos_ro.id} alvo={dos_ro.alvo_canonico} "
+                        f"nos={grafo_ro.estatisticas['total_nos']} arestas={grafo_ro.estatisticas['total_arestas']} "
+                        f"cves={len(cves_ro)}"
+                    )
+                    if out_salvo_ro:
+                        cab_gro += f" -> salvo em '{out_salvo_ro}'"
+                    _emitir_saida(f"{cab_gro}\n```mermaid\n{mermaid_ro}\n```", usar_json=False)
+                return int(CodigoSaidaCLI.SUCESSO)
+
             secao_ro = getattr(args, "secao", None)
-            linhas_ro = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(dos_ro, secao=secao_ro)
+            linhas_ro = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(
+                dos_ro, secao=secao_ro, cves_offline=cves_ro
+            )
             if usar_json:
                 payload_ro = (
                     {"dossie_id": dos_ro.id, "alvo": dos_ro.alvo_canonico, "secao": secao_ro, "linhas": list(linhas_ro)}
@@ -2470,8 +2572,8 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     p_dshow.add_argument(
         "--secao",
         default=None,
-        choices=("web", "proto", "win", "forense", "defesa"),
-        help="Filtra exibição por especialidade (web, proto, win, forense, defesa).",
+        choices=("web", "proto", "win", "forense", "defesa", "deep", "cve", "grafo"),
+        help="Filtra exibição por especialidade (web, proto, win, forense, defesa, deep, cve, grafo).",
     )
     _adicionar_flags_comuns_subparser(p_dshow, False)
     _adicionar_flags_llm(p_dshow, False, modo_padrao="ollama")
@@ -2506,6 +2608,16 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     _adicionar_flags_comuns_subparser(p_dexp, False)
     _adicionar_flags_llm(p_dexp, False, modo_padrao="ollama")
 
+    p_dgr = sub.add_parser(
+        "grafo",
+        help="Gera Grafo de Fluxo & Superfície de Ataque (Mermaid) de um dossiê em modo ?mode=ro.",
+    )
+    p_dgr.add_argument("identificador", help="ID numérico ou alvo_canonico.")
+    p_dgr.add_argument("--out", default=None, help="Caminho opcional de arquivo .md para salvar o diagrama Mermaid.")
+    p_dgr.add_argument("--max-nos", dest="max_nos", type=int, default=48, help="Limite máximo de nós no grafo (padrão: 48).")
+    _adicionar_flags_comuns_subparser(p_dgr, False)
+    _adicionar_flags_llm(p_dgr, False, modo_padrao="ollama")
+
 
 def _cmd_ml(args: argparse.Namespace) -> int:
     """Inspeção e gestão dos motores ML da Tríade (Yuki ML + Nythral ML) no SQLite WAL."""
@@ -2536,6 +2648,8 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                 yk = payload["yuki"]
                 ny = payload["nythral"]
                 mp = payload["murphy"]
+                br_rec_st = mp.get("brier_recente")
+                br_rec_txt = f" (rec20={float(br_rec_st):.3f})" if br_rec_st is not None else ""
                 linhas = [
                     f"[ML-STATUS] DB={payload['db_path']}",
                     f"  Yuki ML    : episodios={yk['episodios_reais']} | peso_mlp={yk['peso_mlp_atual']:.2f} "
@@ -2547,7 +2661,7 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                     f"taxa_ok={ny['taxa_sucesso_global']:.2f} | penalidades={ny['penalidades_flags_ativas']}",
                     f"  Murphy ML  : modo={mp['modo_ml']} | ep={mp['episodios_totais']} "
                     f"(sinal={mp['episodios_com_sinal']}/{mp['episodios_warmup']}) | peso_mlp={mp['peso_mlp_atual']:.2f} | "
-                    f"brier={mp['brier_medio']:.3f} | auditorias={mp['auditorias_limpeza_ok']}/{mp['auditorias_limpeza_total']} | "
+                    f"brier={mp['brier_medio']:.3f}{br_rec_txt} | auditorias={mp['auditorias_limpeza_ok']}/{mp['auditorias_limpeza_total']} | "
                     f"sha256_ok={mp['integridade_sha256_ok']}",
                 ]
                 _emitir_saida("\n".join(linhas), usar_json=False)
@@ -2565,9 +2679,11 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                     _emitir_saida(payload_im, usar_json=True)
                 else:
                     st_m = det_m["status"]
+                    br_rec_im = st_m.get("brier_recente")
+                    br_rec_im_txt = f" (rec20={float(br_rec_im):.3f})" if br_rec_im is not None else ""
                     linhas_m = [
                         f"[ML-INSPECT] Murphy ML | modo={st_m['modo_ml']} | ep={st_m['episodios_totais']} "
-                        f"(sinal={st_m['episodios_com_sinal']}/{st_m['episodios_warmup']}) | brier={st_m['brier_medio']:.3f} | "
+                        f"(sinal={st_m['episodios_com_sinal']}/{st_m['episodios_warmup']}) | brier={st_m['brier_medio']:.3f}{br_rec_im_txt} | "
                         f"||W||_2={st_m['norma_l2_pesos']:.3f} | sha256_ok={st_m['integridade_sha256_ok']}",
                         f"  Técnicas OPSEC registradas: {len(det_m['tecnicas'])}",
                     ]
@@ -2684,6 +2800,58 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                 )
             return int(CodigoSaidaCLI.SUCESSO)
 
+        if acao == "calibrar-murphy":
+            from Core.treinador_labs_ml import calibrar_murphy_em_loopback
+
+            alvo_sinais = max(1, int(getattr(args, "alvo_sinais", 20) or 20))
+            max_ciclos = max(1, int(getattr(args, "max_ciclos", 24) or 24))
+            portas_din = not bool(getattr(args, "portas_fixas", False))
+
+            def _cb_cal(info: Dict[str, Any]) -> None:
+                if not usar_json:
+                    pos = info["positivo"]
+                    neg = info["negativo"]
+                    print(
+                        f"  [Ciclo {info['ciclo']:02d} | Lab N{info['lab']}] "
+                        f"+{pos['ferramenta']}(429={pos['http_429']},403={pos['http_403']},p={pos['prob_prevista']:.2f}) / "
+                        f"-{neg['ferramenta']}(429={neg['http_429']},403={neg['http_403']},p={neg['prob_prevista']:.2f}) "
+                        f"-> sinal={info['episodios_com_sinal']} modo={info['modo_ml']} brier={info['brier_medio']:.3f}",
+                        flush=True,
+                    )
+
+            res_cal = calibrar_murphy_em_loopback(
+                gw,
+                alvo_sinais=alvo_sinais,
+                max_ciclos=max_ciclos,
+                portas_dinamicas=portas_din,
+                callback_ciclo=_cb_cal,
+            )
+            payload_cal = {"db_path": os.path.abspath(db_path), **res_cal}
+            if usar_json:
+                _emitir_saida(payload_cal, usar_json=True)
+            else:
+                st_f = res_cal["status_final"]
+                diag_f = res_cal["diagnostico_freio_preditivo"]
+                saude_f = res_cal["saude_ml"]
+                br_rec_c = st_f.get("brier_recente")
+                br_rec_c_txt = f" (rec20={float(br_rec_c):.3f})" if br_rec_c is not None else ""
+                linhas_c = [
+                    f"[ML-CALIBRAR-MURPHY] DB={payload_cal['db_path']} | ciclos={res_cal['ciclos_executados']} | "
+                    f"reqs_loopback={res_cal['requisicoes_reais_totais']} | duracao={res_cal['duracao_s']:.2f}s",
+                    f"  Murphy ML  : modo={st_f['modo_ml']} | ep={st_f['episodios_totais']} "
+                    f"(sinal={st_f['episodios_com_sinal']}/{st_f['episodios_warmup']}) | "
+                    f"peso_mlp={st_f['peso_mlp_atual']:.2f} | brier={st_f['brier_medio']:.3f}{br_rec_c_txt} | "
+                    f"||W||_2={st_f['norma_l2_pesos']:.3f} | sha256_ok={st_f['integridade_sha256_ok']}",
+                    f"  Freio C2   : aprovado={diag_f['aprovado']} | P(alto)={diag_f['prob_alto_risco']:.3f} ({diag_f['perfil_alto_risco']}) "
+                    f"vs P(baixo)={diag_f['prob_baixo_risco']:.3f} ({diag_f['perfil_baixo_risco']}) | "
+                    f"motivos_alto={diag_f['motivos_alto_risco']}",
+                    f"  Blindagem  : saude={saude_f['status']} | ckpt_pre=#{res_cal['checkpoint_pre_id']} | "
+                    f"rollback={res_cal['rollback_acionado']} | yuki_intocada={res_cal['yuki_intocada']} | "
+                    f"nythral_intocada={res_cal['nythral_intocada']} | limpeza_ok={res_cal['auditoria_limpeza']['limpo']}",
+                ]
+                _emitir_saida("\n".join(linhas_c), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
         if acao == "reset":
             alvo_res = str(getattr(args, "alvo", "ambos") or "ambos").lower()
             resetados: List[str] = []
@@ -2713,6 +2881,180 @@ def _cmd_ml(args: argparse.Namespace) -> int:
     finally:
         if gw is not None:
             gw.fechar()
+
+
+def _cmd_cve(args: argparse.Namespace) -> int:
+    """Gestão e correlação da Base CVE Offline (Air-Gap, SQLite WAL, Regra 4)."""
+    from Core.base_cve_offline import BaseCVEOffline
+
+    acao = str(getattr(args, "acao_cve", "status"))
+    db_path = str(getattr(args, "db", "hivemind.db"))
+    usar_json = bool(getattr(args, "json", False))
+
+    if acao == "import":
+        caminho_json = str(getattr(args, "arquivo", "") or "").strip()
+        gw: Optional[GerenciadorSQLiteWAL] = None
+        try:
+            gw = GerenciadorSQLiteWAL(db_path)
+            base_cve = BaseCVEOffline(db_gateway=gw)
+            res_imp = base_cve.importar_json_local(caminho_json)
+            payload_imp = {"db_path": os.path.abspath(db_path), **res_imp}
+            if usar_json:
+                _emitir_saida(payload_imp, usar_json=True)
+            else:
+                _emitir_saida(
+                    f"[CVE-IMPORT] {res_imp['importados']} CVE(s) importada(s) "
+                    f"(ignoradas={res_imp['ignorados']}, total_catalogo={res_imp['total_catalogo']}) "
+                    f"de '{res_imp['arquivo']}' -> DB={payload_imp['db_path']}",
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError, sqlite3.Error, OSError) as exc:
+            cod = (
+                CodigoSaidaCLI.ERRO_USO
+                if isinstance(exc, (FileNotFoundError, ValueError, json.JSONDecodeError))
+                else CodigoSaidaCLI.ERRO_OPERACIONAL
+            )
+            return _emitir_erro_estruturado("cve:import", str(exc), usar_json, cod, db_path=db_path)
+        finally:
+            if gw is not None:
+                gw.fechar()
+
+    # Operações somente leitura (`status`, `search`, `match-dossie`) em `?mode=ro`
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        if os.path.isfile(db_path):
+            uri_ro = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
+        elif acao == "match-dossie":
+            return _emitir_erro_estruturado(
+                "cve:match-dossie",
+                f"Banco de dados SQLite não encontrado em '{db_path}' (leitura fail-closed).",
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+
+        if acao == "status":
+            st = BaseCVEOffline.obter_status_somente_leitura(conn_ro=conn)
+            payload_st = {
+                "db_path": os.path.abspath(db_path),
+                "modo_leitura": "ro",
+                **st,
+            }
+            if usar_json:
+                _emitir_saida(payload_st, usar_json=True)
+            else:
+                linhas_st = [
+                    f"[CVE-STATUS RO] DB={payload_st['db_path']} | air_gap=True | "
+                    f"total_cves={st['total_cves']} | correlacoes_dossies={st['total_correlacoes_dossies']}",
+                    f"  Produtos ({len(st['produtos_cobertos'])}): {', '.join(st['produtos_cobertos'])}",
+                    f"  Severidades: {st['por_severidade']}",
+                    f"  Fontes: {st['fontes']}",
+                ]
+                _emitir_saida("\n".join(linhas_st), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "search":
+            termo = str(getattr(args, "termo", "") or "").strip()
+            versao = str(getattr(args, "versao", "") or "").strip()
+            res_s = BaseCVEOffline.buscar_somente_leitura(termo=termo, versao=versao, conn_ro=conn)
+            payload_s = {
+                "db_path": os.path.abspath(db_path),
+                "modo_leitura": "ro",
+                **res_s,
+            }
+            if usar_json:
+                _emitir_saida(payload_s, usar_json=True)
+            else:
+                itens = res_s["resultados"]
+                linhas_s = [
+                    f"[CVE-SEARCH RO] consulta='{termo}' versao='{res_s.get('versao_avaliada', '')}' | total={len(itens)}"
+                ]
+                for it in itens[:30]:
+                    if "confianca_match" in it:
+                        linhas_s.append(
+                            f"  - {it['cve_id']} | {it['produto']} {it['versao_detectada']} | "
+                            f"CVSS {float(it['cvss_v3']):.1f} [{it['severidade']}] ({it['confianca_match']}) - {it['resumo']}"
+                        )
+                    else:
+                        linhas_s.append(
+                            f"  - {it['cve_id']} | {it['produto']} | CVSS {float(it['cvss_v3']):.1f} "
+                            f"[{it['severidade']}] {it.get('cwe', '')} - {it['resumo']}"
+                        )
+                if not itens:
+                    linhas_s.append("  (nenhum match verificável na base CVE offline — Regra 4)")
+                _emitir_saida("\n".join(linhas_s), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "match-dossie":
+            assert conn is not None
+            tabs = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "dossie_servidores_alvo" not in tabs:
+                return _emitir_erro_estruturado(
+                    "cve:match-dossie",
+                    f"Tabela 'dossie_servidores_alvo' ausente em '{db_path}'.",
+                    usar_json,
+                    CodigoSaidaCLI.ERRO_OPERACIONAL,
+                    db_path=db_path,
+                )
+            ident = str(getattr(args, "identificador", "") or "").strip()
+            cols = (
+                "id, alvo_canonico, modo_interno, host_ssh, status_externo, status_interno, "
+                "superficie_externa_json, postura_interna_json, correlacao_json, "
+                "sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados, criado_em"
+            )
+            row = None
+            if ident.isdigit():
+                row = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
+                    (int(ident),),
+                ).fetchone()
+            if row is None and ident:
+                row = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT 1",
+                    (ident,),
+                ).fetchone()
+            if row is None:
+                return _emitir_erro_estruturado(
+                    "cve:match-dossie",
+                    f"Dossiê '{ident}' não encontrado em '{db_path}'.",
+                    usar_json,
+                    CodigoSaidaCLI.ERRO_OPERACIONAL,
+                    db_path=db_path,
+                )
+            dos_ro = MotherMind._row_para_dossie_servidor(row)
+            matches = BaseCVEOffline.correlacionar_dossie_somente_leitura(dos_ro, conn_ro=conn)
+            payload_md = {
+                "db_path": os.path.abspath(db_path),
+                "modo_leitura": "ro",
+                "dossie_id": dos_ro.id,
+                "alvo": dos_ro.alvo_canonico,
+                "total_matches": len(matches),
+                "matches": [m.to_dict() for m in matches],
+            }
+            if usar_json:
+                _emitir_saida(payload_md, usar_json=True)
+            else:
+                linhas_md = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(
+                    dos_ro, secao="cve", cves_offline=matches
+                )
+                _emitir_saida("\n".join(linhas_md), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        return _emitir_erro_estruturado(
+            "cve", f"Ação cve desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return _emitir_erro_estruturado(
+            f"cve:{acao}", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
+        )
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _cmd_logs(args: argparse.Namespace) -> int:
@@ -3086,6 +3428,34 @@ def construir_parser() -> argparse.ArgumentParser:
     p_ml_rs = sub_ml.add_parser("reset", help="Reinicia pesos/receitas de yuki, nythral, murphy, ambos ou todos.")
     _adicionar_flags_comuns_subparser(p_ml_rs, False)
     p_ml_rs.add_argument("--alvo", default="ambos", choices=("yuki", "nythral", "murphy", "ambos", "todos"))
+    p_ml_cal = sub_ml.add_parser(
+        "calibrar-murphy",
+        help="Executa bateria balanceada real em loopback (Labs N3/N4) elevando a Murphy ML até PREDITIVO_ATIVO.",
+    )
+    _adicionar_flags_comuns_subparser(p_ml_cal, False)
+    p_ml_cal.add_argument("--alvo-sinais", dest="alvo_sinais", type=int, default=20, help="Meta de episódios com sinal real (padrão: 20).")
+    p_ml_cal.add_argument("--max-ciclos", dest="max_ciclos", type=int, default=24, help="Teto de ciclos balanceados em loopback (padrão: 24).")
+    p_ml_cal.add_argument("--portas-fixas", dest="portas_fixas", action="store_true", help="Usa portas canônicas fixas nos labs em vez de portas dinâmicas.")
+
+    p_cve = sub.add_parser(
+        "cve",
+        help="Base CVE Offline air-gapped (SQLite WAL, Regra 4): `status`, `search`, `import`, `match-dossie`.",
+    )
+    p_cve.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
+    p_cve.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub_cve = p_cve.add_subparsers(dest="acao_cve", required=True)
+    p_cve_st = sub_cve.add_parser("status", help="Exibe estatísticas do catálogo CVE offline em modo ?mode=ro.")
+    _adicionar_flags_comuns_subparser(p_cve_st, False)
+    p_cve_se = sub_cve.add_parser("search", help="Busca CVEs por produto, CVE-ID ou banner/versão em modo ?mode=ro.")
+    p_cve_se.add_argument("termo", help="Produto, CVE-ID, texto ou banner/versão (ex.: redis/6.2.6).")
+    p_cve_se.add_argument("--versao", default="", help="Versão específica opcional para validação de faixa.")
+    _adicionar_flags_comuns_subparser(p_cve_se, False)
+    p_cve_im = sub_cve.add_parser("import", help="Importa entradas CVE de arquivo JSON local (HIVEMIND ou NVD 2.0) sob WAL.")
+    p_cve_im.add_argument("arquivo", help="Caminho do arquivo JSON local air-gapped.")
+    _adicionar_flags_comuns_subparser(p_cve_im, False)
+    p_cve_md = sub_cve.add_parser("match-dossie", help="Correlaciona versões reais de um dossiê com a Base CVE Offline (?mode=ro).")
+    p_cve_md.add_argument("identificador", help="ID numérico ou alvo_canonico do dossiê.")
+    _adicionar_flags_comuns_subparser(p_cve_md, False)
 
     p_logs = sub.add_parser("logs", help="Lista e exibe logs operacionais unificados (`list`, `show`, `tail`).")
     p_logs.add_argument("--dir", default=None, help="Diretório de logs (padrão: Logs_Operacionais/).")
@@ -3191,6 +3561,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "db": _cmd_db,
         "dossie": _cmd_dossie,
         "ml": _cmd_ml,
+        "cve": _cmd_cve,
         "logs": _cmd_logs,
         "lab": _cmd_lab,
         "shell": _cmd_shell,

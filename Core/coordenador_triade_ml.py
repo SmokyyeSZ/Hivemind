@@ -635,8 +635,17 @@ class CoordenadorTriadeML:
         tem_tls_ou_web: bool = False,
         tatica_id: Optional[str] = None,
         logger_operacional: Optional[Any] = None,
+        waf_previo_override: Optional[bool] = None,
+        rate_429_previo_override: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Alimenta silenciosamente a Murphy ML após execução real em campo."""
+        """
+        Alimenta silenciosamente a Murphy ML após execução real em campo.
+
+        ADR-027 (correção causal): o vetor de entrada `ctx_opsec` usa estritamente o estado
+        pré-execução do alvo (antes de acumular os sinais do passo atual), reservando os
+        sinais pós-execução (`http_429`, `waf_detectado`, `rajadas`, `http_403`) exclusivamente
+        para o rótulo real `y_det` da observação.
+        """
         murphy_ml = self._obter_murphy_ml()
         if murphy_ml is None:
             return {"atualizado": False}
@@ -646,14 +655,25 @@ class CoordenadorTriadeML:
         perfil_nivel = {"NORMAL": 0, "CAUTELOSO": 1, "FURTIVO": 2, "FANTASMA": 3}.get(
             str(perfil_opsec or "NORMAL").upper(), 0
         )
+        est_prev = dict(murphy_ml._obter_estado_sessao_alvo(alvo))
+        waf_prev = (
+            bool(waf_previo_override)
+            if waf_previo_override is not None
+            else bool(est_prev.get("waf_detectado", False))
+        )
+        rate_429_prev = (
+            max(0, int(rate_429_previo_override))
+            if rate_429_previo_override is not None
+            else int(est_prev.get("sinais_429", 0) or 0)
+        )
         ctx_opsec: ContextoOpsecMurphy = construir_contexto_opsec(
             ferramenta=ferramenta,
             args=args_usados,
             alvo=alvo,
             tatica_id=t_id,
             tem_tls_ou_web=tem_tls_ou_web,
-            waf_observado=bool(waf_detectado),
-            rate_429_observado=int(http_429 or 0),
+            waf_observado=waf_prev,
+            rate_429_observado=rate_429_prev,
             paranoia_campo=float(paranoia_atual or 0.0),
             postura_missao=postura_missao,
             perfil_atual_nivel=perfil_nivel,

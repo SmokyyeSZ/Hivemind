@@ -310,6 +310,7 @@ class MotherMind:
                 llm_adapter=self.llm_adapter,
             )
             self.logger_operacional: Optional[Any] = None
+            from Core.base_cve_offline import BaseCVEOffline
             from Core.coordenador_triade_ml import CoordenadorTriadeML
             from Core.ml_murphy_opsec import MotorMLOpsecMurphy
             from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
@@ -319,6 +320,7 @@ class MotherMind:
             self.nythral.vincular_ml_ferramentas(MotorMLFerramentasNythral(db_gateway=self.db_gateway))
             self.murphy = MotorMLOpsecMurphy(db_gateway=self.db_gateway)
             self.coordenador_triade = CoordenadorTriadeML(self)
+            self.base_cve_offline = BaseCVEOffline(db_gateway=self.db_gateway)
         except Exception:
             self.fechar()
             raise
@@ -3350,7 +3352,12 @@ class MotherMind:
                     criado_em,
                 ),
             )
-            return int(cur.lastrowid)
+            dossie_id = int(cur.lastrowid)
+            if getattr(self, "base_cve_offline", None) is not None:
+                self.base_cve_offline.correlacionar_e_persistir_dossie(
+                    dossie_id, dossie, conn=conn
+                )
+            return dossie_id
 
     def obter_dossie_servidor(
         self,

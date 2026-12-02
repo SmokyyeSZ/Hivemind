@@ -4916,10 +4916,14 @@ def resolver_diretorio_vault_hivemind(vault_dir: Optional[str] = None) -> Path:
 def formatar_dossie_obsidian_md(
     dossie: DossieServidorAlvo,
     tags_extras: Sequence[str] = (),
+    *,
+    cves_offline: Optional[Sequence[Any]] = None,
+    incluir_grafo_mermaid: bool = True,
 ) -> str:
     """
     Formata `DossieServidorAlvo` em Obsidian Flavored Markdown válido (frontmatter YAML,
-    `[[wikilinks]]`, callouts de risco e matriz Externa x Interna sem alterações no SQLite).
+    `[[wikilinks]]`, callouts de risco, matriz Externa x Interna, fluxo web profundo,
+    correlação CVE offline Regra 4 e Grafo de Superfície Mermaid sem alterações no SQLite).
     """
     corr = dossie.correlacao
     post = dossie.postura_interna
@@ -5097,8 +5101,118 @@ def formatar_dossie_obsidian_md(
             exts_ign = sw.get("links_externos_ignorados", ()) if isinstance(sw.get("links_externos_ignorados"), Sequence) else ()
             if exts_ign:
                 linhas.append(f"- **Links Externos Ignorados (Scope Pinning):** `{len(exts_ign)}`")
+            fp_sw = sw.get("fluxo_profundo") if isinstance(sw.get("fluxo_profundo"), Mapping) else None
+            if fp_sw:
+                eps_js = fp_sw.get("endpoints_js") if isinstance(fp_sw.get("endpoints_js"), Sequence) else ()
+                params_fp = fp_sw.get("parametros_entrada") if isinstance(fp_sw.get("parametros_entrada"), Sequence) else ()
+                coms_fp = fp_sw.get("comentarios_dev") if isinstance(fp_sw.get("comentarios_dev"), Sequence) else ()
+                refs_css = fp_sw.get("referencias_css") if isinstance(fp_sw.get("referencias_css"), Sequence) else ()
+                segs_fp = fp_sw.get("segredos_redigidos") if isinstance(fp_sw.get("segredos_redigidos"), Sequence) else ()
+                refs_int = fp_sw.get("referencias_loopback_ou_internas") if isinstance(fp_sw.get("referencias_loopback_ou_internas"), Sequence) else ()
+                linhas.extend([
+                    "",
+                    "#### Análise Profunda (Fluxo HTML/CSS/JS, Parâmetros & Tokens Redigidos)",
+                    f"- **Páginas Analisadas em RAM (0 pacotes extras):** `{int(fp_sw.get('paginas_analisadas', 0))}` | "
+                    f"**Endpoints JS:** `{len(eps_js)}` | **Parâmetros:** `{len(params_fp)}` | "
+                    f"**Comentários Dev:** `{len(coms_fp)}` | **Tokens Redigidos:** `{len(segs_fp)}`",
+                ])
+                if eps_js:
+                    linhas.append("- **Endpoints/APIs Ocultos em JS:**")
+                    for ej in list(eps_js)[:12]:
+                        if isinstance(ej, Mapping):
+                            q_p = ej.get("parametros_query") or ()
+                            q_s = f" params=`{','.join(str(x) for x in q_p)}`" if q_p else ""
+                            linhas.append(
+                                f"  - `{_sanitizar_celula_md(ej.get('metodo_inferido', 'GET'))} "
+                                f"{_sanitizar_celula_md(ej.get('rota', ''), 120)}` "
+                                f"(via `{_sanitizar_celula_md(ej.get('contexto', 'js'))}` em `{_sanitizar_celula_md(ej.get('origem_pagina', '/'))}`{q_s})"
+                            )
+                if params_fp:
+                    amostra_p = [
+                        f"`{_sanitizar_celula_md(p.get('nome', ''))}` ({_sanitizar_celula_md(p.get('tipo_campo', ''))}/{_sanitizar_celula_md(p.get('origem', ''))})"
+                        for p in list(params_fp)[:12]
+                        if isinstance(p, Mapping)
+                    ]
+                    if amostra_p:
+                        linhas.append("- **Parâmetros de Entrada:** " + ", ".join(amostra_p))
+                if segs_fp:
+                    linhas.append("- **Tokens/Segredos Expostos (Redigidos — Regra 4/OPSEC):**")
+                    for sg in list(segs_fp)[:10]:
+                        if isinstance(sg, Mapping):
+                            linhas.append(
+                                f"  - **{sg.get('severidade', 'ALTA')}** `{_sanitizar_celula_md(sg.get('tipo', 'TOKEN'))}` "
+                                f"(`{_sanitizar_celula_md(sg.get('chave_contexto', ''))}` em `{_sanitizar_celula_md(sg.get('origem_pagina', '/'))}`): "
+                                f"`{_sanitizar_celula_md(sg.get('valor_redigido', '***'))}` "
+                                f"(len=`{int(sg.get('tamanho', 0))}`, sha256=`{_sanitizar_celula_md(sg.get('sha256_prefix', ''))}`)"
+                            )
+                if coms_fp:
+                    linhas.append("- **Comentários de Desenvolvedor (HTML/JS/CSS):**")
+                    for cf in list(coms_fp)[:6]:
+                        if isinstance(cf, Mapping):
+                            linhas.append(
+                                f"  - `[{_sanitizar_celula_md(cf.get('linguagem', 'html'))}/{_sanitizar_celula_md(cf.get('categoria', 'dev'))}]` "
+                                f"{_sanitizar_celula_md(cf.get('trecho', ''), 150)}"
+                            )
+                if refs_css:
+                    linhas.append(
+                        f"- **Referências CSS/SourceMaps ({len(refs_css)}):** "
+                        + ", ".join(f"`{_sanitizar_celula_md(r, 80)}`" for r in list(refs_css)[:6])
+                    )
+                if refs_int:
+                    linhas.append(
+                        f"- **Referências Internas/Loopback ({len(refs_int)}):** "
+                        + ", ".join(f"`{_sanitizar_celula_md(r, 90)}`" for r in list(refs_int)[:6])
+                    )
     else:
         linhas.append("- Nenhuma superfície web HTTP/HTTPS mapeada neste dossiê.")
+
+    try:
+        from Core.base_cve_offline import BaseCVEOffline
+        from Core.grafo_superficie import construir_grafo_superficie
+    except ImportError:
+        from base_cve_offline import BaseCVEOffline  # type: ignore
+        from grafo_superficie import construir_grafo_superficie  # type: ignore
+
+    matches_cve_md = (
+        BaseCVEOffline.correlacionar_dossie_em_memoria(dossie)
+        if cves_offline is None
+        else tuple(cves_offline)
+    )
+
+    linhas.extend(["", "## Correlação de Versões & CVEs Offline (Regra 4 — Zero Alucinação)"])
+    if matches_cve_md:
+        linhas.extend([
+            "| CVE | Produto | Versão Detectada | Porta | CVSS | Severidade | Confiança | Origem |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for mc in matches_cve_md[:30]:
+            mc_d = mc.to_dict() if hasattr(mc, "to_dict") else dict(mc)
+            p_mc = int(mc_d.get("porta", 0) or 0)
+            p_lbl = f"{mc_d.get('proto', 'tcp')}/{p_mc}" if p_mc > 0 else "local"
+            linhas.append(
+                f"| `{_sanitizar_celula_md(mc_d.get('cve_id', ''))}` | "
+                f"`{_sanitizar_celula_md(mc_d.get('produto', ''))}` | "
+                f"`{_sanitizar_celula_md(mc_d.get('versao_detectada', ''))}` | "
+                f"`{p_lbl}` | `{float(mc_d.get('cvss_v3', 0.0)):.1f}` | "
+                f"**{_sanitizar_celula_md(mc_d.get('severidade', 'MEDIA'))}** | "
+                f"`{_sanitizar_celula_md(mc_d.get('confianca_match', 'EXATA_UPSTREAM'))}` | "
+                f"`{_sanitizar_celula_md(mc_d.get('origem_evidencia', ''))}` |"
+            )
+    else:
+        linhas.append(
+            "- Nenhum match verificável na base CVE offline para os banners/versões coletados neste dossiê (Regra 4 — zero alucinação)."
+        )
+
+    if incluir_grafo_mermaid:
+        grafo_md = construir_grafo_superficie(dossie, cves_offline=matches_cve_md)
+        linhas.extend([
+            "",
+            "## Grafo de Fluxo & Superfície de Ataque (Mermaid)",
+            "",
+            "```mermaid",
+            grafo_md.renderizar_mermaid(direcao="LR", max_nos=48),
+            "```",
+        ])
 
     linhas.extend(["", "## 3. Alertas de Hardening & Fatores de Risco"])
     if corr.alertas_hardening:
@@ -5130,6 +5244,9 @@ def exportar_dossie_obsidian_md(
     dossie: DossieServidorAlvo,
     pasta_vault: Optional[str] = None,
     tags_extras: Sequence[str] = (),
+    *,
+    cves_offline: Optional[Sequence[Any]] = None,
+    incluir_grafo_mermaid: bool = True,
 ) -> Path:
     """Exporta `DossieServidorAlvo` para nota `.md` estruturada em `<Vault_HIVEMIND>/Servidores/`."""
     raiz_vault = resolver_diretorio_vault_hivemind(pasta_vault).resolve()
@@ -5143,7 +5260,12 @@ def exportar_dossie_obsidian_md(
     if destino.parent != pasta_servidores:
         raise ValueError(f"Caminho de exportação fora da pasta Servidores do Vault: {destino}")
 
-    conteudo = formatar_dossie_obsidian_md(dossie, tags_extras=tags_extras)
+    conteudo = formatar_dossie_obsidian_md(
+        dossie,
+        tags_extras=tags_extras,
+        cves_offline=cves_offline,
+        incluir_grafo_mermaid=incluir_grafo_mermaid,
+    )
     with open(destino, "w", encoding="utf-8", newline="\n") as f:
         f.write(conteudo)
     return destino

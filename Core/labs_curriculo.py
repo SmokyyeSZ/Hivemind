@@ -774,8 +774,22 @@ class ServidorLabCurriculo:
                 ctx_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ctx_tls.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
 
+                html_n3_root = (
+                    "<html><head><title>Lab N3 TLS App</title>"
+                    "<style>/* edge tls theme */ .hero { background-image: url('/assets/edge-bg.png'); }</style>"
+                    "</head><body><h1>Secure Portal N3</h1>"
+                    "<!-- DEV NOTE: staging proxy 127.0.0.12:8443 -> /api/v1/tls-health; review auth form -->"
+                    "<form method='POST' action='/login'>"
+                    "<input type='text' name='username' placeholder='operador' />"
+                    "<input type='password' name='password' />"
+                    "<input type='hidden' name='csrf_scope' value='n3_tls' />"
+                    "</form>"
+                    "<script>// DEV NOTE: health polling endpoint\n"
+                    "fetch('/api/v1/tls-health?detail=1', { method: 'GET' });</script>"
+                    "</body></html>\n"
+                )
                 rotas_n3 = {
-                    "/": (200, "text/html; charset=utf-8", "<html><title>Lab N3 TLS App</title><h1>Secure Portal N3</h1></html>\n"),
+                    "/": (200, "text/html; charset=utf-8", html_n3_root),
                     "/robots.txt": (200, "text/plain; charset=utf-8", "User-agent: *\nDisallow: /swagger\nDisallow: /backup.zip\n"),
                     "/swagger": (200, "text/html; charset=utf-8", "<html>Swagger UI Lab N3 (/openapi.json)</html>\n"),
                     "/openapi.json": (200, "application/json", '{"openapi":"3.0.1","info":{"title":"Lab N3 API","version":"3.0"}}\n'),
@@ -821,8 +835,23 @@ class ServidorLabCurriculo:
                 ctx_tls4 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ctx_tls4.load_cert_chain(certfile=str(cert_p4), keyfile=str(key_p4))
 
+                html_n4_root = (
+                    "<html><head><title>Lab N4 Enterprise Core</title>"
+                    "<style>/* lab-n4 core ui */ .panel { background: url('/static/core-grid.svg'); }</style>"
+                    "</head><body><h1>Lab N4 Enterprise Core</h1>"
+                    "<!-- DEV NOTE: internal redis bus on 127.0.0.1:19090; review /admin form params before release -->"
+                    "<form method='POST' action='/admin'>"
+                    "<input type='text' name='operator' placeholder='admin' />"
+                    "<input type='password' name='passcode' />"
+                    "<input type='hidden' name='cluster_node' value='bus01' />"
+                    "</form>"
+                    "<script>// DEV NOTE: internal telemetry probe for cluster bus01\n"
+                    "const internal_token = 'hm_lab_n4_demo_readonly_token_9f8e7d6c';\n"
+                    "fetch('/api/v2/internal-status?node=bus01', { method: 'GET', headers: { 'X-Api-Key': internal_token } });"
+                    "</script></body></html>\n"
+                )
                 rotas_n4 = {
-                    "/": (200, "text/html; charset=utf-8", "<html><h1>Lab N4 Enterprise Core</h1></html>\n"),
+                    "/": (200, "text/html; charset=utf-8", html_n4_root),
                     "/robots.txt": (200, "text/plain; charset=utf-8", "User-agent: *\nDisallow: /admin\nDisallow: /api/v2\n"),
                     "/admin": (401, "text/plain; charset=utf-8", "Admin Portal Lab N4\n"),
                     "/api/v2": (200, "application/json", '{"cluster":"lab_n4","internal_bus":"loopback_only"}\n'),
@@ -887,7 +916,7 @@ class ServidorLabCurriculo:
                 s_int4 = _ServidorTCPBannerLab(
                     "127.0.0.1",
                     self.spec.portas_canonicas["interno_loopback"],
-                    b"+REDIS-LAB-N4-INTERNO\r\n",
+                    b"+REDIS-LAB-N4-INTERNO redis/6.2.6\r\n",
                     self.telemetria,
                     portas_dinamicas=self.portas_dinamicas,
                 )
