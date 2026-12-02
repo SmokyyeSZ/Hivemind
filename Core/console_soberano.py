@@ -362,6 +362,7 @@ class RespostaSoberana:
     resultado_execucao: Optional[ResultadoExecucaoTerminal] = None
     encerrar_ui: bool = False
     eh_parcial: bool = False
+    metadados_react: Optional[Dict[str, Any]] = None
 
 
 def _formatar_linhas_saida_terminal(
@@ -477,6 +478,7 @@ class ProcessadorSoberanoMotherMind:
         self._lab_ativo: Optional[Any] = None
         self._lab_nivel_manual: Optional[int] = None
         self._lab_treino_ativo: Optional[int] = None
+        self._aborto_turno = threading.Event()
 
         yuki_init = getattr(self.mother, "yuki", None)
         if yuki_init is not None and hasattr(self.mother, "sincronizar_todas_sinapses_disco"):
@@ -506,6 +508,25 @@ class ProcessadorSoberanoMotherMind:
     def obter_deliberacao_pendente(self) -> Optional[DeliberacaoPendente]:
         with self._lock:
             return self._deliberacao_pendente
+
+    def cancelar_deliberacao_pendente(self) -> Optional[str]:
+        """Cancela a deliberação pendente atual (ex.: durante aborto cooperativo), retornando seu ID."""
+        with self._lock:
+            pend = self._deliberacao_pendente
+            self._deliberacao_pendente = None
+            return pend.deliberacao_id if pend is not None else None
+
+    def solicitar_aborto_turno(self) -> None:
+        """Sinaliza aborto cooperativo para o turno cognitivo em execução."""
+        self._aborto_turno.set()
+
+    def limpar_aborto_turno(self) -> None:
+        """Limpa o sinal de aborto cooperativo antes de um novo turno."""
+        self._aborto_turno.clear()
+
+    def aborto_solicitado(self) -> bool:
+        """Retorna True se o operador solicitou aborto cooperativo do turno atual."""
+        return self._aborto_turno.is_set()
 
     def obter_estado_lab_sessao(self) -> Dict[str, Any]:
         """Retorna estado leve do servidor de Lab ativo na sessão (manual ou treino)."""
@@ -3066,6 +3087,14 @@ class ProcessadorSoberanoMotherMind:
                                     resumo_texto=f"[MOTHER · {motor_tag}] elaborando resposta ({tokens}t · {elapsed_s:.1f}s)...",
                                     linhas_detalhe=(),
                                     eh_parcial=True,
+                                    metadados_react={
+                                        "fase": "THOUGHT",
+                                        "passo": 1,
+                                        "k_max": 1,
+                                        "tatica_yuki": "CONSULTA_READONLY",
+                                        "tokens_stream": int(tokens),
+                                        "elapsed_s": round(float(elapsed_s), 2),
+                                    },
                                 )
                             )
 
@@ -3130,6 +3159,11 @@ class ProcessadorSoberanoMotherMind:
                     return motor_tag, texto_rw
                 return motor_tag, texto
             except (RuntimeError, OSError, ValueError) as exc:
+                if self._aborto_turno.is_set() or "ABORTADO_PELO_OPERADOR" in str(exc):
+                    return (
+                        "ABORTADO_OPERADOR",
+                        "[ABORT] Consulta interrompida cooperativamente pelo operador.",
+                    )
                 log_op_ro_err = self._obter_logger_operacional()
                 if log_op_ro_err is not None:
                     log_op_ro_err.registrar_veto_ou_erro(
@@ -6054,6 +6088,7 @@ class ProcessadorSoberanoMotherMind:
             return [], linhas_onda, {}, None
 
         if callback_progresso is not None:
+            dec_murphy_onda = next((m[4] for m in tarefas_meta if m[4] is not None), None)
             callback_progresso(
                 RespostaSoberana(
                     rota=TipoRotaInteracao.ACAO_ATIVA,
@@ -6063,6 +6098,25 @@ class ProcessadorSoberanoMotherMind:
                     resumo_texto=f"[ONDA PARALELA] Despachando lote com {len(tarefas_colonia)} spore(s)...",
                     linhas_detalhe=tuple(linhas_onda),
                     eh_parcial=True,
+                    metadados_react={
+                        "fase": "ACTION",
+                        "passo": int(passo.passo_idx),
+                        "k_max": int(passo.passo_idx),
+                        "ferramenta": f"onda_spores({len(tarefas_colonia)})",
+                        "argv": [" ".join(t.argv) for t in tarefas_colonia],
+                        "alvo": alvo_missao,
+                        "porta": None,
+                        "tatica_yuki": "",
+                        "timeout_s": round(
+                            max((float(t.timeout_s) for t in tarefas_colonia), default=float(timeout_onda_s)),
+                            2,
+                        ),
+                        "murphy_opsec": (
+                            dec_murphy_onda.to_dict()
+                            if dec_murphy_onda is not None and hasattr(dec_murphy_onda, "to_dict")
+                            else None
+                        ),
+                    },
                 )
             )
 
@@ -6452,6 +6506,7 @@ class ProcessadorSoberanoMotherMind:
         coord_triade = getattr(self.mother, "coordenador_triade", None)
         log_op = self._obter_logger_operacional()
         tatica_anterior_ml = "INICIO"
+        tatica_yuki_sugerida = ""
         taticas_executadas_ml: List[str] = []
         if coord_triade is not None:
             try:
@@ -6471,6 +6526,12 @@ class ProcessadorSoberanoMotherMind:
                 briefing_txt, briefing_payload = coord_triade.gerar_briefing_compacto(
                     est_ini_ml, ctx_ini_ml, alvo_missao=alvo_missao, top_k=3
                 )
+                if briefing_payload and isinstance(briefing_payload.get("yuki"), list) and briefing_payload["yuki"]:
+                    yk0 = briefing_payload["yuki"][0]
+                    if isinstance(yk0, dict):
+                        t_id = str(yk0.get("tatica_id") or "").strip()
+                        m_id = str(yk0.get("mitre_id") or "").strip()
+                        tatica_yuki_sugerida = f"{t_id} ({m_id})" if (t_id and m_id) else t_id
                 if briefing_txt:
                     linhas_sinergia = (*linhas_sinergia, briefing_txt)
                     if log_op is not None and briefing_payload:
@@ -6506,6 +6567,7 @@ class ProcessadorSoberanoMotherMind:
         )
         stream_react_lock = threading.Lock()
         stream_react_state: Dict[str, float] = {"t": 0.0, "toks": -16.0}
+        passo_idx = 1
 
         def _cb_stream_react(elapsed_s: float, tokens: int) -> None:
             if callback_progresso is None or tokens < 16:
@@ -6526,6 +6588,14 @@ class ProcessadorSoberanoMotherMind:
                         resumo_texto=f"[MOTHER · {motor_tag}] raciocinando ({tokens}t · {elapsed_s:.1f}s)...",
                         linhas_detalhe=(),
                         eh_parcial=True,
+                        metadados_react={
+                            "fase": "THOUGHT",
+                            "passo": int(passo_idx),
+                            "k_max": int(k_lim),
+                            "tatica_yuki": tatica_yuki_sugerida or tatica_anterior_ml,
+                            "tokens_stream": int(tokens),
+                            "elapsed_s": round(float(elapsed_s), 2),
+                        },
                     )
                 )
 
@@ -6559,9 +6629,30 @@ class ProcessadorSoberanoMotherMind:
         resumo_firewall_ext: Dict[str, Any] = {}
         log_op = self._obter_logger_operacional()
 
+        def _resposta_abortada_turno() -> RespostaSoberana:
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="ABORTADO_OPERADOR",
+                resumo_texto="[ABORT] Turno interrompido cooperativamente pelo operador.",
+                linhas_detalhe=tuple(evidencias_linhas),
+                pre_testes=ultimo_pre,
+                resultado_execucao=ultimo_res,
+                metadados_react={
+                    "fase": "FINAL",
+                    "abortado": True,
+                    "dossie_id": self._ultimo_dossie_id_turno,
+                    "alvo": alvo_missao,
+                    "passos_executados": passos_executados,
+                },
+            )
+
         passo_idx = 1
         adapter_planejador = getattr(self.mother, "llm_adapter_planejador", None)
         while passo_idx <= k_lim:
+            if self._aborto_turno.is_set():
+                return _resposta_abortada_turno()
             adapter_passo = (
                 adapter_planejador
                 if (
@@ -6591,6 +6682,8 @@ class ProcessadorSoberanoMotherMind:
                     if self._metodo_aceita_parametro(adapter_passo.planejar_passo_cognitivo, "temperature_override"):
                         kwargs_plan["temperature_override"] = 0.2
                 obj = adapter_passo.planejar_passo_cognitivo(**kwargs_plan)
+                if self._aborto_turno.is_set():
+                    return _resposta_abortada_turno()
                 if log_op is not None:
                     log_op.registrar_chamada_llm(
                         etapa=f"react_passo_{passo_idx}",
@@ -6599,6 +6692,8 @@ class ProcessadorSoberanoMotherMind:
                         payload_resposta_raw=obj,
                     )
             except (RuntimeError, ValueError, OSError) as exc:
+                if self._aborto_turno.is_set() or "ABORTADO_PELO_OPERADOR" in str(exc):
+                    return _resposta_abortada_turno()
                 self._emitir_telemetria(
                     NivelTelemetria.AVISO,
                     f"[MOTHER-LLM-ERRO] Passo {passo_idx}/{k_lim}: {exc}",
@@ -6661,6 +6756,30 @@ class ProcessadorSoberanoMotherMind:
                 )
 
             passo = self._normalizar_passo_cognitivo(passo_idx, obj)
+            if callback_progresso is not None and passo.modo in ("EXECUTAR_PASSO", "EXECUTAR_ONDA"):
+                callback_progresso(
+                    RespostaSoberana(
+                        rota=TipoRotaInteracao.ACAO_ATIVA,
+                        executado_autonomamente=True,
+                        requer_escolha_operador=False,
+                        modo_motor=motor_tag,
+                        resumo_texto=(
+                            f"[THOUGHT {passo_idx}/{k_lim}] {passo.justificativa or passo.ferramenta or passo.modo}"
+                        ),
+                        linhas_detalhe=(),
+                        eh_parcial=True,
+                        metadados_react={
+                            "fase": "THOUGHT",
+                            "passo": int(passo_idx),
+                            "k_max": int(k_lim),
+                            "tatica_yuki": tatica_yuki_sugerida or tatica_anterior_ml,
+                            "justificativa": str(passo.justificativa or ""),
+                            "modo_passo": str(passo.modo or ""),
+                            "ferramenta": str(passo.ferramenta or ""),
+                            "alvo": str(passo.alvo_recurso or alvo_missao or ""),
+                        },
+                    )
+                )
 
             if (
                 passo_idx == 1
@@ -7220,6 +7339,19 @@ class ProcessadorSoberanoMotherMind:
                             pre_testes=pre_lab,
                             resultado_execucao=res_lab,
                             eh_parcial=True,
+                            metadados_react={
+                                "fase": "OBSERVATION",
+                                "passo": int(passo_idx),
+                                "k_max": int(k_lim),
+                                "ferramenta": "escritor_lab",
+                                "alvo": cam_lab,
+                                "rc": int(res_lab.returncode),
+                                "causa": str(res_lab.causa.value),
+                                "duracao_ms": round(float(res_lab.duracao_ms), 1),
+                                "novas_portas_open": 0,
+                                "novas_portas_filtered": 0,
+                                "novos_banners": 0,
+                            },
                         )
                     )
                 mensagens.append(
@@ -7523,6 +7655,8 @@ class ProcessadorSoberanoMotherMind:
                     veio_apos_observacao=(passos_executados > 0),
                     opsec_meta_out=opsec_meta_onda,
                 )
+                if self._aborto_turno.is_set():
+                    return _resposta_abortada_turno()
                 if veto_onda is not None:
                     modo_veto = "PEP_SSH_VETO" if "[PEP-SSH-VETO]" in veto_onda else "SCOPE_VETO"
                     if (
@@ -8129,6 +8263,14 @@ class ProcessadorSoberanoMotherMind:
                 {"passo": passo_idx, "ferramenta": passo.ferramenta, "alvo": alvo_eff},
             )
 
+            timeout_passo = self._calcular_timeout_tarefa(
+                ferramenta=passo.ferramenta,
+                args=argv_cmd[1:],
+                alvo_recurso=alvo_eff,
+                timeout_padrao=15.0,
+                decisao_murphy=dec_murphy_passo,
+            )
+
             if callback_progresso is not None:
                 callback_progresso(
                     RespostaSoberana(
@@ -8144,18 +8286,31 @@ class ProcessadorSoberanoMotherMind:
                         ),
                         pre_testes=pre,
                         eh_parcial=True,
+                        metadados_react={
+                            "fase": "ACTION",
+                            "passo": int(passo_idx),
+                            "k_max": int(k_lim),
+                            "ferramenta": str(passo.ferramenta),
+                            "argv": list(argv_cmd),
+                            "alvo": str(alvo_eff),
+                            "porta": porta_passo_eff,
+                            "tatica_yuki": tatica_yuki_sugerida or tatica_anterior_ml,
+                            "timeout_s": round(float(timeout_passo), 2),
+                            "murphy_opsec": (
+                                dec_murphy_passo.to_dict()
+                                if dec_murphy_passo is not None and hasattr(dec_murphy_passo, "to_dict")
+                                else None
+                            ),
+                        },
                     )
                 )
 
-            timeout_passo = self._calcular_timeout_tarefa(
-                ferramenta=passo.ferramenta,
-                args=argv_cmd[1:],
-                alvo_recurso=alvo_eff,
-                timeout_padrao=15.0,
-                decisao_murphy=dec_murphy_passo,
-            )
+            if self._aborto_turno.is_set():
+                return _resposta_abortada_turno()
             if dec_murphy_passo is not None and dec_murphy_passo.jitter_s > 0.0:
-                time.sleep(min(1.0, float(dec_murphy_passo.jitter_s)))
+                self._aborto_turno.wait(timeout=min(1.0, float(dec_murphy_passo.jitter_s)))
+                if self._aborto_turno.is_set():
+                    return _resposta_abortada_turno()
             res = self._despachar_execucao_real(
                 ferramenta=passo.ferramenta,
                 argv_cmd=argv_cmd,
@@ -8168,6 +8323,8 @@ class ProcessadorSoberanoMotherMind:
             )
             passos_executados += 1
             ultimo_res = res
+            if self._aborto_turno.is_set():
+                return _resposta_abortada_turno()
             houve_sonda_externa = True
             if res.causa == CausaErroTerminal.SUCESSO:
                 comandos_executados_turno.add(assinatura_cmd_passo)
@@ -8312,6 +8469,19 @@ class ProcessadorSoberanoMotherMind:
                         pre_testes=pre,
                         resultado_execucao=res,
                         eh_parcial=True,
+                        metadados_react={
+                            "fase": "OBSERVATION",
+                            "passo": int(passo_idx),
+                            "k_max": int(k_lim),
+                            "ferramenta": str(passo.ferramenta),
+                            "alvo": str(alvo_eff),
+                            "rc": int(res.returncode),
+                            "causa": str(res.causa.value),
+                            "duracao_ms": round(float(res.duracao_ms), 1),
+                            "novas_portas_open": int(novas_open_p),
+                            "novas_portas_filtered": int(novas_filt_p),
+                            "novos_banners": int(novos_ban_p),
+                        },
                     )
                 )
 
@@ -8419,6 +8589,9 @@ class ProcessadorSoberanoMotherMind:
                 break
             passo_idx += 1
 
+        if self._aborto_turno.is_set():
+            return _resposta_abortada_turno()
+
         if auditoria_ativa:
             linhas_comp_ext = self._enriquecer_superficie_externa_tls_http(
                 alvo_missao=alvo_missao,
@@ -8432,6 +8605,8 @@ class ProcessadorSoberanoMotherMind:
             )
             if linhas_comp_ext:
                 evidencias_linhas.extend(linhas_comp_ext)
+            if self._aborto_turno.is_set():
+                return _resposta_abortada_turno()
 
             if postura_interna_coletada is None:
                 postura_interna_coletada, linhas_int_pos = self._executar_fase_interna_controlada(
@@ -8446,6 +8621,8 @@ class ProcessadorSoberanoMotherMind:
                     permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
                 )
                 evidencias_linhas.extend(linhas_int_pos)
+            if self._aborto_turno.is_set():
+                return _resposta_abortada_turno()
 
             reaproveitou_ext_previa = False
             if (
@@ -8651,6 +8828,8 @@ class ProcessadorSoberanoMotherMind:
                     confianca=max(0.6, min(0.95, 1.0 - float(correlacao.risco_score) * 0.2)),
                 )
             except (RuntimeError, ValueError, OSError) as exc:
+                if self._aborto_turno.is_set() or "ABORTADO_PELO_OPERADOR" in str(exc):
+                    return _resposta_abortada_turno()
                 modo_final = "LLM_INDISPONIVEL"
                 sintese_llm = (
                     f"[LLM-INDISPONIVEL] Correlação determinística preservada, mas síntese LLM falhou: {exc}"
@@ -8750,6 +8929,13 @@ class ProcessadorSoberanoMotherMind:
                 linhas_detalhe=tuple(evidencias_linhas) + linhas_relatorio,
                 pre_testes=ultimo_pre,
                 resultado_execucao=ultimo_res,
+                metadados_react={
+                    "fase": "FINAL",
+                    "abortado": False,
+                    "dossie_id": dossie_id,
+                    "alvo": dossie.alvo_canonico,
+                    "passos_executados": passos_executados,
+                },
             )
 
         # Síntese final padrão Ciclo 005 grounded nas evidências reais coletadas
@@ -8843,6 +9029,8 @@ class ProcessadorSoberanoMotherMind:
                 else:
                     resumo_final = cand_rework
         except (RuntimeError, ValueError, OSError) as exc:
+            if self._aborto_turno.is_set() or "ABORTADO_PELO_OPERADOR" in str(exc):
+                return _resposta_abortada_turno()
             modo_final = "LLM_INDISPONIVEL"
             resumo_final = f"[LLM-INDISPONIVEL] Síntese final falhou após {passos_executados} passo(s): {exc}"
 
@@ -8877,6 +9065,13 @@ class ProcessadorSoberanoMotherMind:
             linhas_detalhe=tuple(evidencias_linhas) if evidencias_linhas else tuple(linhas_ctx),
             pre_testes=ultimo_pre,
             resultado_execucao=ultimo_res,
+            metadados_react={
+                "fase": "FINAL",
+                "abortado": False,
+                "dossie_id": self._ultimo_dossie_id_turno,
+                "alvo": alvo_missao,
+                "passos_executados": passos_executados,
+            },
         )
 
     def _persistir_dossie_externo_se_houver(
@@ -8942,6 +9137,21 @@ class ProcessadorSoberanoMotherMind:
         alvo_limpo = str(alvo or "").strip()
         if not alvo_limpo:
             raise ValueError("Alvo obrigatório para análise completa de servidor.")
+        if self._aborto_turno.is_set():
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="ABORTADO_OPERADOR",
+                resumo_texto="[ABORT] Análise completa interrompida cooperativamente pelo operador.",
+                linhas_detalhe=(),
+                metadados_react={
+                    "fase": "FINAL",
+                    "abortado": True,
+                    "dossie_id": self._ultimo_dossie_id_turno,
+                    "alvo": alvo_limpo,
+                },
+            )
 
         cfg_ssh_v = validar_spec_conexao_ssh(ssh_config) if ssh_config is not None else None
         if cfg_ssh_v is not None and getattr(cfg_ssh_v, "senha_ssh", None):
@@ -10275,7 +10485,7 @@ class ProcessadorSoberanoMotherMind:
                 postura_missao=postura_nat,
                 linhas_memoria=linhas_mem_ro,
             )
-            ok_ro = modo_ro not in ("LLM_INDISPONIVEL", "REGRA_4_VETO")
+            ok_ro = modo_ro not in ("LLM_INDISPONIVEL", "REGRA_4_VETO", "ABORTADO_OPERADOR")
             if ok_ro or modo_ro == "REGRA_4_VETO":
                 with self._lock:
                     segs_ro = tuple(self._segredos_transientes)
@@ -10289,6 +10499,11 @@ class ProcessadorSoberanoMotherMind:
                 modo_motor=modo_ro,
                 resumo_texto=texto_ro,
                 linhas_detalhe=tuple(linhas_ctx_ro) if modo_ro == "LLM_INDISPONIVEL" else (),
+                metadados_react={
+                    "fase": "FINAL",
+                    "abortado": (modo_ro == "ABORTADO_OPERADOR"),
+                    "dossie_id": self._ultimo_dossie_id_turno,
+                },
             )
 
         k_max_nat = 10 if aud_nat else 4
@@ -10552,6 +10767,26 @@ class MotherMindConsoleWorker:
                 break
         return respostas
 
+    def descartar_fila_pendente(self) -> int:
+        """Descarta entradas ainda na fila sem perder sentinela `None` de encerramento."""
+        descartados = 0
+        recolocar_none = False
+        while True:
+            try:
+                item = self._fila_entrada.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                recolocar_none = True
+            else:
+                descartados += 1
+        if recolocar_none:
+            try:
+                self._fila_entrada.put_nowait(None)
+            except queue.Full:
+                logger.debug("[CONSOLE-WORKER] Fila cheia ao recolocar sentinela None.")
+        return descartados
+
     def esta_processando(self) -> bool:
         return self._processando.is_set() or (not self._fila_entrada.empty())
 
@@ -10585,20 +10820,21 @@ class MotherMindConsoleWorker:
                 break
             self._processando.set()
             try:
-                resp = self._processador.processar_entrada(
-                    item,
-                    callback_progresso=self._emitir_resposta_parcial,
-                )
-            except Exception as exc:
-                logger.error("[CONSOLE-WORKER] Falha ao processar entrada: %s", exc)
-                resp = RespostaSoberana(
-                    rota=TipoRotaInteracao.CONTROLE_LOCAL,
-                    executado_autonomamente=False,
-                    requer_escolha_operador=False,
-                    modo_motor="ERRO_INTERNO",
-                    resumo_texto=f"[MOTHER-ERRO] {type(exc).__name__}: {exc}",
-                    linhas_detalhe=(),
-                )
+                try:
+                    resp = self._processador.processar_entrada(
+                        item,
+                        callback_progresso=self._emitir_resposta_parcial,
+                    )
+                except Exception as exc:
+                    logger.error("[CONSOLE-WORKER] Falha ao processar entrada: %s", exc)
+                    resp = RespostaSoberana(
+                        rota=TipoRotaInteracao.CONTROLE_LOCAL,
+                        executado_autonomamente=False,
+                        requer_escolha_operador=False,
+                        modo_motor="ERRO_INTERNO",
+                        resumo_texto=f"[MOTHER-ERRO] {type(exc).__name__}: {exc}",
+                        linhas_detalhe=(),
+                    )
+                self._fila_saida.put(resp)
             finally:
                 self._processando.clear()
-            self._fila_saida.put(resp)

@@ -61,6 +61,7 @@ try:
         restaurar_checkpoint_triade,
         testar_banner_ro,
     )
+    from Core.web_ops_bridge import ErroConflitoOperacionalWeb
 except ImportError:
     from web_api_dados import (  # type: ignore
         atualizar_config_colonia_policy,
@@ -88,6 +89,7 @@ except ImportError:
         restaurar_checkpoint_triade,
         testar_banner_ro,
     )
+    from web_ops_bridge import ErroConflitoOperacionalWeb  # type: ignore
 
 logger = logging.getLogger("Hivemind.WebCommandCenter")
 
@@ -114,6 +116,7 @@ _ASSETS_PERMITIDOS: Dict[str, str] = {
     "api.js": "application/javascript; charset=utf-8",
     "graph.js": "application/javascript; charset=utf-8",
     "charts.js": "application/javascript; charset=utf-8",
+    "tab_ops.js": "application/javascript; charset=utf-8",
     "tab_dossiers.js": "application/javascript; charset=utf-8",
     "tab_ml_cve_gov.js": "application/javascript; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
@@ -217,6 +220,7 @@ class HivemindCommandCenterServer(ThreadingHTTPServer):
         vault_dir: Optional[str] = None,
         assets_dir: Optional[Path | str] = None,
         boot_token: Optional[str] = None,
+        bridge_ops: Optional[Any] = None,
     ) -> None:
         self.host_bind = validar_host_loopback_estrito(server_address[0])
         self.db_path = resolver_caminho_db_padrao(db_path)
@@ -229,6 +233,7 @@ class HivemindCommandCenterServer(ThreadingHTTPServer):
             else (Path(__file__).resolve().parent / "web_assets").resolve()
         )
         self.boot_token = str(boot_token or secrets.token_urlsafe(32))
+        self.bridge_ops: Optional[Any] = bridge_ops
         self._sessoes_lock = threading.Lock()
         self._sessoes: Dict[str, str] = {}
         self.sse = GerenciadorSSE()
@@ -318,6 +323,8 @@ class HivemindCommandCenterServer(ThreadingHTTPServer):
                         "duracao_s": res["duracao_s"],
                     },
                 )
+                if self.bridge_ops is not None and hasattr(self.bridge_ops, "sincronizar_pos_mutacao_db"):
+                    self.bridge_ops.sincronizar_pos_mutacao_db("murphy")
             except Exception as exc:
                 logger.error("[WEB-MURPHY] Falha na calibração loopback: %s", exc)
                 with self._calibracao_lock:
@@ -357,6 +364,13 @@ class HivemindCommandCenterServer(ThreadingHTTPServer):
             self.server_close()
         except Exception as exc:
             logger.debug("[WEB-SERVER] Aviso durante server_close: %s", exc)
+        bridge = self.bridge_ops
+        self.bridge_ops = None
+        if bridge is not None and hasattr(bridge, "encerrar"):
+            try:
+                bridge.encerrar()
+            except Exception as exc_b:
+                logger.debug("[WEB-SERVER] Aviso durante bridge_ops.encerrar: %s", exc_b)
 
 
 class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
@@ -554,14 +568,22 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
+            ops_ativo_sse = bool(self.server.bridge_ops is not None and not self.server.modo_somente_leitura)
             _escrever_evento(
                 "hello",
                 {
                     "status": "conectado",
                     "modo_somente_leitura": self.server.modo_somente_leitura,
+                    "ops_ativo": ops_ativo_sse,
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 },
             )
+            if ops_ativo_sse and hasattr(self.server.bridge_ops, "obter_tick_inicial_sse"):
+                try:
+                    tick_ini = self.server.bridge_ops.obter_tick_inicial_sse()
+                    _escrever_evento("telemetry_tick", tick_ini)
+                except Exception as exc_ti:
+                    logger.debug("[WEB-SSE] Tick inicial indisponível: %s", exc_ti)
             ultimo_hb = time.monotonic()
             while not self.server.sse.encerrado:
                 try:
@@ -654,16 +676,41 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            ops_ativo = bool(self.server.bridge_ops is not None and not self.server.modo_somente_leitura)
             if rota == "/api/session":
+                warmup_info = (
+                    self.server.bridge_ops.obter_warmup_estado()
+                    if ops_ativo and hasattr(self.server.bridge_ops, "obter_warmup_estado")
+                    else {
+                        "status": "desativado_ro",
+                        "fase": "somente_leitura",
+                        "mensagem": (
+                            "Modo --somente-leitura: motor LLM não instanciado."
+                            if self.server.modo_somente_leitura
+                            else "Bridge operacional não acoplado nesta instância."
+                        ),
+                        "duracao_ms": 0,
+                        "modelo": "",
+                        "modelo_planejador": "",
+                    }
+                )
+                modelos_llm = (
+                    self.server.bridge_ops.obter_modelos_llm()
+                    if ops_ativo and hasattr(self.server.bridge_ops, "obter_modelos_llm")
+                    else {"principal": "", "planejador": ""}
+                )
                 self._enviar_json(
                     HTTPStatus.OK,
                     {
                         "ok": True,
                         "csrf_token": csrf_tok,
                         "modo_somente_leitura": self.server.modo_somente_leitura,
-                        "escopo_adr": "ADR-028",
+                        "ops_ativo": ops_ativo,
+                        "escopo_adr": "ADR-029 (Command Center Completo · Abas 1-6)",
                         "db_path": self.server.db_path,
                         "url_base": self.server.url_base,
+                        "warmup": warmup_info,
+                        "modelos_llm": modelos_llm,
                         "calibracao_murphy": self.server.obter_estado_calibracao_murphy(),
                     },
                 )
@@ -675,8 +722,73 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                     modo_somente_leitura=self.server.modo_somente_leitura,
                     logs_dir=self.server.logs_dir,
                 )
+                dados["escopo_adr"] = "ADR-029 (Command Center Completo · Abas 1-6)"
+                dados["ops_ativo"] = ops_ativo
                 dados["calibracao_murphy"] = self.server.obter_estado_calibracao_murphy()
+                if ops_ativo and hasattr(self.server.bridge_ops, "obter_resumo_overview"):
+                    dados["ops_resumo"] = self.server.bridge_ops.obter_resumo_overview()
                 self._enviar_json(HTTPStatus.OK, dados)
+                return
+
+            if rota == "/api/ops/state":
+                if ops_ativo and hasattr(self.server.bridge_ops, "obter_estado_completo"):
+                    self._enviar_json(HTTPStatus.OK, self.server.bridge_ops.obter_estado_completo())
+                    return
+                ov_ro = obter_overview_ro(
+                    self.server.db_path,
+                    modo_somente_leitura=self.server.modo_somente_leitura,
+                    logs_dir=self.server.logs_dir,
+                )
+                ult_d = ov_ro.get("ultimo_dossie") or {}
+                sup_passiva: Dict[str, Any] = {
+                    "alvo": str(ult_d.get("alvo") or ""),
+                    "dossie_id": ult_d.get("id"),
+                    "portas_open": 0,
+                    "portas_filtered": 0,
+                    "banners": 0,
+                    "rotas_web": 0,
+                    "cves": 0,
+                    "alertas_429": 0,
+                    "alertas_403": 0,
+                    "grafo": None,
+                }
+                if ult_d.get("id") is not None:
+                    try:
+                        dos_ro = obter_dossie_completo_ro(self.server.db_path, str(ult_d["id"]))
+                        sup_ext = dos_ro.get("superficie_externa") or []
+                        sup_passiva["portas_open"] = sum(
+                            1 for ep in sup_ext if str(ep.get("estado_porta") or "open").lower() != "filtered"
+                        )
+                        sup_passiva["portas_filtered"] = sum(
+                            1 for ep in sup_ext if str(ep.get("estado_porta") or "open").lower() == "filtered"
+                        )
+                        sup_passiva["banners"] = sum(1 for ep in sup_ext if ep.get("versao") or ep.get("banner"))
+                        sup_passiva["rotas_web"] = sum(
+                            len(ep.get("rotas_web_descobertas") or []) for ep in sup_ext
+                        )
+                        sup_passiva["cves"] = len(dos_ro.get("cves_detectadas") or [])
+                        sup_passiva["grafo"] = obter_grafo_dossie_ro(
+                            self.server.db_path, str(ult_d["id"]), max_nos=48
+                        )
+                    except Exception as exc_sp:
+                        logger.debug("[WEB-OPS-STATE] Hidratação passiva RO ignorada: %s", exc_sp)
+                self._enviar_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "ops_ativo": False,
+                        "modo_somente_leitura": self.server.modo_somente_leitura,
+                        "motivo": (
+                            "Motor LLM não instanciado em --somente-leitura. Inicie sem --somente-leitura "
+                            "com Ollama ativo em 127.0.0.1:11434 para operações ReAct ao vivo."
+                        ),
+                        "telemetria": None,
+                        "cards_react": {"thought": None, "action": None, "observation": None},
+                        "turnos": [],
+                        "superficie_viva": sup_passiva,
+                        "llm_metricas_recentes": ov_ro.get("llm_metricas_recentes", []),
+                    },
+                )
                 return
 
             if rota == "/api/dossies":
@@ -800,9 +912,22 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         rota = parsed.path or "/"
 
-        # `/api/cve/test-banner` é somente leitura (não grava no DB), exige CSRF mas permite --somente-leitura
+        # `/api/cve/test-banner` é somente leitura (não grava no DB), exige CSRF mas permite --somente-leitura.
+        # Rotas `/api/ops/*` exigem sessão + CSRF + Origin e retornam 409 Conflict explícito em --somente-leitura.
         eh_ro_post = rota == "/api/cve/test-banner"
-        if self._exigir_sessao_e_csrf(exigir_csrf=True, exigir_escrita=(not eh_ro_post)) is None:
+        eh_rota_ops = rota in (
+            "/api/ops/prompt",
+            "/api/ops/abort",
+            "/api/ops/colony/pause",
+            "/api/ops/colony/resume",
+        )
+        if (
+            self._exigir_sessao_e_csrf(
+                exigir_csrf=True,
+                exigir_escrita=(not eh_ro_post and not eh_rota_ops),
+            )
+            is None
+        ):
             return
 
         max_b = MAX_BYTES_IMPORT_CVE if rota == "/api/cve/import" else MAX_BYTES_JSON_PADRAO
@@ -814,6 +939,44 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            if eh_rota_ops:
+                assert isinstance(body, Mapping)
+                if self.server.modo_somente_leitura or self.server.bridge_ops is None:
+                    self._enviar_erro_json(
+                        HTTPStatus.CONFLICT,
+                        (
+                            "Motor LLM desativado em --somente-leitura: operações ativas exigem "
+                            "iniciar o Command Center sem --somente-leitura com Ollama ativo em 127.0.0.1:11434."
+                        ),
+                        codigo="READ_ONLY_LLM_DISABLED",
+                    )
+                    return
+
+                if rota == "/api/ops/prompt":
+                    texto_p = str(body.get("texto", ""))
+                    postura_p = body.get("postura")
+                    modo_web_p = body.get("modo_web")
+                    res_p = self.server.bridge_ops.submeter_prompt(
+                        texto_p,
+                        postura=str(postura_p) if postura_p is not None else None,
+                        modo_web=str(modo_web_p) if modo_web_p is not None else None,
+                    )
+                    self._enviar_json(HTTPStatus.ACCEPTED, res_p)
+                    return
+
+                if rota == "/api/ops/abort":
+                    motivo_ab = str(body.get("motivo") or "COMMAND_CENTER_ABORT")
+                    res_ab = self.server.bridge_ops.abortar_operacao(motivo=motivo_ab)
+                    self._enviar_json(HTTPStatus.OK, res_ab)
+                    return
+
+                if rota == "/api/ops/colony/pause":
+                    self._enviar_json(HTTPStatus.OK, self.server.bridge_ops.pausar_colonia())
+                    return
+
+                if rota == "/api/ops/colony/resume":
+                    self._enviar_json(HTTPStatus.OK, self.server.bridge_ops.retomar_colonia())
+                    return
             if rota == "/api/cve/test-banner":
                 assert isinstance(body, Mapping)
                 res = testar_banner_ro(
@@ -857,6 +1020,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 assert isinstance(body, Mapping)
                 regra = criar_regra_policy(self.server.db_path, body)
                 self.server.sse.publicar("policy_updated", {"acao": "criar", "regra": regra})
+                if self.server.bridge_ops is not None and hasattr(self.server.bridge_ops, "sincronizar_pos_mutacao_db"):
+                    self.server.bridge_ops.sincronizar_pos_mutacao_db("policy")
                 self._enviar_json(HTTPStatus.CREATED, {"ok": True, "regra": regra})
                 return
 
@@ -870,6 +1035,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                     return
                 res_clr = limpar_regras_policy(self.server.db_path)
                 self.server.sse.publicar("policy_updated", {"acao": "limpar", **res_clr})
+                if self.server.bridge_ops is not None and hasattr(self.server.bridge_ops, "sincronizar_pos_mutacao_db"):
+                    self.server.bridge_ops.sincronizar_pos_mutacao_db("policy")
                 self._enviar_json(HTTPStatus.OK, {"ok": True, **res_clr})
                 return
 
@@ -885,6 +1052,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 ckpt_id = int(ckpt_raw) if ckpt_raw is not None and str(ckpt_raw).strip() != "" else None
                 res_rb = restaurar_checkpoint_triade(self.server.db_path, checkpoint_id=ckpt_id)
                 self.server.sse.publicar("ml_updated", {"acao": "rollback", **res_rb})
+                if self.server.bridge_ops is not None and hasattr(self.server.bridge_ops, "sincronizar_pos_mutacao_db"):
+                    self.server.bridge_ops.sincronizar_pos_mutacao_db("rollback")
                 self._enviar_json(HTTPStatus.OK, {"ok": True, **res_rb})
                 return
 
@@ -900,6 +1069,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._enviar_erro_json(HTTPStatus.NOT_FOUND, f"Endpoint POST desconhecido: {rota}")
+        except ErroConflitoOperacionalWeb as exc:
+            self._enviar_erro_json(HTTPStatus.CONFLICT, str(exc), codigo=exc.codigo)
         except RuntimeError as exc:
             self._enviar_erro_json(HTTPStatus.CONFLICT, str(exc))
         except LookupError as exc:
@@ -928,6 +1099,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
             if rota == "/api/policies/config":
                 cfg = atualizar_config_colonia_policy(self.server.db_path, body)
                 self.server.sse.publicar("policy_updated", {"acao": "config", "config_colonia": cfg})
+                if self.server.bridge_ops is not None and hasattr(self.server.bridge_ops, "sincronizar_pos_mutacao_db"):
+                    self.server.bridge_ops.sincronizar_pos_mutacao_db("config")
                 self._enviar_json(HTTPStatus.OK, {"ok": True, "config_colonia": cfg})
                 return
 
@@ -935,6 +1108,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 ident = urllib.parse.unquote(rota[len("/api/policies/") :].strip("/"))
                 regra = editar_regra_policy(self.server.db_path, ident, body)
                 self.server.sse.publicar("policy_updated", {"acao": "editar", "regra": regra})
+                if self.server.bridge_ops is not None and hasattr(self.server.bridge_ops, "sincronizar_pos_mutacao_db"):
+                    self.server.bridge_ops.sincronizar_pos_mutacao_db("policy")
                 self._enviar_json(HTTPStatus.OK, {"ok": True, "regra": regra})
                 return
 
@@ -959,6 +1134,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 ident = urllib.parse.unquote(rota[len("/api/policies/") :].strip("/"))
                 res = remover_regra_policy(self.server.db_path, ident)
                 self.server.sse.publicar("policy_updated", {"acao": "remover", **res})
+                if self.server.bridge_ops is not None and hasattr(self.server.bridge_ops, "sincronizar_pos_mutacao_db"):
+                    self.server.bridge_ops.sincronizar_pos_mutacao_db("policy")
                 self._enviar_json(HTTPStatus.OK, {"ok": True, **res})
                 return
             self._enviar_erro_json(HTTPStatus.NOT_FOUND, f"Endpoint DELETE desconhecido: {rota}")
@@ -982,6 +1159,7 @@ def criar_servidor_command_center(
     vault_dir: Optional[str] = None,
     assets_dir: Optional[Path | str] = None,
     boot_token: Optional[str] = None,
+    bridge_ops: Optional[Any] = None,
 ) -> HivemindCommandCenterServer:
     """Instancia `HivemindCommandCenterServer` validando IPv4 loopback e porta disponível."""
     host_ok = validar_host_loopback_estrito(host)
@@ -999,6 +1177,7 @@ def criar_servidor_command_center(
             vault_dir=vault_dir,
             assets_dir=assets_dir,
             boot_token=boot_token,
+            bridge_ops=bridge_ops,
         )
 
     ultimo_erro: Optional[OSError] = None
@@ -1012,6 +1191,7 @@ def criar_servidor_command_center(
                 vault_dir=vault_dir,
                 assets_dir=assets_dir,
                 boot_token=boot_token,
+                bridge_ops=bridge_ops,
             )
         except OSError as exc:
             ultimo_erro = exc

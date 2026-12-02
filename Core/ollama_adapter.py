@@ -347,6 +347,9 @@ class OllamaAdapter(BaseLLMAdapter):
         self._warmup_concluido_evt = threading.Event()
         self._progresso_lock = threading.Lock()
         self._progresso_ativo: Optional[Tuple[float, int]] = None
+        self._aborto_ativo = threading.Event()
+        self._respostas_ativas_lock = threading.Lock()
+        self._respostas_ativas: Dict[int, Any] = {}
         self.ultima_metrica_inferencia: Optional[Dict[str, Any]] = None
         self._sessoes_finalizer: Optional[weakref.finalize] = weakref.finalize(
             self, _encerrar_sessoes_finalizer, self._sessoes_abertas, self.lock
@@ -483,6 +486,39 @@ class OllamaAdapter(BaseLLMAdapter):
         """Retorna `(elapsed_s, eval_tokens)` da inferência ativa ou `None` quando ocioso."""
         with self._progresso_lock:
             return self._progresso_ativo
+
+    def _registrar_resposta_ativa(self, resp: Any) -> None:
+        if resp is None:
+            return
+        with self._respostas_ativas_lock:
+            self._respostas_ativas[id(resp)] = resp
+        if self._aborto_ativo.is_set():
+            self._desbloquear_resposta_ativa(resp)
+
+    def _remover_resposta_ativa(self, resp: Any) -> None:
+        if resp is None:
+            return
+        with self._respostas_ativas_lock:
+            self._respostas_ativas.pop(id(resp), None)
+
+    def solicitar_aborto_inferencia(self) -> int:
+        """Ativa aborto cooperativo e desbloqueia respostas HTTP ativas sem envenenar o Circuit Breaker."""
+        self._aborto_ativo.set()
+        with self._respostas_ativas_lock:
+            ativas = list(self._respostas_ativas.values())
+        desbloqueadas = 0
+        for resp in ativas:
+            self._desbloquear_resposta_ativa(resp)
+            desbloqueadas += 1
+        return desbloqueadas
+
+    def limpar_aborto_inferencia(self) -> None:
+        """Limpa o sinal de aborto cooperativo para o próximo turno de inferência."""
+        self._aborto_ativo.clear()
+
+    def aborto_inferencia_ativo(self) -> bool:
+        """Indica se há um aborto cooperativo armado no adaptador."""
+        return self._aborto_ativo.is_set()
 
     def esta_em_warmup(self) -> bool:
         """Indica se o pré-carregamento / prefill de boot ainda está em andamento."""
@@ -1089,6 +1125,8 @@ class OllamaAdapter(BaseLLMAdapter):
         eval_tokens_parciais = 0
 
         for linha in linhas_iter:
+            if self._aborto_ativo.is_set():
+                break
             if linha is None:
                 continue
             s = (
@@ -1175,6 +1213,9 @@ class OllamaAdapter(BaseLLMAdapter):
         Separa política anti-retry de stream (stall/timeout não repete cegamente) da contabilidade
         do Circuit Breaker (stalls/timeouts de servidor contam no CB; apenas 4xx != 429 fica fora do CB).
         """
+        if self._aborto_ativo.is_set():
+            return None, 0, 1, "ABORTADO_PELO_OPERADOR", False, False
+
         resultado_q: queue.Queue = queue.Queue()
         url = f"{self.endpoint_url}/api/chat"
         loopback = self._eh_loopback(url)
@@ -1253,45 +1294,8 @@ class OllamaAdapter(BaseLLMAdapter):
                             ) as resp:
                                 with stream_lock:
                                     estado_stream["resp"] = resp
-                                status = int(resp.status_code)
-                                if status == 200:
-                                    if eh_stream:
-                                        data = self._ler_stream_ndjson(
-                                            resp.iter_lines(chunk_size=1, decode_unicode=True),
-                                            t0,
-                                            callback_progresso,
-                                            on_chunk=_on_chunk_stream,
-                                        )
-                                    else:
-                                        data = resp.json()
-                                    t_total = int((time.perf_counter() - t0) * 1000)
-                                    resultado_q.put((data, t_total, None, False))
-                                else:
-                                    t_total = int((time.perf_counter() - t0) * 1000)
-                                    nao_retentavel = 400 <= status < 500 and status != 429
-                                    texto_err = resp.text
-                                    resultado_q.put(
-                                        (None, t_total, f"HTTP Status {status}: {texto_err}", not nao_retentavel)
-                                    )
-                        finally:
-                            with stream_lock:
-                                estado_stream["resp"] = None
-                            self._devolver_sessao_requests(
-                                sessao_pool, reutilizar=(not timed_out_evt.is_set())
-                            )
-                    else:
-                        with requests.Session() as sessao_efemera:
-                            if loopback:
-                                sessao_efemera.trust_env = False
-                            try:
-                                with sessao_efemera.post(
-                                    url,
-                                    json=payload,
-                                    timeout=timeout_http_requests,
-                                    stream=eh_stream,
-                                ) as resp:
-                                    with stream_lock:
-                                        estado_stream["resp"] = resp
+                                self._registrar_resposta_ativa(resp)
+                                try:
                                     status = int(resp.status_code)
                                     if status == 200:
                                         if eh_stream:
@@ -1312,6 +1316,52 @@ class OllamaAdapter(BaseLLMAdapter):
                                         resultado_q.put(
                                             (None, t_total, f"HTTP Status {status}: {texto_err}", not nao_retentavel)
                                         )
+                                finally:
+                                    self._remover_resposta_ativa(resp)
+                        finally:
+                            with stream_lock:
+                                estado_stream["resp"] = None
+                            self._devolver_sessao_requests(
+                                sessao_pool,
+                                reutilizar=(not timed_out_evt.is_set() and not self._aborto_ativo.is_set()),
+                            )
+                    else:
+                        with requests.Session() as sessao_efemera:
+                            if loopback:
+                                sessao_efemera.trust_env = False
+                            try:
+                                with sessao_efemera.post(
+                                    url,
+                                    json=payload,
+                                    timeout=timeout_http_requests,
+                                    stream=eh_stream,
+                                ) as resp:
+                                    with stream_lock:
+                                        estado_stream["resp"] = resp
+                                    self._registrar_resposta_ativa(resp)
+                                    try:
+                                        status = int(resp.status_code)
+                                        if status == 200:
+                                            if eh_stream:
+                                                data = self._ler_stream_ndjson(
+                                                    resp.iter_lines(chunk_size=1, decode_unicode=True),
+                                                    t0,
+                                                    callback_progresso,
+                                                    on_chunk=_on_chunk_stream,
+                                                )
+                                            else:
+                                                data = resp.json()
+                                            t_total = int((time.perf_counter() - t0) * 1000)
+                                            resultado_q.put((data, t_total, None, False))
+                                        else:
+                                            t_total = int((time.perf_counter() - t0) * 1000)
+                                            nao_retentavel = 400 <= status < 500 and status != 429
+                                            texto_err = resp.text
+                                            resultado_q.put(
+                                                (None, t_total, f"HTTP Status {status}: {texto_err}", not nao_retentavel)
+                                            )
+                                    finally:
+                                        self._remover_resposta_ativa(resp)
                             finally:
                                 with stream_lock:
                                     estado_stream["resp"] = None
@@ -1332,6 +1382,7 @@ class OllamaAdapter(BaseLLMAdapter):
                         with opener.open(req, timeout=timeout_http_urllib) as resp:
                             with stream_lock:
                                 estado_stream["resp"] = resp
+                            self._registrar_resposta_ativa(resp)
                             try:
                                 status = int(getattr(resp, "status", 200))
                                 if status == 200:
@@ -1353,6 +1404,7 @@ class OllamaAdapter(BaseLLMAdapter):
                                         (None, t_total, f"HTTP Status {status}", not nao_retentavel)
                                     )
                             finally:
+                                self._remover_resposta_ativa(resp)
                                 with stream_lock:
                                     estado_stream["resp"] = None
                     except urllib.error.HTTPError as exc:
@@ -1384,6 +1436,8 @@ class OllamaAdapter(BaseLLMAdapter):
         motivo_timeout: Optional[str] = None
         if modo_watchdog:
             while not concluido_evt.is_set():
+                if self._aborto_ativo.is_set():
+                    break
                 agora_w = time.monotonic()
                 with stream_lock:
                     primeiro_chunk = bool(estado_stream["primeiro_chunk"])
@@ -1411,15 +1465,32 @@ class OllamaAdapter(BaseLLMAdapter):
                         )
                     break
                 passo_wait = (
-                    min(restante, 0.05 if inatividade_s < 5.0 else 0.5)
+                    min(restante, 0.05 if inatividade_s < 5.0 else 0.15)
                     if (not primeiro_chunk and inatividade_s < prefill_s)
-                    else restante
+                    else min(restante, 0.15)
                 )
                 concluido_evt.wait(timeout=max(0.005, passo_wait))
         else:
-            concluido_evt.wait(timeout=float(timeout) + 1.0)
-            if not concluido_evt.is_set():
-                motivo_timeout = "Timeout na thread de inferência Ollama"
+            deadline_nw = t_inicio_mono + float(timeout) + 1.0
+            while not concluido_evt.is_set():
+                if self._aborto_ativo.is_set():
+                    break
+                rest_nw = deadline_nw - time.monotonic()
+                if rest_nw <= 0.0:
+                    motivo_timeout = "Timeout na thread de inferência Ollama"
+                    break
+                concluido_evt.wait(timeout=min(0.15, max(0.005, rest_nw)))
+
+        if self._aborto_ativo.is_set():
+            timed_out_evt.set()
+            with stream_lock:
+                resp_ativa = estado_stream["resp"]
+            self._desbloquear_resposta_ativa(resp_ativa)
+            t.join(timeout=0.5)
+            if eh_stream:
+                self._atualizar_progresso_ativo(None)
+            decorrido_ms = int((time.monotonic() - t_inicio_mono) * 1000)
+            return None, 0, max(1, decorrido_ms), "ABORTADO_PELO_OPERADOR", False, False
 
         if motivo_timeout is not None:
             timed_out_evt.set()
@@ -1437,6 +1508,10 @@ class OllamaAdapter(BaseLLMAdapter):
             return None, 0, max(1, decorrido_ms), motivo_timeout, retentavel_timeout, True
 
         t.join(timeout=0.5)
+
+        if self._aborto_ativo.is_set():
+            decorrido_ms = int((time.monotonic() - t_inicio_mono) * 1000)
+            return None, 0, max(1, decorrido_ms), "ABORTADO_PELO_OPERADOR", False, False
 
         try:
             dados, latencia, erro, retentavel = resultado_q.get_nowait()
@@ -1481,11 +1556,15 @@ class OllamaAdapter(BaseLLMAdapter):
         eh_stream = bool(payload.get("stream"))
         total = max(1, tentativas)
         for idx in range(1, total + 1):
+            if self._aborto_ativo.is_set():
+                return None, 0, 1, "ABORTADO_PELO_OPERADOR", False, False
             dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_requisicao_unica_detalhada(
                 payload, timeout, callback_progresso=callback_progresso
             )
             ultimo_resultado = (dados, tokens, latencia, erro, retentavel, contar_cb)
             if not erro and dados is not None:
+                return ultimo_resultado
+            if self._aborto_ativo.is_set() or erro == "ABORTADO_PELO_OPERADOR":
                 return ultimo_resultado
             if not retentavel:
                 return ultimo_resultado

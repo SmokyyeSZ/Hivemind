@@ -850,7 +850,7 @@ class TestADR028WebCommandCenter(unittest.TestCase):
         )
         self.assertEqual(proc_bad.returncode, 2)
 
-        # CLI sobe em porta 0, emite JSON com URL autenticada e encerra limpo por --duracao-s
+        # CLI sobe em porta 0 (modo passivo --somente-leitura), emite JSON com URL autenticada e encerra limpo
         proc_ok = subprocess.run(
             [
                 sys.executable,
@@ -860,6 +860,7 @@ class TestADR028WebCommandCenter(unittest.TestCase):
                 "0",
                 "--db",
                 self.db_path,
+                "--somente-leitura",
                 "--sem-abrir-navegador",
                 "--duracao-s",
                 "0.4",

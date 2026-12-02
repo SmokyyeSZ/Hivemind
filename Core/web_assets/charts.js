@@ -418,3 +418,283 @@ export function renderCalibrationScatterSVG(experiencias, { width = 360, height 
 
   return svg;
 }
+
+/** Medidor segmentado estilo cockpit (Paranoia SPRT, Divergência D_JS, Confiança SPRT) — 100% real. */
+export function renderSegmentedMeter(
+  value,
+  maxVal = 1.0,
+  { segments = 16, tone = "emerald", warnAt = 0.45, critAt = 0.75, invertTone = false } = {}
+) {
+  const nSeg = Math.max(4, Math.min(24, Number(segments) || 16));
+  const maxN = Math.max(1e-6, Number(maxVal) || 1.0);
+  const ratio = Math.max(0, Math.min(1, Number(value || 0) / maxN));
+  const filled = Math.round(ratio * nSeg);
+
+  let activeTone = tone;
+  if (invertTone) {
+    if (ratio < 0.45) activeTone = "crimson";
+    else if (ratio < 0.75) activeTone = "amber";
+    else activeTone = "emerald";
+  } else if (ratio >= critAt) {
+    activeTone = "crimson";
+  } else if (ratio >= warnAt) {
+    activeTone = "amber";
+  }
+
+  const bars = [];
+  for (let i = 0; i < nSeg; i += 1) {
+    const cls = i < filled ? `seg-cell on tone-${activeTone}` : "seg-cell";
+    bars.push(el("span", { className: cls }));
+  }
+  return el(
+    "div",
+    { className: "seg-meter", role: "meter", "aria-valuenow": String(Number(value || 0).toFixed(3)) },
+    bars
+  );
+}
+
+/** Sparkline SVG compacto para a coluna direita da Aba 1 (Murphy Brier ou Ollama tok/s — Regra 9). */
+export function renderSparklineSVG(
+  rawPoints,
+  {
+    width = 260,
+    height = 68,
+    stroke = "#a855f7",
+    fill = "rgba(168,85,247,0.16)",
+    minY = null,
+    maxY = null,
+    unit = "",
+    emptyText = "Sem amostras reais registradas.",
+  } = {}
+) {
+  const svg = svgEl("svg", {
+    className: "chart-svg sparkline-svg",
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+  });
+  const pts = (rawPoints || [])
+    .map((p, idx) =>
+      typeof p === "number"
+        ? { label: `#${idx + 1}`, y: Number(p) }
+        : { label: String(p.label || `#${idx + 1}`), y: Number(p.y) }
+    )
+    .filter((p) => Number.isFinite(p.y));
+
+  if (pts.length === 0) {
+    svg.appendChild(
+      svgEl("text", {
+        x: width / 2,
+        y: height / 2 + 3,
+        "text-anchor": "middle",
+        fill: "#696387",
+        "font-family": "monospace",
+        "font-size": "10",
+        text: emptyText,
+      })
+    );
+    return svg;
+  }
+
+  const padL = 6;
+  const padR = 6;
+  const padT = 10;
+  const padB = 16;
+  const ys = pts.map((p) => p.y);
+  let yMin = minY !== null ? Number(minY) : Math.min(...ys);
+  let yMax = maxY !== null ? Number(maxY) : Math.max(...ys);
+  if (Math.abs(yMax - yMin) < 1e-6) {
+    yMin = Math.max(0, yMin - 0.1);
+    yMax += 0.1;
+  }
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const xOf = (idx) => (pts.length === 1 ? padL + plotW / 2 : padL + (idx / (pts.length - 1)) * plotW);
+  const yOf = (val) => padT + plotH - ((val - yMin) / (yMax - yMin)) * plotH;
+
+  const coords = pts.map((p, idx) => [xOf(idx), yOf(p.y)]);
+  const linePath = coords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const areaPath =
+    `${linePath} L${coords[coords.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} ` +
+    `L${coords[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+
+  svg.appendChild(svgEl("path", { d: areaPath, fill }));
+  svg.appendChild(
+    svgEl("path", {
+      d: linePath,
+      fill: "none",
+      stroke,
+      "stroke-width": "1.8",
+      "stroke-linejoin": "round",
+      "stroke-linecap": "round",
+    })
+  );
+
+  const last = coords[coords.length - 1];
+  const lastVal = pts[pts.length - 1];
+  svg.appendChild(
+    svgEl(
+      "circle",
+      {
+        cx: last[0].toFixed(1),
+        cy: last[1].toFixed(1),
+        r: "3",
+        fill: stroke,
+        stroke: "#07060d",
+        "stroke-width": "1",
+      },
+      svgEl("title", { text: `${lastVal.label}: ${lastVal.y.toFixed(2)}${unit}` })
+    )
+  );
+
+  svg.appendChild(
+    svgEl("text", {
+      x: padL,
+      y: height - 3,
+      fill: "#7c759a",
+      "font-family": "monospace",
+      "font-size": "9",
+      text: `min ${Math.min(...ys).toFixed(2)}${unit}`,
+    })
+  );
+  svg.appendChild(
+    svgEl("text", {
+      x: width - padR,
+      y: height - 3,
+      "text-anchor": "end",
+      fill: "#eae8f5",
+      "font-family": "monospace",
+      "font-size": "9",
+      text: `últ ${lastVal.y.toFixed(2)}${unit}`,
+    })
+  );
+  return svg;
+}
+
+/** Mini-Grafo clicável da Superfície de Ataque (4 camadas reais de `GrafoSuperficieAtaque`). */
+export function renderMiniAttackGraphSVG(grafoPayload, { width = 264, height = 148, onOpenFull = null } = {}) {
+  const svg = svgEl("svg", {
+    className: "chart-svg mini-graph-svg",
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "Mini-grafo de superfície de ataque",
+  });
+  if (typeof onOpenFull === "function") {
+    svg.addEventListener("click", onOpenFull);
+  }
+
+  const grafo = (grafoPayload && grafoPayload.grafo) || grafoPayload || null;
+  const nos = (grafo && Array.isArray(grafo.nos) ? grafo.nos : []).slice(0, 32);
+  const arestas = grafo && Array.isArray(grafo.arestas) ? grafo.arestas : [];
+
+  svg.appendChild(
+    svgEl("rect", {
+      x: "0.5",
+      y: "0.5",
+      width: String(width - 1),
+      height: String(height - 1),
+      rx: "4",
+      fill: "#07060d",
+      stroke: "#281b44",
+      "stroke-width": "1",
+    })
+  );
+
+  if (nos.length === 0) {
+    svg.appendChild(
+      svgEl("text", {
+        x: width / 2,
+        y: height / 2 + 3,
+        "text-anchor": "middle",
+        fill: "#696387",
+        "font-family": "monospace",
+        "font-size": "10",
+        text: "Sem superfície mapeada neste alvo.",
+      })
+    );
+    return svg;
+  }
+
+  const catToCol = {
+    ALVO: 0,
+    PORTA_EXTERNA: 0,
+    SERVICO_VERSAO: 1,
+    CVE_OFFLINE: 1,
+    FLUXO_WEB: 2,
+    LISTENER_INTERNO: 3,
+    PERMISSAO_POSTURA: 3,
+  };
+  const sevColor = {
+    critica: "#ef4444",
+    alta: "#f59e0b",
+    media: "#eab308",
+    info: "#a855f7",
+  };
+  const colNames = ["EXT", "SVC/CVE", "WEB", "INT"];
+  const buckets = [[], [], [], []];
+  for (const n of nos) {
+    const col = catToCol[n.categoria] ?? 0;
+    buckets[col].push(n);
+  }
+
+  const pos = new Map();
+  const padX = 24;
+  const topY = 22;
+  const usableH = height - topY - 12;
+  const stepX = (width - padX * 2) / 3;
+
+  buckets.forEach((b, colIdx) => {
+    const cx = padX + colIdx * stepX;
+    svg.appendChild(
+      svgEl("text", {
+        x: cx.toFixed(1),
+        y: "13",
+        "text-anchor": "middle",
+        fill: "#696387",
+        "font-family": "monospace",
+        "font-size": "8",
+        text: colNames[colIdx],
+      })
+    );
+    const lim = Math.min(b.length, 9);
+    for (let i = 0; i < lim; i += 1) {
+      const cy = lim === 1 ? topY + usableH / 2 : topY + 6 + (i / (lim - 1)) * (usableH - 12);
+      pos.set(b[i].no_id, { x: cx, y: cy, node: b[i] });
+    }
+  });
+
+  for (const e of arestas) {
+    const p1 = pos.get(e.origem_id);
+    const p2 = pos.get(e.destino_id);
+    if (!p1 || !p2) continue;
+    svg.appendChild(
+      svgEl("line", {
+        x1: p1.x.toFixed(1),
+        y1: p1.y.toFixed(1),
+        x2: p2.x.toFixed(1),
+        y2: p2.y.toFixed(1),
+        stroke: "rgba(124,58,237,0.38)",
+        "stroke-width": "1",
+      })
+    );
+  }
+
+  for (const { x, y, node } of pos.values()) {
+    const cor = sevColor[String(node.severidade || "info").toLowerCase()] || "#a855f7";
+    svg.appendChild(
+      svgEl(
+        "circle",
+        {
+          cx: x.toFixed(1),
+          cy: y.toFixed(1),
+          r: node.categoria === "ALVO" ? "5.2" : node.categoria === "CVE_OFFLINE" ? "4.4" : "3.6",
+          fill: cor,
+          stroke: "#07060d",
+          "stroke-width": "1",
+        },
+        svgEl("title", { text: `${node.categoria} · ${node.rotulo}` })
+      )
+    );
+  }
+
+  return svg;
+}

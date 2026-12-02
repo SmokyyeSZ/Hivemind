@@ -37,6 +37,10 @@
           <span class="metric-label">SPORES:</span>
           <span class="metric-value" id="top-spores-cap">0</span>
         </button>
+        <button type="button" class="metric-chip" data-jump-tab="tab-ops" id="chip-ollama-kv" title="Estado Ollama & Warmup KV Cache">
+          <span class="metric-label">KV:</span>
+          <span class="metric-value" id="top-kv-status">...</span>
+        </button>
         <span class="metric-chip metric-static" title="Integridade SQLite WAL">
           <span class="metric-label">DB:</span>
           <span class="metric-value" id="top-db-status">...</span>
@@ -54,18 +58,21 @@
         <button type="button" id="btn-cmd-palette" class="btn btn-purple btn-sm" title="Abrir Command Palette (Ctrl+K)">
           Ctrl+K
         </button>
+        <button type="button" id="btn-global-abort" class="btn btn-abort-global btn-sm" title="Aborto cooperativo imediato (1 clique, auditado em policy_audit_log)">
+          [× ABORT]
+        </button>
       </div>
     </header>
 
     <!-- Corpo Principal: Rail 52px + Palco da Aba Ativa -->
     <div class="workspace-body">
       <nav class="nav-rail" aria-label="Navegação das abas">
-        <button type="button" class="rail-btn rail-btn-deferred" data-tab="tab-ops" title="1 · Operações ReAct (ADR-029)">
+        <button type="button" class="rail-btn" data-tab="tab-ops" title="1 · Operações ReAct Ao Vivo">
           <span class="rail-key">1</span>
           <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 17l6-5-6-5M12 19h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span class="rail-tag">029</span>
+          <span id="rail-ops-badge" class="rail-badge hidden"></span>
         </button>
 
         <button type="button" class="rail-btn active" data-tab="tab-graph" title="2 · Grafo & Superfície">
@@ -114,35 +121,9 @@
       </nav>
 
       <main class="main-stage" id="main-stage">
-        <!-- ABA 1: Operações ReAct (Reservada para ADR-029 — Honestidade Regra 9) -->
-        <section id="tab-ops" class="tab-view" aria-label="Operações ReAct (ADR-029)">
-          <div class="deferred-shell">
-            <div class="panel deferred-card">
-              <div class="panel-header">
-                <span class="panel-title">1 : OPERAÇÕES REACT AO VIVO</span>
-                <span class="status-badge badge-purple">PLANEJADO · ADR-029</span>
-              </div>
-              <div class="panel-body deferred-body">
-                <h2>Console Soberano ReAct Ao Vivo &amp; [× ABORT] chegam na ADR-029</h2>
-                <p class="muted-text">
-                  Conforme o escopo aprovado para a <strong>ADR-028 (Opção B)</strong>, esta versão entrega toda a base
-                  hardened air-gapped e as <strong>Abas 2 a 6</strong> (Grafo Interativo, Dossiês &amp; Diff, Cérebros ML &amp; Academia,
-                  Base CVE Offline &amp; Arsenal e Governança Policy CRUD &amp; Logs). Sob a <strong>Regra 9</strong>, nenhum terminal
-                  simulado ou telemetria fictícia é exibido aqui.
-                </p>
-                <div class="code-box">
-                  <div class="code-box-label">Para executar missões ReAct ativas com Ollama agora (TUI congelada):</div>
-                  <code id="tui-cmd-text">python3 main.py ui --modelo mothermind --modelo-planejador qwen2.5-coder:3b</code>
-                </div>
-                <div class="action-row">
-                  <button type="button" class="btn btn-purple" data-jump-tab="tab-graph">Explorar Grafo &amp; Superfície (Aba 2)</button>
-                  <button type="button" class="btn btn-ghost" data-jump-tab="tab-dossiers">Abrir Dossiês &amp; Diff (Aba 3)</button>
-                  <button type="button" class="btn btn-ghost" data-jump-tab="tab-ml">Auditar Cérebros ML (Aba 4)</button>
-                  <button type="button" class="btn btn-ghost" id="btn-copy-tui-cmd">Copiar comando TUI</button>
-                </div>
-              </div>
-            </div>
-          </div>
+        <!-- ABA 1: Operações ReAct Ao Vivo & Human-on-the-Loop (ADR-029) -->
+        <section id="tab-ops" class="tab-view" aria-label="Operações ReAct Ao Vivo">
+          <div id="ops-root" class="ops-workspace"></div>
         </section>
 
         <!-- ABA 2: Grafo & Superfície (Destaque Visual — Referência 1) -->
@@ -222,15 +203,17 @@
                 </div>
               </div>
 
-              <!-- Barra Inferior Compacta (Referência 1 — Navegação Rápida / Command Jump) -->
-              <div class="panel quickbar-panel">
-                <div class="quickbar-row">
-                  <span class="quickbar-prefix">4 : NAVEGAÇÃO RÁPIDA</span>
-                  <button type="button" class="quickbar-trigger" id="quickbar-cmd-trigger">
-                    command&gt; clique ou pressione Ctrl+K para saltar para dossiê, CVE, nó do grafo ou política...
-                  </button>
-                  <button type="button" class="btn btn-ghost btn-xs" id="btn-graph-open-dossier">Abrir Dossiê Completo →</button>
-                </div>
+              <!-- Barra Inferior Retrátil (Mini-Terminal Soberano conectado à MotherMind Ao Vivo) -->
+              <div class="panel quickbar-panel" id="mini-term-panel">
+                <div id="mini-term-drawer" class="mini-term-drawer hidden" aria-label="Saída do Mini-Terminal Soberano"></div>
+                <form id="mini-term-form" class="quickbar-row mini-term-form">
+                  <span class="quickbar-prefix">4 : MINI-TERMINAL</span>
+                  <input type="text" id="mini-term-input" class="input-field input-sm mini-term-input" placeholder="mother&gt; /status, /analisar &lt;alvo&gt; ou instrução à MotherMind..." autocomplete="off" aria-label="Comando rápido para MotherMind">
+                  <button type="submit" id="mini-term-submit" class="btn btn-purple btn-xs">Enviar</button>
+                  <button type="button" id="btn-mini-term-toggle" class="btn btn-ghost btn-xs" title="Expandir ou recolher saída do Mini-Terminal">▲ Saída</button>
+                  <button type="button" id="btn-mini-term-tab1" class="btn btn-ghost btn-xs" data-jump-tab="tab-ops">Aba 1</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-graph-open-dossier">Abrir Dossiê →</button>
+                </form>
               </div>
             </div>
 

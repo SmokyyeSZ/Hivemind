@@ -15,6 +15,7 @@ import {
 } from "/assets/api.js";
 import { renderProgressBar } from "/assets/charts.js";
 import { AttackGraphController } from "/assets/graph.js";
+import { OpsTabController } from "/assets/tab_ops.js";
 import { DossiersTabController } from "/assets/tab_dossiers.js";
 import {
   CveArsenalTabController,
@@ -38,8 +39,10 @@ const appState = {
   currentGraphId: null,
   currentGraphPayload: null,
   loadedTabs: new Set(),
+  miniDrawerOpen: false,
 };
 
+let opsCtrl = null;
 let graphCtrl = null;
 let dossiersCtrl = null;
 let mlCtrl = null;
@@ -64,6 +67,7 @@ function setActiveTab(tabId, { forceReload = false } = {}) {
   }
   if (!appState.loadedTabs.has(tabId) || forceReload) {
     appState.loadedTabs.add(tabId);
+    if (tabId === "tab-ops" && opsCtrl) opsCtrl.load();
     if (tabId === "tab-dossiers" && dossiersCtrl) dossiersCtrl.load();
     if (tabId === "tab-ml" && mlCtrl) mlCtrl.load();
     if (tabId === "tab-cve" && cveCtrl) cveCtrl.load();
@@ -108,8 +112,16 @@ function renderTopbarAndSidebar(ov) {
   // Topbar
   const badgeMode = document.getElementById("badge-mode");
   if (badgeMode) {
-    badgeMode.textContent = ov.modo_somente_leitura ? "SOMENTE LEITURA" : "WAL RO+CRUD";
-    badgeMode.className = `status-badge ${ov.modo_somente_leitura ? "badge-amber" : "badge-emerald"}`;
+    if (ov.modo_somente_leitura) {
+      badgeMode.textContent = "SOMENTE LEITURA";
+      badgeMode.className = "status-badge badge-amber";
+    } else if (stateSession.opsAtivo || ov.ops_ativo) {
+      badgeMode.textContent = "OPERACIONAL AO VIVO";
+      badgeMode.className = "status-badge badge-emerald";
+    } else {
+      badgeMode.textContent = "WAL RO+CRUD";
+      badgeMode.className = "status-badge badge-emerald";
+    }
   }
   const mlEl = document.getElementById("top-ml-status");
   if (mlEl) mlEl.textContent = sd.status || "OK";
@@ -120,11 +132,19 @@ function renderTopbarAndSidebar(ov) {
   const cveEl = document.getElementById("top-cve-count");
   if (cveEl) cveEl.textContent = String((ov.cve_resumo && ov.cve_resumo.total_cves) || 0);
   const spEl = document.getElementById("top-spores-cap");
-  if (spEl) spEl.textContent = `MAX ${cfg.max_spores || 4} · POL ${pol.ativas || 0}`;
+  if (spEl) {
+    if (ov.ops_resumo) {
+      spEl.textContent = `${ov.ops_resumo.spores_executando}/${ov.ops_resumo.max_spores}${ov.ops_resumo.colonia_pausada ? " PAUS" : ""} · POL ${pol.ativas || 0}`;
+    } else {
+      spEl.textContent = `MAX ${cfg.max_spores || 4} · POL ${pol.ativas || 0}`;
+    }
+  }
   const dbEl = document.getElementById("top-db-status");
   if (dbEl) dbEl.textContent = ov.db_integridade_ok ? "OK" : "CHECK";
   const footDb = document.getElementById("footer-db-path");
   if (footDb) footDb.textContent = `DB: ${ov.db_path || ""}`;
+  updateTopbarKvAndAbort(null);
+  if (opsCtrl) opsCtrl.updateOverview(ov);
 
   // Sidebar Esquerda (Aba 2 — Tríade ML)
   const mlBadge = document.getElementById("side-ml-badge");
@@ -216,7 +236,7 @@ function renderTopbarAndSidebar(ov) {
   }
 }
 
-async function refreshGlobalData({ reloadGraph = false } = {}) {
+async function refreshGlobalData({ reloadGraph = false, selectGraphId = null } = {}) {
   const [ov, dList] = await Promise.all([
     apiRequest("/api/overview"),
     apiRequest("/api/dossies?limit=120"),
@@ -232,16 +252,158 @@ async function refreshGlobalData({ reloadGraph = false } = {}) {
       sel.appendChild(
         el("option", {
           value: d.id,
-          selected: Number(d.id) === Number(appState.currentGraphId),
+          selected: Number(d.id) === Number(selectGraphId || appState.currentGraphId),
           text: `#${d.id} · ${d.alvo_canonico} (R=${Number(d.risco_score || 0).toFixed(2)}, CVEs=${d.cves_count})`,
         })
       );
     }
   }
 
-  if (appState.dossiesList.length > 0 && (!appState.currentGraphId || reloadGraph)) {
-    const targetId = appState.currentGraphId || appState.dossiesList[0].id;
+  if (appState.dossiesList.length > 0 && (!appState.currentGraphId || reloadGraph || selectGraphId)) {
+    const targetId = selectGraphId || appState.currentGraphId || appState.dossiesList[0].id;
     await loadGraphForDossier(targetId);
+  }
+}
+
+function updateTopbarKvAndAbort(tick) {
+  const kvEl = document.getElementById("top-kv-status");
+  const abortBtn = document.getElementById("btn-global-abort");
+  const spEl = document.getElementById("top-spores-cap");
+  const railBadge = document.getElementById("rail-ops-badge");
+
+  const opsAtivo = Boolean(stateSession.opsAtivo || (tick && tick.ativo));
+  const wu = (tick && tick.warmup) || stateSession.warmup || {};
+  const stWu = String(wu.status || (opsAtivo ? "pendente" : "desativado_ro"));
+
+  if (kvEl) {
+    if (!opsAtivo) {
+      kvEl.textContent = "RO";
+    } else if (stWu === "pronto") {
+      const tok = tick && tick.modelos && Number(tick.modelos.tok_s_ultimo || 0) > 0
+        ? ` · ${Number(tick.modelos.tok_s_ultimo).toFixed(1)}t/s`
+        : "";
+      kvEl.textContent = `PRONTO${tok}`;
+    } else if (stWu === "aviso") {
+      kvEl.textContent = "AVISO";
+    } else {
+      kvEl.textContent = "AQUECENDO…";
+    }
+  }
+
+  if (spEl && tick && tick.colonia) {
+    const c = tick.colonia;
+    const polN = (tick.escudo_rta && tick.escudo_rta.politicas_ativas) || 0;
+    spEl.textContent = `${c.spores_executando}/${c.max_spores}${c.pausado ? " PAUS" : ""} · POL ${polN}`;
+  }
+
+  if (abortBtn) {
+    abortBtn.disabled = !opsAtivo;
+    abortBtn.classList.toggle("abort-active", Boolean(tick && tick.processando));
+  }
+
+  if (railBadge) {
+    const temDelib = Boolean(tick && tick.deliberacao_pendente);
+    const emProc = Boolean(tick && tick.processando);
+    if (temDelib) {
+      railBadge.textContent = "!";
+      railBadge.className = "rail-badge rail-badge-amber";
+    } else if (emProc && appState.activeTab !== "tab-ops") {
+      railBadge.textContent = "●";
+      railBadge.className = "rail-badge rail-badge-purple";
+    } else {
+      railBadge.textContent = "";
+      railBadge.className = "rail-badge hidden";
+    }
+  }
+}
+
+function renderMiniTerminalDrawer(summary) {
+  const drawer = document.getElementById("mini-term-drawer");
+  const input = document.getElementById("mini-term-input");
+  const submit = document.getElementById("mini-term-submit");
+  if (input && submit) {
+    const ro = !summary.opsAtivo;
+    input.disabled = ro;
+    submit.disabled = ro || Boolean(summary.abortoEmDesarme);
+    if (ro) {
+      input.placeholder = "Mini-Terminal desativado em --somente-leitura (use Ctrl+K para navegar).";
+    } else if (summary.deliberacaoPendente) {
+      input.placeholder = "Portão Soberano aguarda escolha (1..4 ou cancelar)...";
+    } else if (summary.processando) {
+      input.placeholder = "MotherMind executando turno... (use [× ABORT] para interromper)";
+    } else {
+      input.placeholder = "mother> /status, /analisar <alvo> ou instrução à MotherMind...";
+    }
+  }
+  if (!drawer) return;
+  clearNode(drawer);
+
+  const cards = summary.cards || {};
+  const strip = el(
+    "div",
+    { className: "mini-react-row" },
+    el(
+      "span",
+      { className: "mini-react-pill pill-thought" },
+      `THOUGHT: ${((cards.thought && (cards.thought.justificativa || cards.thought.texto)) || "ocioso").slice(0, 72)}`
+    ),
+    el(
+      "span",
+      { className: "mini-react-pill pill-action" },
+      `ACTION: ${((cards.action && ((cards.action.argv || []).join(" ") || cards.action.ferramenta)) || "ocioso").slice(0, 72)}`
+    ),
+    el(
+      "span",
+      { className: "mini-react-pill pill-obs" },
+      `OBS: ${cards.observation ? `rc=${cards.observation.rc} (${Number(cards.observation.duracao_ms || 0).toFixed(0)}ms)` : "ocioso"}`
+    )
+  );
+  drawer.appendChild(strip);
+
+  if (summary.deliberacaoPendente) {
+    const delib = summary.deliberacaoPendente;
+    const rowBtns = el("div", { className: "action-row mini-delib-row" });
+    rowBtns.appendChild(el("span", { className: "status-badge badge-amber", text: "ESCOLHA 1..4" }));
+    for (const op of delib.opcoes || []) {
+      rowBtns.appendChild(
+        el("button", {
+          type: "button",
+          className: `btn btn-xs ${op.recomendada ? "btn-purple" : "btn-ghost"}`,
+          text: `${op.indice}. ${op.rotulo.slice(0, 32)}`,
+          onClick: () => opsCtrl && opsCtrl.submitPrompt(String(op.indice)),
+        })
+      );
+    }
+    rowBtns.appendChild(
+      el("button", {
+        type: "button",
+        className: "btn btn-crimson btn-xs",
+        text: "Cancelar",
+        onClick: () => opsCtrl && opsCtrl.submitPrompt("cancelar"),
+      })
+    );
+    drawer.appendChild(rowBtns);
+  }
+
+  const lt = summary.lastTurn;
+  if (lt) {
+    drawer.appendChild(
+      el(
+        "div",
+        { className: "mini-last-turn mono" },
+        el("span", { className: "audit-action", text: `#${lt.turno_id} ${lt.texto_enviado || lt.texto_original || ""} → ` }),
+        el("span", { text: (lt.resumo_texto || "Executando...").slice(0, 260) })
+      )
+    );
+  } else {
+    drawer.appendChild(
+      el("div", {
+        className: "muted-text mono",
+        text: summary.opsAtivo
+          ? "Nenhum turno enviado ainda nesta sessão."
+          : "Modo --somente-leitura ativo (motor LLM não instanciado).",
+      })
+    );
   }
 }
 
@@ -258,12 +420,15 @@ function setupCommandPalette() {
   const buildCommands = (q) => {
     const ql = String(q || "").trim().toLowerCase();
     const cmds = [
-      { label: "Aba 1 · Operações ReAct (ADR-029)", hint: "Tecla 1", run: () => setActiveTab("tab-ops") },
+      { label: "Aba 1 · Operações ReAct Ao Vivo", hint: "Tecla 1", run: () => setActiveTab("tab-ops") },
       { label: "Aba 2 · Grafo & Superfície", hint: "Tecla 2", run: () => setActiveTab("tab-graph") },
       { label: "Aba 3 · Dossiês & Análise Profunda", hint: "Tecla 3", run: () => setActiveTab("tab-dossiers") },
       { label: "Aba 4 · Cérebros ML & Academia", hint: "Tecla 4", run: () => setActiveTab("tab-ml") },
       { label: "Aba 5 · Base CVE Offline & Arsenal", hint: "Tecla 5", run: () => setActiveTab("tab-cve") },
       { label: "Aba 6 · Governança Policy CRUD & Logs", hint: "Tecla 6", run: () => setActiveTab("tab-gov") },
+      { label: "Abortar operação ativa [× ABORT]", hint: "Kill-Switch", run: () => opsCtrl && opsCtrl.triggerAbort("CMD_PALETTE_ABORT") },
+      { label: "Pausar Colônia de Spores", hint: "Colônia", run: () => opsCtrl && opsCtrl.pauseColony() },
+      { label: "Retomar Colônia de Spores", hint: "Colônia", run: () => opsCtrl && opsCtrl.resumeColony() },
       { label: "Atualizar telemetria (?mode=ro)", hint: "Refresh", run: () => refreshGlobalData({ reloadGraph: true }) },
     ];
     for (const d of appState.dossiesList.slice(0, 20)) {
@@ -339,8 +504,8 @@ function setupCommandPalette() {
     if (e.target === modal) closePalette();
   });
 
-  document.getElementById("btn-cmd-palette").addEventListener("click", openPalette);
-  document.getElementById("quickbar-cmd-trigger").addEventListener("click", openPalette);
+  const btnPal = document.getElementById("btn-cmd-palette");
+  if (btnPal) btnPal.addEventListener("click", openPalette);
 
   return { openPalette, closePalette };
 }
@@ -354,19 +519,48 @@ function bindGlobalUi(palette) {
     btn.addEventListener("click", () => setActiveTab(btn.dataset.jumpTab));
   });
 
-  // Botão copiar comando TUI (Aba 1)
-  const copyTui = document.getElementById("btn-copy-tui-cmd");
-  if (copyTui) {
-    copyTui.addEventListener("click", () => {
-      const txt = document.getElementById("tui-cmd-text").textContent;
-      copyText(txt, "Comando TUI copiado.");
+  // Botão global [× ABORT] (1 clique imediato, sem modal bloqueante)
+  const abortBtn = document.getElementById("btn-global-abort");
+  if (abortBtn) {
+    abortBtn.addEventListener("click", () => {
+      if (opsCtrl) opsCtrl.triggerAbort("TOPBAR_ABORT_BUTTON");
+    });
+  }
+
+  // Mini-Terminal retrátil da Aba 2
+  const miniForm = document.getElementById("mini-term-form");
+  const miniInput = document.getElementById("mini-term-input");
+  const miniDrawer = document.getElementById("mini-term-drawer");
+  const miniToggle = document.getElementById("btn-mini-term-toggle");
+  const setMiniDrawerOpen = (open) => {
+    appState.miniDrawerOpen = Boolean(open);
+    if (miniDrawer) miniDrawer.classList.toggle("hidden", !appState.miniDrawerOpen);
+    if (miniToggle) miniToggle.textContent = appState.miniDrawerOpen ? "▼ Saída" : "▲ Saída";
+    if (graphCtrl) {
+      window.requestAnimationFrame(() => {
+        if (!graphCtrl._userMoved) graphCtrl.fitToView({ animate: false });
+      });
+    }
+  };
+  if (miniToggle) {
+    miniToggle.addEventListener("click", () => setMiniDrawerOpen(!appState.miniDrawerOpen));
+  }
+  if (miniForm && miniInput) {
+    miniForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const txt = String(miniInput.value || "").trim();
+      if (!txt || !opsCtrl) return;
+      setMiniDrawerOpen(true);
+      const ok = await opsCtrl.submitPrompt(txt);
+      if (ok) miniInput.value = "";
     });
   }
 
   // Botão refresh global
   document.getElementById("btn-refresh-all").addEventListener("click", async () => {
     await refreshGlobalData({ reloadGraph: true });
-    if (appState.activeTab !== "tab-graph") {
+    if (opsCtrl) await opsCtrl.load();
+    if (appState.activeTab !== "tab-graph" && appState.activeTab !== "tab-ops") {
       setActiveTab(appState.activeTab, { forceReload: true });
     }
     showToast("Telemetria atualizada (?mode=ro).", "ok", 2200);
@@ -501,6 +695,15 @@ async function bootstrap() {
   }
 
   const ws = document.getElementById("graph-workspace");
+  opsCtrl = new OpsTabController({
+    rootEl: document.getElementById("ops-root"),
+    onOpenDossierInGraph: (id) => openDossierInGraph(id),
+    onOpenDossierInTab3: (id) => openDossierInTab3(id),
+    onTelemetryUpdated: (tick) => updateTopbarKvAndAbort(tick),
+    onDossierCreated: (id) => refreshGlobalData({ reloadGraph: true, selectGraphId: id }),
+    onMiniUpdated: (summary) => renderMiniTerminalDrawer(summary),
+  });
+
   graphCtrl = new AttackGraphController({
     svgElRef: document.getElementById("attack-graph-svg"),
     wrapElRef: document.getElementById("graph-canvas-wrap"),
@@ -539,12 +742,17 @@ async function bootstrap() {
     btnObs.disabled = true;
   }
 
-  await refreshGlobalData({ reloadGraph: true });
-
+  // Aba inicial inteligente: respeita #hash explícito; senão Aba 1 em modo ativo e Aba 2 em --somente-leitura
   const initialHash = String(window.location.hash || "").replace(/^#/, "");
-  if (Object.values(TAB_KEYS).includes(initialHash) && initialHash !== "tab-graph") {
-    setActiveTab(initialHash);
-  }
+  const defaultTab = stateSession.opsAtivo && !stateSession.modoSomenteLeitura ? "tab-ops" : "tab-graph";
+  const chosenTab = Object.values(TAB_KEYS).includes(initialHash) ? initialHash : defaultTab;
+
+  await Promise.all([
+    refreshGlobalData({ reloadGraph: true }),
+    opsCtrl.load(),
+  ]);
+  appState.loadedTabs.add("tab-ops");
+  setActiveTab(chosenTab);
 
   conectarSSE({
     onStatus: (online) => {
@@ -555,6 +763,7 @@ async function bootstrap() {
       }
     },
     onEvent: (evName, payload) => {
+      if (opsCtrl) opsCtrl.handleSseEvent(evName, payload);
       if (mlCtrl) mlCtrl.handleSseEvent(evName, payload);
       if (evName === "policy_updated" || evName === "cve_imported" || evName === "ml_updated") {
         refreshGlobalData();

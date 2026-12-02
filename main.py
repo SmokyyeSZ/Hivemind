@@ -3331,11 +3331,16 @@ def _cmd_lab(args: argparse.Namespace) -> int:
 
 
 def _cmd_web(args: argparse.Namespace) -> int:
-    """Inicia o servidor local hardened (127.0.0.1) do HIVEMIND Command Center (ADR-028)."""
+    """Inicia o servidor local hardened (127.0.0.1) do HIVEMIND Command Center (ADR-028/ADR-029)."""
     import threading
     import webbrowser
     from Core.web_api_dados import resolver_caminho_db_padrao
-    from Core.web_command_center import PORTA_PADRAO_WEB, criar_servidor_command_center
+    from Core.web_command_center import (
+        PORTA_PADRAO_WEB,
+        criar_servidor_command_center,
+        validar_host_loopback_estrito,
+    )
+    from Core.web_ops_bridge import BridgeOperacionalWeb
 
     usar_json = bool(getattr(args, "json", False))
     host = str(getattr(args, "host", "127.0.0.1") or "127.0.0.1").strip()
@@ -3348,6 +3353,12 @@ def _cmd_web(args: argparse.Namespace) -> int:
     vault_dir = getattr(args, "vault", None)
     logs_dir = getattr(args, "logs_dir", None)
     duracao_s = getattr(args, "duracao_s", None)
+    max_spores = getattr(args, "max_spores", None)
+
+    try:
+        host = validar_host_loopback_estrito(host)
+    except ValueError as exc:
+        return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO)
 
     if not os.path.isfile(db_resolvido):
         return _emitir_erro_estruturado(
@@ -3357,6 +3368,18 @@ def _cmd_web(args: argparse.Namespace) -> int:
             CodigoSaidaCLI.ERRO_OPERACIONAL,
             db_path=db_resolvido,
         )
+
+    mother: Optional[MotherMind] = None
+    if not somente_leitura:
+        # Fail-Fast obrigatório: valida Ollama em 127.0.0.1:11434 (ou --gguf) ANTES de abrir HTTP/navegador
+        args.db = db_resolvido
+        mother, cod_boot = _instanciar_mothermind_cli(args, "web", silencioso=True)
+        if mother is None:
+            if not usar_json:
+                sys.stderr.write(
+                    "[HIVEMIND-WEB] Dica: para inspeção passiva (Abas 2-6) sem Ollama ativo, use '--somente-leitura'.\n"
+                )
+            return cod_boot
 
     srv = None
     timer_abrir: Optional[threading.Timer] = None
@@ -3373,42 +3396,79 @@ def _cmd_web(args: argparse.Namespace) -> int:
             logs_dir=logs_dir,
             vault_dir=vault_dir,
         )
+        if mother is not None:
+            bridge = BridgeOperacionalWeb(
+                mother=mother,
+                sse=srv.sse,
+                db_path=db_resolvido,
+                logs_dir=logs_dir,
+                max_spores=int(max_spores) if max_spores is not None else None,
+                possui_mother=True,
+            )
+            srv.bridge_ops = bridge
+            bridge.iniciar()
+            mother = None
     except ValueError as exc:
+        if srv is not None:
+            srv.encerrar()
+        if mother is not None:
+            mother.fechar()
         return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO)
     except OSError as exc:
+        if srv is not None:
+            srv.encerrar()
+        if mother is not None:
+            mother.fechar()
+        return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL)
+    except Exception as exc:
+        if srv is not None:
+            srv.encerrar()
+        if mother is not None:
+            mother.fechar()
         return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL)
 
+    ops_ativo = bool(srv.bridge_ops is not None and not srv.modo_somente_leitura)
+    mods_llm = srv.bridge_ops.obter_modelos_llm() if ops_ativo else {"principal": "", "planejador": ""}
     info_boot = {
         "status": "ONLINE",
-        "escopo": "ADR-028 (Abas 2-6 · Base Hardened)",
+        "escopo": "ADR-029 (Command Center Completo · Abas 1-6)",
         "host": srv.host_bind,
         "port": srv.porta_ativa,
         "url_base": srv.url_base,
         "url_autenticada": srv.url_autenticada,
         "db_path": srv.db_path,
         "modo_somente_leitura": srv.modo_somente_leitura,
+        "ops_ativo": ops_ativo,
+        "modelo_llm": mods_llm["principal"],
+        "modelo_planejador": mods_llm["planejador"],
     }
 
     if usar_json:
         _emitir_saida(info_boot, usar_json=True)
     else:
-        modo_lbl = "SOMENTE-LEITURA (?mode=ro)" if somente_leitura else "WAL RO + CRUD AUDITADO"
-        _emitir_saida(
-            "\n".join(
-                [
-                    "======================================================================",
-                    "  HIVEMIND COMMAND CENTER — LOCAL AIR-GAPPED HARDENED (ADR-028)",
-                    "======================================================================",
-                    f"  URL Autenticada : {srv.url_autenticada}",
-                    f"  Banco SQLite    : {srv.db_path}",
-                    f"  Modo            : {modo_lbl}",
-                    "  Segurança       : 127.0.0.1 | Cookie HttpOnly+Strict | CSRF | CSP",
-                    "  Atalho          : Pressione Ctrl+C para encerrar com segurança.",
-                    "======================================================================",
-                ]
-            ),
-            usar_json=False,
+        modo_lbl = (
+            "SOMENTE-LEITURA (?mode=ro · LLM desativado)"
+            if somente_leitura
+            else f"OPERACIONAL AO VIVO (ReAct + SSE + [× ABORT] · LLM={mods_llm['principal'] or 'ollama'})"
         )
+        linhas_banner = [
+            "======================================================================",
+            "  HIVEMIND COMMAND CENTER — LOCAL AIR-GAPPED HARDENED (ADR-029)",
+            "======================================================================",
+            f"  URL Autenticada : {srv.url_autenticada}",
+            f"  Banco SQLite    : {srv.db_path}",
+            f"  Modo            : {modo_lbl}",
+        ]
+        if mods_llm["planejador"]:
+            linhas_banner.append(f"  Dual-Model      : principal={mods_llm['principal']} | plan={mods_llm['planejador']}")
+        linhas_banner.extend(
+            [
+                "  Segurança       : 127.0.0.1 | Cookie HttpOnly+Strict | CSRF | CSP",
+                "  Atalho          : Pressione Ctrl+C para encerrar com segurança.",
+                "======================================================================",
+            ]
+        )
+        _emitir_saida("\n".join(linhas_banner), usar_json=False)
 
     def _abrir_browser() -> None:
         try:
@@ -3662,15 +3722,16 @@ def construir_parser() -> argparse.ArgumentParser:
     p_web = sub.add_parser(
         "web",
         aliases=("studio",),
-        help="HIVEMIND Command Center (Web Local Air-Gapped em 127.0.0.1 — ADR-028).",
+        help="HIVEMIND Command Center (Web Local Air-Gapped em 127.0.0.1 — ADR-029).",
     )
     p_web.add_argument("--host", default="127.0.0.1", help="Endereço IPv4 loopback estrito (padrão: 127.0.0.1).")
     p_web.add_argument("--port", type=int, default=None, help="Porta TCP local (padrão inteligente: 18787..18807).")
     p_web.add_argument("--db", default=None, help="Caminho do banco SQLite WAL (padrão: hivemind.db local).")
+    p_web.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial da colônia ativa.")
     p_web.add_argument(
         "--somente-leitura",
         action="store_true",
-        help="Bloqueia todas as mutações (Policy CRUD, importação CVE, rollback e calibração).",
+        help="Inspeção passiva (?mode=ro): não instancia LLM e bloqueia mutações/comandos ativos.",
     )
     p_web.add_argument(
         "--sem-abrir-navegador",
@@ -3681,6 +3742,7 @@ def construir_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
     p_web.add_argument("--duracao-s", dest="duracao_s", type=float, default=None, help="Encerra automaticamente após N segundos.")
     p_web.add_argument("--json", action="store_true", help="Emite JSON de inicialização sem abrir o navegador.")
+    _adicionar_flags_llm(p_web, True, modo_padrao="ollama")
 
     return parser
 

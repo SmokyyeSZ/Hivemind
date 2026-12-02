@@ -8,8 +8,11 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 export const stateSession = {
   csrfToken: "",
   modoSomenteLeitura: false,
+  opsAtivo: false,
   dbPath: "",
   urlBase: "",
+  warmup: null,
+  modelosLlm: { principal: "", planejador: "" },
 };
 
 /** Remove todos os filhos de um nó DOM com segurança. */
@@ -124,8 +127,11 @@ export async function carregarSessao() {
   const data = await apiRequest("/api/session");
   stateSession.csrfToken = String(data.csrf_token || "");
   stateSession.modoSomenteLeitura = Boolean(data.modo_somente_leitura);
+  stateSession.opsAtivo = Boolean(data.ops_ativo);
   stateSession.dbPath = String(data.db_path || "");
   stateSession.urlBase = String(data.url_base || "");
+  stateSession.warmup = data.warmup || null;
+  stateSession.modelosLlm = data.modelos_llm || { principal: "", planejador: "" };
   return data;
 }
 
@@ -158,6 +164,15 @@ export function conectarSSE(handlers = {}) {
       "cve_imported",
       "ml_updated",
       "obsidian_exported",
+      "react_turn_start",
+      "react_thought",
+      "react_action",
+      "react_observation",
+      "react_deliberation",
+      "react_final",
+      "telemetry_tick",
+      "warmup_status",
+      "ops_abort",
     ]) {
       es.addEventListener(evName, (evt) => {
         let parsed = {};
