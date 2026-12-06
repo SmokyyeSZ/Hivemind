@@ -942,6 +942,7 @@ class MotorMLTaticasYuki:
         bloqueio_waf_ou_prereq: bool = False,
         provas_validacao_verificadas: int = 0,
         armadilha_acionada: bool = False,
+        tatica_id: str = "",
     ) -> float:
         """Calcula recompensa tática R_yuki in [-1.0, +1.0] premiando informação nova e provas verificadas."""
         if armadilha_acionada:
@@ -950,6 +951,11 @@ class MotorMLTaticasYuki:
             return -0.75
         if not sucesso_execucao:
             return -0.55
+        if (
+            str(tatica_id or "").strip() == "validacao_ofensiva_controlada"
+            and int(provas_validacao_verificadas) <= 0
+        ):
+            return -0.35 if redundante else -0.15
         ganho = (
             0.35 * min(1.0, max(0, int(novas_portas_open)) / 2.0)
             + 0.30 * min(1.0, max(0, int(novas_portas_filtered)) / 2.0)

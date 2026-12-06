@@ -154,10 +154,18 @@ class CoordenadorTriadeML:
         rate_limit_policy: int = 0,
         timeout_max_policy: float = 0.0,
         acesso_interno_opt_in: bool = False,
+        porta_alvo_explicita: Optional[int] = None,
     ) -> Tuple[EstadoSituacionalAlvo, ContextoFerramentaML]:
         alvo_s = _extrair_host_canonico_ml(alvo_missao)
         eh_local, eh_priv = _eh_local_ou_privado(alvo_s)
-        eh_local_eff = bool(eh_local or (acesso_interno_opt_in and _eh_loopback_estrito(alvo_s)))
+        porta_exp = (
+            int(porta_alvo_explicita)
+            if (porta_alvo_explicita is not None and 1 <= int(porta_alvo_explicita) <= 65535)
+            else None
+        )
+        # Em modo aplicação isolada (`host:porta` sem SSH/opt-in), NÃO tratar o hospedeiro como LOCAL_OS
+        modo_app_isolada = bool(porta_exp is not None and not ssh_disponivel and not acesso_interno_opt_in)
+        eh_local_eff = False if modo_app_isolada else bool(eh_local or (acesso_interno_opt_in and _eh_loopback_estrito(alvo_s)))
         eps = list((mapa_endpoints_ext or {}).values())
         n_open = 0
         n_filt_exp = 0
@@ -171,6 +179,10 @@ class CoordenadorTriadeML:
         portas_http_cands: List[Tuple[int, str, bool]] = []
         portas_abertas_lista: List[int] = []
         portas_pendentes_enum: List[int] = []
+        _portas_http_conhecidas = (
+            80, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8088, 8888, 9000, 15656, 18085, 25656
+        )
+        _portas_https_conhecidas = (443, 8443, 8444, 9443)
 
         for ep in eps:
             est = str(getattr(ep, "estado_porta", "open") or "open").lower()
@@ -188,11 +200,15 @@ class CoordenadorTriadeML:
                 if (not versao_ep and not banner_ep) and 1 <= porta <= 65535 and porta not in portas_pendentes_enum:
                     portas_pendentes_enum.append(porta)
             ja_audit_web = bool((versao_ep or banner_ep) and rotas_ep)
-            if porta in (80, 8000, 8008, 8080, 8081, 8088, 8888, 9000, 3000, 5000, 15656, 18085, 25656) or ("http" in srv and "https" not in srv):
+            if (
+                porta in _portas_http_conhecidas
+                or ("http" in srv and "https" not in srv)
+                or ("http/" in banner_ep.lower())
+            ):
                 tem_http = True
                 if est != "filtered" and 1 <= porta <= 65535:
                     portas_http_cands.append((porta, "http", ja_audit_web))
-            if porta in (443, 8443, 8444, 9443) or "https" in srv or "ssl" in srv or "tls" in srv:
+            if porta in _portas_https_conhecidas or "https" in srv or "ssl" in srv or "tls" in srv:
                 tem_https = True
                 if est != "filtered" and 1 <= porta <= 65535:
                     portas_http_cands.append((porta, "https", ja_audit_web))
@@ -203,6 +219,21 @@ class CoordenadorTriadeML:
             sw = getattr(ep, "superficie_web_resumo", None)
             if isinstance(sw, Mapping) and (sw.get("waf_detectado") or int(sw.get("http_403_count", 0) or 0) >= 3):
                 waf_sinal = 1.0
+
+        # Semente de contexto quando alvo explicita `host:porta` (ex.: 127.0.0.1:3000)
+        if porta_exp is not None:
+            if porta_exp not in portas_abertas_lista and not eps:
+                portas_pendentes_enum.append(porta_exp)
+            if porta_exp > 1024:
+                tem_altos = True
+            if porta_exp in _portas_https_conhecidas:
+                tem_https = True
+                if not any(c[0] == porta_exp for c in portas_http_cands):
+                    portas_http_cands.insert(0, (porta_exp, "https", False))
+            elif porta_exp in _portas_http_conhecidas:
+                tem_http = True
+                if not any(c[0] == porta_exp for c in portas_http_cands):
+                    portas_http_cands.insert(0, (porta_exp, "http", False))
 
         # Rotação multi-porta: prioriza porta HTTP/HTTPS ainda sem banner+rotas auditados (ex.: 8000 -> 15656)
         tem_web_pendente = False
@@ -487,13 +518,23 @@ class CoordenadorTriadeML:
                 "detalhes": detalhes_q,
             }
 
-        evidencias_tot = (
-            max(0, int(novas_portas_open))
-            + max(0, int(novas_portas_filtered))
-            + max(0, int(novos_banners_ou_rotas))
-            + max(0, int(novos_sockets_internos))
-            + max(0, int(provas_validacao_verificadas)) * 2
+        eh_validacao_vazia = bool(
+            (t_id == "validacao_ofensiva_controlada" or Path(str(ferramenta or "")).stem.lower() == "validador_ofensivo")
+            and int(provas_validacao_verificadas) <= 0
         )
+        if eh_validacao_vazia:
+            novas_portas_open = 0
+            novas_portas_filtered = 0
+            novos_banners_ou_rotas = 0
+            evidencias_tot = 0
+        else:
+            evidencias_tot = (
+                max(0, int(novas_portas_open))
+                + max(0, int(novas_portas_filtered))
+                + max(0, int(novos_banners_ou_rotas))
+                + max(0, int(novos_sockets_internos))
+                + max(0, int(provas_validacao_verificadas)) * 2
+            )
         sucesso_exec = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
 
         eh_redundante = bool(t_id in estado.taticas_ja_executadas and evidencias_tot == 0)
@@ -514,6 +555,7 @@ class CoordenadorTriadeML:
                 redundante=eh_redundante,
                 flags_culpadas=flags_culpadas,
                 opsec_cadencia_reduzida=opsec_cadencia_reduzida,
+                validacao_sem_provas=eh_validacao_vazia,
             )
             r_nyth = float(res_nyth.get("recompensa", 0.0))
 
@@ -531,6 +573,7 @@ class CoordenadorTriadeML:
                 bloqueio_waf_ou_prereq=bloqueio_prereq,
                 provas_validacao_verificadas=provas_validacao_verificadas,
                 armadilha_acionada=armadilha_acionada,
+                tatica_id=t_id,
             )
             res_yuki = yuki_ml.registrar_episodio(
                 estado=estado,

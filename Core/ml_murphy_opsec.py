@@ -71,10 +71,41 @@ BRIER_ATENCAO_MURPHY: float = 0.45
 TIMEOUT_TETO_ENGENHARIA_OPSEC_S: float = 240.0
 
 _PREFIXOS_TEMP_HIVEMIND: Tuple[str, ...] = ("hm_ssh_askpass_", "hm_ssh_ctrl_")
-_RE_HTTP_429 = re.compile(r"\b(?:429|too many requests|rate[- ]?limit)\b", re.IGNORECASE)
-_RE_HTTP_403 = re.compile(r"\b(?:403|forbidden)\b", re.IGNORECASE)
+_RE_KV_429_POS = re.compile(
+    r"(?:^|[\s,;|(\[])(?:http_)?429\s*[:=]\s*([1-9]\d*)\b",
+    re.IGNORECASE,
+)
+_RE_KV_403_POS = re.compile(
+    r"(?:^|[\s,;|(\[])(?:http_)?403\s*[:=]\s*([1-9]\d*)\b",
+    re.IGNORECASE,
+)
+_RE_KV_WAF_POS = re.compile(
+    r"(?:^|[\s,;|(\[])(?:waf|waf_detectado)\s*[:=]\s*(?:true|1|yes|sim)\b",
+    re.IGNORECASE,
+)
+_RE_KV_ARMADILHA_POS = re.compile(
+    r"(?:^|[\s,;|(\[])(?:armadilha|armadilha_detectada)\s*[:=]\s*(?:true|1|yes|sim)\b",
+    re.IGNORECASE,
+)
+_RE_KV_SINAIS_STRIP = re.compile(
+    r"(?:^|[\s,;|(\[])(?:(?:http_)?(?:429|403)\s*[:=]\s*\d+|"
+    r"(?:waf|waf_detectado|armadilha|armadilha_detectada)\s*[:=]\s*(?:true|false|0|1|yes|no|sim|nao))\b",
+    re.IGNORECASE,
+)
+_RE_HTTP_429 = re.compile(
+    r"(?:HTTP/\d(?:\.\d)?\s+429\b|\bStatus\s*[:=]\s*429\b|\bcode\s*[:=]\s*429\b|"
+    r"\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b|\brate[- ]?limit(?:ed|ing|er)?\b)",
+    re.IGNORECASE,
+)
+_RE_HTTP_403 = re.compile(
+    r"(?:HTTP/\d(?:\.\d)?\s+403\b|\bStatus\s*[:=]\s*403\b|\bcode\s*[:=]\s*403\b|"
+    r"\b403\s+forbidden\b|\bforbidden\b)",
+    re.IGNORECASE,
+)
 _RE_WAF_SINAL = re.compile(
-    r"\b(?:waf|cloudflare|cf-ray|akamai|mod_security|modsecurity|access denied|blocked by)\b",
+    r"(?:\bcloudflare\b|\bcf-ray\b|\bakamai\b|\bmod_security\b|\bmodsecurity\b|"
+    r"\baccess\s+denied\b|\bblocked\s+by\b|\bx-waf\b|"
+    r"\bwaf\s+(?:block(?:ed|ing)?|detect(?:ed|ado)?|trigger(?:ed)?|alert|intercep|ativo))",
     re.IGNORECASE,
 )
 _RE_SSH_NEG = re.compile(r"(?:permission denied|authentication failed|too many authentication)", re.IGNORECASE)
@@ -528,13 +559,22 @@ def extrair_sinais_deteccao_saida(
 ) -> Dict[str, Any]:
     """Extrai sinais objetivos de throttling, WAF ou rejeição da saída real de uma ferramenta."""
     txt = f"{stdout or ''}\n{stderr or ''}"
-    n_429 = len(_RE_HTTP_429.findall(txt))
-    n_403 = len(_RE_HTTP_403.findall(txt))
-    waf = bool(_RE_WAF_SINAL.search(txt))
-    ssh_rej = bool(_RE_SSH_NEG.search(txt))
-    m_filt = _RE_NMAP_FILT.search(txt)
+    # 1) Chaves estruturadas (ex.: 429=0, 403=0, waf=False NÃO disparam falso positivo;
+    # apenas contagens positivas >=1 ou booleanos verdadeiros contam como detecção real).
+    n_429_kv = sum(int(m.group(1)) for m in _RE_KV_429_POS.finditer(txt))
+    n_403_kv = sum(int(m.group(1)) for m in _RE_KV_403_POS.finditer(txt))
+    waf_kv = bool(_RE_KV_WAF_POS.search(txt))
+    armadilha_kv = bool(_RE_KV_ARMADILHA_POS.search(txt))
+
+    # Remove chaves estruturadas antes da varredura livre para evitar dupla contagem ou falso positivo em '=0'/'=False'
+    txt_livre = _RE_KV_SINAIS_STRIP.sub(" ", txt)
+    n_429 = n_429_kv + len(_RE_HTTP_429.findall(txt_livre))
+    n_403 = n_403_kv + len(_RE_HTTP_403.findall(txt_livre))
+    waf = waf_kv or bool(_RE_WAF_SINAL.search(txt_livre))
+    ssh_rej = bool(_RE_SSH_NEG.search(txt_livre))
+    m_filt = _RE_NMAP_FILT.search(txt_livre)
     portas_filt = int(m_filt.group(1)) if m_filt else 0
-    honeypot_hits = len(_RE_ARMADILHA_SINAL.findall(txt))
+    honeypot_hits = len(_RE_ARMADILHA_SINAL.findall(txt_livre)) + (1 if armadilha_kv else 0)
     armadilha_det = honeypot_hits > 0
     causa_u = str(causa or "").upper()
     timeout_ev = 1 if causa_u == "TIMEOUT_OR_STALL" else 0

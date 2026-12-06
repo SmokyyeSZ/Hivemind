@@ -17,9 +17,12 @@ extrair:
 
 from __future__ import annotations
 
+import base64
+import binascii
 from dataclasses import dataclass
 import hashlib
 import html.parser
+import json
 import logging
 import re
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
@@ -28,13 +31,16 @@ import urllib.parse
 logger = logging.getLogger("Hivemind.AnalisadorFluxoWeb")
 
 _MAX_ENDPOINTS_JS = 60
+_MAX_ROTAS_SPA = 60
+_MAX_JWTS = 20
+_MAX_HEADERS_INFO = 20
 _MAX_PARAMETROS = 80
 _MAX_FORMULARIOS = 30
 _MAX_COMENTARIOS = 40
 _MAX_REFS_CSS = 40
 _MAX_SEGREDOS = 30
 _MAX_REFS_INTERNAS = 30
-_MAX_ACHADOS = 40
+_MAX_ACHADOS = 50
 
 _SENSIVEIS_PARAM_NOMES: FrozenSet[str] = frozenset({
     "password",
@@ -139,11 +145,54 @@ _RE_JS_WEBSOCKET = re.compile(
     re.IGNORECASE,
 )
 _RE_JS_ROTA_LITERAL = re.compile(
-    r"(?P<q>['\"`])(?P<url>/(?:api|v[1-9]\d*|graphql|graphiql|internal|admin|ws|wss|"
-    r"auth|oauth|metrics|actuator|debug|config|status|health|swagger|openapi)"
+    r"(?P<q>['\"`])(?P<url>/(?:rest|api|v[1-9]\d*|b2b|ftp|encryptionkeys|graphql|graphiql|internal|admin|ws|wss|"
+    r"auth|oauth|metrics|actuator|debug|config|status|health|swagger|openapi|snippets|file-server|redirect|chatbot|socket\.io)"
     r"(?:/[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?(?:\?[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?)(?P=q)",
     re.IGNORECASE,
 )
+_RE_JS_ROTA_RELATIVA_API = re.compile(
+    r"(?P<q>['\"`])(?P<url>(?:rest|api|b2b|ftp|encryptionkeys)/[A-Za-z0-9._~/%-]{1,120}(?:\?[A-Za-z0-9._~=&%-]{1,80})?)(?P=q)",
+    re.IGNORECASE,
+)
+_RE_SPA_HASH_ROTA = re.compile(
+    r"(?:/#/|['\"`]#/)([A-Za-z0-9][A-Za-z0-9_./-]{1,78})",
+)
+_RE_SPA_ROUTER_PATH = re.compile(
+    r"(?:\bpath\s*:\s*|\brouterLink\s*=\s*)['\"]([a-zA-Z0-9][a-zA-Z0-9_/-]{1,64})['\"]",
+)
+_EXTENSOES_ESTATICAS_IGNORAR: Tuple[str, ...] = (
+    ".js", ".mjs", ".cjs", ".css", ".scss", ".less", ".map",
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".avif",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp3", ".mp4", ".webm", ".pdf",
+)
+_SPA_RUIDO_EXATO: FrozenSet[str] = frozenset({
+    "http", "https", "true", "false", "null", "none", "auto", "default",
+    "index", "assets", "static", "public", "node_modules", "vendor", "polyfills",
+    "runtime", "main", "styles", "favicon", "utf-8", "utf8", "text", "html",
+    "json", "xml", "svg", "div", "span", "img", "src", "href", "path", "full", "prefix",
+})
+_HEADERS_CUSTOM_INFORMATIVOS: FrozenSet[str] = frozenset({
+    "x-recruiting",
+    "x-powered-by",
+    "x-generator",
+    "x-aspnet-version",
+    "x-aspnetmvc-version",
+    "x-runtime",
+    "x-version",
+    "x-app-version",
+    "x-backend-server",
+    "x-served-by",
+    "x-debug-token",
+    "x-debug-token-link",
+    "access-control-allow-origin",
+    "access-control-allow-credentials",
+    "server",
+})
+_JWT_CLAIMS_INTERESSE: FrozenSet[str] = frozenset({
+    "admin", "data", "email", "exp", "iat", "id", "isadmin", "is_admin",
+    "iss", "jti", "permissions", "role", "roles", "scope", "sub",
+    "tenant", "uid", "user", "user_id", "username",
+})
 _RE_OPT_METHOD = re.compile(
     r"\b(?:method|type)\s*:\s*['\"`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"`]",
     re.IGNORECASE,
@@ -163,7 +212,7 @@ _RE_CSS_IMPORT = re.compile(
 _RE_CSS_COMMENT = re.compile(r"/\*([\s\S]*?)\*/")
 
 # Padrões de segredos/tokens (sempre redigidos antes de persistir/exibir)
-_RE_JWT = re.compile(r"\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,})\b")
+_RE_JWT = re.compile(r"\b(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*)(?=[^A-Za-z0-9_-]|$)")
 _RE_AWS_KEY = re.compile(r"\b(AKIA[0-9A-Z]{16})\b")
 _RE_GITHUB_TOK = re.compile(r"\b((?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}))\b")
 _RE_PRIVATE_KEY = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY-----)")
@@ -482,6 +531,70 @@ class SegredoExpostoRedigido:
         )
 
 
+def _decodificar_segmento_jwt_b64url(seg: str) -> Optional[Dict[str, Any]]:
+    """Decodifica com segurança um segmento base64url de JWT (header ou payload) em dict JSON."""
+    bruto = str(seg or "").strip()
+    if not bruto or len(bruto) > 8192:
+        return None
+    pad = "=" * ((4 - (len(bruto) % 4)) % 4)
+    try:
+        dec = base64.urlsafe_b64decode((bruto + pad).encode("ascii"))
+        obj = json.loads(dec.decode("utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        return None
+
+
+def inspecionar_jwt_passivo(token_raw: str, origem_pagina: str = "/") -> Optional[Dict[str, Any]]:
+    """
+    Inspeciona passivamente header e payload de um JWT (base64url) sinalizando algoritmo
+    fraco (`none`, `HS256`/`HS384`/`HS512`), ausência de `exp` e nomes de claims expostas,
+    mantendo estritamente a redação OPSEC da Regra 4 (nunca armazena token cru nem valores).
+    """
+    tok = str(token_raw or "").strip()
+    partes = tok.split(".")
+    if len(partes) != 3:
+        return None
+    hdr = _decodificar_segmento_jwt_b64url(partes[0])
+    pay = _decodificar_segmento_jwt_b64url(partes[1])
+    if hdr is None or pay is None:
+        return None
+    alg = str(hdr.get("alg", "") or "").strip()
+    typ = str(hdr.get("typ", "JWT") or "JWT").strip()
+    alg_low = alg.lower()
+    assinatura_vazia = len(partes[2].strip()) == 0
+    alg_critico = (alg_low == "none") or assinatura_vazia
+    alg_fraco = alg_critico or (alg_low in ("hs256", "hs384", "hs512", ""))
+    sem_exp = "exp" not in pay
+
+    claims_nomes: List[str] = []
+    for k in sorted(pay.keys()):
+        ks = str(k).strip()
+        if ks.lower() in _JWT_CLAIMS_INTERESSE:
+            claims_nomes.append(ks)
+            if ks.lower() == "data" and isinstance(pay.get(k), dict):
+                for sub_k in sorted(pay[k].keys()):
+                    sub_ks = str(sub_k).strip()
+                    if sub_ks.lower() in _JWT_CLAIMS_INTERESSE:
+                        claims_nomes.append(f"data.{sub_ks}")
+    red, tam, sha_pref = _redigir_valor(tok)
+    severidade = "CRITICA" if alg_critico else ("ALTA" if alg_fraco or sem_exp else "MEDIA")
+    return {
+        "origem_pagina": str(origem_pagina or "/"),
+        "alg": alg or "ausente",
+        "typ": typ,
+        "alg_critico": bool(alg_critico),
+        "alg_fraco": bool(alg_fraco),
+        "assinatura_vazia": bool(assinatura_vazia),
+        "sem_exp": bool(sem_exp),
+        "claims_expostas": claims_nomes[:16],
+        "severidade": severidade,
+        "valor_redigido": red,
+        "tamanho": tam,
+        "sha256_prefix": sha_pref,
+    }
+
+
 @dataclass(frozen=True)
 class RelatorioFluxoWebProfundo:
     """Relatório consolidado da Camada de Análise Profunda Web (0 requisições extras)."""
@@ -495,6 +608,9 @@ class RelatorioFluxoWebProfundo:
     segredos_redigidos: Tuple[SegredoExpostoRedigido, ...] = ()
     referencias_loopback_ou_internas: Tuple[str, ...] = ()
     achados_profundos: Tuple[str, ...] = ()
+    rotas_spa: Tuple[str, ...] = ()
+    jwts_inspecionados: Tuple[Dict[str, Any], ...] = ()
+    headers_informativos: Tuple[Dict[str, str], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -507,6 +623,9 @@ class RelatorioFluxoWebProfundo:
             "segredos_redigidos": [s.to_dict() for s in self.segredos_redigidos],
             "referencias_loopback_ou_internas": list(self.referencias_loopback_ou_internas),
             "achados_profundos": list(self.achados_profundos),
+            "rotas_spa": list(self.rotas_spa),
+            "jwts_inspecionados": [dict(j) for j in self.jwts_inspecionados],
+            "headers_informativos": [dict(h) for h in self.headers_informativos],
         }
 
     @classmethod
@@ -541,6 +660,15 @@ class RelatorioFluxoWebProfundo:
                 str(x) for x in raw.get("referencias_loopback_ou_internas", ())
             ),
             achados_profundos=tuple(str(x) for x in raw.get("achados_profundos", ())),
+            rotas_spa=tuple(str(x) for x in raw.get("rotas_spa", ())),
+            jwts_inspecionados=tuple(
+                dict(j) for j in raw.get("jwts_inspecionados", ()) if isinstance(j, Mapping)
+            ),
+            headers_informativos=tuple(
+                {str(k): str(v) for k, v in h.items()}
+                for h in raw.get("headers_informativos", ())
+                if isinstance(h, Mapping)
+            ),
         )
 
 
@@ -692,6 +820,50 @@ class AnalisadorFluxoWebPassivo:
         self._segredos: List[SegredoExpostoRedigido] = []
         self._chaves_seg: Set[Tuple[str, str, str]] = set()
         self._refs_internas: List[str] = []
+        self._rotas_spa: List[str] = []
+        self._jwts_inspecionados: List[Dict[str, Any]] = []
+        self._chaves_jwt: Set[Tuple[str, str]] = set()
+        self._headers_info: List[Dict[str, str]] = []
+        self._chaves_hdr_info: Set[Tuple[str, str]] = set()
+
+    def _registrar_rota_spa(self, rota_raw: str) -> None:
+        bruto = str(rota_raw or "").strip().strip("'\"`")
+        if not bruto:
+            return
+        if bruto.startswith("/#/"):
+            sub = bruto[3:].strip("/")
+        elif bruto.startswith("#/"):
+            sub = bruto[2:].strip("/")
+        else:
+            sub = bruto.strip("/")
+        if not sub or len(sub) < 2 or len(sub) > 72:
+            return
+        sub_low = sub.lower()
+        if sub_low in _SPA_RUIDO_EXATO or any(sub_low.endswith(ext) for ext in _EXTENSOES_ESTATICAS_IGNORAR):
+            return
+        if any(ch in sub for ch in (" ", "\t", "\r", "\n", ",", ";", "{", "}", "(", ")", "<", ">", "\\")):
+            return
+        if sub_low.startswith(("assets/", "node_modules/", "http:", "https:", "mailto:")):
+            return
+        rota_norm = f"/#/{sub}"
+        if rota_norm not in self._rotas_spa and len(self._rotas_spa) < _MAX_ROTAS_SPA:
+            self._rotas_spa.append(rota_norm)
+
+    def _registrar_header_informativo(self, nome: str, valor: str, origem: str) -> None:
+        nm = str(nome or "").strip()
+        vl = str(valor or "").strip()[:180]
+        if not nm or not vl:
+            return
+        chave = (nm.lower(), vl.lower())
+        if chave not in self._chaves_hdr_info and len(self._headers_info) < _MAX_HEADERS_INFO:
+            self._chaves_hdr_info.add(chave)
+            self._headers_info.append({"header": nm, "valor": vl, "origem": origem})
+        # Se o valor do header contiver rota SPA (`/#/jobs`) ou API (`/rest/...`, `/api/...`), indexa também
+        for m_spa in _RE_SPA_HASH_ROTA.finditer(vl):
+            self._registrar_rota_spa(m_spa.group(1))
+        if vl.startswith("/") and not vl.startswith("/#/") and len(vl) <= 100 and " " not in vl:
+            if any(vl.lower().startswith(p) for p in ("/api", "/rest", "/admin", "/graphql", "/ftp", "/metrics", "/swagger", "/openapi")):
+                self._registrar_endpoint_js(vl, "GET", origem, f"header:{nm}")
 
     def _registrar_ref_interna(self, texto: str, origem: str) -> None:
         for m in _RE_REF_INTERNA.finditer(texto):
@@ -805,13 +977,21 @@ class AnalisadorFluxoWebPassivo:
         if not texto:
             return
         for m in _RE_JWT.finditer(texto):
+            tok_jwt = m.group(1)
+            info_jwt = inspecionar_jwt_passivo(tok_jwt, origem_pagina=origem_pagina)
+            if info_jwt is None:
+                continue
             self._registrar_segredo(
                 tipo="JWT",
                 origem_pagina=origem_pagina,
-                chave_contexto="jwt",
-                valor_bruto=m.group(1),
-                severidade="ALTA",
+                chave_contexto=f"jwt:{info_jwt.get('alg', '?')}",
+                valor_bruto=tok_jwt,
+                severidade=str(info_jwt.get("severidade", "ALTA")),
             )
+            chave_j = (origem_pagina, str(info_jwt.get("sha256_prefix", "")))
+            if chave_j not in self._chaves_jwt and len(self._jwts_inspecionados) < _MAX_JWTS:
+                self._chaves_jwt.add(chave_j)
+                self._jwts_inspecionados.append(info_jwt)
         for m in _RE_AWS_KEY.finditer(texto):
             self._registrar_segredo(
                 tipo="AWS_ACCESS_KEY",
@@ -856,7 +1036,10 @@ class AnalisadorFluxoWebPassivo:
     def _analisar_js(self, codigo: str, origem_pagina: str) -> None:
         if not codigo:
             return
-        for com in _extrair_comentarios_js(codigo):
+        # Em bundles JS minificados grandes (>260 KiB), limita lexer de comentários aos primeiros 256 KiB
+        # mantendo varredura completa por regex C-engine para endpoints, rotas SPA e segredos.
+        amostra_com = codigo[:262_144] if len(codigo) > 262_144 else codigo
+        for com in _extrair_comentarios_js(amostra_com):
             self._registrar_comentario(com, origem_pagina, "js")
             self._registrar_ref_interna(com, origem_pagina)
 
@@ -901,7 +1084,20 @@ class AnalisadorFluxoWebPassivo:
             self._registrar_endpoint_js(m.group("url"), "WS", origem_pagina, "websocket")
 
         for m in _RE_JS_ROTA_LITERAL.finditer(codigo):
-            self._registrar_endpoint_js(m.group("url"), "GET", origem_pagina, "literal")
+            url_l = m.group("url")
+            if not any(url_l.split("?", 1)[0].lower().endswith(ext) for ext in _EXTENSOES_ESTATICAS_IGNORAR):
+                self._registrar_endpoint_js(url_l, "GET", origem_pagina, "literal")
+
+        for m in _RE_JS_ROTA_RELATIVA_API.finditer(codigo):
+            url_r = "/" + m.group("url").lstrip("/")
+            if not any(url_r.split("?", 1)[0].lower().endswith(ext) for ext in _EXTENSOES_ESTATICAS_IGNORAR):
+                self._registrar_endpoint_js(url_r, "GET", origem_pagina, "js_bundle_api")
+
+        for m in _RE_SPA_HASH_ROTA.finditer(codigo):
+            self._registrar_rota_spa(m.group(1))
+
+        for m in _RE_SPA_ROUTER_PATH.finditer(codigo):
+            self._registrar_rota_spa(m.group(1))
 
         self._registrar_ref_interna(codigo, origem_pagina)
         self._varrer_segredos_texto(codigo, origem_pagina)
@@ -952,7 +1148,7 @@ class AnalisadorFluxoWebPassivo:
             for k, _ in urllib.parse.parse_qsl(parsed_orig.query, keep_blank_values=True):
                 self._registrar_parametro(k, "url_atual", "query", origem)
 
-        # Query params em cabeçalho Location e tokens em cabeçalhos expostos
+        # Query params em cabeçalho Location, tokens, JWTs e headers informativos customizados
         for hk, hv in headers:
             hkl = str(hk or "").strip().lower()
             hvs = str(hv or "").strip()
@@ -968,6 +1164,10 @@ class AnalisadorFluxoWebPassivo:
                     valor_bruto=hvs.replace("Bearer ", "").strip(),
                     severidade="ALTA",
                 )
+            if hvs and "eyj" in hvs.lower():
+                self._varrer_segredos_texto(hvs, f"{origem}#header:{hk}")
+            if hkl in _HEADERS_CUSTOM_INFORMATIVOS and hvs:
+                self._registrar_header_informativo(hk, hvs, origem)
 
         if not corpo_texto:
             return
@@ -1049,10 +1249,14 @@ class AnalisadorFluxoWebPassivo:
             self._registrar_ref_interna(corpo_texto, origem)
 
         else:
-            # JSON, texto ou XML: extrai rotas de API literais, refs internas e tokens redigidos
+            # JSON, texto ou XML: extrai rotas de API literais, rotas SPA, refs internas e tokens redigidos
             if "json" in ct_low:
                 for m in _RE_JS_ROTA_LITERAL.finditer(corpo_texto):
                     self._registrar_endpoint_js(m.group("url"), "GET", origem, "json_literal")
+                for m in _RE_JS_ROTA_RELATIVA_API.finditer(corpo_texto):
+                    self._registrar_endpoint_js("/" + m.group("url").lstrip("/"), "GET", origem, "json_literal")
+                for m in _RE_SPA_HASH_ROTA.finditer(corpo_texto):
+                    self._registrar_rota_spa(m.group(1))
             self._registrar_ref_interna(corpo_texto, origem)
             self._varrer_segredos_texto(corpo_texto, origem)
 
@@ -1060,11 +1264,29 @@ class AnalisadorFluxoWebPassivo:
         """Consolida o relatório imutável e sintetiza achados de alto sinal (sem segredos crus)."""
         achados: List[str] = []
 
-        for ep in self._endpoints_js[:10]:
+        for ep in self._endpoints_js[:12]:
             q_txt = f" params={list(ep.parametros_query)}" if ep.parametros_query else ""
             msg = (
                 f"[WEB-JS-ENDPOINT-OCULTO] {ep.metodo_inferido} {ep.rota} "
                 f"(via {ep.contexto} em {ep.origem_pagina}{q_txt})"
+            )
+            if msg not in achados and len(achados) < _MAX_ACHADOS:
+                achados.append(msg)
+
+        for jw in self._jwts_inspecionados[:6]:
+            claims_txt = ",".join(jw.get("claims_expostas") or ()) or "-"
+            flags_j: List[str] = []
+            if jw.get("alg_critico"):
+                flags_j.append("alg=NONE/sem_assinatura")
+            elif jw.get("alg_fraco"):
+                flags_j.append(f"alg_fraco={jw.get('alg')}")
+            if jw.get("sem_exp"):
+                flags_j.append("sem_exp")
+            flags_str = f" [{' '.join(flags_j)}]" if flags_j else ""
+            msg = (
+                f"[WEB-JWT-PASSIVO] Token JWT em {jw.get('origem_pagina', '/')} "
+                f"(alg={jw.get('alg', '?')}, claims=[{claims_txt}]{flags_str}; "
+                f"redigido={jw.get('valor_redigido', '***')}, sha256={jw.get('sha256_prefix', '')})"
             )
             if msg not in achados and len(achados) < _MAX_ACHADOS:
                 achados.append(msg)
@@ -1076,6 +1298,20 @@ class AnalisadorFluxoWebPassivo:
             )
             if msg not in achados and len(achados) < _MAX_ACHADOS:
                 achados.append(msg)
+
+        if self._rotas_spa:
+            amostra_spa = ", ".join(self._rotas_spa[:8])
+            msg = f"[WEB-SPA-ROTA] {len(self._rotas_spa)} rota(s) SPA extraída(s): {amostra_spa}"
+            if msg not in achados and len(achados) < _MAX_ACHADOS:
+                achados.append(msg)
+
+        for hi in self._headers_info[:6]:
+            hdr_nm = hi.get("header", "")
+            hdr_vl = hi.get("valor", "")
+            if hdr_nm.lower() in ("x-recruiting", "x-powered-by", "x-generator", "x-aspnet-version", "access-control-allow-origin"):
+                msg = f"[WEB-HEADER-INFORMATIVO] {hdr_nm}: {hdr_vl} (em {hi.get('origem', '/')})"
+                if msg not in achados and len(achados) < _MAX_ACHADOS:
+                    achados.append(msg)
 
         params_sens = [p for p in self._parametros if p.sensivel]
         if params_sens:
@@ -1105,6 +1341,9 @@ class AnalisadorFluxoWebPassivo:
             segredos_redigidos=tuple(self._segredos),
             referencias_loopback_ou_internas=tuple(self._refs_internas),
             achados_profundos=tuple(achados),
+            rotas_spa=tuple(self._rotas_spa),
+            jwts_inspecionados=tuple(self._jwts_inspecionados),
+            headers_informativos=tuple(self._headers_info),
         )
 
 
@@ -1115,4 +1354,5 @@ __all__ = [
     "ParametroEntradaWeb",
     "RelatorioFluxoWebProfundo",
     "SegredoExpostoRedigido",
+    "inspecionar_jwt_passivo",
 ]

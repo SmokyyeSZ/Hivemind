@@ -9,6 +9,7 @@ dinâmica via ``PolicyEngine`` e ``colony_runtime_config``.
 
 from __future__ import annotations
 
+import hashlib
 import html.parser
 import ipaddress
 import logging
@@ -31,7 +32,13 @@ MODO_WEB_DESATIVADA = "DESATIVADA"
 MODO_WEB_BLOQUEADO = "BLOQUEADO_POLITICA"
 
 _MAX_BODY_BYTES = 262_144
+_MAX_JS_BUNDLE_BYTES = 4_194_304
+_MAX_BUNDLES_JS_BAIXAR = 6
 _CAP_SEGURANCA_ROTAS_SEM_LIMITE = 240
+_PROBES_SOFT404: Tuple[str, str] = (
+    "/__hm_nonexistent_probe_a__",
+    "/__hm_nonexistent_probe_b__",
+)
 
 ROTAS_RAPIDAS_WAHH2E: Tuple[str, ...] = (
     "/",
@@ -610,6 +617,66 @@ def _sanitizar_caminho_requisicao(caminho: str) -> str:
     return limpo.replace(" ", "%20")[:512]
 
 
+@dataclass(frozen=True)
+class BaselineSoft404:
+    """Calibração de Soft-404 / SPA Catch-All via 2 sondas aleatórias inexistentes."""
+
+    ativo: bool
+    tamanho_bytes: int = 0
+    sha256_corpo: str = ""
+    content_type: str = ""
+    prefixo_corpo: str = ""
+    status_http: int = 0
+    eh_spa_html: bool = False
+    tolerancia_bytes: int = 32
+
+    def corresponde_soft404(self, status_http: int, content_type: str, corpo_bytes: bytes) -> bool:
+        if not self.ativo or int(status_http) != 200 or not corpo_bytes:
+            return False
+        sha_resp = hashlib.sha256(corpo_bytes).hexdigest()
+        if self.sha256_corpo and sha_resp == self.sha256_corpo:
+            return True
+        ct_base_b = self.content_type.split(";", 1)[0].strip().lower()
+        ct_base_r = str(content_type or "").split(";", 1)[0].strip().lower()
+        if (
+            self.tamanho_bytes > 0
+            and abs(len(corpo_bytes) - self.tamanho_bytes) <= self.tolerancia_bytes
+            and (not ct_base_b or not ct_base_r or ct_base_b == ct_base_r)
+        ):
+            pref = corpo_bytes[:256].decode("utf-8", errors="replace")
+            if self.prefixo_corpo and pref == self.prefixo_corpo:
+                return True
+            if self.eh_spa_html and ("html" in ct_base_r or "<html" in pref.lower() or "<!doctype html" in pref.lower()):
+                return True
+        return False
+
+
+def _eh_resposta_html_falsa_para_js(caminho: str, content_type: str, corpo_bytes: bytes) -> bool:
+    """Detecta fallback SPA `text/html` (index.html) servido em resposta a um caminho `.js`."""
+    caminho_sem_q = str(caminho or "").split("?", 1)[0].strip().lower()
+    if not caminho_sem_q.endswith((".js", ".mjs", ".cjs")):
+        return False
+    ct_low = str(content_type or "").lower()
+    if "html" in ct_low:
+        return True
+    if "javascript" in ct_low or "ecmascript" in ct_low:
+        return False
+    inicio = corpo_bytes[:256].decode("utf-8", errors="replace").lstrip().lower()
+    return inicio.startswith(("<!doctype html", "<html"))
+
+
+def _prioridade_bundle_js(caminho_js: str) -> Tuple[int, str]:
+    """Ordena bundles JS priorizando código da aplicação (`main.js`, `app.js`) antes de `vendor`/`polyfills`."""
+    nome = str(caminho_js or "").split("?", 1)[0].rsplit("/", 1)[-1].lower()
+    if any(tok in nome for tok in ("main", "app", "bundle", "index", "client")):
+        return (0, caminho_js)
+    if any(tok in nome for tok in ("runtime", "chunk", "common", "config", "env")):
+        return (1, caminho_js)
+    if any(tok in nome for tok in ("polyfills", "vendor", "jquery", "bootstrap", "zone")):
+        return (3, caminho_js)
+    return (2, caminho_js)
+
+
 def _requisicao_http_bruta(
     host: str,
     porta: int,
@@ -618,6 +685,7 @@ def _requisicao_http_bruta(
     usar_tls: bool,
     timeout_s: float,
     hostname_sni: Optional[str] = None,
+    max_body_bytes: Optional[int] = None,
 ) -> Tuple[int, List[Tuple[str, str]], bytes]:
     """Executa uma requisição GET HTTP/1.1 com Connection: close e cleanup determinístico."""
     caminho_norm = _sanitizar_caminho_requisicao(caminho)
@@ -636,7 +704,8 @@ def _requisicao_http_bruta(
         "Connection: close\r\n\r\n"
     ).encode("ascii", errors="ignore")
 
-    limite_leitura = _MAX_BODY_BYTES + 32_768
+    max_corpo_eff = max(1024, int(max_body_bytes)) if max_body_bytes is not None else _MAX_BODY_BYTES
+    limite_leitura = max_corpo_eff + 32_768
 
     if not usar_tls:
         with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as conn:
@@ -699,19 +768,82 @@ def _requisicao_http_bruta(
                 logger.debug("[ANALISE-WEB] Content-Length inválido na resposta (%r): %s", v_s, exc)
 
     if eh_chunked:
-        corpo = _decodificar_chunked(corpo)
+        corpo = _decodificar_chunked(corpo)[:max_corpo_eff]
     elif content_length is not None:
-        corpo = corpo[: min(content_length, _MAX_BODY_BYTES)]
+        corpo = corpo[: min(content_length, max_corpo_eff)]
     else:
-        corpo = corpo[:_MAX_BODY_BYTES]
+        corpo = corpo[:max_corpo_eff]
 
     if eh_gzip and corpo:
         try:
-            corpo = zlib.decompress(corpo, 16 + zlib.MAX_WBITS)[:_MAX_BODY_BYTES]
+            corpo = zlib.decompress(corpo, 16 + zlib.MAX_WBITS)[:max_corpo_eff]
         except zlib.error:
             logger.debug("[ANALISE-WEB] Falha ao descomprimir corpo gzip em %s", caminho_norm)
 
     return status_code, headers, corpo
+
+
+def calibrar_baseline_soft404(
+    host: str,
+    porta: int,
+    *,
+    usar_tls: bool = False,
+    timeout_s: float = 2.0,
+    hostname_sni: Optional[str] = None,
+) -> BaselineSoft404:
+    """
+    Calibra detecção de Soft-404 / SPA Catch-All sondando 2 caminhos inexistentes distintos.
+    Ativa o filtro somente quando ambos retornam HTTP 200 com hash SHA-256 ou tamanho/tipo
+    consistentes (comportamento típico de Angular/React/Vue fallback para `index.html`).
+    """
+    sni_alvo = hostname_sni or host
+    resultados: List[Tuple[int, str, bytes]] = []
+    for probe in _PROBES_SOFT404:
+        try:
+            st, hdrs, corpo = _requisicao_http_bruta(
+                host,
+                int(porta),
+                probe,
+                usar_tls=usar_tls,
+                timeout_s=timeout_s,
+                hostname_sni=sni_alvo,
+            )
+            ct = next((v for k, v in hdrs if k.lower() == "content-type"), "")
+            resultados.append((st, ct, corpo))
+        except (OSError, ssl.SSLError) as exc:
+            logger.debug("[ANALISE-WEB] Sonda baseline soft-404 falhou em %s:%s%s: %s", host, porta, probe, exc)
+            return BaselineSoft404(ativo=False)
+
+    if len(resultados) != 2:
+        return BaselineSoft404(ativo=False)
+
+    (st_a, ct_a, corpo_a), (st_b, ct_b, corpo_b) = resultados
+    if st_a != 200 or st_b != 200 or not corpo_a or not corpo_b:
+        return BaselineSoft404(ativo=False, status_http=st_a)
+
+    sha_a = hashlib.sha256(corpo_a).hexdigest()
+    sha_b = hashlib.sha256(corpo_b).hexdigest()
+    ct_base_a = ct_a.split(";", 1)[0].strip().lower()
+    ct_base_b = ct_b.split(";", 1)[0].strip().lower()
+    mesmo_hash = sha_a == sha_b
+    mesmo_tamanho_e_tipo = (
+        abs(len(corpo_a) - len(corpo_b)) <= 32
+        and (not ct_base_a or not ct_base_b or ct_base_a == ct_base_b)
+    )
+    if not (mesmo_hash or mesmo_tamanho_e_tipo):
+        return BaselineSoft404(ativo=False, status_http=st_a)
+
+    pref_a = corpo_a[:256].decode("utf-8", errors="replace")
+    eh_html = ("html" in ct_base_a) or ("<html" in pref_a.lower()) or ("<!doctype html" in pref_a.lower())
+    return BaselineSoft404(
+        ativo=True,
+        tamanho_bytes=len(corpo_a),
+        sha256_corpo=sha_a if mesmo_hash else "",
+        content_type=ct_a,
+        prefixo_corpo=pref_a,
+        status_http=200,
+        eh_spa_html=eh_html,
+    )
 
 
 _ESQUEMAS_NAO_NAVEGAVEIS: Tuple[str, ...] = (
@@ -1223,10 +1355,11 @@ def analisar_superficie_web_alvo(
     modo_cauteloso_ativo = bool(delay_init_eff > 0.0)
     retentativas_429: Set[str] = set()
     sni_alvo = hostname_sni or host
-    assinatura_404_soft: Optional[Tuple[int, str]] = None
+    baseline_404 = BaselineSoft404(ativo=False)
+    bundles_js_candidatos: List[str] = []
 
-    # Sonda baseline soft-404 (inclui --web-rapido com 16 rotas; preserva tetos muito baixos e rate-limit restrito)
-    if max_rotas >= 8 and (rate_pol == 0 or rate_pol >= 10):
+    # Calibração Soft-404 / SPA Catch-All usando 2 sondas aleatórias inexistentes
+    if max_rotas >= 8 and (rate_pol == 0 or rate_pol >= 12):
         perm_404, _, to_404, _ = _avaliar_politica_web(
             policy_engine,
             alvo=host,
@@ -1235,22 +1368,14 @@ def analisar_superficie_web_alvo(
             consumir_cota=True,
         )
         if perm_404:
-            try:
-                req_to_404 = min(timeout_eff, to_404) if to_404 > 0.0 else timeout_eff
-                st_404, hdr_404, corpo_404 = _requisicao_http_bruta(
-                    host,
-                    int(porta),
-                    "/.hivemind-soft404-baseline-9f3a",
-                    usar_tls=usar_tls,
-                    timeout_s=req_to_404,
-                    hostname_sni=sni_alvo,
-                )
-                if st_404 == 200 and len(corpo_404) > 0:
-                    ct_404 = next((v for k, v in hdr_404 if k.lower() == "content-type"), "")
-                    if "html" in ct_404.lower():
-                        assinatura_404_soft = (len(corpo_404), corpo_404[:256].decode("utf-8", errors="replace"))
-            except (OSError, ssl.SSLError) as exc:
-                logger.debug(f"[ANALISE-WEB] Baseline soft-404 indisponível em {host}:{porta}: {exc}")
+            req_to_404 = min(timeout_eff, to_404) if to_404 > 0.0 else timeout_eff
+            baseline_404 = calibrar_baseline_soft404(
+                host,
+                int(porta),
+                usar_tls=usar_tls,
+                timeout_s=req_to_404,
+                hostname_sni=sni_alvo,
+            )
 
     while fila and rotas_testadas < max_rotas:
         caminho, profundidade = fila.popleft()
@@ -1373,13 +1498,11 @@ def analisar_superficie_web_alvo(
         corpo_texto = corpo_bytes.decode("utf-8", errors="replace")
 
         # Descarta catch-all SPA idêntico ao soft-404 baseline quando não for raiz '/'
-        if (
-            caminho != "/"
-            and assinatura_404_soft is not None
-            and status_http == 200
-            and len(corpo_bytes) == assinatura_404_soft[0]
-            and corpo_texto[:256] == assinatura_404_soft[1]
-        ):
+        if caminho != "/" and baseline_404.corresponde_soft404(status_http, content_type, corpo_bytes):
+            continue
+
+        # Valida Content-Type para supostos arquivos `.js`: fallback `text/html` da SPA não é bundle nem rota real
+        if _eh_resposta_html_falsa_para_js(caminho, content_type, corpo_bytes):
             continue
 
         if 200 <= status_http < 300:
@@ -1432,6 +1555,8 @@ def analisar_superficie_web_alvo(
                 )
                 if c_sc and c_sc not in scripts_vistos:
                     scripts_vistos.append(c_sc)
+                    if c_sc.split("?", 1)[0].lower().endswith((".js", ".mjs", ".cjs")) and c_sc not in bundles_js_candidatos:
+                        bundles_js_candidatos.append(c_sc)
                 elif ext_sc and ext_sc not in externos_ignorados:
                     externos_ignorados.append(ext_sc)
 
@@ -1620,6 +1745,58 @@ def analisar_superficie_web_alvo(
         if retry_after_429_s > 0.0:
             time.sleep(retry_after_429_s)
 
+    # Baixa e inspeciona dinamicamente bundles `<script src="...">` same-origin reais (limite seguro)
+    bundles_ordenados = sorted(
+        [b for b in bundles_js_candidatos if b not in visitadas],
+        key=_prioridade_bundle_js,
+    )[:_MAX_BUNDLES_JS_BAIXAR]
+    for bundle_js in bundles_ordenados:
+        if rate_pol > 0 and rotas_testadas >= max_rotas:
+            break
+        perm_js, _, to_js, _ = _avaliar_politica_web(
+            policy_engine,
+            alvo=host,
+            porta=int(porta),
+            escopo_pinado=escopo_pinado,
+            consumir_cota=True,
+        )
+        if not perm_js:
+            break
+        if modo_cauteloso_ativo:
+            time.sleep(delay_cauteloso_s)
+        req_to_js = min(max(timeout_eff, 4.0), to_js) if to_js > 0.0 else max(timeout_eff, 4.0)
+        try:
+            st_js, hdrs_js, corpo_js = _requisicao_http_bruta(
+                host,
+                int(porta),
+                bundle_js,
+                usar_tls=usar_tls,
+                timeout_s=req_to_js,
+                hostname_sni=sni_alvo,
+                max_body_bytes=_MAX_JS_BUNDLE_BYTES,
+            )
+        except (OSError, ssl.SSLError) as exc_js:
+            logger.debug("[ANALISE-WEB] Falha ao baixar bundle JS %s em %s:%s: %s", bundle_js, host, porta, exc_js)
+            continue
+        visitadas.add(bundle_js)
+        rotas_testadas += 1
+        if st_js != 200 or not corpo_js:
+            continue
+        ct_js = next((v for k, v in hdrs_js if k.lower() == "content-type"), "")
+        if _eh_resposta_html_falsa_para_js(bundle_js, ct_js, corpo_js):
+            continue
+        if baseline_404.corresponde_soft404(st_js, ct_js, corpo_js):
+            continue
+        http_2xx_total += 1
+        js_texto = corpo_js.decode("utf-8", errors="replace")
+        analisador_fluxo.alimentar_resposta(
+            caminho=bundle_js,
+            status_http=st_js,
+            content_type=ct_js or "application/javascript",
+            headers=hdrs_js,
+            corpo_texto=js_texto,
+        )
+
     # Consolida achados agregados de corpo/formulários/comentários
     if debug_traces and not any(a.startswith("[WEB-DEBUG-TRACE-EXPOSTO]") for a in achados):
         achados.append(
@@ -1640,8 +1817,18 @@ def analisar_superficie_web_alvo(
 
     rel_fluxo = analisador_fluxo.consolidar()
     fluxo_profundo_dict = rel_fluxo.to_dict()
+    for ep_js in rel_fluxo.endpoints_js[:25]:
+        r_ep = str(ep_js.rota or "").split("?", 1)[0]
+        if r_ep and r_ep not in endpoints_api and len(endpoints_api) < 40:
+            endpoints_api.append(r_ep)
     for ach_prof in rel_fluxo.achados_profundos:
-        if ach_prof.startswith(("[WEB-JS-ENDPOINT-OCULTO]", "[WEB-TOKEN-EXPOSTO]")):
+        if ach_prof.startswith((
+            "[WEB-JS-ENDPOINT-OCULTO]",
+            "[WEB-TOKEN-EXPOSTO]",
+            "[WEB-JWT-PASSIVO]",
+            "[WEB-SPA-ROTA]",
+            "[WEB-HEADER-INFORMATIVO]",
+        )):
             achados.append(ach_prof)
 
     # Deduplica achados preservando ordem
@@ -1728,6 +1915,7 @@ def resumir_web_para_llm_e_q4(
 
 
 __all__ = [
+    "BaselineSoft404",
     "FormularioWebDetectado",
     "MODO_WEB_BLOQUEADO",
     "MODO_WEB_COMPLETA",
@@ -1738,5 +1926,6 @@ __all__ = [
     "ResumoSuperficieWeb",
     "RotaWebDescoberta",
     "analisar_superficie_web_alvo",
+    "calibrar_baseline_soft404",
     "resumir_web_para_llm_e_q4",
 ]

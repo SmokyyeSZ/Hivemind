@@ -1217,6 +1217,99 @@ class AchadoCorrelacao:
         )
 
 
+CERTEZA_OBSERVACAO: str = "OBSERVACAO"
+CERTEZA_EVIDENCIA_PASSIVA: str = "EVIDENCIA_PASSIVA"
+CERTEZA_IMPACTO_VERIFICADO: str = "IMPACTO_VERIFICADO"
+
+_TOKENS_IMPACTO_VERIFICADO: Tuple[str, ...] = (
+    "[VALIDACAO-VERIFICADA]",
+    "validacao_ofensiva",
+)
+_TOKENS_EXPOSICAO_CRITICA_COMPROVADA: Tuple[str, ...] = (
+    "[WEB-VCS-OU-ENV-EXPOSTO]",
+    "[WEB-TOKEN-EXPOSTO]",
+    "alg=NONE/sem_assinatura",
+    "[ATT&CK T1548.003]",
+    "sudo_nopasswd",
+    "[CIS/UID0-EXTRA]",
+    "uid0_extra",
+    "[CIS/SSHD-SENHA-VAZIA]",
+    "sshd_empty_passwords",
+    "[ATT&CK T1574.006/LD-PRELOAD-ATIVO]",
+    "ld_so_preload_ativo",
+    "[ATT&CK T1040/INTERFACE-PROMISC]",
+    "interface_promisc",
+    "[WRITABLE-PRIVESC]",
+    "writable_privesc",
+    "[SUDOERS-PERM]",
+    "sudoers_perm",
+    "[ATT&CK T1611/DOCKER-SOCK-EXPOSTO]",
+    "docker_sock_exposto",
+    "[CIS/NFS-EXPORT-PERMISSIVO]",
+    "nfs_export_permissivo",
+)
+_TOKENS_EVIDENCIA_PASSIVA: Tuple[str, ...] = (
+    *_TOKENS_EXPOSICAO_CRITICA_COMPROVADA,
+    "[WEB-JWT-PASSIVO]",
+    "[WEB-JS-ENDPOINT-OCULTO]",
+    "[WEB-ADMIN-EXPOSTO]",
+    "[WEB-METRICS-ABERTO]",
+    "[WEB-API-DOCS-EXPOSTA]",
+    "[WEB-DEBUG-TRACE-EXPOSTO]",
+    "[WEB-SITEMAP-DOCTYPE-BLOQUEADO]",
+    "[WEB-REF-INTERNA]",
+    "[TLS-PROTOCOLO-OBSOLETO]",
+    "[TLS-CIFRA-FRACA]",
+    "[TLS-CERT-EXPIRADO]",
+    "[TLS-HOSTNAME-DIVERGENTE]",
+    "[TLS-CADEIA-NAO-CONFIAVEL]",
+    "[TLS-SEM-PFS]",
+    "[HTTP-CORS-PERMISSIVO-CRITICO]",
+    "[HTTP-BASIC-CLEARTEXT]",
+    "[CORRELACAO-WEB-",
+    "[BANNER-PROCESSO-INCONGRUENCIA]",
+    "[WEB-CONFIG-LEGIVEL]",
+    "[VERSAO-CRITICA]",
+    "[NGINX-CONFIG]",
+    "[CIS/SSHD-ROOT-LOGIN]",
+    "[CIS/SSHD-SENHA-ATIVA]",
+    "[CIS/SSH-PERMS-FRACAS]",
+    "[ATT&CK T1548.001]",
+    "[ATT&CK T1040/PACKET-SOCKET-ATIVO]",
+    "banner_incongruencia",
+    "correlacao_web_",
+    "web_config_legivel",
+    "versao_critica",
+    "nginx_misconfig",
+    "suid_incomuns",
+    "packet_socket_ativo",
+    "sshd_root_login",
+    "sshd_password_auth",
+    "ssh_perms_fracas",
+)
+
+
+def classificar_certeza_achado(codigo: str, texto: str = "") -> str:
+    """
+    Classifica um achado ou fator de risco na taxonomia ADR-031:
+    - `IMPACTO_VERIFICADO`: falha/prova ativamente comprovada (`validacoes_ofensivas`).
+    - `EVIDENCIA_PASSIVA`: endpoint sensível, segredo/JWT extraído, TLS fraco ou misconfig concreta.
+    - `OBSERVACAO`: postura passiva (ausência de headers CSP/HSTS/CORS, banners informativos, higiene).
+    """
+    combinado = f"{codigo or ''} {texto or ''}"
+    comb_low = combinado.lower()
+    if any(tok.lower() in comb_low for tok in _TOKENS_IMPACTO_VERIFICADO):
+        return CERTEZA_IMPACTO_VERIFICADO
+    if any(tok.lower() in comb_low for tok in _TOKENS_EVIDENCIA_PASSIVA):
+        return CERTEZA_EVIDENCIA_PASSIVA
+    return CERTEZA_OBSERVACAO
+
+
+def _eh_exposicao_critica_comprovada(codigo: str, texto: str = "") -> bool:
+    combinado = f"{codigo or ''} {texto or ''}".lower()
+    return any(tok.lower() in combinado for tok in _TOKENS_EXPOSICAO_CRITICA_COMPROVADA)
+
+
 @dataclass(frozen=True)
 class ResultadoCorrelacao:
     """Partição disjunta da superfície Externa x Interna e score auditável de risco."""
@@ -1229,6 +1322,29 @@ class ResultadoCorrelacao:
     fatores_risco: Tuple[Tuple[str, float, str], ...]
     risco_score: float
     validacoes_ofensivas: Tuple[Dict[str, Any], ...] = ()
+    achados_classificados: Tuple[Dict[str, str], ...] = ()
+    score_postura: float = 0.0
+    score_impacto: float = 0.0
+
+    def resumo_certeza(self) -> Dict[str, int]:
+        cont = {
+            CERTEZA_OBSERVACAO: 0,
+            CERTEZA_EVIDENCIA_PASSIVA: 0,
+            CERTEZA_IMPACTO_VERIFICADO: 0,
+        }
+        if self.achados_classificados:
+            for item in self.achados_classificados:
+                niv = str(item.get("certeza", CERTEZA_OBSERVACAO) or CERTEZA_OBSERVACAO)
+                if niv in cont:
+                    cont[niv] += 1
+        else:
+            for al in self.alertas_hardening:
+                niv = classificar_certeza_achado("", al)
+                cont[niv] += 1
+            for pv in self.validacoes_ofensivas:
+                if isinstance(pv, Mapping) and bool(pv.get("verificada", pv.get("verificado", True))):
+                    cont[CERTEZA_IMPACTO_VERIFICADO] += 1
+        return cont
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1240,6 +1356,10 @@ class ResultadoCorrelacao:
             "fatores_risco": [[str(k), float(v), str(d)] for k, v, d in self.fatores_risco],
             "risco_score": float(self.risco_score),
             "validacoes_ofensivas": [dict(v) for v in self.validacoes_ofensivas if isinstance(v, Mapping)],
+            "achados_classificados": [dict(a) for a in self.achados_classificados if isinstance(a, Mapping)],
+            "resumo_certeza": self.resumo_certeza(),
+            "score_postura": float(self.score_postura),
+            "score_impacto": float(self.score_impacto),
         }
 
     @classmethod
@@ -1251,6 +1371,12 @@ class ResultadoCorrelacao:
         validacoes_raw = raw.get("validacoes_ofensivas", ())
         validacoes_norm = tuple(
             dict(v) for v in (validacoes_raw or ()) if isinstance(v, Mapping)
+        )
+        ach_cls_raw = raw.get("achados_classificados", ())
+        ach_cls_norm = tuple(
+            {str(k): str(v) for k, v in a.items()}
+            for a in (ach_cls_raw or ())
+            if isinstance(a, Mapping)
         )
         return cls(
             expostos=tuple(AchadoCorrelacao.from_dict(a) for a in raw.get("expostos", ())),
@@ -1265,6 +1391,9 @@ class ResultadoCorrelacao:
             fatores_risco=tuple(fatores),
             risco_score=float(raw.get("risco_score", 0.0)),
             validacoes_ofensivas=validacoes_norm,
+            achados_classificados=ach_cls_norm,
+            score_postura=float(raw.get("score_postura", 0.0)),
+            score_impacto=float(raw.get("score_impacto", 0.0)),
         )
 
 
@@ -4278,6 +4407,7 @@ class CorrelatorExternoInterno:
     def correlacionar(
         externos: Sequence[EndpointExterno],
         postura: PosturaInternaSnapshot,
+        validacoes_ofensivas: Sequence[Mapping[str, Any]] = (),
     ) -> ResultadoCorrelacao:
         mapa_ext: Dict[Tuple[str, int], EndpointExterno] = {}
         for ext in externos:
@@ -4644,13 +4774,20 @@ class CorrelatorExternoInterno:
             ("HTTP-CORS-WILDCARD", 0.03),
             ("HTTP-INFO-EXPOSTA", 0.02),
             ("WEB-VCS-OU-ENV-EXPOSTO", 0.25),
+            ("WEB-TOKEN-EXPOSTO", 0.16),
             ("WEB-DEBUG-TRACE-EXPOSTO", 0.16),
             ("WEB-ADMIN-EXPOSTO", 0.12),
             ("WEB-METRICS-ABERTO", 0.12),
+            ("WEB-JWT-PASSIVO", 0.10),
             ("WEB-API-DOCS-EXPOSTA", 0.08),
             ("WEB-SITEMAP-DOCTYPE-BLOQUEADO", 0.08),
             ("WEB-COMENTARIO-SENSIVEL", 0.05),
             ("WEB-UPLOAD-DETECTADO", 0.05),
+            ("WEB-REF-INTERNA", 0.03),
+            ("WEB-JS-ENDPOINT-OCULTO", 0.02),
+            ("WEB-PARAM-SENSIVEL", 0.02),
+            ("WEB-SPA-ROTA", 0.01),
+            ("WEB-HEADER-INFORMATIVO", 0.01),
             ("WEB-BLOQUEADO-POLITICA", 0.00),
         )
         proc_partes: List[str] = []
@@ -4667,6 +4804,8 @@ class CorrelatorExternoInterno:
         ).lower()
         for chave in sorted(mapa_ext):
             ext = mapa_ext[chave]
+            soma_js_ep_porta = 0.0
+            soma_hdr_info_porta = 0.0
             for ach_ext in ext.achados_seguranca:
                 if ach_ext not in alertas:
                     alertas.append(ach_ext)
@@ -4677,6 +4816,16 @@ class CorrelatorExternoInterno:
                             peso_ext_ach = peso_v
                             cod_tag = f"{pref_tag.lower()}:{ext.porta}"
                             break
+                    if "[WEB-JWT-PASSIVO]" in ach_ext and "alg=NONE/sem_assinatura" in ach_ext:
+                        peso_ext_ach = 0.18
+                    elif "[WEB-JS-ENDPOINT-OCULTO]" in ach_ext:
+                        restante_js = max(0.0, 0.08 - soma_js_ep_porta)
+                        peso_ext_ach = round(min(peso_ext_ach, restante_js), 4)
+                        soma_js_ep_porta += peso_ext_ach
+                    elif "[WEB-HEADER-INFORMATIVO]" in ach_ext:
+                        restante_hi = max(0.0, 0.03 - soma_hdr_info_porta)
+                        peso_ext_ach = round(min(peso_ext_ach, restante_hi), 4)
+                        soma_hdr_info_porta += peso_ext_ach
                     if peso_ext_ach > 0.0:
                         fatores.append((cod_tag, peso_ext_ach, ach_ext))
 
@@ -4925,8 +5074,86 @@ class CorrelatorExternoInterno:
                 "correlação parcial apenas com dados externos."
             )
 
-        soma_risco = sum(peso for _, peso, _ in fatores)
-        risco_score = round(min(1.0, max(0.0, soma_risco)), 4)
+        # 4. Provas ativamente verificadas (`validacoes_ofensivas` -> IMPACTO_VERIFICADO)
+        validacoes_norm = tuple(
+            dict(v) for v in (validacoes_ofensivas or ()) if isinstance(v, Mapping)
+        )
+        provas_confirmadas = [
+            v for v in validacoes_norm if bool(v.get("verificada", v.get("verificado", True)))
+        ]
+        peso_valid_acum = 0.0
+        for idx_pv, pv in enumerate(provas_confirmadas):
+            vetor_pv = str(pv.get("vetor") or pv.get("tipo") or "validacao").strip()
+            ep_pv = str(pv.get("endpoint") or pv.get("alvo") or "").strip()
+            al_pv = f"[VALIDACAO-VERIFICADA] Prova ofensiva controlada confirmada ({vetor_pv} em {ep_pv or 'alvo'})."
+            if al_pv not in alertas:
+                alertas.append(al_pv)
+            peso_pv = round(min(0.35, max(0.0, 0.50 - peso_valid_acum)), 4)
+            if peso_pv > 0.0:
+                peso_valid_acum += peso_pv
+                fatores.append((f"validacao_ofensiva:{idx_pv}", peso_pv, al_pv))
+
+        # 5. Taxonomia explícita de certeza (`OBSERVACAO`, `EVIDENCIA_PASSIVA`, `IMPACTO_VERIFICADO`)
+        #    e score desacoplado (Postura vs. Impacto) sem saturação prematura em 1.0000
+        achados_classificados: List[Dict[str, str]] = []
+        for al_txt in alertas:
+            m_tag = re.match(r"^\[([^\]]+)\]", str(al_txt or "").strip())
+            tag_al = m_tag.group(1) if m_tag else "ACHADO"
+            achados_classificados.append(
+                {
+                    "certeza": classificar_certeza_achado(tag_al, al_txt),
+                    "tag": tag_al,
+                    "texto": str(al_txt),
+                }
+            )
+
+        soma_obs = 0.0
+        soma_evid = 0.0
+        soma_imp = 0.0
+        tem_exposicao_critica = False
+        for cod_f, peso_f, desc_f in fatores:
+            niv_f = classificar_certeza_achado(cod_f, desc_f)
+            if niv_f == CERTEZA_IMPACTO_VERIFICADO:
+                soma_imp += float(peso_f)
+            elif niv_f == CERTEZA_EVIDENCIA_PASSIVA:
+                soma_evid += float(peso_f)
+            else:
+                soma_obs += float(peso_f)
+            if _eh_exposicao_critica_comprovada(cod_f, desc_f):
+                tem_exposicao_critica = True
+
+        tem_impacto_verificado = bool(provas_confirmadas) or soma_imp > 0.0
+        # Faixa crítica (>= 0.85) reservada exclusivamente para IMPACTO_VERIFICADO ou exposição crítica comprovada
+        if tem_impacto_verificado:
+            teto_risco = 1.0
+        elif tem_exposicao_critica:
+            teto_risco = 0.90
+        elif soma_evid > 0.0:
+            teto_risco = 0.78
+        else:
+            teto_risco = 0.45
+
+        soma_bruta = sum(float(peso) for _, peso, _ in fatores)
+        fatores_finais: List[Tuple[str, float, str]] = list(fatores)
+        if soma_bruta > teto_risco and soma_bruta > 0.0 and fatores_finais:
+            escala = teto_risco / soma_bruta
+            fatores_finais = [
+                (cod_f, round(float(peso_f) * escala, 4), desc_f)
+                for cod_f, peso_f, desc_f in fatores_finais
+            ]
+            soma_escalada = round(sum(p for _, p, _ in fatores_finais), 4)
+            delta_round = round(teto_risco - soma_escalada, 4)
+            if abs(delta_round) >= 0.0001:
+                idx_maior = max(range(len(fatores_finais)), key=lambda i: fatores_finais[i][1])
+                c_m, p_m, d_m = fatores_finais[idx_maior]
+                fatores_finais[idx_maior] = (c_m, round(max(0.0, p_m + delta_round), 4), d_m)
+
+        risco_score = round(min(teto_risco, max(0.0, sum(peso for _, peso, _ in fatores_finais))), 4)
+        score_postura = round(min(0.45, max(0.0, soma_obs)), 4)
+        score_impacto = round(
+            min(1.0, max(0.0, soma_imp + (soma_evid if tem_exposicao_critica else min(0.55, soma_evid)))),
+            4,
+        )
 
         return ResultadoCorrelacao(
             expostos=tuple(expostos),
@@ -4934,8 +5161,12 @@ class CorrelatorExternoInterno:
             filtrados=tuple(filtrados),
             nat_ou_efemeros=tuple(nat_ou_efemeros),
             alertas_hardening=tuple(alertas),
-            fatores_risco=tuple(fatores),
+            fatores_risco=tuple(fatores_finais),
             risco_score=risco_score,
+            validacoes_ofensivas=validacoes_norm,
+            achados_classificados=tuple(achados_classificados),
+            score_postura=score_postura,
+            score_impacto=score_impacto,
         )
 
 
@@ -5288,10 +5519,19 @@ def formatar_dossie_obsidian_md(
             "```",
         ])
 
-    linhas.extend(["", "## 3. Alertas de Hardening & Fatores de Risco"])
+    res_cert = corr.resumo_certeza()
+    linhas.extend([
+        "",
+        "## 3. Alertas de Hardening, Certeza & Fatores de Risco",
+        f"- **Taxonomia de Certeza:** `IMPACTO_VERIFICADO={res_cert[CERTEZA_IMPACTO_VERIFICADO]}` · "
+        f"`EVIDENCIA_PASSIVA={res_cert[CERTEZA_EVIDENCIA_PASSIVA]}` · "
+        f"`OBSERVACAO={res_cert[CERTEZA_OBSERVACAO]}` | "
+        f"`score_postura={corr.score_postura:.4f}` · `score_impacto={corr.score_impacto:.4f}`",
+    ])
     if corr.alertas_hardening:
         for al in corr.alertas_hardening:
-            linhas.append(f"- `{_sanitizar_celula_md(al, 240)}`")
+            certeza_al = classificar_certeza_achado("", al)
+            linhas.append(f"- `[{certeza_al}]` `{_sanitizar_celula_md(al, 240)}`")
     else:
         linhas.append("- Nenhum alerta crítico registrado.")
     for nome_f, peso_f, desc_f in corr.fatores_risco:

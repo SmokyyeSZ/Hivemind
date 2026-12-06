@@ -77,6 +77,7 @@ try:
         MODO_WEB_DESATIVADA,
         MODO_WEB_RAPIDA,
         analisar_superficie_web_alvo,
+        calibrar_baseline_soft404,
         resumir_web_para_llm_e_q4,
     )
     from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
@@ -108,6 +109,7 @@ except ImportError:
         MODO_WEB_DESATIVADA,
         MODO_WEB_RAPIDA,
         analisar_superficie_web_alvo,
+        calibrar_baseline_soft404,
         resumir_web_para_llm_e_q4,
     )
     from epigenetica_updater import ClassificacaoCausaEpigenetica  # type: ignore
@@ -2817,29 +2819,193 @@ class ProcessadorSoberanoMotherMind:
         )
         return system_sint, [{"role": "user", "content": "\n\n".join(partes_user)}]
 
+    _PORTAS_HTTP_CANDIDATAS: Tuple[int, ...] = (
+        80, 443, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8088,
+        8443, 8444, 8888, 9000, 15656, 18085, 25656,
+    )
+    _SERVICOS_GENERICOS_IANA: frozenset[str] = frozenset({
+        "", "unknown", "ppp", "tcpwrapped", "http-alt", "sieve-filter",
+        "hbci", "websm", "cslistener", "commplex-main",
+    })
+
+    @staticmethod
+    def _extrair_porta_alvo_explicita(alvo_ou_texto: str) -> Optional[int]:
+        """
+        Extrai porta TCP explícita (1..65535) de alvos no formato `host:porta`,
+        `http(s)://host:porta/...` ou `[::1]:porta`, ignorando specs SSH (`user@host:22`)
+        e timestamps (`HH:MM:SS`).
+        """
+        bruto = str(alvo_ou_texto or "").strip()
+        if not bruto:
+            return None
+        # 1) URL explícita (ex.: http://127.0.0.1:3000/...)
+        for m_url in re.finditer(r"https?://[^\s'\"<>]+", bruto, re.IGNORECASE):
+            try:
+                p_u = urllib.parse.urlparse(m_url.group(0))
+                if p_u.port is not None and 1 <= int(p_u.port) <= 65535:
+                    return int(p_u.port)
+            except ValueError:
+                continue
+        # 2) IPv4:porta ou [IPv6]:porta (sem precedência de '@' de SSH)
+        m_ip = re.search(r"(?<![@\w.])(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):(\d{1,5})(?!:\d)\b", bruto)
+        if m_ip:
+            p_v = int(m_ip.group(1))
+            if 1 <= p_v <= 65535:
+                return p_v
+        # 3) localhost:porta ou hostname.tld:porta (evitando HH:MM:SS e user@host:porta)
+        m_host = re.search(
+            r"(?<![@\w.-])(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9-]{1,63})+):(\d{1,5})(?!:\d)\b",
+            bruto,
+            re.IGNORECASE,
+        )
+        if m_host:
+            p_h = int(m_host.group(1))
+            if 1 <= p_h <= 65535:
+                return p_h
+        return None
+
+    @staticmethod
+    def _restringir_nmap_porta_explicita(argv_cmd: Tuple[str, ...], porta_alvo: int) -> Tuple[str, ...]:
+        """
+        Em modo aplicação isolada (`host:porta`), restringe a invocação do `nmap` à porta
+        explícita (`-p <porta>`) com detecção de serviço (`-sV`), evitando varrer serviços
+        do hospedeiro (ex.: 53, 9040, 9050).
+        """
+        if not argv_cmd or "nmap" not in Path(str(argv_cmd[0])).stem.lower():
+            return argv_cmd
+        p_int = int(porta_alvo)
+        if not (1 <= p_int <= 65535):
+            return argv_cmd
+        args_orig = list(argv_cmd[1:])
+        novos: List[str] = []
+        tem_sv = False
+        i = 0
+        while i < len(args_orig):
+            tok = str(args_orig[i])
+            if tok in ("-p-", "-F"):
+                i += 1
+                continue
+            if tok == "-p":
+                i += 2 if (i + 1 < len(args_orig) and not str(args_orig[i + 1]).startswith("-")) else 1
+                continue
+            if tok.startswith("-p") and len(tok) > 2:
+                i += 1
+                continue
+            if tok == "--top-ports":
+                i += 2 if (i + 1 < len(args_orig)) else 1
+                continue
+            if tok.startswith("--top-ports="):
+                i += 1
+                continue
+            if tok in ("-sV", "-A") or tok.startswith("-sV"):
+                tem_sv = True
+            novos.append(tok)
+            i += 1
+        # Insere -sV (se ausente e não for ping scan -sn) e -p <porta_alvo> antes do alvo posicional
+        pos_alvo = len(novos)
+        if novos and not novos[-1].startswith("-"):
+            pos_alvo = len(novos) - 1
+        inserir: List[str] = []
+        if not tem_sv and "-sn" not in novos:
+            inserir.append("-sV")
+        inserir.extend(["-p", str(p_int)])
+        return (argv_cmd[0], *novos[:pos_alvo], *inserir, *novos[pos_alvo:])
+
+    @staticmethod
+    def _calibrar_ffuf_soft404_pre_exec(
+        argv_cmd: Tuple[str, ...],
+    ) -> Tuple[Tuple[str, ...], Optional[int], str]:
+        """
+        Antes de executar `ffuf`, calibra baseline Soft-404 (2 sondas inexistentes) quando
+        `-fs` e `-ac` não estão presentes, injetando `-fs <tamanho>` em catch-alls SPA.
+        """
+        if not argv_cmd or Path(str(argv_cmd[0])).stem.lower() != "ffuf":
+            return argv_cmd, None, ""
+        args_list = [str(a) for a in argv_cmd[1:]]
+        if any(a in ("-fs", "-ac") or a.startswith("-fs=") for a in args_list):
+            return argv_cmd, None, ""
+        url_alvo = ""
+        for idx_a, tok in enumerate(args_list):
+            if tok == "-u" and idx_a + 1 < len(args_list):
+                url_alvo = args_list[idx_a + 1]
+                break
+            if tok.startswith("-u="):
+                url_alvo = tok.split("=", 1)[1]
+                break
+        if not url_alvo or "://" not in url_alvo:
+            return argv_cmd, None, ""
+        try:
+            parsed = urllib.parse.urlparse(url_alvo.replace("FUZZ", "probe"))
+            host_u = str(parsed.hostname or "").strip()
+            usar_tls_u = str(parsed.scheme or "").lower() == "https"
+            porta_u = int(parsed.port) if parsed.port is not None else (443 if usar_tls_u else 80)
+        except ValueError:
+            return argv_cmd, None, ""
+        if not host_u or not (1 <= porta_u <= 65535):
+            return argv_cmd, None, ""
+        base = calibrar_baseline_soft404(host_u, porta_u, usar_tls=usar_tls_u, timeout_s=1.5)
+        if base.ativo and base.tamanho_bytes > 0:
+            argv_cal = (argv_cmd[0], *args_list, "-fs", str(int(base.tamanho_bytes)))
+            nota = (
+                f"[SOFT404-CALIBRADO] SPA catch-all detectado em {host_u}:{porta_u} "
+                f"(HTTP 200, Size={base.tamanho_bytes}B); aplicado -fs {base.tamanho_bytes} no ffuf."
+            )
+            return argv_cal, int(base.tamanho_bytes), nota
+        return argv_cmd, None, ""
+
+    @staticmethod
+    def _compactar_historico_mensagens_react(
+        mensagens: Sequence[Dict[str, str]],
+        max_chars_total: int = 10500,
+    ) -> List[Dict[str, str]]:
+        """
+        Mantém o histórico ReAct dentro do orçamento de contexto (`num_ctx=6144`):
+        preserva `mensagens[0]` e os últimos 6 turnos intactos, compactando observações
+        intermediárias mais antigas quando o volume total excede `max_chars_total`.
+        """
+        lista = [dict(m) for m in mensagens]
+        total_chars = sum(len(str(m.get("content") or "")) for m in lista)
+        if len(lista) <= 7 or total_chars <= max_chars_total:
+            return lista
+        cab = lista[:1]
+        cauda = lista[-6:]
+        meio = lista[1:-6]
+        meio_comp: List[Dict[str, str]] = []
+        for m_item in meio:
+            role_m = str(m_item.get("role") or "user")
+            cont_m = str(m_item.get("content") or "")
+            if role_m == "user" and len(cont_m) > 260:
+                primeira = cont_m.splitlines()[0][:180]
+                cont_m = f"{primeira} [observacao anterior compactada para preservar num_ctx]"
+            elif len(cont_m) > 220:
+                cont_m = cont_m[:220] + "..."
+            meio_comp.append({"role": role_m, "content": cont_m})
+        return cab + meio_comp + cauda
+
     @staticmethod
     def _compactar_saida_ffuf(ferramenta: str, stdout_txt: str, stderr_txt: str) -> Tuple[str, str]:
         """
-        Remove o banner ASCII gigante, códigos ANSI e linhas repetitivas `:: Progress:` do `ffuf`
-        antes de injetar no histórico ReAct (economiza ~250-350 tokens por chamada no 3B),
-        preservando integralmente hits encontrados, metadados (`URL`/`Matcher`) e o último
-        resumo `:: Progress: [...] :: Errors: N`.
+        Remove o banner ASCII gigante, códigos ANSI, linhas repetitivas `:: Progress:` e
+        colapsa rajadas repetitivas do `ffuf` com a mesma assinatura `(Status, Size, Words, Lines)`
+        (comportamento típico de SPA Soft-404), impedindo estouro de `num_ctx=6144` no ReAct.
         """
         if Path(str(ferramenta or "")).stem.lower() != "ffuf":
             return stdout_txt, stderr_txt
         re_ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+        re_hit_sig = re.compile(
+            r"^\s*([^\s\[\]]+)\s+\[Status:\s*(\d{3}),\s*Size:\s*(\d+),\s*Words:\s*(\d+),\s*Lines:\s*(\d+)"
+        )
 
         def _limpar_bloco(texto: str, manter_meta: bool) -> str:
             t = re_ansi.sub("", str(texto or "")).replace("\r", "\n")
             t = re.sub(r"::::(?=\s*Progress:)", "::\n:: ", t)
-            linhas_out: List[str] = []
+            linhas_brutas: List[str] = []
             ultimo_prog = ""
             chars_arte = set("/\\_' ,.-|=()[]`")
             for ln in t.splitlines():
                 s = ln.strip()
                 if not s:
                     continue
-                # Descarta arte ASCII do banner ffuf, divisores e linha solta de versão (`v2.1.0`)
                 if (
                     set(s) <= chars_arte
                     or re.fullmatch(r"v\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)?", s)
@@ -2854,14 +3020,74 @@ class ProcessadorSoberanoMotherMind:
                         s.startswith(pref)
                         for pref in (":: Method", ":: URL", ":: Matcher", ":: Filter", ":: Wordlist")
                     ):
-                        linhas_out.append(re.sub(r"\s{2,}", " ", s))
+                        linhas_brutas.append(re.sub(r"\s{2,}", " ", s))
                     continue
-                linhas_out.append(s)
+                linhas_brutas.append(s)
+
+            # Agrupa e colapsa hits repetitivos com mesma assinatura Status/Size/Words/Lines (>= 3)
+            contagem_sig: Dict[Tuple[str, str, str, str], int] = {}
+            for ln_b in linhas_brutas:
+                m_h = re_hit_sig.match(ln_b)
+                if m_h:
+                    sig = (m_h.group(2), m_h.group(3), m_h.group(4), m_h.group(5))
+                    contagem_sig[sig] = contagem_sig.get(sig, 0) + 1
+
+            vistos_sig: Dict[Tuple[str, str, str, str], int] = {}
+            resumo_emitido: set[Tuple[str, str, str, str]] = set()
+            linhas_out: List[str] = []
+            for ln_b in linhas_brutas:
+                m_h = re_hit_sig.match(ln_b)
+                if m_h:
+                    sig = (m_h.group(2), m_h.group(3), m_h.group(4), m_h.group(5))
+                    tot_sig = contagem_sig.get(sig, 1)
+                    if tot_sig >= 3:
+                        v_n = vistos_sig.get(sig, 0) + 1
+                        vistos_sig[sig] = v_n
+                        if v_n <= 2:
+                            linhas_out.append(ln_b)
+                        elif sig not in resumo_emitido:
+                            resumo_emitido.add(sig)
+                            omit = tot_sig - 2
+                            linhas_out.append(
+                                f"[+{omit} rotas omitidas com mesma assinatura Status={sig[0]} "
+                                f"Size={sig[1]} Words={sig[2]} Lines={sig[3]} — possivel SPA soft-404]"
+                            )
+                        continue
+                linhas_out.append(ln_b)
+
             if ultimo_prog:
                 linhas_out.append(ultimo_prog)
             return "\n".join(linhas_out)
 
         return _limpar_bloco(stdout_txt, manter_meta=False), _limpar_bloco(stderr_txt, manter_meta=True)
+
+    @staticmethod
+    def _deduplicar_linhas_repetitivas(texto: str, max_repeticoes: int = 3) -> str:
+        """Colapsa linhas idênticas repetitivas em qualquer ferramenta antes de injetar no ReAct."""
+        linhas = str(texto or "").splitlines()
+        if len(linhas) <= max_repeticoes:
+            return str(texto or "")
+        cont_ln: Dict[str, int] = {}
+        for ln in linhas:
+            ch = ln.strip()
+            if ch:
+                cont_ln[ch] = cont_ln.get(ch, 0) + 1
+        vistos: Dict[str, int] = {}
+        omit_emit: set[str] = set()
+        out: List[str] = []
+        for ln in linhas:
+            ch = ln.strip()
+            if ch and cont_ln.get(ch, 0) > max_repeticoes:
+                n_v = vistos.get(ch, 0) + 1
+                vistos[ch] = n_v
+                if n_v <= 2:
+                    out.append(ln)
+                elif ch not in omit_emit:
+                    omit_emit.add(ch)
+                    out.append(f"[+{cont_ln[ch] - 2} linhas identicas omitidas]")
+                continue
+            out.append(ln)
+        return "\n".join(out)
 
     @staticmethod
     def _formatar_observacao_nao_confiavel(ferramenta: str, res: ResultadoExecucaoTerminal) -> str:
@@ -2873,6 +3099,8 @@ class ProcessadorSoberanoMotherMind:
         stdout_limpo, stderr_limpo = ProcessadorSoberanoMotherMind._compactar_saida_ffuf(
             ferramenta, stdout_limpo, stderr_limpo
         )
+        stdout_limpo = ProcessadorSoberanoMotherMind._deduplicar_linhas_repetitivas(stdout_limpo)
+        stderr_limpo = ProcessadorSoberanoMotherMind._deduplicar_linhas_repetitivas(stderr_limpo)
         if len(stdout_limpo) > 760:
             stdout_limpo = stdout_limpo[:760] + "\n[...stdout truncado para prompt...]"
         if len(stderr_limpo) > 320:
@@ -4798,10 +5026,25 @@ class ProcessadorSoberanoMotherMind:
             else ant
         )
         alt = ant if pref is novo else novo
+        srv_pref = str(pref.servico or "").strip()
+        srv_alt = str(alt.servico or "").strip()
+        if (
+            srv_pref.lower() in ProcessadorSoberanoMotherMind._SERVICOS_GENERICOS_IANA
+            and srv_alt
+            and srv_alt.lower() not in ProcessadorSoberanoMotherMind._SERVICOS_GENERICOS_IANA
+        ):
+            srv_final = srv_alt
+        elif (
+            "http" in srv_alt.lower()
+            and srv_pref.lower() in ProcessadorSoberanoMotherMind._SERVICOS_GENERICOS_IANA
+        ):
+            srv_final = srv_alt
+        else:
+            srv_final = srv_pref or srv_alt
         return EndpointExterno(
             proto=pref.proto,
             porta=pref.porta,
-            servico=pref.servico or alt.servico,
+            servico=srv_final,
             versao=pref.versao or alt.versao,
             banner=pref.banner or alt.banner,
             origem_ferramenta=pref.origem_ferramenta or alt.origem_ferramenta,
@@ -4864,15 +5107,35 @@ class ProcessadorSoberanoMotherMind:
         elif nome_low in ("ffuf", "gobuster"):
             tls_url_f = any("https://" in str(a).lower() for a in args_exec)
             porta_f = porta_hint or (443 if tls_url_f else 80)
-            rotas_f: List[str] = []
+            hits_parsed: List[Tuple[str, int, Optional[Tuple[int, int, int, int]]]] = []
+            sig_counts: Dict[Tuple[int, int, int, int], int] = {}
+            re_ffuf_det = re.compile(
+                r"^\s*([^\s\[\]]+)\s+\[Status:\s*(\d{3}),\s*Size:\s*(\d+),\s*Words:\s*(\d+),\s*Lines:\s*(\d+)"
+            )
             for ln_f in str(stdout or "").splitlines():
+                m_det = re_ffuf_det.match(ln_f)
+                if m_det:
+                    st_f = int(m_det.group(2))
+                    if st_f != 404:
+                        sig_f = (st_f, int(m_det.group(3)), int(m_det.group(4)), int(m_det.group(5)))
+                        sig_counts[sig_f] = sig_counts.get(sig_f, 0) + 1
+                        hits_parsed.append(("/" + m_det.group(1).lstrip("/"), st_f, sig_f))
+                    continue
                 m_f = re.match(r"^\s*([^\s\[\]]+)\s+\[Status:\s*(\d{3})", ln_f)
                 if m_f:
                     st_f = int(m_f.group(2))
                     if st_f != 404:
-                        rota_c = "/" + m_f.group(1).lstrip("/")
-                        if rota_c not in rotas_f:
-                            rotas_f.append(rota_c)
+                        hits_parsed.append(("/" + m_f.group(1).lstrip("/"), st_f, None))
+            # Pós-filtro anti-SPA soft-404: se assinatura HTTP 200 idêntica (Size>256) repetir >= 6 vezes, descarta catch-all
+            sigs_soft404 = {
+                s for s, cnt in sig_counts.items() if s[0] == 200 and s[1] > 256 and cnt >= 6
+            }
+            rotas_f: List[str] = []
+            for rota_c, _, sig_c in hits_parsed:
+                if sig_c is not None and sig_c in sigs_soft404:
+                    continue
+                if rota_c not in rotas_f:
+                    rotas_f.append(rota_c)
             if rotas_f:
                 coletados.append(
                     EndpointExterno(
@@ -4886,6 +5149,10 @@ class ProcessadorSoberanoMotherMind:
                         estado_porta="open",
                     )
                 )
+        elif nome_low == "validador_ofensivo":
+            # Validador controlado registra provas verificadas via `_registrar_provas_validacao_alvo`,
+            # não deve injetar linha de status como banner TCP genérico nem inflar yield sem provas.
+            return
         else:
             coletados.extend(parsear_saida_tcp_sonda(stdout, porta_padrao=porta_hint))
             if "http/" in stdout.lower() and porta_hint is not None:
@@ -5271,21 +5538,28 @@ class ProcessadorSoberanoMotherMind:
         postura_missao: str = "RED",
         linhas_memoria: Sequence[str] = (),
         linhas_sinergia: Sequence[str] = (),
+        porta_alvo_explicita: Optional[int] = None,
     ) -> str:
         escopo_str = (
             ", ".join(sorted(escopo_pinado))
             if escopo_pinado
             else "(nenhum host externo especificado; apenas local)"
         )
+        if porta_alvo_explicita is not None and 1 <= int(porta_alvo_explicita) <= 65535:
+            escopo_str = f"{escopo_str} (porta alvo isolada: {int(porta_alvo_explicita)}/tcp)"
         escopo_remoto = any(not ConectorInternoServidor._eh_alvo_local(a) for a in escopo_pinado if a)
         if ssh_disponivel:
             modo_int = "SSH_CONTROLADO (POSIX/Linux)"
+        elif porta_alvo_explicita is not None and 1 <= int(porta_alvo_explicita) <= 65535:
+            modo_int = f"APLICACAO_PORTA_ISOLADA (porta {int(porta_alvo_explicita)}/tcp; NAO executar conector_interno/LOCAL_OS)"
         elif escopo_remoto:
             modo_int = "SEM_CREDENCIAL_SSH (remoto sem --ssh; requisito temporario)"
         else:
             modo_int = f"LOCAL_OS ({sys.platform})"
 
-        if auditoria_completa and escopo_remoto and not ssh_disponivel:
+        if auditoria_completa and porta_alvo_explicita is not None and not ssh_disponivel:
+            aud_str = f"sim (FASE_EXTERNA focada em aplicacao na porta {int(porta_alvo_explicita)}/tcp + superficie web/SPA; sem LOCAL_OS do hospedeiro)"
+        elif auditoria_completa and escopo_remoto and not ssh_disponivel:
             aud_str = "sim (somente FASE_EXTERNA disponivel; FASE_INTERNA remota requer --ssh usuario@alvo)"
         elif auditoria_completa:
             aud_str = "sim (cubra FASE_EXTERNA e FASE_INTERNA)"
@@ -5368,7 +5642,7 @@ class ProcessadorSoberanoMotherMind:
                     or any(tok in ban_low for tok in ("tlsv1", "sslv", "cadeia="))
                 )
                 eh_http = (
-                    (porta in (80, 443, 8000, 8080, 8081, 8088, 8443, 8444, 8888, 9000, 3000, 5000, 18085))
+                    (porta in self._PORTAS_HTTP_CANDIDATAS)
                     or ("http" in srv_low)
                     or ("http/" in ban_low)
                 )
@@ -5910,6 +6184,7 @@ class ProcessadorSoberanoMotherMind:
         postura_missao: str = "RED",
         veio_apos_observacao: bool = True,
         opsec_meta_out: Optional[List[Dict[str, Any]]] = None,
+        porta_alvo_explicita: Optional[int] = None,
     ) -> Tuple[List[ResultadoExecucaoTerminal], List[str], Dict[Tuple[str, int], EndpointExterno], Optional[str]]:
         """
         Executa uma onda paralela de sondas em lote através do OrquestradorColoniaViva (Q2).
@@ -6118,6 +6393,12 @@ class ProcessadorSoberanoMotherMind:
             )
 
             ferr_sub_low = Path(str(ferr_sub or "")).stem.lower()
+            if porta_alvo_explicita is not None and "nmap" in ferr_sub_low:
+                argv_sub = self._restringir_nmap_porta_explicita(argv_sub, int(porta_alvo_explicita))
+            if ferr_sub_low == "ffuf":
+                argv_sub, _, nota_s404_sub = self._calibrar_ffuf_soft404_pre_exec(argv_sub)
+                if nota_s404_sub:
+                    linhas_onda.append(nota_s404_sub)
             if dom_sub == DominioOperacional.REDE_SONDA and ferr_sub_low not in ("", "tcp_sonda", "probe"):
                 dom_sub = DominioOperacional.CLI_TERMINAL
 
@@ -6503,6 +6784,7 @@ class ProcessadorSoberanoMotherMind:
         postura_missao: Optional[str] = None,
         ignorar_memoria_previa: bool = False,
         permitir_coleta_interna_lab: bool = False,
+        porta_alvo_explicita: Optional[int] = None,
     ) -> RespostaSoberana:
         """
         Motor cognitivo multi-passo ReAct dirigido pelo adaptador LLM ativo:
@@ -6544,6 +6826,20 @@ class ProcessadorSoberanoMotherMind:
             extras_lista.append(ssh_config.host)
 
         escopo_pinado = self._extrair_escopo_pinado(texto_seguro, alvos_extras=extras_lista)
+        porta_alvo_eff: Optional[int] = (
+            int(porta_alvo_explicita)
+            if (porta_alvo_explicita is not None and 1 <= int(porta_alvo_explicita) <= 65535)
+            else None
+        )
+        if porta_alvo_eff is None:
+            for item_p_ex in extras_lista:
+                p_det = self._extrair_porta_alvo_explicita(item_p_ex)
+                if p_det is not None:
+                    porta_alvo_eff = p_det
+                    break
+        if porta_alvo_eff is None and auditoria_completa_servidor:
+            porta_alvo_eff = self._extrair_porta_alvo_explicita(texto_seguro)
+
         alvo_missao = ""
         for item_ex in extras_lista:
             cand_ex = self._normalizar_token_escopo(item_ex)
@@ -6630,29 +6926,47 @@ class ProcessadorSoberanoMotherMind:
         escopo_auditoria_escalado = False
         motor_tag = self._rotulo_motor_llm(adapter)
 
+        modo_aplicacao_porta = bool(
+            porta_alvo_eff is not None
+            and ssh_config is None
+            and not permitir_coleta_interna_lab
+        )
         interno_viavel = (
-            (ssh_config is not None)
-            or (bool(alvo_missao) and ConectorInternoServidor._eh_alvo_local(alvo_missao))
-            or (
-                bool(permitir_coleta_interna_lab)
-                and bool(alvo_missao)
-                and ConectorInternoServidor._eh_loopback_validado(alvo_missao)
+            False
+            if modo_aplicacao_porta
+            else (
+                (ssh_config is not None)
+                or (bool(alvo_missao) and ConectorInternoServidor._eh_alvo_local(alvo_missao))
+                or (
+                    bool(permitir_coleta_interna_lab)
+                    and bool(alvo_missao)
+                    and ConectorInternoServidor._eh_loopback_validado(alvo_missao)
+                )
             )
         )
         if not interno_viavel and auditoria_ativa and callback_progresso is not None:
+            msg_aviso_escopo = (
+                f"[ESCOPO-APLICACAO] Alvo '{alvo_missao}:{porta_alvo_eff}' isolado na porta {porta_alvo_eff}/tcp: "
+                "coleta interna LOCAL_OS do hospedeiro desativada; iniciando FASE_EXTERNA + superficie web/SPA."
+                if modo_aplicacao_porta
+                else (
+                    f"[AVISO-SSH] Alvo remoto '{alvo_missao}' sem --ssh: iniciando FASE_EXTERNA automatica "
+                    f"(coleta interna remota requer --ssh usuario@{alvo_missao})."
+                )
+            )
+            det_aviso_escopo = (
+                f"Restringindo nmap/curl/ffuf a {alvo_missao}:{porta_alvo_eff} (use --ssh se quiser auditoria de SO)."
+                if modo_aplicacao_porta
+                else f"Comando pronto para auditoria completa: /analisar {alvo_missao} --ssh usuario@{alvo_missao}"
+            )
             callback_progresso(
                 RespostaSoberana(
                     rota=TipoRotaInteracao.ACAO_ATIVA,
                     executado_autonomamente=True,
                     requer_escolha_operador=False,
                     modo_motor=self._rotulo_motor_llm(adapter),
-                    resumo_texto=(
-                        f"[AVISO-SSH] Alvo remoto '{alvo_missao}' sem --ssh: iniciando FASE_EXTERNA automatica "
-                        f"(coleta interna remota requer --ssh usuario@{alvo_missao})."
-                    ),
-                    linhas_detalhe=(
-                        f"Comando pronto para auditoria completa: /analisar {alvo_missao} --ssh usuario@{alvo_missao}",
-                    ),
+                    resumo_texto=msg_aviso_escopo,
+                    linhas_detalhe=(det_aviso_escopo,),
                     eh_parcial=True,
                 )
             )
@@ -6707,6 +7021,7 @@ class ProcessadorSoberanoMotherMind:
                     taticas_executadas=(),
                     rate_limit_policy=self._obter_rate_limit_politica(alvo_missao or "local", "*"),
                     acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                    porta_alvo_explicita=porta_alvo_eff,
                 )
                 briefing_txt, briefing_payload = coord_triade.gerar_briefing_compacto(
                     est_ini_ml, ctx_ini_ml, alvo_missao=alvo_missao, top_k=3
@@ -6738,6 +7053,7 @@ class ProcessadorSoberanoMotherMind:
             postura_missao=postura_eff,
             linhas_memoria=linhas_mem,
             linhas_sinergia=linhas_sinergia,
+            porta_alvo_explicita=porta_alvo_eff,
         )
         mensagens: List[Dict[str, str]] = [{"role": "user", "content": msg_inicial}]
         aceita_cb_stream = (
@@ -6851,9 +7167,10 @@ class ProcessadorSoberanoMotherMind:
                 else adapter
             )
             try:
+                mensagens_envio = self._compactar_historico_mensagens_react(mensagens)
                 kwargs_plan: Dict[str, Any] = {
                     "system_prompt": system_prompt,
-                    "mensagens": mensagens,
+                    "mensagens": mensagens_envio,
                 }
                 if callback_progresso is not None and self._metodo_aceita_parametro(
                     adapter_passo.planejar_passo_cognitivo, "callback_progresso"
@@ -6895,29 +7212,58 @@ class ProcessadorSoberanoMotherMind:
                         {"alvo": alvo_missao, "passos_executados": passos_executados},
                     )
                 if (
-                    postura_interna_coletada is not None
-                    and postura_interna_coletada.status_coleta in ("OK", "PARCIAL")
+                    (
+                        (
+                            postura_interna_coletada is not None
+                            and postura_interna_coletada.status_coleta in ("OK", "PARCIAL")
+                        )
+                        or (auditoria_ativa and bool(mapa_endpoints_ext))
+                    )
                     and alvo_missao
                 ):
-                    if not mapa_endpoints_ext:
+                    if not mapa_endpoints_ext and postura_interna_coletada is not None:
                         for ep_prev in self._recuperar_superficie_externa_previa(alvo_missao):
                             mapa_endpoints_ext[(ep_prev.proto.lower(), int(ep_prev.porta))] = ep_prev
+                    if auditoria_ativa and mapa_endpoints_ext and not any(
+                        ep_f.superficie_web_resumo for ep_f in mapa_endpoints_ext.values()
+                    ):
+                        linhas_fb_web = self._enriquecer_superficie_externa_tls_http(
+                            alvo_missao=alvo_missao,
+                            escopo_pinado=escopo_pinado,
+                            mapa_endpoints_ext=mapa_endpoints_ext,
+                            callback_progresso=callback_progresso,
+                            motor_tag=motor_tag,
+                            modo_web=modo_web_eff,
+                            rotas_web_extras=rotas_web_extras,
+                            postura_missao=postura_eff,
+                        )
+                        if linhas_fb_web:
+                            evidencias_linhas.extend(linhas_fb_web)
+                    post_salva = postura_interna_coletada or postura_indisponivel_padrao(
+                        modo_coleta="APLICACAO_PORTA_ISOLADA" if modo_aplicacao_porta else "EXTERNO_APENAS",
+                        status_coleta="NAO_SOLICITADA",
+                        erro=(
+                            f"Escopo isolado em aplicacao {alvo_missao}:{porta_alvo_eff} (LOCAL_OS omitido)."
+                            if modo_aplicacao_porta
+                            else "Coleta interna nao executada antes de interrupcao LLM."
+                        ),
+                    )
                     sup_salva = tuple(mapa_endpoints_ext[k] for k in sorted(mapa_endpoints_ext))
-                    corr_salva = CorrelatorExternoInterno.correlacionar(sup_salva, postura_interna_coletada)
                     provas_val_rec = self._obter_provas_validacao_alvo(alvo_missao)
-                    if provas_val_rec:
-                        corr_salva = replace(corr_salva, validacoes_ofensivas=provas_val_rec)
+                    corr_salva = CorrelatorExternoInterno.correlacionar(
+                        sup_salva, post_salva, validacoes_ofensivas=provas_val_rec
+                    )
                     dos_salvo = DossieServidorAlvo(
                         id=None,
                         alvo_canonico=alvo_missao,
-                        modo_interno=postura_interna_coletada.modo_coleta,
+                        modo_interno=post_salva.modo_coleta,
                         host_ssh=ssh_config.host if ssh_config is not None else "",
                         status_externo="REAPROVEITADA_DOSSIE_ANTERIOR" if (sup_salva and not houve_sonda_externa) else ("OK" if sup_salva else "NAO_EXECUTADA"),
-                        status_interno=postura_interna_coletada.status_coleta,
+                        status_interno=post_salva.status_coleta,
                         superficie_externa=sup_salva,
-                        postura_interna=postura_interna_coletada,
+                        postura_interna=post_salva,
                         correlacao=corr_salva,
-                        sintese_llm=f"[LLM-INDISPONIVEL] Coleta interna preservada e correlacionada automaticamente ({len(postura_interna_coletada.sockets)} socket(s)). Erro LLM no passo seguinte: {exc}",
+                        sintese_llm=f"[LLM-INDISPONIVEL] Evidencias preservadas e correlacionadas automaticamente (ext={len(sup_salva)}, sockets={len(post_salva.sockets)}). Erro LLM no passo seguinte: {exc}",
                         modelo_llm=motor_tag,
                         risco_score=corr_salva.risco_score,
                         paranoia_media=float(ultimo_pre.t4_paranoia) if ultimo_pre is not None else 0.0,
@@ -6928,7 +7274,7 @@ class ProcessadorSoberanoMotherMind:
                         d_id_rec = self.mother.salvar_dossie_servidor(dos_salvo)
                         self._ultimo_dossie_id_turno = d_id_rec
                         evidencias_linhas.append(
-                            f"[DOSSIE-SSH-AUTO #{d_id_rec}] Coleta interna preservada ({len(postura_interna_coletada.sockets)} socket(s), "
+                            f"[DOSSIE-AUTO #{d_id_rec}] Evidencias preservadas ({len(post_salva.sockets)} socket(s), "
                             f"ext={len(sup_salva)}, exp={len(corr_salva.expostos)}, filt={len(corr_salva.filtrados)})."
                         )
                 return RespostaSoberana(
@@ -7008,7 +7354,8 @@ class ProcessadorSoberanoMotherMind:
                         )
                         passo_idx += 1
                         continue
-                    for porta_def in (80, 443, 22):
+                    portas_fallback = (int(porta_alvo_eff),) if porta_alvo_eff is not None else (80, 443, 22)
+                    for porta_def in portas_fallback:
                         pre_def = self.executar_pre_testes_passivos(
                             ferramenta="tcp_sonda",
                             argv=("tcp_sonda", alvo_missao, str(porta_def)),
@@ -7216,7 +7563,8 @@ class ProcessadorSoberanoMotherMind:
                         passo_idx += 1
                         continue
                     if not houve_sonda_externa:
-                        for porta_def in (80, 443, 22):
+                        portas_fallback = (int(porta_alvo_eff),) if porta_alvo_eff is not None else (80, 443, 22)
+                    for porta_def in portas_fallback:
                             pre_def = self.executar_pre_testes_passivos(
                                 ferramenta="tcp_sonda",
                                 argv=("tcp_sonda", alvo_missao, str(porta_def)),
@@ -7591,6 +7939,20 @@ class ProcessadorSoberanoMotherMind:
                 continue
 
             if passo.ferramenta.strip().lower() == "conector_interno":
+                if modo_aplicacao_porta:
+                    msg_app_iso = (
+                        f"[ESCOPO-APLICACAO] Alvo '{alvo_missao}:{porta_alvo_eff}' esta em modo aplicacao/container isolado: "
+                        "coleta LOCAL_OS do hospedeiro (conector_interno) esta desativada para nao misturar sockets do operador. "
+                        f"Continue na FASE_EXTERNA contra a porta {porta_alvo_eff}/tcp (nmap -sV -p {porta_alvo_eff}, curl, ffuf) "
+                        "ou encerre com modo='CONCLUIDO' para disparar a analise profunda SPA/JS e gerar o dossie."
+                    )
+                    evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {msg_app_iso}")
+                    mensagens.append(
+                        {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
+                    )
+                    mensagens.append({"role": "user", "content": msg_app_iso})
+                    passo_idx += 1
+                    continue
                 alvo_int = str(
                     passo.alvo_recurso
                     or alvo_missao
@@ -7881,6 +8243,7 @@ class ProcessadorSoberanoMotherMind:
                     postura_missao=postura_eff,
                     veio_apos_observacao=(passos_executados > 0),
                     opsec_meta_out=opsec_meta_onda,
+                    porta_alvo_explicita=porta_alvo_eff,
                 )
                 if self._aborto_turno.is_set():
                     return _resposta_abortada_turno()
@@ -8045,6 +8408,7 @@ class ProcessadorSoberanoMotherMind:
                                 tatica_anterior=tatica_anterior_ml,
                                 taticas_executadas=taticas_executadas_ml,
                                 acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                                porta_alvo_explicita=porta_alvo_eff,
                             )
                             n_open_o = sum(
                                 1 for k_no in novas_chaves_onda
@@ -8111,6 +8475,7 @@ class ProcessadorSoberanoMotherMind:
                             tatica_anterior=tatica_anterior_ml,
                             taticas_executadas=taticas_executadas_ml,
                             acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                            porta_alvo_explicita=porta_alvo_eff,
                         )
                         brief_po, _ = coord_triade.gerar_briefing_compacto(
                             est_po, ctx_po, alvo_missao=alvo_missao, top_k=2
@@ -8222,6 +8587,12 @@ class ProcessadorSoberanoMotherMind:
                 alvo_recurso=alvo_eff,
                 rate_limit_policy=rate_lim_passo,
             )
+            if porta_alvo_eff is not None and "nmap" in ferr_passo_low:
+                argv_cmd = self._restringir_nmap_porta_explicita(argv_cmd, int(porta_alvo_eff))
+            if ferr_passo_low == "ffuf":
+                argv_cmd, _, nota_s404_p = self._calibrar_ffuf_soft404_pre_exec(argv_cmd)
+                if nota_s404_p:
+                    evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {nota_s404_p}")
             if ferr_passo_low in ("tcp_sonda", "probe") and porta_passo_eff is not None:
                 argv_cmd = ("tcp_sonda", alvo_eff, str(int(porta_passo_eff)))
 
@@ -8362,17 +8733,20 @@ class ProcessadorSoberanoMotherMind:
             if dominio_passo_eff == DominioOperacional.REDE_SONDA and ferr_passo_low not in ("", "tcp_sonda", "probe"):
                 dominio_passo_eff = DominioOperacional.CLI_TERMINAL
 
-            if ferr_passo_low == "validador_ofensivo" and porta_passo_eff is None and mapa_endpoints_ext:
-                for (_, p_cand_v), ep_cand_v in sorted(mapa_endpoints_ext.items()):
-                    sv_v = str(ep_cand_v.servico or "").lower()
-                    bn_v = str(ep_cand_v.banner or "").lower()
-                    if (
-                        p_cand_v in (80, 443, 8000, 8080, 8081, 8088, 8443, 8444, 8888, 9000, 3000, 5000, 18085)
-                        or "http" in sv_v
-                        or "http/" in bn_v
-                    ):
-                        porta_passo_eff = int(p_cand_v)
-                        break
+            if ferr_passo_low == "validador_ofensivo" and porta_passo_eff is None:
+                if porta_alvo_eff is not None:
+                    porta_passo_eff = int(porta_alvo_eff)
+                elif mapa_endpoints_ext:
+                    for (_, p_cand_v), ep_cand_v in sorted(mapa_endpoints_ext.items()):
+                        sv_v = str(ep_cand_v.servico or "").lower()
+                        bn_v = str(ep_cand_v.banner or "").lower()
+                        if (
+                            p_cand_v in self._PORTAS_HTTP_CANDIDATAS
+                            or "http" in sv_v
+                            or "http/" in bn_v
+                        ):
+                            porta_passo_eff = int(p_cand_v)
+                            break
 
             erro_prereq_passo = (
                 harness.validar_prerequisitos_ferramenta(passo.ferramenta, argv_cmd[1:], alvo_eff)
@@ -8642,6 +9016,10 @@ class ProcessadorSoberanoMotherMind:
                 except (ValueError, RuntimeError, AttributeError) as exc_pvc:
                     logger.debug("[CONSOLE-SOBERANO] Verificacao canary CLI ignorada: %s", exc_pvc)
 
+            if ferr_passo_low == "validador_ofensivo" and provas_verif_passo == 0:
+                novos_ban_p = 0
+                novas_open_p = 0
+                novas_filt_p = 0
             armadilha_passo = "armadilha=True" in (res.stdout or "")
             if coord_triade is not None:
                 if hasattr(coord_triade, "registrar_feedback_opsec"):
@@ -8684,6 +9062,7 @@ class ProcessadorSoberanoMotherMind:
                         taticas_executadas=taticas_executadas_ml,
                         rate_limit_policy=rate_lim_passo,
                         acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                        porta_alvo_explicita=porta_alvo_eff,
                     )
                     args_fb_p = (
                         (argv_cmd[1:] if len(argv_cmd) > 1 else ())
@@ -8801,6 +9180,7 @@ class ProcessadorSoberanoMotherMind:
                         taticas_executadas=taticas_executadas_ml,
                         rate_limit_policy=rate_lim_passo,
                         acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                        porta_alvo_explicita=porta_alvo_eff,
                     )
                     brief_prox, _ = coord_triade.gerar_briefing_compacto(
                         est_prox, ctx_prox, alvo_missao=alvo_ml_canon, top_k=2
@@ -8860,6 +9240,16 @@ class ProcessadorSoberanoMotherMind:
             return _resposta_abortada_turno()
 
         if auditoria_ativa:
+            if modo_aplicacao_porta and porta_alvo_eff is not None and ("tcp", int(porta_alvo_eff)) not in mapa_endpoints_ext:
+                mapa_endpoints_ext[("tcp", int(porta_alvo_eff))] = EndpointExterno(
+                    proto="tcp",
+                    porta=int(porta_alvo_eff),
+                    servico="https" if int(porta_alvo_eff) in (443, 8443, 8444, 9443) else "http",
+                    versao="",
+                    banner="",
+                    origem_ferramenta="alvo_explicito",
+                    estado_porta="open",
+                )
             linhas_comp_ext = self._enriquecer_superficie_externa_tls_http(
                 alvo_missao=alvo_missao,
                 escopo_pinado=escopo_pinado,
@@ -8876,18 +9266,28 @@ class ProcessadorSoberanoMotherMind:
                 return _resposta_abortada_turno()
 
             if postura_interna_coletada is None:
-                postura_interna_coletada, linhas_int_pos = self._executar_fase_interna_controlada(
-                    alvo_canonico=alvo_missao,
-                    ssh_config=ssh_config,
-                    probes_internas=(),
-                    passo_idx=min(k_lim, passos_executados + 1),
-                    k_lim=k_lim,
-                    motor_tag=motor_tag,
-                    callback_progresso=callback_progresso,
-                    postura_missao=postura_eff,
-                    permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
-                )
-                evidencias_linhas.extend(linhas_int_pos)
+                if modo_aplicacao_porta:
+                    postura_interna_coletada = postura_indisponivel_padrao(
+                        modo_coleta="APLICACAO_PORTA_ISOLADA",
+                        status_coleta="NAO_SOLICITADA",
+                        erro=f"Escopo isolado em aplicacao {alvo_missao}:{porta_alvo_eff} (coleta LOCAL_OS do hospedeiro omitida).",
+                    )
+                    evidencias_linhas.append(
+                        f"[ESCOPO-APLICACAO] Coleta LOCAL_OS do hospedeiro omitida para alvo isolado {alvo_missao}:{porta_alvo_eff}."
+                    )
+                else:
+                    postura_interna_coletada, linhas_int_pos = self._executar_fase_interna_controlada(
+                        alvo_canonico=alvo_missao,
+                        ssh_config=ssh_config,
+                        probes_internas=(),
+                        passo_idx=min(k_lim, passos_executados + 1),
+                        k_lim=k_lim,
+                        motor_tag=motor_tag,
+                        callback_progresso=callback_progresso,
+                        postura_missao=postura_eff,
+                        permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
+                    )
+                    evidencias_linhas.extend(linhas_int_pos)
             if self._aborto_turno.is_set():
                 return _resposta_abortada_turno()
 
@@ -8918,7 +9318,10 @@ class ProcessadorSoberanoMotherMind:
             else:
                 status_ext = "NAO_EXECUTADA"
 
-            correlacao = CorrelatorExternoInterno.correlacionar(superficie_ext, postura_interna_coletada)
+            provas_val_dossie = self._obter_provas_validacao_alvo(alvo_missao)
+            correlacao = CorrelatorExternoInterno.correlacionar(
+                superficie_ext, postura_interna_coletada, validacoes_ofensivas=provas_val_dossie
+            )
             if permitir_coleta_interna_lab and correlacao.loopback_ocultos:
                 pe_lb: Optional[PolicyEngine] = getattr(self.mother, "policy_engine", None)
                 pid_atual = os.getpid()
@@ -8970,8 +9373,7 @@ class ProcessadorSoberanoMotherMind:
                         for a in correlacao.loopback_ocultos
                     )
                     correlacao = replace(correlacao, loopback_ocultos=novos_lb)
-            provas_val_dossie = self._obter_provas_validacao_alvo(alvo_missao)
-            if provas_val_dossie:
+            if provas_val_dossie and not correlacao.validacoes_ofensivas:
                 correlacao = replace(correlacao, validacoes_ofensivas=provas_val_dossie)
             if postura_eff == "BLUE":
                 col_blue, col_blue_tmp = self._obter_colonia_para_execucao()
@@ -9366,12 +9768,10 @@ class ProcessadorSoberanoMotherMind:
                 status_coleta="NAO_SOLICITADA",
                 erro="Missão externa concluída sem coleta interna.",
             )
-            correlacao_ext_only = CorrelatorExternoInterno.correlacionar(
-                superficie_ext_auto, postura_ext_only
-            )
             provas_val_ext = self._obter_provas_validacao_alvo(alvo_missao)
-            if provas_val_ext:
-                correlacao_ext_only = replace(correlacao_ext_only, validacoes_ofensivas=provas_val_ext)
+            correlacao_ext_only = CorrelatorExternoInterno.correlacionar(
+                superficie_ext_auto, postura_ext_only, validacoes_ofensivas=provas_val_ext
+            )
             dossie_ext_only = DossieServidorAlvo(
                 id=None,
                 alvo_canonico=alvo_missao,
@@ -9442,6 +9842,7 @@ class ProcessadorSoberanoMotherMind:
                 logger.debug("[CONSOLE-SOBERANO] Verificação rápida de catálogo suprimida: %s", exc)
 
         extras: List[str] = [alvo_limpo]
+        porta_alvo_explicita = self._extrair_porta_alvo_explicita(alvo_limpo)
         if cfg_ssh_v is not None:
             extras.append(cfg_ssh_v.host)
             modo_ssh_txt = (
@@ -9456,6 +9857,13 @@ class ProcessadorSoberanoMotherMind:
             texto_op = (
                 f"Execute auditoria completa de servidor (FASE_EXTERNA + FASE_INTERNA via conector_interno + CORRELACAO) "
                 f"contra o alvo {alvo_limpo}. {ssh_desc}"
+            )
+        elif porta_alvo_explicita is not None:
+            texto_op = (
+                f"Execute auditoria focada de aplicacao/servico (FASE_EXTERNA apenas, SEM coleta interna LOCAL_OS do hospedeiro) "
+                f"contra o alvo {alvo_limpo} (porta explicita {porta_alvo_explicita}/tcp). "
+                f"Restrinja o reconhecimento (nmap -sV -p {porta_alvo_explicita}, curl, ffuf) a porta {porta_alvo_explicita}/tcp "
+                "e mapeie a superficie HTTP/SPA/API."
             )
         elif ConectorInternoServidor._eh_alvo_local(alvo_limpo):
             ssh_desc = "Coleta interna via LOCAL_OS (quando alvo local)."
@@ -9479,6 +9887,7 @@ class ProcessadorSoberanoMotherMind:
             modo_web=modo_web,
             rotas_web_extras=rotas_web_extras,
             postura_missao=postura_missao,
+            porta_alvo_explicita=porta_alvo_explicita,
         )
 
     def _extrair_parametros_recon_natural(

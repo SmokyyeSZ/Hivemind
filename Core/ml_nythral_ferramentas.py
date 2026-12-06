@@ -946,6 +946,7 @@ class MotorMLFerramentasNythral:
         timeout_s: float = 30.0,
         redundante: bool = False,
         opsec_cadencia_reduzida: bool = False,
+        validacao_sem_provas: bool = False,
     ) -> float:
         """Calcula recompensa empírica R_nythral em [-1.0, +1.0]."""
         causa_u = str(causa or "").upper()
@@ -957,6 +958,8 @@ class MotorMLFerramentasNythral:
             return -0.55 if evidencias_novas == 0 else -0.10
         if causa_u != "SUCESSO" or (rc is not None and int(rc) != 0):
             return -0.65
+        if validacao_sem_provas:
+            return -0.20 if redundante else -0.10
         if redundante and int(evidencias_novas) <= 0:
             return -0.15
         base = 0.35
@@ -1135,6 +1138,7 @@ class MotorMLFerramentasNythral:
         redundante: bool = False,
         flags_culpadas: Sequence[str] = (),
         opsec_cadencia_reduzida: bool = False,
+        validacao_sem_provas: bool = False,
     ) -> Dict[str, Any]:
         """
         Atualiza LinUCB via Sherman-Morrison + penalidades de flag e promove receitas
@@ -1153,6 +1157,7 @@ class MotorMLFerramentasNythral:
             timeout_s=timeout_s,
             redundante=redundante,
             opsec_cadencia_reduzida=opsec_cadencia_reduzida,
+            validacao_sem_provas=validacao_sem_provas,
         )
         sucesso = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
         x = ctx.como_vetor()
