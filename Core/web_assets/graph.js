@@ -13,6 +13,8 @@ const CAT_GROUP_MAP = {
   FLUXO_WEB: "FLUXO_WEB",
   LISTENER_INTERNO: "INTERNA_PERMS",
   PERMISSAO_POSTURA: "INTERNA_PERMS",
+  POC_VALIDADA: "VALIDACAO_IMPACTO",
+  IMPACTO_CONFIRMADO: "VALIDACAO_IMPACTO",
 };
 
 const COLUMN_DEFS = [
@@ -20,6 +22,7 @@ const COLUMN_DEFS = [
   { key: "SERVICOS_CVES", col: 1, title: "2. SERVIÇOS & CVEs OFFLINE" },
   { key: "FLUXO_WEB", col: 2, title: "3. FLUXO WEB / JS / TOKENS" },
   { key: "INTERNA_PERMS", col: 3, title: "4. INTERNO & PERMISSÕES" },
+  { key: "VALIDACAO_IMPACTO", col: 4, title: "5. IMPACTO CONFIRMADO" },
 ];
 
 const SEV_STYLE = {
@@ -37,6 +40,8 @@ const CAT_SHORT = {
   FLUXO_WEB: "WEB/JS",
   LISTENER_INTERNO: "LISTENER",
   PERMISSAO_POSTURA: "POSTURA",
+  POC_VALIDADA: "POC OK",
+  IMPACTO_CONFIRMADO: "IMPACTO",
 };
 
 function truncar(str, maxLen = 30) {
@@ -57,7 +62,7 @@ export class AttackGraphController {
     this.payload = null;
     this.layoutMode = "LR"; // "LR" | "RADIAL"
     this.searchTerm = "";
-    this.activeCats = new Set(["EXTERNA", "SERVICOS_CVES", "FLUXO_WEB", "INTERNA_PERMS"]);
+    this.activeCats = new Set(["EXTERNA", "SERVICOS_CVES", "FLUXO_WEB", "INTERNA_PERMS", "VALIDACAO_IMPACTO"]);
     this.activeSevs = new Set(["critica", "alta", "media", "info"]);
     this.selectedNodeId = null;
     this.inspectedNodeId = null;
@@ -508,8 +513,8 @@ export class AttackGraphController {
       return { pos, colMeta: [] };
     }
 
-    // Layout Camadas LR (4 colunas semânticas idênticas aos subgraphs do backend)
-    const buckets = [[], [], [], []];
+    // Layout Camadas LR (até 5 colunas semânticas idênticas aos subgraphs do backend)
+    const buckets = [[], [], [], [], []];
     const sevRank = { critica: 0, alta: 1, media: 2, info: 3 };
     const catRank = {
       ALVO: 0,
@@ -519,6 +524,8 @@ export class AttackGraphController {
       FLUXO_WEB: 0,
       LISTENER_INTERNO: 0,
       PERMISSAO_POSTURA: 1,
+      IMPACTO_CONFIRMADO: 0,
+      POC_VALIDADA: 1,
     };
 
     for (const n of nodes) {

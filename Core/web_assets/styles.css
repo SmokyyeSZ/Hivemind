@@ -1174,6 +1174,12 @@ body {
   gap: 8px;
 }
 
+.grid-labs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
 .master-detail {
   display: grid;
   grid-template-columns: 330px minmax(0, 1fr);
@@ -2404,6 +2410,9 @@ body {
   .grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .grid-labs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
   .master-detail {
     grid-template-columns: 270px minmax(0, 1fr);
   }
@@ -2440,6 +2449,7 @@ body {
   .grid-2,
   .grid-3,
   .grid-4,
+  .grid-labs,
   .form-grid {
     grid-template-columns: minmax(0, 1fr);
   }

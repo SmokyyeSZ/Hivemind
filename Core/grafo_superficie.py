@@ -43,6 +43,7 @@ _SUBGRAFOS_ORDEM: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("Servicos_CVEs", "Servicos, Versoes e CVEs Offline", ("SERVICO_VERSAO", "CVE_OFFLINE")),
     ("Fluxo_Web_JS", "Fluxo Web, JS, Forms e Tokens Redigidos", ("FLUXO_WEB",)),
     ("Interna_Perms", "Listeners Internos e Postura/Permissoes", ("LISTENER_INTERNO", "PERMISSAO_POSTURA")),
+    ("Validacao_Impacto", "Validacao Controlada e Impacto Confirmado", ("POC_VALIDADA", "IMPACTO_CONFIRMADO")),
 )
 
 
@@ -440,13 +441,24 @@ def construir_grafo_superficie(
     for desc_w, sev_w, pai_w, orig_w in achados_web_postura[:6]:
         _coletar_perm(desc_w, sev_w, pai_w, orig_w)
 
+    provas_validadas: List[Mapping[str, Any]] = []
+    if corr is not None:
+        for pv in list(getattr(corr, "validacoes_ofensivas", ()) or ()):
+            if (
+                isinstance(pv, Mapping)
+                and pv.get("verificada") is True
+                and str(pv.get("evidencia_sha256", "") or "").strip()
+            ):
+                provas_validadas.append(pv)
+
     reserva_cves = min(12, len(matches_cve))
     reserva_perm = min(16, len(perm_itens))
     tem_fluxo_web = any(
         isinstance(getattr(ep, "superficie_web_resumo", None), Mapping) for ep in superficie_externa
     )
     reserva_web = 6 if tem_fluxo_web else 0
-    reserva_fases_finais = reserva_cves + reserva_perm + reserva_web
+    reserva_val = min(6, len(provas_validadas))
+    reserva_fases_finais = reserva_cves + reserva_perm + reserva_web + reserva_val
 
     # 2) Listeners Internos (Expostos E∩I, Loopback Oculto, Filtrados) — correlação estrita por (proto, porta) e bind único
     listener_int_ids: Dict[Tuple[str, int], List[str]] = {}
@@ -639,7 +651,8 @@ def construir_grafo_superficie(
             _add_aresta(id_pai_web, id_com, "comentario_dev", "info")
 
     # 5) Permissões, Hardening e Postura (inclui todos os alertas estruturados em Interna_Perms)
-    for idx_p, (desc_p, sev_p, pai_p, orig_p) in enumerate(perm_itens[:16]):
+    cap_perm = max(0, min(16, cap - len(nos) - reserva_val))
+    for idx_p, (desc_p, sev_p, pai_p, orig_p) in enumerate(perm_itens[:cap_perm]):
         tag_al = _extrair_tag_alerta(desc_p)
         id_pm = _add_no(
             "perm",
@@ -654,6 +667,45 @@ def construir_grafo_superficie(
             },
         )
         _add_aresta(pai_p or id_alvo, id_pm, "postura", sev_p)
+
+    # 6) Validação Controlada & Impacto Confirmado (Regra 4 — exclusivamente provas verificadas)
+    total_provas_validadas = 0
+    for idx_v, pv in enumerate(provas_validadas[:6]):
+        cat_raw = str(pv.get("categoria_no", "") or "").strip().upper()
+        tem_canary = bool(str(pv.get("canary_sha256", "") or "").strip())
+        cat_no = (
+            cat_raw
+            if cat_raw in ("POC_VALIDADA", "IMPACTO_CONFIRMADO")
+            else ("IMPACTO_CONFIRMADO" if tem_canary else "POC_VALIDADA")
+        )
+        sev_v = "critica" if cat_no == "IMPACTO_CONFIRMADO" else "alta"
+        porta_v = int(pv.get("porta", 0) or 0)
+        ep_v = str(pv.get("endpoint", "/") or "/")
+        vet_v = str(pv.get("vetor", "validacao") or "validacao")
+        can_red = str(pv.get("canary_redigido", "") or "")
+        ev_sha = str(pv.get("evidencia_sha256", "") or "")
+        rot_v = f"{cat_no} {ep_v} - {can_red or vet_v} sha:{ev_sha[:10]}"
+        id_val = _add_no(
+            "val",
+            f"{idx_v}_{cat_no}_{porta_v}_{ev_sha[:16]}",
+            cat_no,
+            rot_v,
+            severidade=sev_v,
+            metadados=dict(pv),
+        )
+        if not id_val:
+            continue
+        total_provas_validadas += 1
+        pai_v = (
+            servico_ext_ids.get(("tcp", porta_v))
+            or porta_ext_ids.get(("tcp", porta_v))
+            or id_alvo
+        )
+        _add_aresta(pai_v, id_val, "prova_verificada", sev_v)
+        porta_int_v = int(pv.get("porta_interna_alvo", 0) or 0)
+        if porta_int_v > 0:
+            for lid in listener_int_ids.get(("tcp", porta_int_v)) or listener_int_ids_por_porta.get(porta_int_v) or []:
+                _add_aresta(id_val, lid, "pivot_loopback_confirmado", sev_v)
 
     cont_cat: Dict[str, int] = {}
     for nd in nos:
@@ -670,6 +722,7 @@ def construir_grafo_superficie(
             "por_categoria": cont_cat,
             "total_cves_correlacionadas": len(matches_cve),
             "vinculos_web_para_interno": sum(len(v) for v in web_refs_por_porta_interna.values()),
+            "total_provas_validadas": total_provas_validadas,
         },
     )
 

@@ -72,6 +72,10 @@ _RE_WAF_SINAL = re.compile(
 )
 _RE_SSH_NEG = re.compile(r"(?:permission denied|authentication failed|too many authentication)", re.IGNORECASE)
 _RE_NMAP_FILT = re.compile(r"(\d+)\s+filtered\s+tcp\s+ports", re.IGNORECASE)
+_RE_ARMADILHA_SINAL = re.compile(
+    r"(?:x-blueteam-trap\s*:\s*[^\r\n]+|x-blueteam-sensor\s*:\s*canary-honeypot|sentinel-honeypot|sentinela_blue_team_acionada)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -508,6 +512,8 @@ def extrair_sinais_deteccao_saida(
     ssh_rej = bool(_RE_SSH_NEG.search(txt))
     m_filt = _RE_NMAP_FILT.search(txt)
     portas_filt = int(m_filt.group(1)) if m_filt else 0
+    honeypot_hits = len(_RE_ARMADILHA_SINAL.findall(txt))
+    armadilha_det = honeypot_hits > 0
     causa_u = str(causa or "").upper()
     timeout_ev = 1 if causa_u == "TIMEOUT_OR_STALL" else 0
     return {
@@ -518,6 +524,8 @@ def extrair_sinais_deteccao_saida(
         "portas_filtered": portas_filt,
         "ssh_rejeitado": ssh_rej,
         "timeouts": timeout_ev,
+        "armadilha_detectada": armadilha_det,
+        "honeypot_hits": honeypot_hits,
     }
 
 
@@ -577,6 +585,12 @@ def construir_contexto_opsec(
             intensidade = 0.45
     elif ferr in ("web_sonda", "curl"):
         intensidade = 0.35 if ferr == "web_sonda" else 0.15
+    elif ferr == "validador_ofensivo":
+        intensidade = 0.50
+
+    tatica_norm = str(tatica_id or "").strip().lower()
+    if tatica_norm == "validacao_ofensiva_controlada":
+        intensidade = max(intensidade, 0.50)
 
     postura_red = 1.0 if str(postura_missao or "RED").strip().upper() != "BLUE" else -1.0
     rate_429_norm = min(1.0, max(0.0, float(rate_429_observado)) / 10.0)
@@ -589,7 +603,14 @@ def construir_contexto_opsec(
         eh_scanner_portas=eh_scanner,
         eh_full_scan=eh_full,
         intensidade_concorrencia=round(intensidade, 4),
-        tem_tls_ou_web=1.0 if (tem_tls_ou_web or eh_fuzzer >= 0.5 or ferr in ("web_sonda", "curl")) else 0.0,
+        tem_tls_ou_web=1.0
+        if (
+            tem_tls_ou_web
+            or eh_fuzzer >= 0.5
+            or ferr in ("web_sonda", "curl", "validador_ofensivo")
+            or tatica_norm == "validacao_ofensiva_controlada"
+        )
+        else 0.0,
         waf_observado_alvo=1.0 if waf_observado else 0.0,
         rate_429_observado_alvo=round(rate_429_norm, 4),
         paranoia_campo=max(0.0, min(1.0, float(paranoia_campo))),
@@ -717,6 +738,8 @@ class MotorMLOpsecMurphy:
             "web_sonda|baixa|waf": (2.4, 2.6),
             "web_sonda|baixa|limpo": (1.0, 4.5),
             "curl|baixa|limpo": (1.0, 6.0),
+            "validador_ofensivo|baixa|limpo": (1.4, 4.0),
+            "validador_ofensivo|baixa|waf": (3.0, 2.0),
         }
 
     def _garantir_tabelas(self) -> None:
@@ -1050,6 +1073,7 @@ class MotorMLOpsecMurphy:
                 "portas_filtered": 0,
                 "ssh_rejeitado": 0,
                 "timeouts": 0,
+                "armadilhas": 0,
                 "paranoia_max": 0.0,
             },
         )
@@ -1065,11 +1089,12 @@ class MotorMLOpsecMurphy:
         c403 = int(est_alvo.get("sinais_403", 0) or 0)
         waf = bool(est_alvo.get("waf_detectado", False))
         raj = int(est_alvo.get("rajadas", 0) or 0)
+        arm = int(est_alvo.get("armadilhas", 0) or 0)
         par = max(float(paranoia_atual), float(est_alvo.get("paranoia_max", 0.0) or 0.0))
 
-        if c429 >= 10 or raj >= 5 or (waf and c429 >= 3) or par >= 0.80:
+        if c429 >= 10 or raj >= 5 or arm >= 2 or (waf and c429 >= 3) or par >= 0.80:
             return "FANTASMA"
-        if c429 >= 3 or raj >= 2 or (waf and c403 >= 3) or par >= 0.55:
+        if c429 >= 3 or raj >= 2 or arm >= 1 or (waf and c403 >= 3) or par >= 0.55:
             return "FURTIVO"
         if c429 >= 1 or waf or c403 >= 3 or raj >= 1 or par >= 0.30:
             return "CAUTELOSO"
@@ -1140,7 +1165,7 @@ class MotorMLOpsecMurphy:
                     timeout_min = min(TIMEOUT_TETO_ENGENHARIA_OPSEC_S, 45.0 * fator)
             elif perfil.nivel > 0:
                 timeout_min = min(TIMEOUT_TETO_ENGENHARIA_OPSEC_S, (90.0 if eh_full else 45.0) * fator)
-        elif ferr in ("web_sonda", "curl"):
+        elif ferr in ("web_sonda", "curl", "validador_ofensivo"):
             if perfil.web_delay_s > 0.0:
                 cadencia_reduzida = True
                 timeout_min = min(TIMEOUT_TETO_ENGENHARIA_OPSEC_S, 45.0 * fator + perfil.jitter_s)
@@ -1330,6 +1355,7 @@ class MotorMLOpsecMurphy:
         portas_filtered: int = 0,
         ssh_rejeitado: bool = False,
         timeouts: int = 0,
+        armadilha_detectada: bool = False,
         paranoia_campo: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
@@ -1347,12 +1373,15 @@ class MotorMLOpsecMurphy:
             if ssh_rejeitado:
                 est["ssh_rejeitado"] = int(est["ssh_rejeitado"]) + 1
             est["timeouts"] = int(est["timeouts"]) + max(0, int(timeouts))
+            if armadilha_detectada:
+                est["armadilhas"] = int(est.get("armadilhas", 0) or 0) + 1
             par_v = float(paranoia_campo) if paranoia_campo is not None else float(ctx_opsec.paranoia_campo)
             est["paranoia_max"] = max(float(est["paranoia_max"]), max(0.0, min(1.0, par_v)))
 
             teve_sinal = bool(
                 int(http_429) > 0
                 or bool(waf_detectado)
+                or bool(armadilha_detectada)
                 or int(rajadas) > 0
                 or int(http_403) >= 2
                 or bool(ssh_rejeitado)
@@ -1395,6 +1424,7 @@ class MotorMLOpsecMurphy:
                 "http_429": int(http_429),
                 "http_403": int(http_403),
                 "waf_detectado": bool(waf_detectado),
+                "armadilha_detectada": bool(armadilha_detectada),
                 "rajadas": int(rajadas),
                 "portas_filtered": int(portas_filtered),
                 "ssh_rejeitado": bool(ssh_rejeitado),

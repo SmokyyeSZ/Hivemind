@@ -3141,7 +3141,7 @@ def _cmd_lab(args: argparse.Namespace) -> int:
             _emitir_saida(payload, usar_json=True)
         else:
             linhas = [
-                f"[ACADEMIA-LABS] 4 Níveis Progressivos (Graduação: >= {NOTA_MINIMA_GRADUACAO:.0f}% por {RODADAS_CONSECUTIVAS_GRADUACAO}x seguidas, 0 erros CLI)"
+                f"[ACADEMIA-LABS] {len(specs)} Níveis Progressivos (Graduação: >= {NOTA_MINIMA_GRADUACAO:.0f}% por {RODADAS_CONSECUTIVAS_GRADUACAO}x seguidas, 0 erros CLI)"
             ]
             for s in specs:
                 linhas.append(
@@ -3257,7 +3257,7 @@ def _cmd_lab(args: argparse.Namespace) -> int:
         nivel = int(getattr(args, "nivel", 1))
         rodadas = max(1, int(getattr(args, "rodadas", 2)))
         auto_subir = bool(getattr(args, "auto_subir", False))
-        nivel_max = max(nivel, min(4, int(getattr(args, "nivel_max", 4))))
+        nivel_max = max(nivel, min(5, int(getattr(args, "nivel_max", 5))))
         portas_din = bool(getattr(args, "portas_dinamicas", False))
 
         mother, cod_boot = _instanciar_mothermind_cli(args, "lab:treinar", silencioso=True)
@@ -3661,20 +3661,20 @@ def construir_parser() -> argparse.ArgumentParser:
 
     p_lab = sub.add_parser(
         "lab",
-        help="Academia de 4 Labs Reais em Loopback e avaliação de graduação da Tríade ML (`list`, `start`, `treinar`, `status`).",
+        help="Academia de 5 Labs Reais em Loopback e avaliação de graduação da Tríade ML (`list`, `start`, `treinar`, `status`).",
     )
     p_lab.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
     p_lab.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
     sub_lab = p_lab.add_subparsers(dest="acao_lab", required=True)
 
-    p_lab_ls = sub_lab.add_parser("list", help="Lista os 4 níveis da escada de Curriculum Learning.")
+    p_lab_ls = sub_lab.add_parser("list", help="Lista os 5 níveis da escada de Curriculum Learning.")
     _adicionar_flags_comuns_subparser(p_lab_ls, False)
 
     p_lab_st = sub_lab.add_parser("status", help="Exibe notas, graduação e estado atual da Tríade ML.")
     _adicionar_flags_comuns_subparser(p_lab_st, False)
 
-    p_lab_run = sub_lab.add_parser("start", help="Sobe um lab real em loopback (127.0.0.10..13) para testes manuais na TUI.")
-    p_lab_run.add_argument("--nivel", type=int, required=True, choices=(1, 2, 3, 4), help="Nível do lab (1 a 4).")
+    p_lab_run = sub_lab.add_parser("start", help="Sobe um lab real em loopback (127.0.0.10..14) para testes manuais na TUI.")
+    p_lab_run.add_argument("--nivel", type=int, required=True, choices=(1, 2, 3, 4, 5), help="Nível do lab (1 a 5).")
     p_lab_run.add_argument("--sem-spoiler", action="store_true", help="Oculta portas/rotas para prática às cegas.")
     p_lab_run.add_argument("--portas-dinamicas", action="store_true", help="Usa portas livres dinâmicas do SO.")
     p_lab_run.add_argument("--duracao-s", type=float, default=None, help="Encerra automaticamente após N segundos.")
@@ -3682,14 +3682,14 @@ def construir_parser() -> argparse.ArgumentParser:
 
     p_lab_tr = sub_lab.add_parser("treinar", help="Executa treino supervisionado da MotherMind contra o lab e avalia graduação.")
     _adicionar_flags_comuns_subparser(p_lab_tr, False)
-    p_lab_tr.add_argument("--nivel", type=int, default=1, choices=(1, 2, 3, 4), help="Nível inicial (1 a 4).")
+    p_lab_tr.add_argument("--nivel", type=int, default=1, choices=(1, 2, 3, 4, 5), help="Nível inicial (1 a 5).")
     p_lab_tr.add_argument("--rodadas", type=int, default=2, help="Número de rodadas por nível (padrão: 2).")
     p_lab_tr.add_argument(
         "--auto-subir",
         action="store_true",
         help="Avança automaticamente para o próximo nível apenas após graduação (>= 80%% por 2x seguidas, 0 erros CLI).",
     )
-    p_lab_tr.add_argument("--nivel-max", type=int, default=4, choices=(1, 2, 3, 4), help="Nível teto com --auto-subir.")
+    p_lab_tr.add_argument("--nivel-max", type=int, default=5, choices=(1, 2, 3, 4, 5), help="Nível teto com --auto-subir.")
     p_lab_tr.add_argument("--portas-dinamicas", action="store_true", help="Usa portas livres dinâmicas do SO.")
     _adicionar_flags_llm(p_lab_tr, True, modo_padrao="ollama")
 

@@ -836,7 +836,7 @@ for rota in ("/robots.txt", "/admin", "/login", "/health", "/info"):
             )
             self.assertEqual(r_list.returncode, 0, msg=r_list.stderr)
             d_list = json.loads(r_list.stdout)
-            self.assertEqual(d_list["total_niveis"], 4)
+            self.assertEqual(d_list["total_niveis"], 5)
 
             r_start = subprocess.run(
                 [
@@ -870,7 +870,7 @@ for rota in ("/robots.txt", "/admin", "/login", "/health", "/info"):
             )
             self.assertEqual(r_st.returncode, 0, msg=r_st.stderr)
             d_st = json.loads(r_st.stdout)
-            self.assertEqual(len(d_st["progresso"]), 4)
+            self.assertEqual(len(d_st["progresso"]), 5)
             self.assertTrue(d_st["progresso"][0]["desbloqueado"])
             self.assertFalse(d_st["progresso"][1]["desbloqueado"])
 

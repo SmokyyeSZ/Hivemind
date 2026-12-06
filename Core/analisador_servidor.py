@@ -1188,6 +1188,7 @@ class ResultadoCorrelacao:
     alertas_hardening: Tuple[str, ...]
     fatores_risco: Tuple[Tuple[str, float, str], ...]
     risco_score: float
+    validacoes_ofensivas: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1198,6 +1199,7 @@ class ResultadoCorrelacao:
             "alertas_hardening": list(self.alertas_hardening),
             "fatores_risco": [[str(k), float(v), str(d)] for k, v, d in self.fatores_risco],
             "risco_score": float(self.risco_score),
+            "validacoes_ofensivas": [dict(v) for v in self.validacoes_ofensivas if isinstance(v, Mapping)],
         }
 
     @classmethod
@@ -1206,6 +1208,10 @@ class ResultadoCorrelacao:
         for item in raw.get("fatores_risco", ()):
             if isinstance(item, (list, tuple)) and len(item) >= 3:
                 fatores.append((str(item[0]), float(item[1]), str(item[2])))
+        validacoes_raw = raw.get("validacoes_ofensivas", ())
+        validacoes_norm = tuple(
+            dict(v) for v in (validacoes_raw or ()) if isinstance(v, Mapping)
+        )
         return cls(
             expostos=tuple(AchadoCorrelacao.from_dict(a) for a in raw.get("expostos", ())),
             loopback_ocultos=tuple(
@@ -1218,6 +1224,7 @@ class ResultadoCorrelacao:
             alertas_hardening=tuple(str(x) for x in raw.get("alertas_hardening", ())),
             fatores_risco=tuple(fatores),
             risco_score=float(raw.get("risco_score", 0.0)),
+            validacoes_ofensivas=validacoes_norm,
         )
 
 
@@ -5201,6 +5208,33 @@ def formatar_dossie_obsidian_md(
     else:
         linhas.append(
             "- Nenhum match verificável na base CVE offline para os banners/versões coletados neste dossiê (Regra 4 — zero alucinação)."
+        )
+
+    provas_verif_md = [
+        pv
+        for pv in (getattr(corr, "validacoes_ofensivas", ()) or ())
+        if isinstance(pv, Mapping)
+        and pv.get("verificada") is True
+        and str(pv.get("evidencia_sha256", "") or "").strip()
+    ]
+    linhas.extend(["", "## Validação Controlada & Impacto Verificado (Regra 4)"])
+    if provas_verif_md:
+        linhas.extend([
+            "| Categoria | Vetor | Endpoint | Canary Redigido | SHA-256 Evidência | HTTP |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for pv in provas_verif_md[:12]:
+            linhas.append(
+                f"| **{_sanitizar_celula_md(pv.get('categoria_no', 'POC_VALIDADA'))}** | "
+                f"`{_sanitizar_celula_md(pv.get('vetor', ''), 60)}` | "
+                f"`{_sanitizar_celula_md(pv.get('endpoint', ''), 90)}` | "
+                f"`{_sanitizar_celula_md(pv.get('canary_redigido', '-'), 48)}` | "
+                f"`{_sanitizar_celula_md(str(pv.get('evidencia_sha256', ''))[:16])}` | "
+                f"`{int(pv.get('status_http', 0) or 0)}` |"
+            )
+    else:
+        linhas.append(
+            "- Nenhuma validação de impacto confirmada neste dossiê (Regra 4 — somente evidências criptográficas verificadas são promovidas)."
         )
 
     if incluir_grafo_mermaid:

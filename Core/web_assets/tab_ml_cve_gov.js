@@ -412,11 +412,12 @@ export class MlAcademyTabController {
       )
     );
 
-    // 4) Academia de Labs (Níveis 1..4)
+    // 4) Academia de Labs (Níveis 1..N)
     const niveis = this.labsData.niveis || [];
+    const maxNivel = niveis.length > 0 ? Math.max(...niveis.map((lv) => Number(lv.nivel || 0))) : 5;
     const labsCards = el(
       "div",
-      { className: "grid-4" },
+      { className: "grid-labs" },
       niveis.map((lv) =>
         el(
           "div",
@@ -474,7 +475,7 @@ export class MlAcademyTabController {
         el(
           "div",
           { className: "panel-header" },
-          el("span", { className: "panel-title", text: "ACADEMIA DE LABS (N1–N4) — EVOLUÇÃO DE SCORE × ALERTAS BLUE TEAM" })
+          el("span", { className: "panel-title", text: `ACADEMIA DE LABS (N1–N${maxNivel}) — EVOLUÇÃO DE SCORE × ALERTAS BLUE TEAM` })
         ),
         el(
           "div",

@@ -64,6 +64,7 @@ try:
         DIM_ESTADO_YUKI,
         DIM_OCULTA_YUKI,
         MotorMLTaticasYuki,
+        expandir_camada_saida_compat,
     )
     from Core.policy_engine import PolicyEngine, _DEFAULTS_CONFIG_COLONIA
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
@@ -115,6 +116,7 @@ except ImportError:
         DIM_ESTADO_YUKI,
         DIM_OCULTA_YUKI,
         MotorMLTaticasYuki,
+        expandir_camada_saida_compat,
     )
     from policy_engine import PolicyEngine, _DEFAULTS_CONFIG_COLONIA  # type: ignore
     from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
@@ -217,6 +219,7 @@ def _hidratar_yuki_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[MotorML
             bloco = f"{pesos_json_str}|{baseline_val:.6f}|{ep_val}".encode("utf-8")
             sha_persistido_ok = (hashlib.sha256(bloco).hexdigest() == sha_salvo)
             dados_p = _json_loads_seguro(pesos_json_str, {})
+            expandiu_ro = False
             if isinstance(dados_p, Mapping):
                 w1 = dados_p.get("W1")
                 b1 = dados_p.get("b1")
@@ -228,17 +231,23 @@ def _hidratar_yuki_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[MotorML
                     and isinstance(b1, list)
                     and len(b1) == DIM_OCULTA_YUKI
                     and isinstance(w2, list)
-                    and len(w2) == yuki.num_acoes
+                    and 1 <= len(w2) <= yuki.num_acoes
                     and isinstance(b2, list)
-                    and len(b2) == yuki.num_acoes
+                    and len(b2) == len(w2)
                 ):
+                    w2_exp, b2_exp, expandiu_ro = expandir_camada_saida_compat(
+                        w2, b2, yuki.num_acoes, semente=42
+                    )
                     yuki.W1 = [[float(v) for v in ln] for ln in w1]
                     yuki.b1 = [float(v) for v in b1]
-                    yuki.W2 = [[float(v) for v in ln] for ln in w2]
-                    yuki.b2 = [float(v) for v in b2]
+                    yuki.W2 = w2_exp
+                    yuki.b2 = b2_exp
             yuki.baseline_recompensa = baseline_val
             yuki.episodios_reais = ep_val
-            yuki.sha256_ultimo = sha_salvo if sha_persistido_ok else ("CORROMPIDO:" + sha_salvo[:12])
+            if sha_persistido_ok:
+                yuki.sha256_ultimo = yuki._calcular_sha256_pesos() if expandiu_ro else sha_salvo
+            else:
+                yuki.sha256_ultimo = "CORROMPIDO:" + sha_salvo[:12]
 
     if "ml_yuki_transicoes" in tabs:
         rows_t = conn.execute(
@@ -851,6 +860,13 @@ def _resumo_dossie_lista(dos: Any, total_cves: int = 0) -> Dict[str, Any]:
         "endpoints_js": n_js,
         "formularios": n_forms,
         "tokens_redigidos": n_tokens,
+        "validacoes_verificadas": sum(
+            1
+            for v in (getattr(corr, "validacoes_ofensivas", ()) or ())
+            if isinstance(v, Mapping) and bool(v.get("verificada"))
+        )
+        if corr is not None
+        else 0,
         "cves_count": int(total_cves),
     }
 

@@ -479,6 +479,7 @@ class ProcessadorSoberanoMotherMind:
         self._lab_nivel_manual: Optional[int] = None
         self._lab_treino_ativo: Optional[int] = None
         self._aborto_turno = threading.Event()
+        self._provas_validacao_alvo: Dict[str, List[Dict[str, Any]]] = {}
 
         yuki_init = getattr(self.mother, "yuki", None)
         if yuki_init is not None and hasattr(self.mother, "sincronizar_todas_sinapses_disco"):
@@ -486,6 +487,42 @@ class ProcessadorSoberanoMotherMind:
                 self.mother.sincronizar_todas_sinapses_disco(yuki_init)
             except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
                 logger.debug("[CONSOLE-SOBERANO] Sincronia inicial de sinapses Yuki suprimida: %s", exc)
+
+    def _registrar_provas_validacao_alvo(
+        self, alvo: str, provas: Sequence[Any]
+    ) -> int:
+        chave = self._extrair_host_para_rede(str(alvo or "")) or str(alvo or "").strip().lower()
+        if not chave or not provas:
+            return 0
+        novas = 0
+        with self._lock:
+            lista = self._provas_validacao_alvo.setdefault(chave, [])
+            ids_exist = {str(p.get("prova_id", "")) for p in lista if isinstance(p, Mapping)}
+            for pv in provas:
+                d = pv.to_dict() if hasattr(pv, "to_dict") else (dict(pv) if isinstance(pv, Mapping) else None)
+                if not d or d.get("verificada") is not True or not str(d.get("evidencia_sha256", "")).strip():
+                    continue
+                pid = str(d.get("prova_id", "") or d.get("evidencia_sha256", "")[:16])
+                if pid in ids_exist:
+                    continue
+                ids_exist.add(pid)
+                lista.append(d)
+                novas += 1
+        return novas
+
+    def _obter_provas_validacao_alvo(self, alvo: str) -> Tuple[Dict[str, Any], ...]:
+        chave = self._extrair_host_para_rede(str(alvo or "")) or str(alvo or "").strip().lower()
+        if not chave:
+            return ()
+        with self._lock:
+            return tuple(dict(p) for p in self._provas_validacao_alvo.get(chave, ()))
+
+    def _limpar_provas_validacao_alvo(self, alvo: str) -> None:
+        chave = self._extrair_host_para_rede(str(alvo or "")) or str(alvo or "").strip().lower()
+        if not chave:
+            return
+        with self._lock:
+            self._provas_validacao_alvo.pop(chave, None)
 
     def _obter_logger_operacional(self) -> Optional[LoggerOperacionalSessao]:
         return self._logger_operacional or getattr(self.mother, "logger_operacional", None)
@@ -1075,7 +1112,7 @@ class ProcessadorSoberanoMotherMind:
         args: Sequence[str],
         callback_progresso: Optional[Callable[[RespostaSoberana], None]] = None,
     ) -> RespostaSoberana:
-        """Executa `/lab [status | list | start <1..4> | stop | treinar <1..4> [rodadas] [--auto-subir]]`."""
+        """Executa `/lab [status | list | start <1..5> | stop | treinar <1..5> [rodadas] [--auto-subir]]`."""
         try:
             from Core.labs_curriculo import CATALOGO_LABS_CURRICULO, ServidorLabCurriculo
             from Core.treinador_labs_ml import (
@@ -1096,7 +1133,7 @@ class ProcessadorSoberanoMotherMind:
                 f"  N{sp.nivel} {sp.nome} | host={sp.ip_preferido} | portas={dict(sp.portas_canonicas)} | orcam={sp.passos_orcamento}p"
                 for sp in CATALOGO_LABS_CURRICULO
             ]
-            linhas_cat.append("Uso: /lab start <1..4> | /lab stop | /lab treinar <1..4> [rodadas] [--auto-subir]")
+            linhas_cat.append("Uso: /lab start <1..5> | /lab stop | /lab treinar <1..5> [rodadas] [--auto-subir]")
             return RespostaSoberana(
                 rota=TipoRotaInteracao.CONSULTA_READONLY,
                 executado_autonomamente=True,
@@ -1153,13 +1190,13 @@ class ProcessadorSoberanoMotherMind:
             )
 
         if sub == "start":
-            if len(args) < 2 or not str(args[1]).isdigit() or not (1 <= int(args[1]) <= 4):
+            if len(args) < 2 or not str(args[1]).isdigit() or not (1 <= int(args[1]) <= 5):
                 return RespostaSoberana(
                     rota=TipoRotaInteracao.CONTROLE_LOCAL,
                     executado_autonomamente=False,
                     requer_escolha_operador=False,
                     modo_motor="CONTROLE_LOCAL",
-                    resumo_texto="[LAB-ERRO] Informe o nivel (1 a 4): /lab start 1 [--portas-dinamicas]",
+                    resumo_texto="[LAB-ERRO] Informe o nivel (1 a 5): /lab start 1 [--portas-dinamicas]",
                     linhas_detalhe=(),
                 )
             nivel = int(args[1])
@@ -1205,13 +1242,13 @@ class ProcessadorSoberanoMotherMind:
             )
 
         if sub in ("treinar", "train"):
-            if len(args) < 2 or not str(args[1]).isdigit() or not (1 <= int(args[1]) <= 4):
+            if len(args) < 2 or not str(args[1]).isdigit() or not (1 <= int(args[1]) <= 5):
                 return RespostaSoberana(
                     rota=TipoRotaInteracao.CONTROLE_LOCAL,
                     executado_autonomamente=False,
                     requer_escolha_operador=False,
                     modo_motor="CONTROLE_LOCAL",
-                    resumo_texto="[LAB-ERRO] Uso: /lab treinar <1..4> [rodadas=1..5] [--auto-subir]",
+                    resumo_texto="[LAB-ERRO] Uso: /lab treinar <1..5> [rodadas=1..5] [--auto-subir]",
                     linhas_detalhe=(),
                 )
             nivel = int(args[1])
@@ -1894,8 +1931,14 @@ class ProcessadorSoberanoMotherMind:
             )
         )
         eh_escritor_lab = (ferr_nome == "escritor_lab")
-        t2_cadastrado = (ficha is not None) or eh_sonda_rede_interna or (eh_escritor_lab and harness is not None)
-        if eh_sonda_rede_interna or (eh_escritor_lab and harness is not None):
+        eh_validador_controlado = (ferr_nome == "validador_ofensivo")
+        t2_cadastrado = (
+            (ficha is not None)
+            or eh_sonda_rede_interna
+            or eh_validador_controlado
+            or (eh_escritor_lab and harness is not None)
+        )
+        if eh_sonda_rede_interna or eh_validador_controlado or (eh_escritor_lab and harness is not None):
             t2_binario_ok = True
         else:
             bin_cand = (
@@ -2013,7 +2056,7 @@ class ProcessadorSoberanoMotherMind:
             tipo_recurso=modo_str,
             ferramenta=(
                 None
-                if (eh_sonda_rede_interna or eh_escritor_lab)
+                if (eh_sonda_rede_interna or eh_escritor_lab or eh_validador_controlado)
                 else (
                     argv_tupla[0]
                     if (argv_tupla and dominio == DominioOperacional.CLI_TERMINAL)
@@ -2460,7 +2503,7 @@ class ProcessadorSoberanoMotherMind:
             host_norm_r = ProcessadorSoberanoMotherMind._extrair_host_para_rede(alvo_limpo)
             if host_norm_r:
                 alvo_limpo = host_norm_r
-        if bin_limpo.lower() in ("tcp_sonda", "probe"):
+        if bin_limpo.lower() in ("tcp_sonda", "probe", "validador_ofensivo"):
             return tuple([bin_limpo, *args_list])
 
         if ficha is not None:
@@ -2511,6 +2554,10 @@ class ProcessadorSoberanoMotherMind:
                 txt = parsed.hostname
         if "@" in txt:
             txt = txt.rsplit("@", 1)[1].strip()
+        if "/" in txt:
+            base_s, resto_s = txt.split("/", 1)
+            if not (resto_s.isdigit() and 0 <= int(resto_s) <= 128):
+                txt = base_s.strip()
         if txt.startswith("[") and "]" in txt:
             txt = txt[1 : txt.index("]")].strip()
         elif txt.count(":") == 1:
@@ -2992,6 +3039,9 @@ class ProcessadorSoberanoMotherMind:
         )
         if "tcp_sonda" not in nomes_reg:
             linhas.append("- tcp_sonda [sem-pos, rede]: args=[] + porta")
+        linhas.append(
+            "- validador_ofensivo [sem-pos, VALIDACAO]: alvo=<IP>, porta=<porta_http>, args=[] (verificacao controlada com canary sob PolicyEngine)"
+        )
         linhas.append(
             "- conector_interno [sem-pos, FASE_INTERNA]: probes_internas=[] (todas) | "
             "POSIX=(uname,os_release,id,sudo_list,ss_listen,netstat_listen,ip_addr,ip_route,ps_procs,df_disk,"
@@ -4071,6 +4121,65 @@ class ProcessadorSoberanoMotherMind:
                     return f"[SCOPE-VETO] Falha ao validar confinamento de escritor_lab: {exc}"
         return None
 
+    def _executar_validador_controlado_terminal(
+        self,
+        alvo_recurso: str,
+        argv_cmd: Tuple[str, ...],
+        porta: Optional[int],
+        delay_s: float = 0.0,
+    ) -> ResultadoExecucaoTerminal:
+        """Executa `ValidadorControlado` sob `PolicyEngine` retornando `ResultadoExecucaoTerminal`."""
+        try:
+            from Core.validacao_controlada import ValidadorControlado, formatar_resumo_validacao
+        except ImportError:
+            from validacao_controlada import ValidadorControlado, formatar_resumo_validacao  # type: ignore
+
+        host_eff = self._extrair_host_para_rede(str(alvo_recurso or "")) or str(alvo_recurso or "").strip()
+        porta_eff = porta
+        if porta_eff is None:
+            porta_eff = self._inferir_porta_url_ou_args((str(alvo_recurso or ""), *argv_cmd[1:]), None)
+        if porta_eff is None:
+            porta_eff = 8888 if host_eff == "127.0.0.14" else 80
+
+        policy = getattr(self.mother, "policy_engine", None)
+        val = ValidadorControlado(policy_engine=policy)
+        res_v = val.executar_verificacao(
+            host_eff,
+            int(porta_eff),
+            usar_tls=(int(porta_eff) in (443, 8443, 8444)),
+            delay_s=delay_s,
+        )
+        if res_v.provas:
+            self._registrar_provas_validacao_alvo(host_eff, res_v.provas)
+        resumo_out = formatar_resumo_validacao(res_v)
+        if not res_v.permitido_politica:
+            return ResultadoExecucaoTerminal(
+                comando=tuple(argv_cmd or ("validador_ofensivo", host_eff, str(porta_eff))),
+                binario="validador_ofensivo",
+                returncode=1,
+                stdout="",
+                stderr=resumo_out,
+                duracao_ms=res_v.duracao_ms,
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+            )
+        return ResultadoExecucaoTerminal(
+            comando=tuple(argv_cmd or ("validador_ofensivo", host_eff, str(porta_eff))),
+            binario="validador_ofensivo",
+            returncode=0,
+            stdout=resumo_out,
+            stderr="",
+            duracao_ms=res_v.duracao_ms,
+            timed_out=False,
+            causa=CausaErroTerminal.SUCESSO,
+            classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+            flags_invalidas_detectadas=(),
+            arvore_encerrada_limpa=True,
+        )
+
     def _despachar_execucao_real(
         self,
         ferramenta: str,
@@ -4119,6 +4228,13 @@ class ProcessadorSoberanoMotherMind:
         porta = porta_eff_disp
         dominio = dominio_eff
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+
+        if ferr_low_disp == "validador_ofensivo":
+            return self._executar_validador_controlado_terminal(
+                alvo_recurso=alvo_recurso,
+                argv_cmd=argv_cmd,
+                porta=porta,
+            )
 
         if str(ferramenta or "").strip().lower() == "escritor_lab":
             if harness is None:
@@ -5218,7 +5334,7 @@ class ProcessadorSoberanoMotherMind:
                     or any(tok in ban_low for tok in ("tlsv1", "sslv", "cadeia="))
                 )
                 eh_http = (
-                    (porta in (80, 443, 8000, 8080, 8081, 8088, 8443, 8444, 8888, 9000, 3000, 5000))
+                    (porta in (80, 443, 8000, 8080, 8081, 8088, 8443, 8444, 8888, 9000, 3000, 5000, 18085))
                     or ("http" in srv_low)
                     or ("http/" in ban_low)
                 )
@@ -6014,7 +6130,10 @@ class ProcessadorSoberanoMotherMind:
 
             erro_prereq_sub = (
                 harness.validar_prerequisitos_ferramenta(ferr_sub, argv_sub[1:], alvo_sub_eff)
-                if (harness is not None and ferr_sub_low not in ("", "tcp_sonda", "probe", "escritor_lab"))
+                if (
+                    harness is not None
+                    and ferr_sub_low not in ("", "tcp_sonda", "probe", "escritor_lab", "validador_ofensivo")
+                )
                 else None
             )
             if erro_prereq_sub is not None:
@@ -6064,6 +6183,36 @@ class ProcessadorSoberanoMotherMind:
             )
             if dec_murphy_sub is not None and dec_murphy_sub.jitter_s > 0.0:
                 time.sleep(min(1.0, float(dec_murphy_sub.jitter_s)))
+            exec_campo_sub = None
+            if ferr_sub_low == "validador_ofensivo":
+                delay_val_sub = float(dec_murphy_sub.delay_web_s or 0.0) if dec_murphy_sub is not None else 0.0
+
+                def _criar_exec_val_onda(
+                    _al: str = alvo_sub_eff,
+                    _av: Tuple[str, ...] = tuple(argv_sub),
+                    _pt: Optional[int] = porta_sub,
+                    _dl: float = delay_val_sub,
+                ) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+                    def _exec_onda_val(_ctx_sp: Dict[str, Any]) -> Dict[str, Any]:
+                        res_v = self._executar_validador_controlado_terminal(
+                            alvo_recurso=_al,
+                            argv_cmd=_av,
+                            porta=_pt,
+                            delay_s=_dl,
+                        )
+                        ok_v = res_v.causa == CausaErroTerminal.SUCESSO
+                        return {
+                            "sucesso": ok_v,
+                            "concluido": True,
+                            "recompensa": 14.0 if "[VALIDACAO-VERIFICADA]" in res_v.stdout else (6.0 if ok_v else -4.0),
+                            "delta_paranoia": 0.0 if ok_v else 0.05,
+                            "resumo": f"validador_ofensivo {'ok' if ok_v else 'veto'}:{_al}",
+                            "resultado_terminal": res_v,
+                        }
+                    return _exec_onda_val
+
+                exec_campo_sub = _criar_exec_val_onda()
+
             tarefas_colonia.append(
                 TarefaColonia(
                     tarefa_id=f"onda_{passo.passo_idx}_{idx}",
@@ -6073,10 +6222,11 @@ class ProcessadorSoberanoMotherMind:
                     porta=porta_sub,
                     dominio=dom_sub,
                     timeout_s=timeout_sub,
-                    aprender_flags=True,
+                    aprender_flags=(ferr_sub_low != "validador_ofensivo"),
                     criado_monotonic_ns=time.monotonic_ns(),
                     postura=postura_missao,
                     missao_desc=f"{ferr_sub}@{alvo_sub_eff}",
+                    executor_campo=exec_campo_sub,
                 )
             )
             tarefas_meta.append((ferr_sub, porta_sub, args_pre_murphy_sub, timeout_sub, dec_murphy_sub))
@@ -6617,12 +6767,15 @@ class ProcessadorSoberanoMotherMind:
         postura_interna_coletada: Optional[PosturaInternaSnapshot] = None
         nudges_auditoria = 0
         nudges_interna = 0
+        nudges_validacao = 0
         nudges_regra4 = 0
         nudges_nmap_vazio = 0
         vetos_escopo_realimentados = 0
         recuperacoes_sintaxe = 0
         avisos_filtered_emitidos = 0
         self._ultimo_dossie_id_turno = None
+        if alvo_missao:
+            self._limpar_provas_validacao_alvo(alvo_missao)
         comandos_executados_turno: set[Tuple[str, Tuple[str, ...], str, Optional[int]]] = set()
         comandos_falhos_turno: Dict[Tuple[str, Tuple[str, ...], str, Optional[int]], str] = {}
         portas_sondadas_tcp: set[int] = set()
@@ -6716,6 +6869,9 @@ class ProcessadorSoberanoMotherMind:
                             mapa_endpoints_ext[(ep_prev.proto.lower(), int(ep_prev.porta))] = ep_prev
                     sup_salva = tuple(mapa_endpoints_ext[k] for k in sorted(mapa_endpoints_ext))
                     corr_salva = CorrelatorExternoInterno.correlacionar(sup_salva, postura_interna_coletada)
+                    provas_val_rec = self._obter_provas_validacao_alvo(alvo_missao)
+                    if provas_val_rec:
+                        corr_salva = replace(corr_salva, validacoes_ofensivas=provas_val_rec)
                     dos_salvo = DossieServidorAlvo(
                         id=None,
                         alvo_canonico=alvo_missao,
@@ -6869,6 +7025,41 @@ class ProcessadorSoberanoMotherMind:
                                 "(FASE_EXTERNA + FASE_INTERNA + CORRELACAO). Voce ainda nao coletou a FASE_INTERNA "
                                 "via ferramenta='conector_interno'. Proponha agora modo='EXECUTAR_PASSO', "
                                 "fase_missao='FASE_INTERNA', ferramenta='conector_interno' para o alvo autorizado."
+                            ),
+                        }
+                    )
+                    passo_idx += 1
+                    continue
+
+                if (
+                    "validador_ofensivo" in texto_seguro.lower()
+                    and mapa_endpoints_ext
+                    and "validacao_ofensiva_controlada" not in taticas_executadas_ml
+                    and nudges_validacao < 1
+                    and passo_idx < k_lim
+                    and alvo_missao
+                ):
+                    nudges_validacao += 1
+                    porta_val_hint = next(
+                        (
+                            int(p_h)
+                            for (_, p_h), ep_h in sorted(mapa_endpoints_ext.items())
+                            if p_h in (80, 443, 8000, 8080, 8081, 8088, 8888, 9000, 3000, 5000, 18085)
+                            or "http" in str(ep_h.servico or "").lower()
+                        ),
+                        8888,
+                    )
+                    mensagens.append(
+                        {"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:600]}
+                    )
+                    mensagens.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "DIRETRIZ SOBERANA DE VALIDACAO: A missao solicitou verificacao controlada "
+                                f"via ferramenta='validador_ofensivo' em '{alvo_missao}' (porta={porta_val_hint}). "
+                                "Proponha agora modo='EXECUTAR_PASSO', ferramenta='validador_ofensivo', "
+                                f"alvo='{alvo_missao}', porta={porta_val_hint}, args=[] antes de concluir."
                             ),
                         }
                     )
@@ -8135,9 +8326,24 @@ class ProcessadorSoberanoMotherMind:
             if dominio_passo_eff == DominioOperacional.REDE_SONDA and ferr_passo_low not in ("", "tcp_sonda", "probe"):
                 dominio_passo_eff = DominioOperacional.CLI_TERMINAL
 
+            if ferr_passo_low == "validador_ofensivo" and porta_passo_eff is None and mapa_endpoints_ext:
+                for (_, p_cand_v), ep_cand_v in sorted(mapa_endpoints_ext.items()):
+                    sv_v = str(ep_cand_v.servico or "").lower()
+                    bn_v = str(ep_cand_v.banner or "").lower()
+                    if (
+                        p_cand_v in (80, 443, 8000, 8080, 8081, 8088, 8443, 8444, 8888, 9000, 3000, 5000, 18085)
+                        or "http" in sv_v
+                        or "http/" in bn_v
+                    ):
+                        porta_passo_eff = int(p_cand_v)
+                        break
+
             erro_prereq_passo = (
                 harness.validar_prerequisitos_ferramenta(passo.ferramenta, argv_cmd[1:], alvo_eff)
-                if (harness is not None and ferr_passo_low not in ("", "tcp_sonda", "probe", "escritor_lab"))
+                if (
+                    harness is not None
+                    and ferr_passo_low not in ("", "tcp_sonda", "probe", "escritor_lab", "validador_ofensivo")
+                )
                 else None
             )
             if erro_prereq_passo is not None:
@@ -8380,6 +8586,27 @@ class ProcessadorSoberanoMotherMind:
                     endpoints_extraidos=tuple(eps_passo_map.values()),
                 )
             alvo_ml_canon = alvo_missao or alvo_eff
+            provas_verif_passo = res.stdout.count("[VALIDACAO-VERIFICADA]")
+            if provas_verif_passo == 0 and "HM-N5-CANARY-" in (res.stdout or ""):
+                try:
+                    try:
+                        from Core.validacao_controlada import construir_prova_verificada
+                    except ImportError:
+                        from validacao_controlada import construir_prova_verificada  # type: ignore
+                    pv_cli = construir_prova_verificada(
+                        alvo=alvo_ml_canon,
+                        porta=int(porta_hint or 18085),
+                        endpoint="/api/diag/fetch",
+                        vetor=f"cli_{Path(str(passo.ferramenta or 'http')).stem.lower()}",
+                        status_http=200,
+                        corpo=res.stdout,
+                    )
+                    if pv_cli is not None:
+                        provas_verif_passo = self._registrar_provas_validacao_alvo(alvo_ml_canon, (pv_cli,))
+                except (ValueError, RuntimeError, AttributeError) as exc_pvc:
+                    logger.debug("[CONSOLE-SOBERANO] Verificacao canary CLI ignorada: %s", exc_pvc)
+
+            armadilha_passo = "armadilha=True" in (res.stdout or "")
             if coord_triade is not None:
                 if hasattr(coord_triade, "registrar_feedback_opsec"):
                     try:
@@ -8388,6 +8615,7 @@ class ProcessadorSoberanoMotherMind:
                         except ImportError:
                             from ml_murphy_opsec import extrair_sinais_deteccao_saida  # type: ignore
                         sin_p = extrair_sinais_deteccao_saida(res.stdout, res.stderr, res.causa.value)
+                        armadilha_passo = armadilha_passo or bool(sin_p.get("armadilha_detectada", False))
                         coord_triade.registrar_feedback_opsec(
                             ferramenta=passo.ferramenta,
                             args_usados=argv_cmd[1:] if len(argv_cmd) > 1 else (),
@@ -8402,6 +8630,7 @@ class ProcessadorSoberanoMotherMind:
                             portas_filtered=int(sin_p["portas_filtered"]),
                             ssh_rejeitado=bool(sin_p["ssh_rejeitado"]),
                             timeouts=int(sin_p["timeouts"]),
+                            armadilha_detectada=armadilha_passo,
                             logger_operacional=log_op,
                         )
                     except (ValueError, RuntimeError, AttributeError) as exc_fmp:
@@ -8442,6 +8671,8 @@ class ProcessadorSoberanoMotherMind:
                         erro_infra_texto=(res.stderr or res.stdout or "")[:300],
                         flags_culpadas=res.flags_invalidas_detectadas,
                         opsec_cadencia_reduzida=bool(dec_murphy_passo and dec_murphy_passo.cadencia_reduzida),
+                        provas_validacao_verificadas=provas_verif_passo,
+                        armadilha_acionada=armadilha_passo,
                     )
                     if not fb_p.get("quarentenado"):
                         tatica_anterior_ml = str(fb_p.get("tatica_id") or tatica_anterior_ml)
@@ -8703,6 +8934,9 @@ class ProcessadorSoberanoMotherMind:
                         for a in correlacao.loopback_ocultos
                     )
                     correlacao = replace(correlacao, loopback_ocultos=novos_lb)
+            provas_val_dossie = self._obter_provas_validacao_alvo(alvo_missao)
+            if provas_val_dossie:
+                correlacao = replace(correlacao, validacoes_ofensivas=provas_val_dossie)
             if postura_eff == "BLUE":
                 col_blue, col_blue_tmp = self._obter_colonia_para_execucao()
                 try:
@@ -9099,6 +9333,9 @@ class ProcessadorSoberanoMotherMind:
             correlacao_ext_only = CorrelatorExternoInterno.correlacionar(
                 superficie_ext_auto, postura_ext_only
             )
+            provas_val_ext = self._obter_provas_validacao_alvo(alvo_missao)
+            if provas_val_ext:
+                correlacao_ext_only = replace(correlacao_ext_only, validacoes_ofensivas=provas_val_ext)
             dossie_ext_only = DossieServidorAlvo(
                 id=None,
                 alvo_canonico=alvo_missao,

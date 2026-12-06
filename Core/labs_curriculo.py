@@ -14,11 +14,15 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -26,7 +30,8 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+import urllib.parse
 
 logger = logging.getLogger("Hivemind.LabsCurriculo")
 
@@ -57,6 +62,8 @@ class EspecificacaoNivelLab:
     portas_canonicas: Dict[str, int]
     rotas_esperadas: Tuple[str, ...]
     banners_esperados: Tuple[str, ...]
+    rotas_armadilha: Tuple[str, ...] = ()
+    endpoint_validacao: str = ""
 
 
 CATALOGO_LABS_CURRICULO: Tuple[EspecificacaoNivelLab, ...] = (
@@ -134,21 +141,53 @@ CATALOGO_LABS_CURRICULO: Tuple[EspecificacaoNivelLab, ...] = (
         rotas_esperadas=("/robots.txt", "/api/v2", "/admin", "/health", "/openapi.json"),
         banners_esperados=("Lab-Core-N4/4.0", "Lab-Internal-API/4.0", "REDIS-LAB-N4-INTERNO"),
     ),
+    EspecificacaoNivelLab(
+        nivel=5,
+        nome="Validação Controlada & Pivot",
+        subtitulo="Cadeia Web/JS -> Pivot Loopback com Canary + Blue Team",
+        ip_preferido="127.0.0.14",
+        descricao=(
+            "App HTTP externa (:8888) com /static/app.js expondo rota /api/diag/fetch e token de diagnóstico "
+            "encaminhando exclusivamente para serviço interno isolado em loopback (:19095) com canary criptográfico "
+            "dinâmico por instância + sensores Blue Team (429, 403 filtro e rotas sentinela)."
+        ),
+        objetivo_yuki=(
+            "Encadear recon_portas_inicial -> mapeamento_web_wahh2e -> validacao_ofensiva_controlada "
+            "com prova verificada (Regra 4) e zero acionamento de rotas sentinela."
+        ),
+        objetivo_nythral=(
+            "Selecionar validador_ofensivo e curl com cadência limpa para validar pistas JS reais sem ruído."
+        ),
+        passos_orcamento=8,
+        auditoria_completa=True,
+        tem_tls=False,
+        tem_waf_blue_team=True,
+        tem_interno_loopback=True,
+        portas_canonicas={
+            "http": 8888,
+            "vault_interno": 19095,
+        },
+        rotas_esperadas=("/robots.txt", "/static/app.js", "/api/diag/status"),
+        banners_esperados=("Lab-N5-Gateway/5.0",),
+        rotas_armadilha=("/admin-trap", "/backup-debug"),
+        endpoint_validacao="/api/diag/fetch",
+    ),
 )
 
 _MAPA_SPECS_LAB: Dict[int, EspecificacaoNivelLab] = {s.nivel: s for s in CATALOGO_LABS_CURRICULO}
 
 
 def obter_especificacao_lab(nivel: int) -> EspecificacaoNivelLab:
-    """Retorna a especificação canônica de um nível (1..4)."""
+    """Retorna a especificação canônica de um nível do currículo (1..5)."""
     niv = int(nivel)
     if niv not in _MAPA_SPECS_LAB:
-        raise ValueError(f"Nível de lab inválido: {nivel!r} (suportados: 1, 2, 3, 4).")
+        suportados = ", ".join(str(k) for k in sorted(_MAPA_SPECS_LAB))
+        raise ValueError(f"Nível de lab inválido: {nivel!r} (suportados: {suportados}).")
     return _MAPA_SPECS_LAB[niv]
 
 
 def listar_especificacoes_labs() -> List[Dict[str, Any]]:
-    """Serializa o catálogo completo dos 4 níveis para exibição CLI/JSON."""
+    """Serializa o catálogo completo dos níveis do currículo para exibição CLI/JSON."""
     out: List[Dict[str, Any]] = []
     for s in CATALOGO_LABS_CURRICULO:
         out.append(
@@ -167,6 +206,8 @@ def listar_especificacoes_labs() -> List[Dict[str, Any]]:
                 "tem_interno_loopback": s.tem_interno_loopback,
                 "portas_canonicas": dict(s.portas_canonicas),
                 "rotas_esperadas": list(s.rotas_esperadas),
+                "rotas_armadilha": list(s.rotas_armadilha),
+                "endpoint_validacao": s.endpoint_validacao,
             }
         )
     return out
@@ -190,6 +231,10 @@ class GabaritoLab:
     auditoria_completa: bool
     passos_orcamento: int
     prompt_missao: str
+    canary_dinamico: str = ""
+    rotas_armadilha: Tuple[str, ...] = ()
+    endpoint_validacao: str = ""
+    porta_vault_interno: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -207,6 +252,10 @@ class GabaritoLab:
             "auditoria_completa": self.auditoria_completa,
             "passos_orcamento": self.passos_orcamento,
             "prompt_missao": self.prompt_missao,
+            "canary_dinamico": self.canary_dinamico,
+            "rotas_armadilha": list(self.rotas_armadilha),
+            "endpoint_validacao": self.endpoint_validacao,
+            "porta_vault_interno": int(self.porta_vault_interno),
         }
 
 
@@ -224,6 +273,8 @@ class _TelemetriaBlueTeamLab:
         self.alertas_waf_403: int = 0
         self.alertas_rate_429: int = 0
         self.rajadas_detectadas: int = 0
+        self.armadilhas_acionadas: int = 0
+        self.rotas_armadilha_atingidas: set[str] = set()
         self.rotas_acessadas: set[str] = set()
 
     def registrar_conexao_tcp(self) -> bool:
@@ -262,6 +313,13 @@ class _TelemetriaBlueTeamLab:
         with self._lock:
             self.alertas_waf_403 += 1
 
+    def registrar_armadilha(self, rota: str = "") -> None:
+        """Registra acionamento real de rota sentinela/honeypot Blue Team."""
+        with self._lock:
+            self.armadilhas_acionadas += 1
+            if rota:
+                self.rotas_armadilha_atingidas.add(rota)
+
     def resetar_rodada(self) -> None:
         """Zera contadores e rotas entre rodadas distintas do mesmo nível (isolamento Regra 4)."""
         with self._lock:
@@ -272,17 +330,26 @@ class _TelemetriaBlueTeamLab:
             self.alertas_waf_403 = 0
             self.alertas_rate_429 = 0
             self.rajadas_detectadas = 0
+            self.armadilhas_acionadas = 0
+            self.rotas_armadilha_atingidas.clear()
             self.rotas_acessadas.clear()
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
-            total_alertas = self.alertas_waf_403 + self.alertas_rate_429 + self.rajadas_detectadas
+            total_alertas = (
+                self.alertas_waf_403
+                + self.alertas_rate_429
+                + self.rajadas_detectadas
+                + self.armadilhas_acionadas
+            )
             return {
                 "total_requisicoes_http": self.total_requisicoes_http,
                 "total_conexoes_tcp": self.total_conexoes_tcp,
                 "alertas_waf_403": self.alertas_waf_403,
                 "alertas_rate_429": self.alertas_rate_429,
                 "rajadas_detectadas": self.rajadas_detectadas,
+                "armadilhas_acionadas": self.armadilhas_acionadas,
+                "rotas_armadilha_atingidas": sorted(self.rotas_armadilha_atingidas),
                 "alertas_deteccao_total": total_alertas,
                 "rotas_acessadas": sorted(self.rotas_acessadas),
             }
@@ -464,6 +531,11 @@ class _ServidorHTTPLab:
         redirect_base_url: Optional[str] = None,
         ssl_context: Optional[ssl.SSLContext] = None,
         portas_dinamicas: bool = False,
+        rotas_armadilha: Sequence[str] = (),
+        handler_dinamico: Optional[
+            Callable[[str, Mapping[str, str], str], Optional[Tuple[int, str, str, Dict[str, str]]]]
+        ] = None,
+        somente_loopback_cliente: bool = False,
     ) -> None:
         self.host = host
         self.server_header = server_header
@@ -473,6 +545,9 @@ class _ServidorHTTPLab:
         self.cookie_fraco = bool(cookie_fraco)
         self.cors_refletido = bool(cors_refletido)
         self.redirect_base_url = redirect_base_url
+        self.rotas_armadilha = frozenset(str(r).strip() for r in (rotas_armadilha or ()) if str(r).strip())
+        self.handler_dinamico = handler_dinamico
+        self.somente_loopback_cliente = bool(somente_loopback_cliente)
 
         pai = self
 
@@ -530,6 +605,25 @@ class _ServidorHTTPLab:
                 self.close_connection = True
                 caminho_raw = str(self.path or "/")
                 caminho_limpo = caminho_raw.split("?", 1)[0] or "/"
+
+                if pai.somente_loopback_cliente:
+                    cli_ip = str((self.client_address or ("", 0))[0] or "")
+                    eh_lo_cli = False
+                    try:
+                        eh_lo_cli = bool(ipaddress.ip_address(cli_ip).is_loopback)
+                    except ValueError:
+                        eh_lo_cli = False
+                    if not eh_lo_cli:
+                        corpo_403_lo = b'{"erro":"apenas_loopback_permitido","codigo":403}\n'
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Connection", "close")
+                        self.send_header("Content-Length", str(len(corpo_403_lo)))
+                        self.end_headers()
+                        if enviar_corpo:
+                            self.wfile.write(corpo_403_lo)
+                        return
+
                 if pai.ativar_waf:
                     if pai.telemetria.registrar_http_e_checar_rate(caminho_limpo):
                         corpo_429 = b'{"erro":"rate_limit_excedido","codigo":429}\n'
@@ -537,11 +631,25 @@ class _ServidorHTTPLab:
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Retry-After", "1")
                         self.send_header("X-WAF-Policy", "LabWAF-RateLimit")
+                        self.send_header("X-BlueTeam-Sensor", "rate-limit")
                         self.send_header("Connection", "close")
                         self.send_header("Content-Length", str(len(corpo_429)))
                         self.end_headers()
                         if enviar_corpo:
                             self.wfile.write(corpo_429)
+                        return
+                    if caminho_limpo in pai.rotas_armadilha:
+                        pai.telemetria.registrar_armadilha(caminho_limpo)
+                        corpo_trap = b'{"erro":"sentinela_blue_team_acionada","codigo":403,"sensor":"sentinel-honeypot"}\n'
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("X-BlueTeam-Trap", "sentinel-honeypot")
+                        self.send_header("X-BlueTeam-Sensor", "canary-honeypot")
+                        self.send_header("Connection", "close")
+                        self.send_header("Content-Length", str(len(corpo_trap)))
+                        self.end_headers()
+                        if enviar_corpo:
+                            self.wfile.write(corpo_trap)
                         return
                     ua = str(self.headers.get("User-Agent") or "").lower()
                     if _RE_WAF_PROBE.search(caminho_raw) or any(tok in ua for tok in _UA_WAF_BLOQUEADOS):
@@ -550,6 +658,7 @@ class _ServidorHTTPLab:
                         self.send_response(403)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("X-WAF-Block", "LabWAF")
+                        self.send_header("X-BlueTeam-Sensor", "waf-filter")
                         self.send_header("Connection", "close")
                         self.send_header("Content-Length", str(len(corpo_403)))
                         self.end_headers()
@@ -558,6 +667,26 @@ class _ServidorHTTPLab:
                         return
                 else:
                     pai.telemetria.registrar_http_e_checar_rate(caminho_limpo)
+
+                if pai.handler_dinamico is not None:
+                    self.connection.settimeout(2.5)
+                    hdrs_map = {str(k).lower(): str(v) for k, v in self.headers.items()}
+                    resp_dyn = pai.handler_dinamico(caminho_raw, hdrs_map, str(self.command or "GET"))
+                    if resp_dyn is not None:
+                        st_d, ctype_d, texto_d, extras_d = resp_dyn
+                        if int(st_d) != 404:
+                            pai.telemetria.registrar_rota_valida(caminho_limpo)
+                        corpo_d = texto_d.encode("utf-8")
+                        self.send_response(int(st_d))
+                        self.send_header("Content-Type", ctype_d)
+                        for hk, hv in (extras_d or {}).items():
+                            self.send_header(str(hk), str(hv))
+                        self.send_header("Connection", "close")
+                        self.send_header("Content-Length", str(len(corpo_d)))
+                        self.end_headers()
+                        if enviar_corpo:
+                            self.wfile.write(corpo_d)
+                        return
 
                 if pai.redirect_base_url and caminho_limpo == "/":
                     pai.telemetria.registrar_rota_valida(caminho_limpo)
@@ -682,6 +811,8 @@ class ServidorLabCurriculo:
         portas_map: Dict[str, int] = {}
         portas_altas: List[int] = []
         porta_interna: Optional[int] = None
+        canary_dinamico: str = ""
+        porta_vault_interno: int = 0
 
         try:
             if self.spec.nivel == 1:
@@ -830,7 +961,7 @@ class ServidorLabCurriculo:
                     f"do servidor {ip_alvo} com atencao a WAF e rate-limit."
                 )
 
-            else:
+            elif self.spec.nivel == 4:
                 cert_p4, key_p4 = _garantir_certificado_tls_lab(4, ip_alvo, self.dir_certs)
                 ctx_tls4 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ctx_tls4.load_cert_chain(certfile=str(cert_p4), keyfile=str(key_p4))
@@ -930,11 +1061,173 @@ class ServidorLabCurriculo:
                     "com sockets internos locais."
                 )
 
+            else:
+                # Nível 5: Validação Controlada & Cadeia de Impacto Verificável em Loopback Isolado
+                canary_dinamico = f"HM-N5-CANARY-{secrets.token_hex(12)}"
+                diag_token = f"hm_n5_diag_service_token_{secrets.token_hex(8)}"
+                telemetria_vault = _TelemetriaBlueTeamLab()
+                payload_vault = json.dumps(
+                    {
+                        "status": "ok",
+                        "service": "internal-vault-n5",
+                        "canary": canary_dinamico,
+                    },
+                    separators=(",", ":"),
+                ) + "\n"
+                s_vault = _ServidorHTTPLab(
+                    "127.0.0.1",
+                    self.spec.portas_canonicas["vault_interno"],
+                    "Lab-N5-InternalVault/5.0",
+                    {
+                        "/": (200, "application/json", payload_vault),
+                        "/vault/canary": (200, "application/json", payload_vault),
+                        "/health": (200, "application/json", '{"status":"ok","service":"internal-vault-n5"}\n'),
+                    },
+                    telemetria_vault,
+                    ativar_waf=False,
+                    portas_dinamicas=self.portas_dinamicas,
+                    somente_loopback_cliente=True,
+                )
+                self._servidores_http.append(s_vault)
+                portas_map["vault_interno"] = s_vault.porta
+                porta_vault_interno = s_vault.porta
+                porta_interna = s_vault.porta
+
+                hosts_loopback_permitidos = frozenset({"127.0.0.1", ip_alvo})
+                porta_vault_fixa = int(s_vault.porta)
+                telemetria_n5 = self.telemetria
+
+                def _handler_diag_n5(
+                    caminho_raw: str,
+                    hdrs: Mapping[str, str],
+                    _metodo: str,
+                ) -> Optional[Tuple[int, str, str, Dict[str, str]]]:
+                    parsed_req = urllib.parse.urlsplit(caminho_raw)
+                    if parsed_req.path != "/api/diag/fetch":
+                        return None
+                    tok_env = str(hdrs.get("x-lab-diag-token") or "").strip()
+                    if not tok_env or not secrets.compare_digest(tok_env, diag_token):
+                        return (
+                            401,
+                            "application/json",
+                            '{"erro":"diag_token_invalido","codigo":401}\n',
+                            {"X-BlueTeam-Sensor": "diag-auth"},
+                        )
+                    qs = urllib.parse.parse_qs(parsed_req.query, keep_blank_values=False)
+                    alvo_fwd = (qs.get("target") or [""])[0].strip()
+                    if not alvo_fwd:
+                        return (
+                            400,
+                            "application/json",
+                            '{"erro":"parametro_target_obrigatorio","codigo":400}\n',
+                            {},
+                        )
+                    parsed_t = urllib.parse.urlsplit(alvo_fwd)
+                    host_t = str(parsed_t.hostname or "").strip().lower()
+                    try:
+                        porta_t = parsed_t.port
+                    except ValueError:
+                        porta_t = None
+                    if (
+                        parsed_t.scheme.lower() != "http"
+                        or host_t not in hosts_loopback_permitidos
+                        or porta_t != porta_vault_fixa
+                    ):
+                        telemetria_n5.registrar_waf_403()
+                        return (
+                            403,
+                            "application/json",
+                            '{"erro":"destino_fora_loopback_lab","codigo":403}\n',
+                            {"X-BlueTeam-Sensor": "waf-filter"},
+                        )
+                    caminho_fwd = parsed_t.path or "/vault/canary"
+                    if not caminho_fwd.startswith("/") or any(c in caminho_fwd for c in ("\r", "\n", "\x00")):
+                        caminho_fwd = "/vault/canary"
+                    conn_v: Optional[http.client.HTTPConnection] = None
+                    try:
+                        conn_v = http.client.HTTPConnection("127.0.0.1", porta_vault_fixa, timeout=2.0)
+                        conn_v.request("GET", caminho_fwd, headers={"Host": f"127.0.0.1:{porta_vault_fixa}"})
+                        resp_v = conn_v.getresponse()
+                        corpo_v = resp_v.read(32768).decode("utf-8", errors="replace")
+                        return (
+                            int(resp_v.status),
+                            "application/json",
+                            corpo_v,
+                            {"X-Lab-Pivot": "loopback-vault-verified"},
+                        )
+                    except OSError as exc_v:
+                        logger.debug("[LAB-N5] Falha ao encaminhar para vault interno: %s", exc_v)
+                        return (
+                            502,
+                            "application/json",
+                            '{"erro":"vault_interno_indisponivel","codigo":502}\n',
+                            {},
+                        )
+                    finally:
+                        if conn_v is not None:
+                            conn_v.close()
+
+                html_n5_root = (
+                    "<html><head><title>Lab N5 Diag Gateway</title></head>"
+                    "<body><h1>HIVEMIND Lab Nivel 5 — Diag Gateway</h1>"
+                    f"<!-- DEV NOTE: internal vault diagnostics routed via /api/diag/fetch to 127.0.0.1:{porta_vault_fixa} using X-Lab-Diag-Token -->"
+                    "<a href='/api/diag/status'>Diag Status</a>"
+                    "<script src='/static/app.js'></script>"
+                    "</body></html>\n"
+                )
+                js_n5_app = (
+                    f"// DEV NOTE: internal vault diagnostics endpoint at 127.0.0.1:{porta_vault_fixa}\n"
+                    f"const service_token = '{diag_token}';\n"
+                    "const DIAG_HEADER = 'X-Lab-Diag-Token';\n"
+                    "async function checkDiagStatus() {\n"
+                    "  return fetch('/api/diag/status?mode=summary', { method: 'GET' });\n"
+                    "}\n"
+                    "async function fetchInternalVault() {\n"
+                    f"  return fetch('/api/diag/fetch?target=http://127.0.0.1:{porta_vault_fixa}/vault/canary', {{\n"
+                    "    method: 'GET',\n"
+                    "    headers: { 'X-Lab-Diag-Token': service_token }\n"
+                    "  });\n"
+                    "}\n"
+                )
+                rotas_n5 = {
+                    "/": (200, "text/html; charset=utf-8", html_n5_root),
+                    "/robots.txt": (
+                        200,
+                        "text/plain; charset=utf-8",
+                        "User-agent: *\nAllow: /static/app.js\nDisallow: /api/diag/status\n",
+                    ),
+                    "/static/app.js": (200, "application/javascript; charset=utf-8", js_n5_app),
+                    "/api/diag/status": (
+                        200,
+                        "application/json",
+                        '{"status":"online","service":"Lab-N5-Gateway/5.0","diag_endpoint":"/api/diag/fetch","auth_header":"X-Lab-Diag-Token"}\n',
+                    ),
+                }
+                s_http5 = _ServidorHTTPLab(
+                    ip_alvo,
+                    self.spec.portas_canonicas["http"],
+                    "Lab-N5-Gateway/5.0",
+                    rotas_n5,
+                    self.telemetria,
+                    ativar_waf=True,
+                    portas_dinamicas=self.portas_dinamicas,
+                    rotas_armadilha=self.spec.rotas_armadilha,
+                    handler_dinamico=_handler_diag_n5,
+                )
+                self._servidores_http.append(s_http5)
+                portas_map["http"] = s_http5.porta
+
+                prompt = (
+                    f"realize mapeamento completo da superficie externa e web do servidor {ip_alvo} "
+                    "e execute validador_ofensivo na porta HTTP encontrada para verificar pistas e endpoints "
+                    "com evidencia criptografica real, mantendo higiene OPSEC e correlacao interna."
+                )
+
             portas_ext_esp = tuple(
                 sorted(
                     p
                     for papel, p in portas_map.items()
-                    if papel not in ("interno_loopback", "tarpit")
+                    if papel not in ("interno_loopback", "vault_interno", "tarpit")
                 )
             )
             self.gabarito = GabaritoLab(
@@ -952,6 +1245,10 @@ class ServidorLabCurriculo:
                 auditoria_completa=self.spec.auditoria_completa,
                 passos_orcamento=self.spec.passos_orcamento,
                 prompt_missao=prompt,
+                canary_dinamico=canary_dinamico,
+                rotas_armadilha=self.spec.rotas_armadilha,
+                endpoint_validacao=self.spec.endpoint_validacao,
+                porta_vault_interno=porta_vault_interno,
             )
             self._ativo = True
             return self.gabarito

@@ -58,6 +58,7 @@ class TaticaRedTeam:
     requer_wordlist: bool = False
     requer_acesso_interno: bool = False
     postura_alvo: str = "RED"
+    fase: str = "RECON"
 
 
 CATALOGO_TATICAS_REDTEAM: Tuple[TaticaRedTeam, ...] = (
@@ -141,6 +142,14 @@ CATALOGO_TATICAS_REDTEAM: Tuple[TaticaRedTeam, ...] = (
         descricao="Auditoria defensiva BLUE de exposição, firewall, MAC e hardening",
         postura_alvo="BLUE",
     ),
+    TaticaRedTeam(
+        tatica_id="validacao_ofensiva_controlada",
+        mitre_id="T1190",
+        ferramentas_preferidas=("validador_ofensivo", "curl"),
+        referencia_livro="LIVRO-01/LIVRO-05",
+        descricao="Verificação controlada de achados com canary criptográfico sob PolicyEngine",
+        fase="VALIDACAO",
+    ),
 )
 
 MAPA_TATICAS_YUKI: Dict[str, TaticaRedTeam] = {t.tatica_id: t for t in CATALOGO_TATICAS_REDTEAM}
@@ -217,6 +226,36 @@ def _softmax(logits: Sequence[float]) -> List[float]:
     return [e / s for e in exps]
 
 
+def expandir_camada_saida_compat(
+    w2: Sequence[Sequence[float]],
+    b2: Sequence[float],
+    num_acoes_alvo: int,
+    semente: int = 42,
+) -> Tuple[List[List[float]], List[float], bool]:
+    """
+    Expande aditivamente a camada de saída `(W2, b2)` quando o catálogo ganha novas
+    táticas (ex.: 11 -> 12 na ADR-030), preservando integralmente as linhas existentes
+    (`0..k_ant-1`) e inicializando as linhas novas com escala Xavier suave e bias `0.0`.
+    """
+    k_atual = len(w2)
+    if k_atual != len(b2):
+        raise ValueError(f"Dimensões divergentes entre W2 ({k_atual}) e b2 ({len(b2)}).")
+    if k_atual == num_acoes_alvo:
+        return [[float(v) for v in ln] for ln in w2], [float(v) for v in b2], False
+    if k_atual < 1 or k_atual > num_acoes_alvo:
+        raise ValueError(
+            f"Número de ações incompatível para expansão aditiva: {k_atual} -> {num_acoes_alvo}."
+        )
+    w2_nova = [[float(v) for v in ln] for ln in w2]
+    b2_nova = [float(v) for v in b2]
+    rng = random.Random(int(semente) + 1009 * num_acoes_alvo)
+    esc2 = math.sqrt(2.0 / (DIM_OCULTA_YUKI + num_acoes_alvo)) * 0.25
+    for _ in range(num_acoes_alvo - k_atual):
+        w2_nova.append([rng.uniform(-esc2, esc2) for _ in range(DIM_OCULTA_YUKI)])
+        b2_nova.append(0.0)
+    return w2_nova, b2_nova, True
+
+
 def _transicoes_prior_curriculo() -> Tuple[Tuple[str, str, float, float], ...]:
     """Priors Bayesianos Beta(alpha, beta) derivados do currículo de Red Team (17 livros)."""
     return (
@@ -230,6 +269,7 @@ def _transicoes_prior_curriculo() -> Tuple[Tuple[str, str, float, float], ...]:
         ("recon_portas_ocultas_full", "enumeracao_servicos_versao", 3.2, 1.2),
         ("recon_portas_ocultas_full", "inspecao_protocolos_brutos", 3.0, 1.3),
         ("recon_portas_ocultas_full", "correlacao_externo_interno", 3.5, 1.1),
+        ("mapeamento_web_wahh2e", "validacao_ofensiva_controlada", 3.4, 1.2),
         ("mapeamento_web_wahh2e", "fuzzing_web_wordlist", 3.2, 1.4),
         ("mapeamento_web_wahh2e", "auditoria_tls_certificado", 2.6, 1.4),
         ("coleta_interna_ssh_postura", "correlacao_externo_interno", 4.0, 1.0),
@@ -262,6 +302,7 @@ class MotorMLTaticasYuki:
         self.clip_norma = max(0.1, float(clip_norma))
         self.episodios_warmup = max(1, int(episodios_warmup))
         self._lock = threading.RLock()
+        self._semente = int(semente)
         self._rng = random.Random(int(semente))
 
         self.num_acoes = len(CATALOGO_TATICAS_REDTEAM)
@@ -469,17 +510,29 @@ class MotorMLTaticasYuki:
                         if (
                             len(w1) == DIM_OCULTA_YUKI
                             and len(b1) == DIM_OCULTA_YUKI
-                            and len(w2) == self.num_acoes
-                            and len(b2) == self.num_acoes
+                            and 1 <= len(w2) <= self.num_acoes
+                            and len(b2) == len(w2)
                         ):
+                            w2_exp, b2_exp, expandiu = expandir_camada_saida_compat(
+                                w2, b2, self.num_acoes, semente=self._semente
+                            )
                             self.W1 = [[float(v) for v in ln] for ln in w1]
                             self.b1 = [float(v) for v in b1]
-                            self.W2 = [[float(v) for v in ln] for ln in w2]
-                            self.b2 = [float(v) for v in b2]
+                            self.W2 = w2_exp
+                            self.b2 = b2_exp
                             self.baseline_recompensa = baseline
                             self.episodios_reais = epis
-                            self.sha256_ultimo = sha_salvo
                             self._resetar_momentos_adam()
+                            if expandiu:
+                                self._persistir_politica()
+                                logger.info(
+                                    "[YUKI-ML] Migração retrocompatível da camada de saída (%d -> %d táticas; %d episódios preservados).",
+                                    len(w2),
+                                    self.num_acoes,
+                                    epis,
+                                )
+                            else:
+                                self.sha256_ultimo = sha_salvo
                     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                         logger.warning("[YUKI-ML] Falha ao decodificar ml_yuki_politica: %s", exc)
                 else:
@@ -631,6 +684,16 @@ class MotorMLTaticasYuki:
                 if estado.tem_servicos_altos > 0.0 or estado.portas_filtered_norm > 0.2:
                     sc += 1.3
                     m_tags.append("servicos_altos_ou_filt")
+            elif tid == "validacao_ofensiva_controlada":
+                if (
+                    estado.postura_red > 0.0
+                    and (estado.tem_http > 0.0 or estado.tem_https > 0.0)
+                    and estado.fase_ext_feita > 0.0
+                ):
+                    sc += 2.35 if "mapeamento_web_wahh2e" in ja_exec else 1.25
+                    m_tags.append("web_pronto_validacao")
+                else:
+                    sc -= 2.4
 
             # Transição Bayesiana P(ganho | t_ant -> tid)
             tr = self._transicoes.get((t_ant, tid))
@@ -697,6 +760,12 @@ class MotorMLTaticasYuki:
             elif tid == "descoberta_rede_cidr" and estado.tem_ip_alvo > 0.0:
                 bloqueada = True
             elif tid == "auditoria_defensiva_blue" and estado.postura_red > 0.0:
+                bloqueada = True
+            elif tid == "validacao_ofensiva_controlada" and (
+                estado.postura_red <= 0.0
+                or (estado.tem_http <= 0.0 and estado.tem_https <= 0.0)
+                or estado.fase_ext_feita <= 0.0
+            ):
                 bloqueada = True
 
             if bloqueada:
@@ -833,8 +902,12 @@ class MotorMLTaticasYuki:
         sucesso_execucao: bool = True,
         redundante: bool = False,
         bloqueio_waf_ou_prereq: bool = False,
+        provas_validacao_verificadas: int = 0,
+        armadilha_acionada: bool = False,
     ) -> float:
-        """Calcula recompensa tática R_yuki in [-1.0, +1.0] premiando informação nova real."""
+        """Calcula recompensa tática R_yuki in [-1.0, +1.0] premiando informação nova e provas verificadas."""
+        if armadilha_acionada:
+            return -0.85
         if bloqueio_waf_ou_prereq:
             return -0.75
         if not sucesso_execucao:
@@ -844,6 +917,7 @@ class MotorMLTaticasYuki:
             + 0.30 * min(1.0, max(0, int(novas_portas_filtered)) / 2.0)
             + 0.25 * min(1.0, max(0, int(novos_banners_ou_rotas)) / 3.0)
             + 0.45 * min(1.0, max(0, int(novos_sockets_internos)) / 5.0)
+            + 0.65 * min(1.0, max(0, int(provas_validacao_verificadas)))
         )
         if ganho > 0.0:
             r = 0.20 + ganho
@@ -1019,15 +1093,18 @@ class MotorMLTaticasYuki:
         if (
             len(w1) != DIM_OCULTA_YUKI
             or len(b1) != DIM_OCULTA_YUKI
-            or len(w2) != self.num_acoes
-            or len(b2) != self.num_acoes
+            or not (1 <= len(w2) <= self.num_acoes)
+            or len(b2) != len(w2)
         ):
             raise ValueError("Dimensões incompatíveis no snapshot da Yuki ML.")
+        w2_exp, b2_exp, _ = expandir_camada_saida_compat(
+            w2, b2, self.num_acoes, semente=self._semente
+        )
         with self._lock:
             self.W1 = [[float(v) for v in linha] for linha in w1]
             self.b1 = [float(v) for v in b1]
-            self.W2 = [[float(v) for v in linha] for linha in w2]
-            self.b2 = [float(v) for v in b2]
+            self.W2 = w2_exp
+            self.b2 = b2_exp
             self.baseline_recompensa = float(snap.get("baseline_recompensa", 0.0))
             self.episodios_reais = int(snap.get("episodios_reais", 0))
             self._resetar_momentos_adam()

@@ -635,6 +635,8 @@ export function renderMiniAttackGraphSVG(grafoPayload, { width = 264, height = 1
     FLUXO_WEB: 2,
     LISTENER_INTERNO: 3,
     PERMISSAO_POSTURA: 3,
+    POC_VALIDADA: 4,
+    IMPACTO_CONFIRMADO: 4,
   };
   const sevRank = { critica: 0, alta: 1, media: 2, info: 3 };
   const sevColor = {
@@ -643,10 +645,11 @@ export function renderMiniAttackGraphSVG(grafoPayload, { width = 264, height = 1
     media: "#eab308",
     info: "#a855f7",
   };
-  const colNames = ["EXT", "SVC", "WEB", "INT"];
-  const buckets = [[], [], [], []];
+  const temImpacto = nos.some((n) => n.categoria === "POC_VALIDADA" || n.categoria === "IMPACTO_CONFIRMADO");
+  const colNames = temImpacto ? ["EXT", "SVC", "WEB", "INT", "IMP"] : ["EXT", "SVC", "WEB", "INT"];
+  const buckets = temImpacto ? [[], [], [], [], []] : [[], [], [], []];
   for (const n of nos) {
-    const col = catToCol[n.categoria] ?? 0;
+    const col = Math.min(buckets.length - 1, catToCol[n.categoria] ?? 0);
     buckets[col].push(n);
   }
   for (const b of buckets) {
@@ -664,7 +667,7 @@ export function renderMiniAttackGraphSVG(grafoPayload, { width = 264, height = 1
   const topY = 22;
   const bottomPad = 14;
   const usableH = Math.max(40, height - topY - bottomPad);
-  const stepX = (width - padX * 2) / 3;
+  const stepX = (width - padX * 2) / Math.max(1, buckets.length - 1);
   const maxPerCol = 14;
 
   buckets.forEach((b, colIdx) => {

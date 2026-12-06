@@ -652,7 +652,7 @@ class TestADR028WebCommandCenter(unittest.TestCase):
 
         st_lb, _, b_lb = _http_req(srv.porta_ativa, "GET", "/api/labs/status", headers={"Cookie": cookie})
         self.assertEqual(st_lb, 200)
-        self.assertEqual(len(json.loads(b_lb.decode("utf-8"))["niveis"]), 4)
+        self.assertEqual(len(json.loads(b_lb.decode("utf-8"))["niveis"]), 5)
 
         # Rollback sem confirmar=True -> 400
         st_no, _, _ = _http_req(

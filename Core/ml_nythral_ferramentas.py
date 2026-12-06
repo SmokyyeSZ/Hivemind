@@ -378,6 +378,22 @@ def _receitas_seed_iniciais() -> Tuple[Tuple[str, str, Tuple[str, ...], float, T
             ("requer_porta_conhecida",),
             [0.25, 0.10, 0.20, 0.0, 0.25, 0.10, 0.10, 0.0, 0.0, 0.10],
         ),
+        (
+            "validador_ofensivo:verificacao_web_canary",
+            "validador_ofensivo",
+            (),
+            12.0,
+            ("requer_http",),
+            [0.32, 0.15, 0.15, -0.05, 0.0, 0.65, 0.0, 0.0, -0.10, 0.30],
+        ),
+        (
+            "curl:validacao_endpoint_js",
+            "curl",
+            ("-s", "-S", "-i", "-m", "5", "http://{alvo}/static/app.js"),
+            15.0,
+            ("requer_http",),
+            [0.20, 0.10, 0.12, -0.05, 0.0, 0.55, 0.0, 0.0, -0.05, 0.20],
+        ),
     )
 
 
@@ -656,6 +672,8 @@ class MotorMLFerramentasNythral:
                 bool(getattr(ctx, "acesso_interno_disponivel", False)) or ctx.alvo_local >= 0.5
             ):
                 return False
+            if req == "requer_http" and ctx.tem_http < 0.5:
+                return False
             if (
                 req == "requer_porta_conhecida"
                 and int(ctx.portas_conhecidas) <= 0
@@ -796,6 +814,10 @@ class MotorMLFerramentasNythral:
                         bonus_tatica = 0.65
                     elif tatica_norm == "recon_portas_inicial" and "--top-ports" in tpl_set:
                         bonus_tatica = 0.35
+                    elif tatica_norm == "validacao_ofensiva_controlada" and (
+                        ferr_low == "validador_ofensivo" or rec.receita_id == "curl:validacao_endpoint_js"
+                    ):
+                        bonus_tatica = 0.70 if ferr_low == "validador_ofensivo" else 0.45
                 score = media + self.alpha * incerteza + bonus_tatica - pen
                 args_res = self._resolver_args_template(rec.args_template, alvo=alvo, ctx=ctx)
                 to_res = self._ajustar_timeout_por_politica(rec.timeout_sugerido_s, ctx)

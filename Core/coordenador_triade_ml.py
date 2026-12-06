@@ -188,7 +188,7 @@ class CoordenadorTriadeML:
                 if (not versao_ep and not banner_ep) and 1 <= porta <= 65535 and porta not in portas_pendentes_enum:
                     portas_pendentes_enum.append(porta)
             ja_audit_web = bool((versao_ep or banner_ep) and rotas_ep)
-            if porta in (80, 8000, 8008, 8080, 8081, 8088, 3000, 5000, 15656, 25656) or ("http" in srv and "https" not in srv):
+            if porta in (80, 8000, 8008, 8080, 8081, 8088, 8888, 9000, 3000, 5000, 15656, 18085, 25656) or ("http" in srv and "https" not in srv):
                 tem_http = True
                 if est != "filtered" and 1 <= porta <= 65535:
                     portas_http_cands.append((porta, "http", ja_audit_web))
@@ -405,6 +405,8 @@ class CoordenadorTriadeML:
             if any(a in ("-sV", "-sC", "-A") for a in args_s):
                 return "enumeracao_servicos_versao"
             return "recon_portas_inicial"
+        if nome == "validador_ofensivo":
+            return "validacao_ofensiva_controlada"
         if nome in ("curl", "web_sonda"):
             return "mapeamento_web_wahh2e"
         if nome in ("ffuf", "gobuster"):
@@ -438,6 +440,8 @@ class CoordenadorTriadeML:
         erro_infra_texto: str = "",
         flags_culpadas: Sequence[str] = (),
         opsec_cadencia_reduzida: bool = False,
+        provas_validacao_verificadas: int = 0,
+        armadilha_acionada: bool = False,
     ) -> Dict[str, Any]:
         """Alimenta simultaneamente Yuki ML e Nythral ML após cada execução real (com Admission Gate)."""
         t_id = tatica_id or self.inferir_tatica_de_ferramenta(
@@ -488,6 +492,7 @@ class CoordenadorTriadeML:
             + max(0, int(novas_portas_filtered))
             + max(0, int(novos_banners_ou_rotas))
             + max(0, int(novos_sockets_internos))
+            + max(0, int(provas_validacao_verificadas)) * 2
         )
         sucesso_exec = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
 
@@ -524,6 +529,8 @@ class CoordenadorTriadeML:
                 sucesso_execucao=sucesso_exec,
                 redundante=eh_redundante,
                 bloqueio_waf_ou_prereq=bloqueio_prereq,
+                provas_validacao_verificadas=provas_validacao_verificadas,
+                armadilha_acionada=armadilha_acionada,
             )
             res_yuki = yuki_ml.registrar_episodio(
                 estado=estado,
@@ -632,6 +639,7 @@ class CoordenadorTriadeML:
         portas_filtered: int = 0,
         ssh_rejeitado: bool = False,
         timeouts: int = 0,
+        armadilha_detectada: bool = False,
         tem_tls_ou_web: bool = False,
         tatica_id: Optional[str] = None,
         logger_operacional: Optional[Any] = None,
@@ -689,6 +697,7 @@ class CoordenadorTriadeML:
             portas_filtered=portas_filtered,
             ssh_rejeitado=ssh_rejeitado,
             timeouts=timeouts,
+            armadilha_detectada=armadilha_detectada,
             paranoia_campo=paranoia_atual,
         )
         if (

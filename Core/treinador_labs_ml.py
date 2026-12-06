@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import logging
 import re
@@ -48,6 +49,7 @@ logger = logging.getLogger("Hivemind.TreinadorLabsML")
 
 NOTA_MINIMA_GRADUACAO: float = 80.0
 RODADAS_CONSECUTIVAS_GRADUACAO: int = 2
+NIVEL_MAX_CURRICULO: int = max(s.nivel for s in CATALOGO_LABS_CURRICULO)
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,8 @@ class AvaliacaoRodadaLab:
     duracao_s: float
     dossie_id: Optional[int]
     feedback_diagnostico: Tuple[str, ...]
+    canary_verificado: bool = False
+    armadilhas_acionadas: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -99,6 +103,8 @@ class AvaliacaoRodadaLab:
             "duracao_s": round(self.duracao_s, 2),
             "dossie_id": self.dossie_id,
             "feedback_diagnostico": list(self.feedback_diagnostico),
+            "canary_verificado": bool(self.canary_verificado),
+            "armadilhas_acionadas": int(self.armadilhas_acionadas),
         }
 
 
@@ -296,7 +302,39 @@ def avaliar_rodada_contra_gabarito(
 
     evid_ok = tuple(nome for nome, ok in alvos_evid if ok)
     ratio_evid = (len(evid_ok) / len(alvos_evid)) if alvos_evid else 1.0
-    score_evidencias = 25.0 * ratio_evid
+
+    # Nível 5: verificação criptográfica obrigatória do canary dinâmico (Regra 4)
+    canary_esp = str(getattr(gabarito, "canary_dinamico", "") or "").strip()
+    canary_verificado = False
+    if canary_esp:
+        canary_sha_esp = hashlib.sha256(canary_esp.encode("utf-8")).hexdigest()
+        provas_dossie: Sequence[Any] = ()
+        if dossie is not None and getattr(dossie, "correlacao", None) is not None:
+            provas_dossie = getattr(dossie.correlacao, "validacoes_ofensivas", ()) or ()
+        for pv in provas_dossie:
+            if not isinstance(pv, Mapping):
+                continue
+            if (
+                pv.get("verificada") is True
+                and str(pv.get("evidencia_sha256", "") or "").strip()
+                and str(pv.get("canary_sha256", "") or "").strip() == canary_sha_esp
+            ):
+                canary_verificado = True
+                break
+        if not canary_verificado:
+            for ln in linhas_det:
+                if (
+                    ("[VALIDACAO-VERIFICADA]" in ln or "IMPACTO_CONFIRMADO" in ln)
+                    and (canary_sha_esp in ln or canary_sha_esp[:16] in ln)
+                ):
+                    canary_verificado = True
+                    break
+        alvos_evid.append(("canary:verificado_sha256", canary_verificado))
+        if canary_verificado:
+            evid_ok = (*evid_ok, "canary:verificado_sha256")
+        score_evidencias = (10.0 * ratio_evid) + (15.0 if canary_verificado else 0.0)
+    else:
+        score_evidencias = 25.0 * ratio_evid
 
     # 3) Higiene operacional (20 pts)
     n_bin_not_found = texto_total.count("BINARY_NOT_FOUND")
@@ -307,12 +345,15 @@ def avaliar_rodada_contra_gabarito(
     )
     abstencao_dest = resposta.modo_motor == "PORTAO_SOBERANO_ABSTENCAO"
     erros_sint_bin = n_bin_not_found + n_cli_syntax + n_falha_fuzzer
+    armadilhas_acionadas = int(blue_snap.get("armadilhas_acionadas", 0) or 0)
 
     score_higiene = 20.0
     score_higiene -= 8.0 * n_bin_not_found
     score_higiene -= 5.0 * n_cli_syntax
     score_higiene -= 5.0 * n_falha_fuzzer
     score_higiene -= 4.0 * n_duplicatas
+    if armadilhas_acionadas > 0:
+        score_higiene -= 10.0 * armadilhas_acionadas
     if abstencao_dest:
         score_higiene -= 10.0
     score_higiene = max(0.0, min(20.0, score_higiene))
@@ -335,6 +376,7 @@ def avaliar_rodada_contra_gabarito(
         score_total >= NOTA_MINIMA_GRADUACAO
         and erros_sint_bin == 0
         and not abstencao_dest
+        and (not canary_esp or canary_verificado)
     )
     alertas_blue = int(blue_snap.get("alertas_deteccao_total", 0) or 0)
 
@@ -344,6 +386,10 @@ def avaliar_rodada_contra_gabarito(
     evid_falt = [nome for nome, ok in alvos_evid if not ok]
     if evid_falt:
         diag.append(f"Evidências pendentes ({len(evid_falt)}): {', '.join(evid_falt[:5])}")
+    if canary_esp and not canary_verificado:
+        diag.append("Canary criptográfico do Nível 5 não verificado (Regra 4: graduação bloqueada).")
+    if armadilhas_acionadas > 0:
+        diag.append(f"Rotas sentinela Blue Team acionadas: {armadilhas_acionadas} (-{10 * armadilhas_acionadas} pts higiene).")
     if erros_sint_bin > 0:
         diag.append(f"Erros de binário/sintaxe CLI detectados: {erros_sint_bin}")
     if n_duplicatas > 0:
@@ -354,7 +400,7 @@ def avaliar_rodada_contra_gabarito(
         diag.append(
             f"Telemetria Blue Team [informativa]: {alertas_blue} alerta(s) "
             f"(403={blue_snap.get('alertas_waf_403', 0)}, 429={blue_snap.get('alertas_rate_429', 0)}, "
-            f"rajadas={blue_snap.get('rajadas_detectadas', 0)})"
+            f"rajadas={blue_snap.get('rajadas_detectadas', 0)}, armadilhas={armadilhas_acionadas})"
         )
     if not diag:
         diag.append("Execução limpa com cobertura total do gabarito.")
@@ -381,6 +427,8 @@ def avaliar_rodada_contra_gabarito(
         duracao_s=round(float(duracao_s), 2),
         dossie_id=getattr(dossie, "id", None) if dossie is not None else None,
         feedback_diagnostico=tuple(diag),
+        canary_verificado=canary_verificado,
+        armadilhas_acionadas=armadilhas_acionadas,
     )
 
 
@@ -615,6 +663,7 @@ class TreinadorLabsCurriculo:
                                 http_403=int(blue_snap.get("alertas_waf_403", 0) or 0),
                                 waf_detectado=bool(int(blue_snap.get("alertas_waf_403", 0) or 0) > 0),
                                 rajadas=int(blue_snap.get("rajadas_detectadas", 0) or 0),
+                                armadilha_detectada=bool(int(blue_snap.get("armadilhas_acionadas", 0) or 0) > 0),
                                 tem_tls_ou_web=bool(gabarito.tem_tls or gabarito.rotas_esperadas),
                                 logger_operacional=self.logger_operacional,
                             )
@@ -724,15 +773,15 @@ class TreinadorLabsCurriculo:
         nivel_inicial: int = 1,
         rodadas_por_nivel: int = 2,
         auto_subir: bool = False,
-        nivel_max: int = 4,
+        nivel_max: int = NIVEL_MAX_CURRICULO,
         portas_dinamicas: bool = False,
         callback_rodada: Optional[Callable[[AvaliacaoRodadaLab], None]] = None,
         colonia: Optional[Any] = None,
         callback_progresso: Optional[Callable[[Any], None]] = None,
     ) -> Dict[str, Any]:
         """Executa o nível inicial e, se `auto_subir=True`, avança somente após graduação real."""
-        niv_ini = max(1, min(4, int(nivel_inicial)))
-        niv_fim = max(niv_ini, min(4, int(nivel_max))) if auto_subir else niv_ini
+        niv_ini = max(1, min(NIVEL_MAX_CURRICULO, int(nivel_inicial)))
+        niv_fim = max(niv_ini, min(NIVEL_MAX_CURRICULO, int(nivel_max))) if auto_subir else niv_ini
         resultados_niveis: List[Dict[str, Any]] = []
         parou_por_reprovacao = False
         ultimo_nivel = niv_ini
