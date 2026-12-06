@@ -848,23 +848,29 @@ class MotorMLFerramentasNythral:
             t_val = min(t_val, float(ctx.timeout_max_policy))
         return round(t_val, 2)
 
-    def recomendar_receita(
+    def avaliar_candidatas_receita(
         self,
         ferramenta: str,
         ctx: ContextoFerramentaML,
         alvo: str = "",
         flags_permitidas: Optional[Sequence[str]] = None,
         tatica_alvo: str = "",
-    ) -> Optional[RecomendacaoFerramentaNythral]:
-        """Seleciona a melhor receita ativa da ferramenta via LinUCB contextual + penalidades."""
+        max_descartadas: int = 8,
+    ) -> Tuple[Optional[RecomendacaoFerramentaNythral], List[Dict[str, Any]]]:
+        """
+        Avalia todas as receitas ativas da ferramenta via LinUCB contextual + penalidades,
+        retornando `(vencedora, candidatas_descartadas)` com `motivo_descarte` auditável (ADR-035).
+        """
         ferr_low = Path(str(ferramenta or "")).stem.lower()
         if not ferr_low:
-            return None
+            return None, []
         x = ctx.como_vetor()
         permitidas_set = set(flags_permitidas) if flags_permitidas else None
         tatica_norm = str(tatica_alvo or "").strip().lower()
 
         melhor: Optional[RecomendacaoFerramentaNythral] = None
+        avaliadas: List[Tuple[RecomendacaoFerramentaNythral, ReceitaFerramentaML, float, float]] = []
+        filtradas_pre: List[Dict[str, Any]] = []
         with self._lock:
             candidatas = [
                 r for r in self._receitas.values()
@@ -872,6 +878,19 @@ class MotorMLFerramentasNythral:
             ]
             for rec in candidatas:
                 if not self._prerequisitos_satisfeitos(rec.prerequisitos, ctx, alvo=alvo):
+                    filtradas_pre.append(
+                        {
+                            "ferramenta": ferr_low,
+                            "receita_id": rec.receita_id,
+                            "score_ucb": None,
+                            "taxa_sucesso": round(rec.taxa_sucesso, 4),
+                            "usos": int(rec.usos),
+                            "penalidade_flags": 0.0,
+                            "timeout_s": round(float(rec.timeout_sugerido_s), 2),
+                            "motivo_descarte": "prerequisito_nao_satisfeito",
+                            "prerequisitos": list(rec.prerequisitos),
+                        }
+                    )
                     continue
                 if permitidas_set is not None:
                     incompativel = False
@@ -882,6 +901,18 @@ class MotorMLFerramentasNythral:
                                 incompativel = True
                                 break
                     if incompativel:
+                        filtradas_pre.append(
+                            {
+                                "ferramenta": ferr_low,
+                                "receita_id": rec.receita_id,
+                                "score_ucb": None,
+                                "taxa_sucesso": round(rec.taxa_sucesso, 4),
+                                "usos": int(rec.usos),
+                                "penalidade_flags": 0.0,
+                                "timeout_s": round(float(rec.timeout_sugerido_s), 2),
+                                "motivo_descarte": "flag_nao_permitida",
+                            }
+                        )
                         continue
                 theta = _matvec(rec.A_inv, rec.b_vec)
                 media = _dot(theta, x)
@@ -933,8 +964,60 @@ class MotorMLFerramentasNythral:
                     penalidade_flags=round(pen, 4),
                     motivo=f"LinUCB(mu={media_eff:+.2f},ucb={self.alpha * incerteza_eff:.2f},pen={pen:.2f})",
                 )
+                avaliadas.append((cand, rec, pen, pen_to_auto))
                 if melhor is None or cand.score_ucb > melhor.score_ucb:
                     melhor = cand
+
+        descartadas: List[Dict[str, Any]] = []
+        melhor_id = melhor.receita_id if melhor is not None else ""
+        melhor_score = float(melhor.score_ucb) if melhor is not None else 0.0
+        for cand, rec, pen, pen_to_auto in avaliadas:
+            if cand.receita_id == melhor_id:
+                continue
+            if pen >= 0.25 and (cand.score_ucb + pen) >= melhor_score:
+                motivo_d = "cooldown_flag"
+            elif (pen_to_auto > 0.0 and (cand.score_ucb + pen_to_auto) >= melhor_score) or (
+                rec.usos > 0 and rec.latencia_media_ms > (float(rec.timeout_sugerido_s) * 750.0)
+            ):
+                motivo_d = "timeout_historico"
+            else:
+                motivo_d = "score_ucb_inferior"
+            descartadas.append(
+                {
+                    "ferramenta": ferr_low,
+                    "receita_id": cand.receita_id,
+                    "score_ucb": cand.score_ucb,
+                    "taxa_sucesso": cand.taxa_sucesso,
+                    "usos": int(cand.usos),
+                    "penalidade_flags": cand.penalidade_flags,
+                    "timeout_s": cand.timeout_sugerido_s,
+                    "motivo_descarte": motivo_d,
+                }
+            )
+        descartadas.sort(
+            key=lambda d: (float(d["score_ucb"]) if d["score_ucb"] is not None else -999.0, str(d["receita_id"])),
+            reverse=True,
+        )
+        descartadas.extend(filtradas_pre)
+        lim = max(1, int(max_descartadas))
+        return melhor, descartadas[:lim]
+
+    def recomendar_receita(
+        self,
+        ferramenta: str,
+        ctx: ContextoFerramentaML,
+        alvo: str = "",
+        flags_permitidas: Optional[Sequence[str]] = None,
+        tatica_alvo: str = "",
+    ) -> Optional[RecomendacaoFerramentaNythral]:
+        """Seleciona a melhor receita ativa da ferramenta via LinUCB contextual + penalidades."""
+        melhor, _ = self.avaliar_candidatas_receita(
+            ferramenta=ferramenta,
+            ctx=ctx,
+            alvo=alvo,
+            flags_permitidas=flags_permitidas,
+            tatica_alvo=tatica_alvo,
+        )
         return melhor
 
     @staticmethod

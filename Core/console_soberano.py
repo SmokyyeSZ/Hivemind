@@ -575,6 +575,8 @@ class ProcessadorSoberanoMotherMind:
                     atual["sondas_sintetizadas_salvas"].append(s_s)
                 if s_s and s_s not in atual["receitas_persistidas"]:
                     atual["receitas_persistidas"].append(s_s)
+            if isinstance(getattr(res_v, "trace_sintetizador", None), Mapping):
+                atual["trace_sintetizador"] = dict(res_v.trace_sintetizador)
 
     def _obter_telemetria_declarativa_alvo(self, alvo: str) -> Optional[Dict[str, Any]]:
         chave = self._extrair_host_para_rede(str(alvo or "")) or str(alvo or "").strip().lower()
@@ -594,6 +596,7 @@ class ProcessadorSoberanoMotherMind:
                 "modelo_sintetizador": str(dados.get("modelo_sintetizador", "") or ""),
                 "esquemas_invalidos": int(dados.get("esquemas_invalidos", 0)),
                 "tentativas_autocorrecao_schema": int(dados.get("tentativas_autocorrecao_schema", 0)),
+                **({"trace_sintetizador": dict(dados["trace_sintetizador"])} if isinstance(dados.get("trace_sintetizador"), Mapping) else {}),
             }
 
     def _limpar_provas_validacao_alvo(self, alvo: str) -> None:
@@ -4651,6 +4654,8 @@ class ProcessadorSoberanoMotherMind:
                     stdout=formatar_resumo_validacao(res_v),
                     stderr="",
                 )
+            if log_op is not None and hasattr(log_op, "registrar_validacao_declarativa") and res_v.trace_sintetizador:
+                log_op.registrar_validacao_declarativa(alvo=alvo_missao, porta=int(porta_e), resumo=self._obter_telemetria_declarativa_alvo(alvo_missao) or {}, trace_sintetizador=res_v.trace_sintetizador)
             # Não penaliza a sessão na Yuki/Nythral quando o sintetizador local está indisponível sem erros de esquema
             tem_sinal_ml = bool(res_v.sondas_aprovadas) or (
                 res_v.esquemas_invalidos > 0 and not res_v.sintetizador_indisponivel
@@ -7357,10 +7362,7 @@ class ProcessadorSoberanoMotherMind:
                 if briefing_txt:
                     linhas_sinergia = (*linhas_sinergia, briefing_txt)
                     if log_op is not None and briefing_payload:
-                        log_op.registrar_briefing_ml(
-                            briefing_payload.get("yuki", []),
-                            briefing_payload.get("nythral", []),
-                        )
+                        coord_triade.registrar_snapshot_triade_passo(log_op, 0, briefing_payload)
             except (ValueError, RuntimeError, AttributeError) as exc_br:
                 logger.debug("[CONSOLE-SOBERANO] Briefing Tríade ML ignorado: %s", exc_br)
 
@@ -7578,6 +7580,7 @@ class ProcessadorSoberanoMotherMind:
                         post_salva,
                         validacoes_ofensivas=provas_val_rec,
                         telemetria_declarativa=tel_decl_rec,
+                        session_id=str(getattr(log_op, "session_id", "") or ""),
                     )
                     dos_salvo = DossieServidorAlvo(
                         id=None,
@@ -9504,7 +9507,7 @@ class ProcessadorSoberanoMotherMind:
                     "Para revelar portas altas fora do top-1000, avance para nmap -sT -Pn -p- "
                     "--max-retries 1 --min-rate 500, ou aprofunde serviços abertos com -sV/curl."
                 )
-            if coord_triade is not None and passo_idx < k_lim:
+            if coord_triade is not None:
                 try:
                     est_prox, ctx_prox = coord_triade.construir_estado_e_contexto(
                         alvo_missao=alvo_ml_canon,
@@ -9520,10 +9523,11 @@ class ProcessadorSoberanoMotherMind:
                         acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                         porta_alvo_explicita=porta_alvo_eff,
                     )
-                    brief_prox, _ = coord_triade.gerar_briefing_compacto(
+                    brief_prox, payload_prox = coord_triade.gerar_briefing_compacto(
                         est_prox, ctx_prox, alvo_missao=alvo_ml_canon, top_k=2
                     )
-                    if brief_prox:
+                    coord_triade.registrar_snapshot_triade_passo(log_op, passo_idx, payload_prox, dec_murphy=dec_murphy_passo)
+                    if brief_prox and passo_idx < k_lim:
                         nota_extra_passo += "\n[ATUALIZACAO_TRIADE_ML] " + brief_prox
                 except (ValueError, RuntimeError, AttributeError) as exc_bp:
                     logger.debug("[CONSOLE-SOBERANO] Atualizacao briefing ML ignorada: %s", exc_bp)
@@ -9677,6 +9681,7 @@ class ProcessadorSoberanoMotherMind:
                 postura_interna_coletada,
                 validacoes_ofensivas=provas_val_dossie,
                 telemetria_declarativa=tel_decl_dossie,
+                session_id=str(getattr(log_op, "session_id", "") or ""),
             )
             if permitir_coleta_interna_lab and correlacao.loopback_ocultos:
                 pe_lb: Optional[PolicyEngine] = getattr(self.mother, "policy_engine", None)
@@ -9913,6 +9918,7 @@ class ProcessadorSoberanoMotherMind:
                             "ssh": ssh_config.host if ssh_config else "",
                             "prompt": texto_seguro,
                             "postura": postura_eff,
+                            "session_id": str(getattr(log_op, "session_id", "") or ""),
                         },
                         resposta={
                             "sintese": sintese_llm,
@@ -10131,6 +10137,7 @@ class ProcessadorSoberanoMotherMind:
                 postura_ext_only,
                 validacoes_ofensivas=provas_val_ext,
                 telemetria_declarativa=tel_decl_ext,
+                session_id=str(getattr(self._obter_logger_operacional(), "session_id", "") or ""),
             )
             dossie_ext_only = DossieServidorAlvo(
                 id=None,
@@ -11376,6 +11383,13 @@ class ProcessadorSoberanoMotherMind:
             return self._executar_controle_tool_local(rest)
 
         # 3. Rota CONSULTA_READONLY explícita
+        if head == "explicar" or (head == "status" and any(r.lower() in ("--vivo", "vivo") for r in rest)):
+            from Core.introspecao_cognitiva import executar_comando_introspecao_console
+
+            db_p = str(getattr(self.mother, "db_path", "hivemind.db") or "hivemind.db")
+            ok_i, res_i, lin_i = executar_comando_introspecao_console(head, rest, db_path=db_p)
+            return RespostaSoberana(rota=TipoRotaInteracao.CONSULTA_READONLY, executado_autonomamente=ok_i, requer_escolha_operador=False, modo_motor="CONSULTA_READONLY", resumo_texto=res_i, linhas_detalhe=lin_i)
+
         if head in ("status", "spores", "escudo", "slots", "epigenetica", "audit"):
             resumo, linhas = self._coletar_resumo_estado_real()
             return RespostaSoberana(

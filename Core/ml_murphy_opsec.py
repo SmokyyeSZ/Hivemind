@@ -1498,6 +1498,7 @@ class MotorMLOpsecMurphy:
         timeouts: int = 0,
         armadilha_detectada: bool = False,
         paranoia_campo: Optional[float] = None,
+        session_id: str = "",
     ) -> Dict[str, Any]:
         """
         Alimenta Camada 1 (estado volátil do alvo) e Camada 2 (MLP + prior + Brier + WAL)
@@ -1582,6 +1583,9 @@ class MotorMLOpsecMurphy:
                 "ssh_rejeitado": bool(ssh_rejeitado),
                 "timeouts": int(timeouts),
             }
+            sid_limpo = str(session_id or "").strip()
+            if sid_limpo:
+                sinais_dict["session_id"] = sid_limpo
             if self.db_gateway is not None:
                 agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 with self.db_gateway.transacao_escrita() as conn:

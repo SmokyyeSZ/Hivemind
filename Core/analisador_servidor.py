@@ -1326,6 +1326,7 @@ class ResultadoCorrelacao:
     score_postura: float = 0.0
     score_impacto: float = 0.0
     telemetria_declarativa: Optional[Dict[str, Any]] = None
+    session_id: str = ""
 
     def resumo_certeza(self) -> Dict[str, int]:
         cont = {
@@ -1364,6 +1365,11 @@ class ResultadoCorrelacao:
             **(
                 {"telemetria_declarativa": dict(self.telemetria_declarativa)}
                 if isinstance(self.telemetria_declarativa, Mapping)
+                else {}
+            ),
+            **(
+                {"session_id": str(self.session_id).strip()}
+                if str(self.session_id or "").strip()
                 else {}
             ),
         }
@@ -1405,6 +1411,7 @@ class ResultadoCorrelacao:
                 if isinstance(raw.get("telemetria_declarativa"), Mapping)
                 else None
             ),
+            session_id=str(raw.get("session_id", "") or "").strip(),
         )
 
 
@@ -4420,6 +4427,7 @@ class CorrelatorExternoInterno:
         postura: PosturaInternaSnapshot,
         validacoes_ofensivas: Sequence[Mapping[str, Any]] = (),
         telemetria_declarativa: Optional[Mapping[str, Any]] = None,
+        session_id: str = "",
     ) -> ResultadoCorrelacao:
         mapa_ext: Dict[Tuple[str, int], EndpointExterno] = {}
         for ext in externos:
@@ -5187,6 +5195,7 @@ class CorrelatorExternoInterno:
                 if isinstance(telemetria_declarativa, Mapping)
                 else None
             ),
+            session_id=str(session_id or "").strip(),
         )
 
 

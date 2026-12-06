@@ -358,6 +358,29 @@ def _cmd_status(args: argparse.Namespace) -> int:
     db_path = str(args.db)
     usar_json = bool(args.json)
 
+    if bool(getattr(args, "vivo", False)):
+        from Core.introspecao_cognitiva import formatar_status_vivo_terminal, obter_status_vivo
+
+        try:
+            st_vivo = obter_status_vivo(
+                db_path,
+                ollama_endpoint=str(getattr(args, "endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434"),
+                logs_dir=getattr(args, "logs_dir", None),
+            )
+            if usar_json:
+                _emitir_saida(st_vivo, usar_json=True)
+            else:
+                _emitir_saida(formatar_status_vivo_terminal(st_vivo), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+        except (FileNotFoundError, sqlite3.Error, OSError, ValueError) as exc_v:
+            return _emitir_erro_estruturado(
+                "status",
+                str(exc_v),
+                usar_json,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
+            )
+
     # Guarda fail-closed obrigatória antes de abrir SQLite (proibido criar arquivo fantasma)
     if not os.path.isfile(db_path):
         msg = f"Banco de dados SQLite não encontrado em '{db_path}' (leitura fail-closed)."
@@ -402,6 +425,37 @@ def _cmd_status(args: argparse.Namespace) -> int:
     finally:
         if conn is not None:
             conn.close()
+
+
+def _cmd_explicar(args: argparse.Namespace) -> int:
+    """Introspecção cognitiva read-only de um dossiê (`--dossie N`) ou da sessão mais recente (`--ultima`)."""
+    from Core.introspecao_cognitiva import explicar_dossie, formatar_explicacao_terminal
+
+    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+    usar_json = bool(getattr(args, "json", False))
+    dossie_id = getattr(args, "dossie", None)
+    ultima = bool(getattr(args, "ultima", False)) or (dossie_id is None)
+    logs_dir = getattr(args, "logs_dir", None)
+    try:
+        rel = explicar_dossie(
+            db_path,
+            dossie_id=int(dossie_id) if dossie_id is not None else None,
+            logs_dir=logs_dir,
+            ultima=ultima,
+        )
+        if usar_json:
+            _emitir_saida(rel, usar_json=True)
+        else:
+            _emitir_saida(formatar_explicacao_terminal(rel), usar_json=False)
+        return int(CodigoSaidaCLI.SUCESSO)
+    except (FileNotFoundError, LookupError, sqlite3.Error, OSError, ValueError) as exc:
+        return _emitir_erro_estruturado(
+            "explicar",
+            str(exc),
+            usar_json,
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+            db_path=db_path,
+        )
 
 
 def _cmd_meta(args: argparse.Namespace) -> int:
@@ -3058,6 +3112,37 @@ def _cmd_cve(args: argparse.Namespace) -> int:
             conn.close()
 
 
+def _cmd_explicar(args: argparse.Namespace) -> int:
+    """Introspecção cognitiva read-only de um dossiê (`--dossie N`) ou da sessão mais recente (`--ultima`)."""
+    from Core.introspecao_cognitiva import explicar_dossie, formatar_explicacao_terminal
+
+    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+    usar_json = bool(getattr(args, "json", False))
+    dossie_id = getattr(args, "dossie", None)
+    ultima = bool(getattr(args, "ultima", False)) or (dossie_id is None)
+    logs_dir = getattr(args, "logs_dir", None)
+    try:
+        rel = explicar_dossie(
+            db_path,
+            dossie_id=int(dossie_id) if dossie_id is not None else None,
+            logs_dir=logs_dir,
+            ultima=ultima,
+        )
+        if usar_json:
+            _emitir_saida(rel, usar_json=True)
+        else:
+            _emitir_saida(formatar_explicacao_terminal(rel), usar_json=False)
+        return int(CodigoSaidaCLI.SUCESSO)
+    except (FileNotFoundError, LookupError, sqlite3.Error, OSError, ValueError) as exc:
+        return _emitir_erro_estruturado(
+            "explicar",
+            str(exc),
+            usar_json,
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+            db_path=db_path,
+        )
+
+
 def _cmd_logs(args: argparse.Namespace) -> int:
     """Inspeciona trilhas operacionais forenses (`Logs_Operacionais/`)."""
     from Core.logger_operacional import ler_sessao_operacional, listar_sessoes_operacionais
@@ -3537,7 +3622,20 @@ def construir_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Sumariza tabelas do SQLite em modo somente leitura (?mode=ro).")
     p_status.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite existente.")
+    p_status.add_argument("--vivo", action="store_true", help="Exibe estado vivo completo (Tríade ML, WAL, último dossiê e Ollama local).")
+    p_status.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
+    p_status.add_argument("--endpoint", default="http://127.0.0.1:11434", help="Endpoint HTTP do Ollama local para --vivo.")
     p_status.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+
+    p_explicar = sub.add_parser(
+        "explicar",
+        help="Introspecção cognitiva read-only de um dossiê (`--dossie N`) ou da sessão mais recente (`--ultima`).",
+    )
+    p_explicar.add_argument("--dossie", type=int, default=None, help="ID numérico do dossiê em hivemind.db.")
+    p_explicar.add_argument("--ultima", action="store_true", help="Inspeciona a sessão operacional mais recente.")
+    p_explicar.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite existente.")
+    p_explicar.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
+    p_explicar.add_argument("--json", action="store_true", help="Saída estruturada compacta em JSON.")
 
     p_meta = sub.add_parser("meta", help="Operações de catálogo, dataset e cura do Meta-Córtex.")
     p_meta.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
@@ -3762,6 +3860,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "recon": _cmd_recon,
         "operar": _cmd_operar,
         "status": _cmd_status,
+        "explicar": _cmd_explicar,
         "meta": _cmd_meta,
         "demo": _cmd_demo,
         "policy": _cmd_policy,

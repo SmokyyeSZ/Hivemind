@@ -122,6 +122,8 @@ class CoordenadorTriadeML:
 
     def __init__(self, mother: Any) -> None:
         self.mother = mother
+        self._ultimo_alvo_briefing: str = ""
+        self._ultimo_estado_briefing: Optional[EstadoSituacionalAlvo] = None
 
     def _obter_yuki_ml(self) -> Optional[MotorMLTaticasYuki]:
         yuki = getattr(self.mother, "yuki", None)
@@ -350,16 +352,33 @@ class CoordenadorTriadeML:
             ferramentas_alvo = ["nmap", "curl"]
 
         recs_nyth: List[RecomendacaoFerramentaNythral] = []
+        descartadas_por_ferr: Dict[str, List[Dict[str, Any]]] = {}
+        descartadas_flat: List[Dict[str, Any]] = []
         if nyth_ml is not None:
             for f_nm in ferramentas_alvo[:3]:
-                rn = nyth_ml.recomendar_receita(
-                    f_nm,
-                    ctx,
-                    alvo=alvo_canon,
-                    tatica_alvo=ferramenta_para_tatica.get(f_nm, ""),
-                )
+                if hasattr(nyth_ml, "avaliar_candidatas_receita"):
+                    rn, desc_f = nyth_ml.avaliar_candidatas_receita(
+                        f_nm,
+                        ctx,
+                        alvo=alvo_canon,
+                        tatica_alvo=ferramenta_para_tatica.get(f_nm, ""),
+                    )
+                else:
+                    rn = nyth_ml.recomendar_receita(
+                        f_nm,
+                        ctx,
+                        alvo=alvo_canon,
+                        tatica_alvo=ferramenta_para_tatica.get(f_nm, ""),
+                    )
+                    desc_f = []
                 if rn is not None:
                     recs_nyth.append(rn)
+                if desc_f:
+                    descartadas_por_ferr[f_nm] = list(desc_f)
+                    descartadas_flat.extend(desc_f)
+
+        self._ultimo_alvo_briefing = alvo_canon
+        self._ultimo_estado_briefing = estado
 
         yuki_partes = [
             f"{r.tatica_id}({r.mitre_id},p={r.probabilidade:.2f}->{r.ferramentas_preferidas[0]})"
@@ -395,11 +414,80 @@ class CoordenadorTriadeML:
                     "args": list(r.args_resolvidos),
                     "timeout_s": r.timeout_sugerido_s,
                     "score_ucb": r.score_ucb,
+                    "taxa_sucesso": r.taxa_sucesso,
+                    "penalidade_flags": r.penalidade_flags,
+                    "descartadas": list(descartadas_por_ferr.get(r.ferramenta, ())),
                 }
                 for r in recs_nyth
             ],
+            "nythral_descartadas": descartadas_flat[:16],
         }
         return briefing_str, payload
+
+    def registrar_snapshot_triade_passo(
+        self,
+        logger_operacional: Optional[Any],
+        passo_idx: int,
+        briefing_payload: Optional[Mapping[str, Any]],
+        *,
+        dec_murphy: Optional[Any] = None,
+    ) -> None:
+        """Persiste no JSONL da sessão o snapshot resumido da Tríade ML (Yuki/Nythral/Murphy) no passo."""
+        if logger_operacional is None or not hasattr(logger_operacional, "registrar_briefing_ml"):
+            return
+        pl = dict(briefing_payload or {})
+        mp_info: Dict[str, Any] = {}
+        murphy_ml = self._obter_murphy_ml()
+        if murphy_ml is not None:
+            try:
+                alvo_ref = self._ultimo_alvo_briefing or "local"
+                est_ref = self._ultimo_estado_briefing
+                est_m = murphy_ml._obter_estado_sessao_alvo(alvo_ref)
+                perfil_m = murphy_ml.obter_perfil_atual_alvo(alvo_ref)
+                perfil_niv = {"NORMAL": 0, "CAUTELOSO": 1, "FURTIVO": 2, "FANTASMA": 3}.get(perfil_m, 0)
+                ny_l = pl.get("nythral") if isinstance(pl.get("nythral"), list) else []
+                yk_l = pl.get("yuki") if isinstance(pl.get("yuki"), list) else []
+                ferr_ref = str(ny_l[0].get("ferramenta") or "nmap") if (ny_l and isinstance(ny_l[0], Mapping)) else "nmap"
+                args_ref = tuple(ny_l[0].get("args") or ()) if (ny_l and isinstance(ny_l[0], Mapping)) else ()
+                tatica_ref = str(yk_l[0].get("tatica_id") or "") if (yk_l and isinstance(yk_l[0], Mapping)) else ""
+                ctx_m = construir_contexto_opsec(
+                    ferramenta=ferr_ref,
+                    args=args_ref,
+                    alvo=alvo_ref,
+                    tatica_id=tatica_ref,
+                    tem_tls_ou_web=bool(est_ref is not None and (est_ref.tem_http >= 0.5 or est_ref.tem_https >= 0.5)),
+                    waf_observado=bool(est_m.get("waf_detectado", False) or (est_ref is not None and est_ref.waf_ou_403 >= 0.5)),
+                    rate_429_observado=int(est_m.get("sinais_429", 0) or 0),
+                    paranoia_campo=max(float(est_ref.paranoia_campo) if est_ref is not None else 0.0, float(est_m.get("paranoia_max", 0.0) or 0.0)),
+                    postura_missao="RED" if (est_ref is None or est_ref.postura_red >= 0.0) else "BLUE",
+                    perfil_atual_nivel=perfil_niv,
+                )
+                prob_det, _, _, _, _ = murphy_ml.prever_risco_deteccao(ctx_m)
+                mp_info = {
+                    "perfil_opsec": perfil_m,
+                    "prob_deteccao": round(float(prob_det), 4),
+                    "modo_ml": murphy_ml.modo_ml_atual(),
+                    "ferramenta_ref": ferr_ref,
+                }
+            except (ValueError, RuntimeError, AttributeError) as exc_ms:
+                logger.debug("[TRIADE-ML] Snapshot Murphy ignorado no logger de passo: %s", exc_ms)
+        if dec_murphy is not None:
+            prob_dec = getattr(
+                dec_murphy,
+                "prob_deteccao_prevista",
+                getattr(dec_murphy, "prob_deteccao", mp_info.get("prob_deteccao", 0.0)),
+            )
+            mp_info["perfil_opsec"] = str(getattr(dec_murphy, "perfil_opsec", mp_info.get("perfil_opsec", "NORMAL")))
+            mp_info["prob_deteccao"] = round(float(prob_dec or 0.0), 4)
+            mp_info["modificado"] = bool(getattr(dec_murphy, "modificado", False))
+        logger_operacional.registrar_briefing_ml(
+            pl.get("yuki", []),
+            pl.get("nythral", []),
+            passo=int(passo_idx),
+            murphy=mp_info or None,
+            nythral_descartadas=pl.get("nythral_descartadas", []),
+            evitar=pl.get("evitar", []),
+        )
 
     def sugerir_timeout_nythral(
         self,
@@ -495,6 +583,7 @@ class CoordenadorTriadeML:
             erro_infra_texto=erro_infra_texto,
             acesso_interno_disponivel=acesso_int_disp,
         )
+        sid_op = str(getattr(logger_operacional, "session_id", "") or "").strip() if logger_operacional is not None else ""
         if not admissao.admitido:
             detalhes_q = {
                 "ferramenta": ferramenta,
@@ -502,13 +591,19 @@ class CoordenadorTriadeML:
                 "quarentenado": True,
                 "categoria_quarentena": admissao.categoria,
                 "motivo_quarentena": admissao.motivo,
+                **({"session_id": sid_op} if sid_op else {}),
             }
             if logger_operacional is not None and hasattr(logger_operacional, "registrar_veto_ou_erro"):
                 logger_operacional.registrar_veto_ou_erro(
                     tipo_veto="QUARENTENA_ML",
                     origem=f"triade_ml:{ferramenta}",
                     motivo=admissao.motivo,
-                    contexto={"categoria": admissao.categoria, "causa": causa, "rc": rc},
+                    contexto={
+                        "categoria": admissao.categoria,
+                        "causa": causa,
+                        "rc": rc,
+                        **({"session_id": sid_op} if sid_op else {}),
+                    },
                 )
             return {
                 "tatica_id": t_id,
@@ -600,6 +695,7 @@ class CoordenadorTriadeML:
             "receitas_arquivadas": list(res_nyth.get("arquivadas", ())),
             "episodios_yuki": res_yuki.get("episodios_reais", 0),
             "peso_mlp_yuki": res_yuki.get("peso_mlp", 0.0),
+            **({"session_id": sid_op} if sid_op else {}),
         }
         if logger_operacional is not None and hasattr(logger_operacional, "registrar_aprendizado_ml"):
             logger_operacional.registrar_aprendizado_ml(r_yuki, r_nyth, detalhes)
@@ -738,6 +834,7 @@ class CoordenadorTriadeML:
             postura_missao=postura_missao,
             perfil_atual_nivel=perfil_nivel,
         )
+        sid_op = str(getattr(logger_operacional, "session_id", "") or "").strip() if logger_operacional is not None else ""
         res = murphy_ml.registrar_observacao_campo(
             ctx_opsec=ctx_opsec,
             alvo=alvo,
@@ -751,6 +848,7 @@ class CoordenadorTriadeML:
             timeouts=timeouts,
             armadilha_detectada=armadilha_detectada,
             paranoia_campo=paranoia_atual,
+            session_id=sid_op,
         )
         if (
             logger_operacional is not None

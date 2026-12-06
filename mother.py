@@ -3323,7 +3323,12 @@ class MotherMind:
             ensure_ascii=False,
         )
         post_json = json.dumps(dossie.postura_interna.to_dict(), ensure_ascii=False)
-        corr_json = json.dumps(dossie.correlacao.to_dict(), ensure_ascii=False)
+        corr_dict = dossie.correlacao.to_dict()
+        log_op = getattr(self, "logger_operacional", None)
+        sid_logger = str(getattr(log_op, "session_id", "") or "").strip() if log_op is not None else ""
+        if not str(corr_dict.get("session_id") or "").strip() and sid_logger:
+            corr_dict["session_id"] = sid_logger
+        corr_json = json.dumps(corr_dict, ensure_ascii=False)
 
         with self.db_gateway.transacao_escrita() as conn:
             cur = conn.execute(
@@ -3357,7 +3362,17 @@ class MotherMind:
                 self.base_cve_offline.correlacionar_e_persistir_dossie(
                     dossie_id, dossie, conn=conn
                 )
-            return dossie_id
+        if log_op is not None and hasattr(log_op, "registrar_dossie_persistido"):
+            try:
+                log_op.registrar_dossie_persistido(
+                    dossie_id=dossie_id,
+                    alvo=str(dossie.alvo_canonico),
+                    risco_score=float(dossie.risco_score),
+                    passos_executados=int(dossie.passos_executados),
+                )
+            except (OSError, ValueError, RuntimeError) as exc_lp:
+                logger.debug("[MOTHER] Falha ao registrar elo dossie_persistido no log: %s", exc_lp)
+        return dossie_id
 
     def obter_dossie_servidor(
         self,

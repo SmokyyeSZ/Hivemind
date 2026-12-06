@@ -390,18 +390,107 @@ class LoggerOperacionalSessao:
         self,
         briefing_yuki: Any,
         briefing_nythral: Any,
+        *,
+        passo: Optional[int] = None,
+        murphy: Optional[Mapping[str, Any]] = None,
+        nythral_descartadas: Optional[Sequence[Any]] = None,
+        evitar: Optional[Sequence[Any]] = None,
     ) -> None:
         extras = self._extras()
         yuki_s = sanitizar_estrutura_operacional(briefing_yuki, extras_sensiveis=extras)
         nyth_s = sanitizar_estrutura_operacional(briefing_nythral, extras_sensiveis=extras)
-        md = (
-            "\n### Briefing Tríade ML (Yuki + Nythral)\n"
-            f"- **Yuki ML (Táticas):** `{json.dumps(yuki_s, ensure_ascii=False)[:600]}`\n"
-            f"- **Nythral ML (Ferramentas):** `{json.dumps(nyth_s, ensure_ascii=False)[:600]}`\n"
-        )
+        dados_ev: Dict[str, Any] = {"yuki": yuki_s, "nythral": nyth_s}
+        cab_passo = f" (Passo {int(passo)})" if passo is not None else ""
+        linhas_md = [
+            f"\n### Briefing Tríade ML{cab_passo} (Yuki + Nythral + Murphy)",
+            f"- **Yuki ML (Táticas):** `{json.dumps(yuki_s, ensure_ascii=False)[:600]}`",
+            f"- **Nythral ML (Ferramentas):** `{json.dumps(nyth_s, ensure_ascii=False)[:600]}`",
+        ]
+        if passo is not None:
+            dados_ev["passo"] = int(passo)
+        if evitar is not None:
+            ev_s = sanitizar_estrutura_operacional(list(evitar), extras_sensiveis=extras)
+            dados_ev["evitar"] = ev_s
+        if nythral_descartadas is not None:
+            desc_s = sanitizar_estrutura_operacional(list(nythral_descartadas), extras_sensiveis=extras)
+            dados_ev["nythral_descartadas"] = desc_s
+            if desc_s:
+                linhas_md.append(
+                    f"- **Nythral ML (Descartadas):** `{json.dumps(desc_s, ensure_ascii=False)[:500]}`"
+                )
+        if murphy is not None:
+            mp_s = sanitizar_estrutura_operacional(dict(murphy), extras_sensiveis=extras)
+            dados_ev["murphy"] = mp_s
+            linhas_md.append(
+                f"- **Murphy ML (OPSEC):** `{json.dumps(mp_s, ensure_ascii=False)[:400]}`"
+            )
         self._emitir_evento_bruto(
             "briefing_ml",
-            {"yuki": yuki_s, "nythral": nyth_s},
+            dados_ev,
+            md_bloco="\n".join(linhas_md) + "\n",
+            sincronizar_ponteiros=True,
+        )
+
+    def registrar_validacao_declarativa(
+        self,
+        *,
+        alvo: str,
+        porta: int,
+        resumo: Mapping[str, Any],
+        trace_sintetizador: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Persiste o evento estruturado de validação declarativa e trace OPSEC do sintetizador (ADR-035)."""
+        extras = self._extras()
+        alvo_seg = sanitizar_texto_operacional(str(alvo or ""), extras_sensiveis=extras)
+        res_limpo = sanitizar_estrutura_operacional(dict(resumo or {}), extras_sensiveis=extras)
+        trace_limpo = (
+            sanitizar_estrutura_operacional(dict(trace_sintetizador), extras_sensiveis=extras)
+            if isinstance(trace_sintetizador, Mapping)
+            else {}
+        )
+        mod_s = str(trace_limpo.get("modelo_escolhido") or res_limpo.get("modelo_sintetizador") or "-")
+        n_probes = len(trace_limpo.get("resultado_probes", ()) or ())
+        md = (
+            f"\n### Validação Declarativa & Sintetizador (`{alvo_seg}:{int(porta)}`)\n"
+            f"- **Modelo:** `{mod_s}` | **Probes:** `{n_probes}` | "
+            f"**Resumo:** `{json.dumps(res_limpo, ensure_ascii=False)[:500]}`\n"
+        )
+        self._emitir_evento_bruto(
+            "validacao_declarativa",
+            {
+                "alvo": alvo_seg,
+                "porta": int(porta),
+                "resumo": res_limpo,
+                "trace_sintetizador": trace_limpo,
+            },
+            md_bloco=md,
+            sincronizar_ponteiros=True,
+        )
+
+    def registrar_dossie_persistido(
+        self,
+        *,
+        dossie_id: int,
+        alvo: str,
+        risco_score: float,
+        passos_executados: int = 0,
+    ) -> None:
+        """Registra o elo exato `dossie_id <-> session_id` no JSONL operacional (ADR-035)."""
+        extras = self._extras()
+        alvo_seg = sanitizar_texto_operacional(str(alvo or ""), extras_sensiveis=extras)
+        md = (
+            f"\n### Dossiê Persistido (`#{int(dossie_id)}` → `{alvo_seg}`)\n"
+            f"- **Risco:** `{float(risco_score):.4f}` | **Passos:** `{int(passos_executados)}` | "
+            f"**Sessão:** `{self.session_id}`\n"
+        )
+        self._emitir_evento_bruto(
+            "dossie_persistido",
+            {
+                "dossie_id": int(dossie_id),
+                "alvo": alvo_seg,
+                "risco_score": round(float(risco_score), 4),
+                "passos_executados": int(passos_executados),
+            },
             md_bloco=md,
             sincronizar_ponteiros=True,
         )

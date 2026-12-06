@@ -63,6 +63,7 @@ _RE_SEGREDO_KV_REDACAO = re.compile(
     r"(?i)(\"?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|auth[_-]?token|jwt|private[_-]?key)\"?\s*[:=]\s*\"?)([^\"',\s}\]]{4,})(\"?)?"
 )
 _RE_EMAIL_REDACAO = re.compile(r"\b([A-Za-z0-9._%+-]{2})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_RE_COOKIE_INLINE_REDACAO = re.compile(r"(?i)((?:set-)?cookie\"?\s*[:=]\s*\"?)([^\"'\r\n}]{3,})")
 
 _RE_CANARY_N5 = re.compile(r"\b(HM-N5-CANARY-[0-9a-fA-F]{16,64})\b")
 _RE_JS_TOKEN = re.compile(
@@ -98,11 +99,43 @@ def redigir_amostra_evidencia(texto: str, limite: int = 84) -> str:
         return ""
     s = _RE_JWT_REDACAO.sub("[JWT_REDIGIDO]", s)
     s = _RE_BEARER_REDACAO.sub("Bearer [TOKEN_REDIGIDO]", s)
+    s = _RE_COOKIE_INLINE_REDACAO.sub(r"\1[COOKIE_REDIGIDO]", s)
     s = _RE_SEGREDO_KV_REDACAO.sub(lambda m: f"{m.group(1)}[REDIGIDO]{m.group(3) or ''}", s)
     s = _RE_EMAIL_REDACAO.sub(r"\1***@\2", s)
     if len(s) > limite:
         return s[: max(8, limite - 3)] + "..."
     return s
+
+
+def redigir_estrutura_opsec(obj: Any, *, limite_str: int = 1200) -> Any:
+    """Aplica redação OPSEC recursiva (Regra 4) sobre estruturas JSON de trace/proposta."""
+    if isinstance(obj, str):
+        return redigir_amostra_evidencia(obj, limite=limite_str)
+    if isinstance(obj, Mapping):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            kl = ks.lower()
+            if kl == "headers" and isinstance(v, Mapping):
+                out[ks] = {hk: hv for hk, hv in redigir_cabecalhos_opsec({str(a): str(b) for a, b in v.items()})}
+            elif kl in ("authorization", "proxy-authorization"):
+                vs = str(v or "").strip()
+                pref = vs.split(" ", 1)[0] if " " in vs else "Bearer"
+                out[ks] = f"{pref} [TOKEN_REDIGIDO]"
+            elif kl in ("cookie", "set-cookie"):
+                out[ks] = "[COOKIE_REDIGIDO]"
+            elif kl in _HEADERS_SENSIVEIS_REDACAO or any(
+                tok in kl for tok in ("password", "passwd", "pwd", "secret", "api_key", "private_key", "access_token", "auth_token")
+            ):
+                out[ks] = "[REDIGIDO]" if v not in (None, "") else v
+            else:
+                out[ks] = redigir_estrutura_opsec(v, limite_str=limite_str)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [redigir_estrutura_opsec(item, limite_str=limite_str) for item in obj]
+    if isinstance(obj, (int, float, bool)) or obj is None:
+        return obj
+    return redigir_amostra_evidencia(str(obj), limite=limite_str)
 
 
 def redigir_cabecalhos_opsec(headers: Mapping[str, str]) -> Tuple[Tuple[str, str], ...]:
@@ -242,6 +275,7 @@ class ResultadoValidacaoControlada:
     sondas_sintetizadas_aprovadas: Tuple[str, ...] = ()
     sintetizador_indisponivel: bool = False
     modelo_sintetizador: str = ""
+    trace_sintetizador: Optional[Dict[str, Any]] = None
 
     @property
     def total_provas_verificadas(self) -> int:
@@ -271,6 +305,11 @@ class ResultadoValidacaoControlada:
             "sondas_sintetizadas_aprovadas": list(self.sondas_sintetizadas_aprovadas),
             "sintetizador_indisponivel": bool(self.sintetizador_indisponivel),
             "modelo_sintetizador": str(self.modelo_sintetizador or ""),
+            **(
+                {"trace_sintetizador": dict(self.trace_sintetizador)}
+                if isinstance(self.trace_sintetizador, Mapping)
+                else {}
+            ),
         }
 
 
@@ -1510,16 +1549,45 @@ class ProbeRunner:
         reqs_previos: int,
         gerar_prova: bool,
         etapas_anteriores: Sequence[str] = (),
+        trace_execucoes: Optional[List[Dict[str, Any]]] = None,
+        origem_sonda: str = "catalogo",
     ) -> Tuple[bool, Optional[ProvaValidacaoVerificada], int, str]:
         """Executa uma requisição HTTP interpolada com sessão, valida critérios e extrai variáveis."""
+        def _reg_trace(
+            *,
+            path_tr: str,
+            status_tr: int,
+            etapa_ok_tr: bool,
+            confirmada_tr: bool,
+            motivo_tr: str,
+            ct_tr: str = "",
+        ) -> None:
+            if trace_execucoes is None or len(trace_execucoes) >= 60:
+                return
+            trace_execucoes.append(
+                {
+                    "sonda_id": str(spec_id),
+                    "origem": str(origem_sonda or "catalogo"),
+                    "metodo": str(metodo or "GET").upper(),
+                    "path": redigir_amostra_evidencia(path_tr, limite=120),
+                    "status_http": int(status_tr),
+                    "etapa_ok": bool(etapa_ok_tr),
+                    "confirmada": bool(confirmada_tr),
+                    "motivo": str(motivo_tr),
+                    "content_type": str(ct_tr or "").split(";", 1)[0].strip()[:60],
+                }
+            )
+
         caminho_interp, falt_p = _interpolar_variaveis_texto(caminho_tpl, sess.variaveis)
         if falt_p or not caminho_interp.startswith("/") or ".." in caminho_interp or "://" in caminho_interp:
+            _reg_trace(path_tr=caminho_tpl, status_tr=0, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="path_ou_variavel_pendente")
             return False, None, 0, ""
 
         hdrs_interp: Dict[str, str] = {}
         for hk, hv in headers_raw:
             hv_i, falt_h = _interpolar_variaveis_texto(hv, sess.variaveis)
             if falt_h:
+                _reg_trace(path_tr=caminho_interp, status_tr=0, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="header_variavel_pendente")
                 return False, None, 0, ""
             hdrs_interp[hk] = hv_i
 
@@ -1527,12 +1595,14 @@ class ProbeRunner:
         if body_json_raw is not None:
             b_i, falt_b = _interpolar_variaveis_obj(dict(body_json_raw), sess.variaveis)
             if falt_b or not isinstance(b_i, Mapping):
+                _reg_trace(path_tr=caminho_interp, status_tr=0, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="body_variavel_pendente")
                 return False, None, 0, ""
             body_interp = dict(b_i)
 
         perm, mot_p, to_eff = self._avaliar_politica(alvo, int(porta))
         if not perm:
             erros.append(f"sonda {spec_id} bloqueada: {mot_p}")
+            _reg_trace(path_tr=caminho_interp, status_tr=0, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="politica_negada")
             return False, None, 0, ""
         if pausa > 0.0 and reqs_previos > 0:
             time.sleep(pausa)
@@ -1548,6 +1618,7 @@ class ProbeRunner:
             timeout_s=to_eff,
         )
         reqs_et = 1
+        ct_resp = str(hdrs_r.get("content-type", "") or "")
         sin = _analisar_sinais_resposta(st, hdrs_r, corpo_txt)
         sinais_tot["http_429"] += int(sin["http_429"])
         sinais_tot["http_403"] += int(sin["http_403"])
@@ -1556,13 +1627,15 @@ class ProbeRunner:
         if err_r or st <= 0:
             if err_r:
                 erros.append(f"{spec_id}({caminho_interp}): {err_r[:100]}")
+            _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="erro_rede", ct_tr=ct_resp)
             return False, None, reqs_et, ""
 
         if status_esperado and st not in status_esperado:
+            _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="status_inesperado", ct_tr=ct_resp)
             return False, None, reqs_et, ""
 
-        ct_resp = str(hdrs_r.get("content-type", "") or "")
         if content_type_esperado and content_type_esperado.lower() not in ct_resp.lower():
+            _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="content_type_inesperado", ct_tr=ct_resp)
             return False, None, reqs_et, ""
 
         if (
@@ -1570,27 +1643,32 @@ class ProbeRunner:
             and baseline_soft404 is not None
             and baseline_soft404.corresponde_soft404(st, ct_resp, corpo_b)
         ):
+            _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="soft404_identico", ct_tr=ct_resp)
             return False, None, reqs_et, ""
 
         trecho_match = ""
         if regex_corpo:
             m_body = re.search(regex_corpo, corpo_txt)
             if m_body is None:
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="regex_nao_casou", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
             trecho_match = m_body.group(0)
 
         if headers_esperados_presentes:
             if any(h_req not in hdrs_r for h_req in headers_esperados_presentes):
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="header_esperado_ausente", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
 
         if headers_esperados_ausentes:
             if any(h_aus in hdrs_r for h_aus in headers_esperados_ausentes):
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="header_proibido_presente", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
 
         detalhe_extra_partes: List[str] = []
         if cookie_sem_flags:
             ok_ck, det_ck = _avaliar_cookie_sem_flags(set_cookies, cookie_sem_flags)
             if not ok_ck:
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="cookie_flags_ok", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
             detalhe_extra_partes.append(det_ck)
 
@@ -1602,6 +1680,7 @@ class ProbeRunner:
                 corpo_txt=corpo_txt,
             )
             if falt_obrig:
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="variavel_obrigatoria_ausente", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
             if ext_red:
                 detalhe_extra_partes.append(
@@ -1615,9 +1694,11 @@ class ProbeRunner:
             caminho_b_raw = caminhos_cmp[0] if caminhos_cmp else ""
             caminho_b, falt_cmp = _interpolar_variaveis_texto(caminho_b_raw, sess.variaveis)
             if falt_cmp or not caminho_b or not caminho_b.startswith("/"):
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_path_invalido", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
             perm_b, _, to_b = self._avaliar_politica(alvo, int(porta))
             if not perm_b:
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_politica_negada", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
             if pausa > 0.0:
                 time.sleep(pausa)
@@ -1633,18 +1714,22 @@ class ProbeRunner:
             )
             reqs_et += 1
             if err_b or st_b <= 0:
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_erro_rede", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
             sha_a = calcular_sha256_texto(corpo_txt)
             sha_b = calcular_sha256_texto(corpo_txt2)
             sim_ab = difflib.SequenceMatcher(None, corpo_txt[:4096], corpo_txt2[:4096]).ratio()
             if diff_esperado == "DIFERENTE":
                 if sha_a == sha_b or sim_ab >= 0.98:
+                    _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_nao_diferente", ct_tr=ct_resp)
                     return False, None, reqs_et, ""
             elif diff_esperado == "IGUAL":
                 if sha_a != sha_b and sim_ab < 0.98:
+                    _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_nao_igual", ct_tr=ct_resp)
                     return False, None, reqs_et, ""
             elif diff_esperado == "STATUS_DIFERENTE":
                 if st == st_b:
+                    _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_status_igual", ct_tr=ct_resp)
                     return False, None, reqs_et, ""
             detalhe_extra_partes.append(
                 f"diff(A={caminho_interp}[{st},{len(corpo_b)}B] vs B={caminho_b}[{st_b},{len(corpo_b2)}B], sim={sim_ab:.2f})"
@@ -1653,6 +1738,7 @@ class ProbeRunner:
             evidencia_composta = f"A:{sha_a[:16]}({st},{len(corpo_b)}B)|B:{sha_b[:16]}({st_b},{len(corpo_b2)}B)|{corpo_txt[:512]}"
 
         if not gerar_prova:
+            _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=True, confirmada_tr=False, motivo_tr="etapa_intermediaria_ok", ct_tr=ct_resp)
             return True, None, reqs_et, resumo_etapa
 
         amostra_bruta = trecho_match or (detalhe_extra_partes[0] if detalhe_extra_partes else corpo_txt[:96])
@@ -1685,6 +1771,7 @@ class ProbeRunner:
             etapas_executadas=cadeia,
             usar_tls=bool(usar_tls),
         )
+        _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=True, confirmada_tr=True, motivo_tr="prova_confirmada", ct_tr=ct_resp)
         return True, prova, reqs_et, resumo_etapa
 
     def _executar_sonda_multistep(
@@ -1698,6 +1785,8 @@ class ProbeRunner:
         contexto_alvo: Optional[Mapping[str, Any]],
         sess: SessaoHTTPVerificacao,
         baseline_soft404: Optional[BaselineSoft404],
+        trace_execucoes: Optional[List[Dict[str, Any]]] = None,
+        origem_sonda: str = "catalogo",
     ) -> Tuple[Tuple[ProvaValidacaoVerificada, ...], int, Dict[str, Any], Tuple[str, ...]]:
         """Executa fluxo declarativo multi-step mantendo variáveis e cookies na `SessaoHTTPVerificacao`."""
         sinais_tot: Dict[str, Any] = {
@@ -1768,6 +1857,8 @@ class ProbeRunner:
                     reqs_previos=reqs,
                     gerar_prova=bool(et.gerar_prova),
                     etapas_anteriores=tuple(resumos_et),
+                    trace_execucoes=trace_execucoes,
+                    origem_sonda=origem_sonda,
                 )
                 reqs += n_req_et
                 if not ok_et:
@@ -1791,6 +1882,8 @@ class ProbeRunner:
         contexto_alvo: Optional[Mapping[str, Any]] = None,
         sessao: Optional[SessaoHTTPVerificacao] = None,
         baseline_soft404: Optional[BaselineSoft404] = None,
+        trace_execucoes: Optional[List[Dict[str, Any]]] = None,
+        origem_sonda: str = "catalogo",
     ) -> Tuple[Tuple[ProvaValidacaoVerificada, ...], int, Dict[str, Any], Tuple[str, ...]]:
         """Executa uma sonda declarativa JSON validada (simples ou multi-step) contra o alvo autorizado."""
         sess = sessao if sessao is not None else SessaoHTTPVerificacao()
@@ -1805,6 +1898,8 @@ class ProbeRunner:
                 contexto_alvo=contexto_alvo,
                 sess=sess,
                 baseline_soft404=baseline_soft404,
+                trace_execucoes=trace_execucoes,
+                origem_sonda=origem_sonda,
             )
 
         caminhos = _expandir_caminhos_sonda(spec.path_template, contexto_alvo, max_candidatos=4)
@@ -1851,6 +1946,8 @@ class ProbeRunner:
                 erros=erros,
                 reqs_previos=reqs,
                 gerar_prova=True,
+                trace_execucoes=trace_execucoes,
+                origem_sonda=origem_sonda,
             )
             reqs += n_req
             if pv is not None:
@@ -1871,6 +1968,7 @@ class ProbeRunner:
         contexto_alvo: Optional[Mapping[str, Any]] = None,
         sessao: Optional[SessaoHTTPVerificacao] = None,
         baseline_soft404: Optional[BaselineSoft404] = None,
+        trace_execucoes: Optional[List[Dict[str, Any]]] = None,
     ) -> ResultadoValidacaoControlada:
         """Carrega o catálogo declarativo JSON e executa cada receita sob `PolicyEngine`."""
         t0 = time.perf_counter()
@@ -1912,6 +2010,7 @@ class ProbeRunner:
         sondas_exec = 0
 
         for spec in specs_eff:
+            orig_s = "sintetizada" if str(getattr(spec, "origem", "") or "") == "sintese_ollama" else "catalogo"
             pvs, n_reqs, sin, errs_s = self.executar_sonda(
                 spec,
                 alvo,
@@ -1921,6 +2020,8 @@ class ProbeRunner:
                 contexto_alvo=contexto_alvo,
                 sessao=sess,
                 baseline_soft404=base_s404,
+                trace_execucoes=trace_execucoes,
+                origem_sonda=orig_s,
             )
             if n_reqs > 0:
                 sondas_exec += 1
@@ -2203,6 +2304,7 @@ class SintetizadorSondasOllama:
         self.ultimas_tentativas_autocorrecao: int = 0
         self.ultimo_erro_indisponibilidade: bool = False
         self.ultimo_prompt_chars: int = 0
+        self.ultimo_trace_sintese: Dict[str, Any] = {}
 
     def resolver_modelo_efetivo(self) -> str:
         """Resolve e memoriza o modelo leve local via `HIVEMIND_MODELO_SINTETIZADOR` / `/api/tags`."""
@@ -2384,17 +2486,72 @@ class SintetizadorSondasOllama:
         """
         self.ultimas_tentativas_autocorrecao = 0
         self.ultimo_erro_indisponibilidade = False
+        t0_sint = time.perf_counter()
+        alvos_top = selecionar_alvos_prioritarios_sintese(contexto_alvo, k=8)
         prompt_u = self.construir_prompt_usuario(
             contexto_alvo,
             ids_existentes=ids_existentes,
             top_k=8,
         )
+        modelo_eff = (
+            str(getattr(self.llm_adapter, "modelo", "") or self.modelo)
+            if self.llm_adapter is not None
+            else self.resolver_modelo_efetivo()
+        )
+
+        def _gravar_trace(
+            *,
+            proposta_obj: Optional[Mapping[str, Any]],
+            retry_obj: Optional[Mapping[str, Any]],
+            validas_out: Sequence[EspecificacaoSondaDeclarativa],
+            n_inv_out: int,
+            erros_out: Sequence[str],
+        ) -> None:
+            prop_red = ""
+            if isinstance(proposta_obj, Mapping):
+                prop_san = redigir_estrutura_opsec(dict(proposta_obj), limite_str=300)
+                prop_red = redigir_amostra_evidencia(
+                    json.dumps(prop_san, ensure_ascii=False, separators=(",", ":")),
+                    limite=1000,
+                )
+            retry_red = ""
+            if isinstance(retry_obj, Mapping):
+                ret_san = redigir_estrutura_opsec(dict(retry_obj), limite_str=300)
+                retry_red = redigir_amostra_evidencia(
+                    json.dumps(ret_san, ensure_ascii=False, separators=(",", ":")),
+                    limite=600,
+                )
+            self.ultimo_trace_sintese = {
+                "modelo_escolhido": str(modelo_eff or self.modelo),
+                "origem_modelo": str(self.origem_modelo or ""),
+                "top_k_alvos": [
+                    {
+                        "metodo": str(a.get("metodo", "GET")),
+                        "rota": redigir_amostra_evidencia(str(a.get("rota", "")), limite=120),
+                        "categoria": str(a.get("categoria", "")),
+                        "prioridade": int(a.get("prioridade", 0)),
+                    }
+                    for a in alvos_top
+                ],
+                "prompt_chars": int(self.ultimo_prompt_chars),
+                "proposta_raw_redigida": prop_red,
+                **({"retry_proposta_raw_redigida": retry_red} if retry_red else {}),
+                "erros_schema": [redigir_amostra_evidencia(str(e), limite=180) for e in list(erros_out)[:10]],
+                "retry_usado": bool(self.ultimas_tentativas_autocorrecao > 0),
+                "tentativas_autocorrecao": int(self.ultimas_tentativas_autocorrecao),
+                "sondas_validas_ids": [str(s.id) for s in validas_out],
+                "esquemas_invalidos": int(n_inv_out),
+                "indisponivel": bool(self.ultimo_erro_indisponibilidade),
+                "latencia_ms": round((time.perf_counter() - t0_sint) * 1000.0, 2),
+            }
 
         mensagens: List[Dict[str, str]] = [{"role": "user", "content": prompt_u}]
         obj_resp, err_inv = self._invocar_modelo(mensagens, timeout_s=float(timeout_s))
         if obj_resp is None:
             self.ultimo_erro_indisponibilidade = True
-            return (), 0, (err_inv or "sintetizador indisponivel",)
+            err_final = (err_inv or "sintetizador indisponivel",)
+            _gravar_trace(proposta_obj=None, retry_obj=None, validas_out=(), n_inv_out=0, erros_out=err_final)
+            return (), 0, err_final
 
         existentes_ids = {str(i).strip().lower() for i in ids_existentes if str(i).strip()}
         existentes_sigs = {str(s).strip() for s in assinaturas_existentes if str(s).strip()}
@@ -2407,6 +2564,7 @@ class SintetizadorSondasOllama:
         )
 
         # 1 tentativa de autocorreção devolvendo os erros exatos de validação de esquema ao modelo leve
+        obj_retry_cap: Optional[Mapping[str, Any]] = None
         if permitir_autocorrecao and not validas and n_invalidas > 0 and erros:
             self.ultimas_tentativas_autocorrecao = 1
             prev_json = json.dumps(obj_resp, ensure_ascii=False, separators=(",", ":"))[:1000]
@@ -2422,6 +2580,7 @@ class SintetizadorSondasOllama:
             ]
             obj_retry, err_retry_inv = self._invocar_modelo(msgs_retry, timeout_s=float(timeout_s))
             if obj_retry is not None:
+                obj_retry_cap = obj_retry
                 validas_r, n_inv_r, erros_r = self._avaliar_envelope_propostas(
                     obj_retry,
                     existentes_ids=existentes_ids,
@@ -2429,6 +2588,13 @@ class SintetizadorSondasOllama:
                     max_sondas=max_sondas,
                 )
                 if validas_r:
+                    _gravar_trace(
+                        proposta_obj=obj_resp,
+                        retry_obj=obj_retry_cap,
+                        validas_out=validas_r,
+                        n_inv_out=n_inv_r,
+                        erros_out=erros + [f"retry_ok: {len(validas_r)}"] if erros else erros_r,
+                    )
                     return tuple(validas_r), n_inv_r, tuple(erros_r)
                 erros.extend(f"retry: {e}" for e in erros_r)
                 n_invalidas += n_inv_r
@@ -2436,6 +2602,13 @@ class SintetizadorSondasOllama:
                 self.ultimo_erro_indisponibilidade = True
                 erros.append(f"retry: {err_retry_inv}")
 
+        _gravar_trace(
+            proposta_obj=obj_resp,
+            retry_obj=obj_retry_cap,
+            validas_out=validas,
+            n_inv_out=n_invalidas,
+            erros_out=erros,
+        )
         return tuple(validas), n_invalidas, tuple(erros)
 
 
@@ -2676,6 +2849,7 @@ class ValidadorControlado:
 
         # 2) Motor Declarativo Genérico (`ProbeRunner` — Regra 5)
         rodar_decl = bool(executar_sondas_declarativas) and (not provas or contexto_dossie is not None)
+        trace_sint_final: Optional[Dict[str, Any]] = None
         if rodar_decl:
             dir_s = Path(diretorio_sondas) if diretorio_sondas is not None else DIRETORIO_SONDAS_PADRAO
             runner = ProbeRunner(
@@ -2690,6 +2864,7 @@ class ValidadorControlado:
             base_s404 = calibrar_baseline_soft404(
                 alvo, int(porta), usar_tls=usar_tls, timeout_s=min(2.0, timeout_eff)
             )
+            trace_probes: List[Dict[str, Any]] = []
             res_cat = runner.executar_catalogo(
                 alvo,
                 int(porta),
@@ -2699,6 +2874,7 @@ class ValidadorControlado:
                 contexto_alvo=contexto_dossie,
                 sessao=sess_eff,
                 baseline_soft404=base_s404,
+                trace_execucoes=trace_probes,
             )
             reqs += res_cat.requisicoes_realizadas
             c429 += res_cat.http_429
@@ -2718,6 +2894,16 @@ class ValidadorControlado:
             sint_aprovadas: List[str] = []
             sint_indisp = False
             modelo_sint_usado = ""
+            trace_base_sint: Dict[str, Any] = {
+                "modelo_escolhido": "",
+                "origem_modelo": "",
+                "top_k_alvos": [],
+                "proposta_raw_redigida": "",
+                "erros_schema": [],
+                "retry_usado": False,
+                "latencia_ms": 0.0,
+                "indisponivel": False,
+            }
             if sintetizador_llm is not None and isinstance(contexto_dossie, Mapping):
                 sint_obj = (
                     sintetizador_llm
@@ -2736,6 +2922,8 @@ class ValidadorControlado:
                 sint_geradas = len(specs_prop)
                 esquemas_inv += int(n_inv)
                 erros.extend(errs_sint)
+                if isinstance(getattr(sint_obj, "ultimo_trace_sintese", None), Mapping):
+                    trace_base_sint.update(dict(sint_obj.ultimo_trace_sintese))
                 for sp_sint in specs_prop:
                     pvs_s, n_reqs_s, sin_s, errs_sp = runner.executar_sonda(
                         sp_sint,
@@ -2746,6 +2934,8 @@ class ValidadorControlado:
                         contexto_alvo=contexto_dossie,
                         sessao=sess_eff,
                         baseline_soft404=base_s404,
+                        trace_execucoes=trace_probes,
+                        origem_sonda="sintetizada",
                     )
                     if n_reqs_s > 0:
                         sondas_exec += 1
@@ -2766,6 +2956,8 @@ class ValidadorControlado:
                                     sondas_salvas.append(sp_sint.id)
                             except (OSError, ValueError) as exc_ps:
                                 erros.append(f"falha ao persistir sonda {sp_sint.id}: {exc_ps}")
+            trace_base_sint["resultado_probes"] = trace_probes[:40]
+            trace_sint_final = redigir_estrutura_opsec(trace_base_sint, limite_str=1000)
 
         return ResultadoValidacaoControlada(
             alvo=alvo,
@@ -2789,6 +2981,7 @@ class ValidadorControlado:
             sondas_sintetizadas_aprovadas=tuple(sint_aprovadas) if rodar_decl else (),
             sintetizador_indisponivel=sint_indisp if rodar_decl else False,
             modelo_sintetizador=modelo_sint_usado if rodar_decl else "",
+            trace_sintetizador=trace_sint_final,
         )
 
 
