@@ -58,6 +58,13 @@ ADAM_BETA2: float = 0.999
 ADAM_EPS: float = 1e-8
 EPISODIOS_WARMUP_MURPHY: int = 20
 PESO_MAX_MLP_MURPHY: float = 0.75
+PESO_MAX_MLP_FUSAO_LOGODDS_MURPHY: float = 0.55
+PLATT_MIN_AMOSTRAS_MURPHY: int = 16
+PLATT_L2_REG_MURPHY: float = 0.35
+PLATT_A_MIN_MURPHY: float = 0.50
+PLATT_A_MAX_MURPHY: float = 2.60
+PLATT_B_MIN_MURPHY: float = -1.50
+PLATT_B_MAX_MURPHY: float = 2.20
 JANELA_REPLAY_MURPHY: int = 500
 NORMA_L2_MAX_MURPHY: float = 40.0
 BRIER_ATENCAO_MURPHY: float = 0.45
@@ -356,6 +363,21 @@ class RelatorioLimpezaOpsec:
 def _sigmoid(x: float) -> float:
     xc = max(-35.0, min(35.0, float(x)))
     return 1.0 / (1.0 + math.exp(-xc))
+
+
+def _logit(p: float) -> float:
+    pc = max(1e-4, min(1.0 - 1e-4, float(p)))
+    return math.log(pc / (1.0 - pc))
+
+
+def _chave_prior_de_vetor(ferramenta: str, vec: Sequence[float]) -> str:
+    f_tag = Path(str(ferramenta or "generica")).stem.lower() or "generica"
+    intens = float(vec[5]) if len(vec) > 5 else 0.0
+    waf = float(vec[7]) if len(vec) > 7 else 0.0
+    r429 = float(vec[8]) if len(vec) > 8 else 0.0
+    band_conc = "alta" if intens >= 0.6 else "baixa"
+    band_def = "waf" if (waf >= 0.5 or r429 >= 0.3) else "limpo"
+    return f"{f_tag}|{band_conc}|{band_def}"
 
 
 def _normalizar_alvo_chave(alvo: str) -> str:
@@ -670,6 +692,9 @@ class MotorMLOpsecMurphy:
         self.sha256_ultimo: str = ""
         self._priors: Dict[str, Tuple[float, float]] = {}
         self._replay_buffer: List[Tuple[List[float], float]] = []
+        self._replay_chaves_prior: List[str] = []
+        self._platt_a: float = 1.0
+        self._platt_b: float = 0.0
         self._tecnicas: Dict[str, TecnicaOpsecRegistrada] = {
             t.tecnica_id: t for t in CATALOGO_TECNICAS_OPSEC_PADRAO
         }
@@ -711,6 +736,8 @@ class MotorMLOpsecMurphy:
         self.episodios_com_sinal = 0
         self.soma_brier = 0.0
         self._brier_recentes = []
+        self._platt_a = 1.0
+        self._platt_b = 0.0
         self._resetar_momentos_adam()
         self.sha256_ultimo = self._calcular_sha256_pesos()
 
@@ -855,7 +882,7 @@ class MotorMLOpsecMurphy:
             ).fetchone()
             exps = conn.execute(
                 """
-                SELECT contexto_json, deteccao_real
+                SELECT ferramenta, contexto_json, deteccao_real
                 FROM ml_murphy_experiencias
                 ORDER BY id DESC
                 LIMIT ?
@@ -903,13 +930,16 @@ class MotorMLOpsecMurphy:
             logger.warning("[MURPHY-ML] Falha ao carregar modelo persistido (%s); mantendo inicialização limpa.", exc)
 
         self._replay_buffer.clear()
-        for ctx_j, y_r in reversed(exp_rows):
+        self._replay_chaves_prior.clear()
+        for ferr_r, ctx_j, y_r in reversed(exp_rows):
             try:
                 vec = [float(v) for v in json.loads(str(ctx_j))]
                 if len(vec) == DIM_CONTEXTO_MURPHY:
                     self._replay_buffer.append((vec, float(y_r)))
+                    self._replay_chaves_prior.append(_chave_prior_de_vetor(str(ferr_r or "generica"), vec))
             except (ValueError, TypeError, json.JSONDecodeError) as exc_e:
                 logger.debug("[MURPHY-ML] Experiência ignorada ao recarregar replay: %s", exc_e)
+        self._recalibrar_platt_online()
 
     def _persistir_modelo(self) -> None:
         self.sha256_ultimo = self._calcular_sha256_pesos()
@@ -1043,18 +1073,89 @@ class MotorMLOpsecMurphy:
         with self._lock:
             return "PREDITIVO_ATIVO" if self.episodios_com_sinal >= self.episodios_warmup else "OBSERVACAO_WARMUP"
 
+    @staticmethod
+    def _combinar_logodds_raw(
+        prob_prior: float,
+        prob_mlp: float,
+        w_ml: float,
+        n_stratum: float,
+    ) -> Tuple[float, float]:
+        """Funde prior Beta-Binomial e MLP em espaço log-odds ponderado pela evidência do estrato."""
+        w_cap = min(PESO_MAX_MLP_FUSAO_LOGODDS_MURPHY, max(0.0, float(w_ml)))
+        if w_cap <= 0.0:
+            return _logit(prob_prior), 0.0
+        w_eff = w_cap / (1.0 + max(0.0, float(n_stratum) - 5.0) / 15.0)
+        w_eff = max(0.25 * w_cap, min(w_cap, w_eff))
+        z_raw = (1.0 - w_eff) * _logit(prob_prior) + w_eff * _logit(prob_mlp)
+        return z_raw, w_eff
+
+    def _recalibrar_platt_online(self) -> Tuple[float, float]:
+        """Ajusta calibração Platt (a, b) com regularização L2 em Python puro sobre o replay buffer."""
+        n = len(self._replay_buffer)
+        if n < PLATT_MIN_AMOSTRAS_MURPHY or len(self._replay_chaves_prior) != n:
+            self._platt_a = 1.0
+            self._platt_b = 0.0
+            return self._platt_a, self._platt_b
+        n_pos = sum(1 for _, yr in self._replay_buffer if float(yr) >= 0.5)
+        if n_pos < 3 or (n - n_pos) < 3:
+            self._platt_a = 1.0
+            self._platt_b = 0.0
+            return self._platt_a, self._platt_b
+
+        w_ml = self.obter_peso_mlp()
+        zs: List[float] = []
+        ys: List[float] = []
+        for (vec, y_r), chave_p in zip(self._replay_buffer, self._replay_chaves_prior):
+            a_p, b_p = self._priors.get(chave_p, (1.5, 3.5))
+            p_pri = max(0.01, min(0.99, a_p / max(1e-6, a_p + b_p)))
+            p_mlp, _ = self._forward_mlp(vec)
+            z_raw, _ = self._combinar_logodds_raw(p_pri, p_mlp, w_ml, a_p + b_p)
+            zs.append(z_raw)
+            ys.append(float(y_r))
+
+        a_cal = 1.0
+        b_cal = 0.0
+        reg = PLATT_L2_REG_MURPHY
+        for _ in range(20):
+            ga = reg * (a_cal - 1.0)
+            gb = reg * b_cal
+            haa = reg
+            hbb = reg
+            hab = 0.0
+            for z, y in zip(zs, ys):
+                q = _sigmoid(a_cal * z + b_cal)
+                diff = q - y
+                w = max(1e-6, q * (1.0 - q))
+                ga += diff * z
+                gb += diff
+                haa += w * z * z
+                hbb += w
+                hab += w * z
+            det = haa * hbb - hab * hab
+            if abs(det) < 1e-12:
+                break
+            da = (hbb * ga - hab * gb) / det
+            db = (-hab * ga + haa * gb) / det
+            a_cal = max(PLATT_A_MIN_MURPHY, min(PLATT_A_MAX_MURPHY, a_cal - 0.5 * da))
+            b_cal = max(PLATT_B_MIN_MURPHY, min(PLATT_B_MAX_MURPHY, b_cal - 0.5 * db))
+        self._platt_a = round(a_cal, 6)
+        self._platt_b = round(b_cal, 6)
+        return self._platt_a, self._platt_b
+
     def prever_risco_deteccao(self, ctx: ContextoOpsecMurphy) -> Tuple[float, float, float, float, str]:
-        """Retorna `(prob_final, prob_prior, prob_mlp, peso_mlp, modo_ml)` em < 0.2 ms."""
+        """Retorna `(prob_final, prob_prior, prob_mlp, peso_mlp, modo_ml)` calibrado em < 0.2 ms."""
         with self._lock:
             chave = ctx.chave_prior()
             alpha, beta = self._priors.get(chave, (1.5, 3.5))
             prob_prior = max(0.01, min(0.99, alpha / max(1e-6, alpha + beta)))
             prob_mlp, _ = self._forward_mlp(ctx.como_vetor())
             w_ml = self.obter_peso_mlp()
-            prob_final = (1.0 - w_ml) * prob_prior + w_ml * prob_mlp
+            z_raw, _ = self._combinar_logodds_raw(prob_prior, prob_mlp, w_ml, alpha + beta)
+            prob_cal = _sigmoid(self._platt_a * z_raw + self._platt_b)
+            prob_final = max(0.005, min(0.985, prob_cal))
             modo = self.modo_ml_atual()
             return (
-                round(max(0.0, min(1.0, prob_final)), 4),
+                round(prob_final, 4),
                 round(prob_prior, 4),
                 round(prob_mlp, 4),
                 w_ml,
@@ -1412,13 +1513,24 @@ class MotorMLOpsecMurphy:
                 self._brier_recentes = self._brier_recentes[-20:]
 
             self._replay_buffer.append((vec, y_det))
+            self._replay_chaves_prior.append(chave_p)
             if len(self._replay_buffer) > JANELA_REPLAY_MURPHY:
                 self._replay_buffer = self._replay_buffer[-JANELA_REPLAY_MURPHY:]
+                self._replay_chaves_prior = self._replay_chaves_prior[-JANELA_REPLAY_MURPHY:]
 
             if self.episodios_totais % 5 == 0 and len(self._replay_buffer) >= 4:
-                n_rep = min(8, len(self._replay_buffer))
-                for x_r, y_r in self._rng.sample(self._replay_buffer, n_rep):
+                pos_buf = [it for it in self._replay_buffer if float(it[1]) >= 0.5]
+                neg_buf = [it for it in self._replay_buffer if float(it[1]) < 0.5]
+                if pos_buf and neg_buf:
+                    amostra_rep = self._rng.sample(pos_buf, min(4, len(pos_buf))) + self._rng.sample(
+                        neg_buf, min(4, len(neg_buf))
+                    )
+                else:
+                    amostra_rep = self._rng.sample(self._replay_buffer, min(8, len(self._replay_buffer)))
+                for x_r, y_r in amostra_rep:
                     self._aplicar_passo_bce_adam(x_r, y_r, lr_efetivo=self.taxa_aprendizado * 0.5)
+
+            self._recalibrar_platt_online()
 
             sinais_dict = {
                 "http_429": int(http_429),
@@ -1727,6 +1839,7 @@ class MotorMLOpsecMurphy:
                         self._priors[str(k)] = (float(ab[0]), float(ab[1]))
             else:
                 self._inicializar_priors_padrao()
+            self._recalibrar_platt_online()
             self._persistir_modelo()
 
     importar_estado_snapshot = restaurar_estado_snapshot
@@ -1898,6 +2011,10 @@ class MotorMLOpsecMurphy:
                 "auditorias_limpeza_total": tot_aud,
                 "auditorias_limpeza_ok": limpas_aud,
                 "tecnicas_registradas": len(self._tecnicas),
+                "calibracao_platt": {
+                    "a": round(float(self._platt_a), 4),
+                    "b": round(float(self._platt_b), 4),
+                },
             }
 
     def inspecionar_detalhes(self, limite_auditorias: int = 10, limite_exp: int = 10) -> Dict[str, Any]:
@@ -1973,6 +2090,7 @@ class MotorMLOpsecMurphy:
             self._inicializar_pesos(semente=73)
             self._inicializar_priors_padrao()
             self._replay_buffer.clear()
+            self._replay_chaves_prior.clear()
             self._estado_alvo_sessao.clear()
             self._artefatos_transientes.clear()
             if self.db_gateway is not None:

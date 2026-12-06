@@ -288,14 +288,22 @@ class ResumoSuperficieWeb:
     motivo_bloqueio: str = ""
     erros_nao_fatais: Tuple[str, ...] = ()
     fluxo_profundo: Optional[Dict[str, Any]] = None
+    http_2xx_count: int = 0
+    http_403_count: int = 0
+    waf_detectado: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
+        c_2xx_rotas = sum(1 for r in self.rotas_descobertas if 200 <= int(r.status_http) < 300)
+        c_403_rotas = sum(1 for r in self.rotas_descobertas if int(r.status_http) == 403)
         return {
             "alvo": self.alvo,
             "porta": int(self.porta),
             "usar_tls": bool(self.usar_tls),
             "modo_execucao": self.modo_execucao,
             "rotas_testadas": int(self.rotas_testadas),
+            "http_2xx_count": max(int(self.http_2xx_count), c_2xx_rotas),
+            "http_403_count": max(int(self.http_403_count), c_403_rotas),
+            "waf_detectado": bool(self.waf_detectado),
             "rotas_descobertas": [r.to_dict() for r in self.rotas_descobertas],
             "formularios": [f.to_dict() for f in self.formularios],
             "scripts_js": list(self.scripts_js),
@@ -319,16 +327,21 @@ class ResumoSuperficieWeb:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "ResumoSuperficieWeb":
         raw_fp = raw.get("fluxo_profundo")
+        rotas = tuple(
+            r if isinstance(r, RotaWebDescoberta) else RotaWebDescoberta.from_dict(r)
+            for r in raw.get("rotas_descobertas", ())
+        )
+        c_2xx_rotas = sum(1 for r in rotas if 200 <= int(r.status_http) < 300)
+        c_403_rotas = sum(1 for r in rotas if int(r.status_http) == 403)
+        c_2xx_raw = int(raw.get("http_2xx_count") or 0)
+        c_403_raw = int(raw.get("http_403_count") or 0)
         return cls(
             alvo=str(raw.get("alvo", "")),
             porta=int(raw.get("porta", 80)),
             usar_tls=bool(raw.get("usar_tls", False)),
             modo_execucao=str(raw.get("modo_execucao", MODO_WEB_COMPLETA)),
             rotas_testadas=int(raw.get("rotas_testadas", 0)),
-            rotas_descobertas=tuple(
-                r if isinstance(r, RotaWebDescoberta) else RotaWebDescoberta.from_dict(r)
-                for r in raw.get("rotas_descobertas", ())
-            ),
+            rotas_descobertas=rotas,
             formularios=tuple(
                 f if isinstance(f, FormularioWebDetectado) else FormularioWebDetectado.from_dict(f)
                 for f in raw.get("formularios", ())
@@ -349,6 +362,9 @@ class ResumoSuperficieWeb:
             motivo_bloqueio=str(raw.get("motivo_bloqueio", "")),
             erros_nao_fatais=tuple(str(x) for x in raw.get("erros_nao_fatais", ())),
             fluxo_profundo=dict(raw_fp) if isinstance(raw_fp, Mapping) else None,
+            http_2xx_count=max(c_2xx_raw, c_2xx_rotas),
+            http_403_count=max(c_403_raw, c_403_rotas),
+            waf_detectado=bool(raw.get("waf_detectado", False)),
         )
 
 
@@ -1195,6 +1211,7 @@ def analisar_superficie_web_alvo(
     sitemap_ok = False
     security_ok = False
     rotas_testadas = 0
+    http_2xx_total = 0
     http_403_total = 0
     http_429_total = 0
     http_503_total = 0
@@ -1364,6 +1381,9 @@ def analisar_superficie_web_alvo(
             and corpo_texto[:256] == assinatura_404_soft[1]
         ):
             continue
+
+        if 200 <= status_http < 300:
+            http_2xx_total += 1
 
         # Análise Profunda Passiva em RAM (HTML/CSS/JS — 0 requisições extras ao alvo)
         analisador_fluxo.alimentar_resposta(
@@ -1654,6 +1674,9 @@ def analisar_superficie_web_alvo(
         motivo_bloqueio="",
         erros_nao_fatais=tuple(erros[:15]),
         fluxo_profundo=fluxo_profundo_dict,
+        http_2xx_count=max(http_2xx_total, sum(1 for r in descobertas if 200 <= int(r.status_http) < 300)),
+        http_403_count=max(http_403_total, sum(1 for r in descobertas if int(r.status_http) == 403)),
+        waf_detectado=bool(waf_detectado),
     )
 
 

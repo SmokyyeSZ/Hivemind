@@ -33,6 +33,12 @@ logger = logging.getLogger("Hivemind.NythralML")
 
 DIM_CONTEXTO_NYTHRAL: int = 10
 MAX_RECEITAS_ATIVAS_POR_FERRAMENTA: int = 10
+MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA: int = 3
+AMOSTRAS_MIN_PRIOR_NYTHRAL: float = 5.0
+PRIOR_RECOMPENSA_SEED_NYTHRAL: float = 0.30
+PRIOR_RECOMPENSA_AUTO_NYTHRAL: float = 0.15
+TIMEOUT_TETO_AUTO_PADRAO_S: float = 35.0
+TIMEOUT_TETO_AUTO_FULLSCAN_S: float = 65.0
 ALPHA_LINUCB_PADRAO: float = 0.35
 _FLAGS_BASE_NAO_PENALIZAR_TIMEOUT = frozenset({"-sT", "-Pn", "-n", "-v", "-i", "-sS"})
 _FLAGS_BASE_NAO_PENALIZAR_COLATERAL = frozenset({"-sT", "-Pn", "-T4", "-T3", "-sS"})
@@ -116,6 +122,10 @@ class ReceitaFerramentaML:
     def taxa_sucesso(self) -> float:
         return (self.sucessos / self.usos) if self.usos > 0 else 0.5
 
+    @property
+    def recompensa_suavizada(self) -> float:
+        return calcular_recompensa_suavizada(self.recompensa_media, self.usos, self.origem)
+
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
             "receita_id": self.receita_id,
@@ -129,6 +139,7 @@ class ReceitaFerramentaML:
             "yield_medio": round(float(self.yield_medio), 4),
             "latencia_media_ms": round(float(self.latencia_media_ms), 2),
             "recompensa_media": round(float(self.recompensa_media), 4),
+            "recompensa_suavizada": round(self.recompensa_suavizada, 4),
             "ativa": bool(self.ativa),
             "origem": self.origem,
             "atualizado_em": self.atualizado_em,
@@ -161,6 +172,79 @@ def _matvec(M: Sequence[Sequence[float]], x: Sequence[float]) -> List[float]:
 
 def _dot(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(a[i] * b[i] for i in range(len(a)))
+
+
+def calcular_recompensa_suavizada(
+    recompensa_media: float,
+    usos: int,
+    origem: str = "seed",
+) -> float:
+    """
+    Suavização Bayesiana empírica para evitar que receitas `auto_*` com 1-2 usos
+    superem receitas consolidadas no ranking.
+    """
+    u = max(0, int(usos))
+    prior_r = PRIOR_RECOMPENSA_SEED_NYTHRAL if str(origem or "").lower() == "seed" else PRIOR_RECOMPENSA_AUTO_NYTHRAL
+    return round(
+        (float(u) * float(recompensa_media) + AMOSTRAS_MIN_PRIOR_NYTHRAL * prior_r)
+        / (float(u) + AMOSTRAS_MIN_PRIOR_NYTHRAL),
+        4,
+    )
+
+
+def _teto_timeout_receita(origem: str, args_template: Sequence[str]) -> float:
+    """Contém a escalada de timeout em receitas promovidas automaticamente."""
+    if str(origem or "").lower() == "seed":
+        return 180.0
+    tpl = {str(t).strip() for t in args_template}
+    if "-p-" in tpl or "-p1-65535" in tpl or "-p0-65535" in tpl:
+        return TIMEOUT_TETO_AUTO_FULLSCAN_S
+    return TIMEOUT_TETO_AUTO_PADRAO_S
+
+
+def _eh_sonda_porta_efemera_unica(ferramenta: str, args_template: Sequence[str]) -> bool:
+    """Identifica varreduras pontuais de uma única porta efêmera (`nmap -p 34951 ...`) que não devem virar receita permanente."""
+    if Path(str(ferramenta or "")).stem.lower() != "nmap":
+        return False
+    args_s = [str(a).strip() for a in args_template]
+    if "-p-" in args_s or "--top-ports" in args_s:
+        return False
+    for idx, tok in enumerate(args_s):
+        if tok == "-p" and idx + 1 < len(args_s) and args_s[idx + 1].isdigit():
+            if int(args_s[idx + 1]) >= 1024:
+                return True
+        if tok.startswith("-p") and len(tok) > 2 and tok[2:].isdigit():
+            if int(tok[2:]) >= 1024:
+                return True
+    return False
+
+
+def _assinatura_canonica_receita(ferramenta: str, args_template: Sequence[str]) -> Tuple[str, ...]:
+    """Gera assinatura canônica invariante à ordem de flags simples para consolidar receitas `auto_*` redundantes."""
+    nome = Path(str(ferramenta or "")).stem.lower()
+    args_s = [str(a).strip() for a in args_template if str(a).strip()]
+    if nome != "nmap":
+        return tuple(args_s)
+    pares: List[str] = []
+    i = 0
+    flags_com_valor = {"-p", "--top-ports", "--max-retries", "--min-rate", "--max-rate", "--host-timeout", "--script"}
+    while i < len(args_s):
+        tok = args_s[i]
+        if tok in flags_com_valor and i + 1 < len(args_s):
+            val = args_s[i + 1]
+            if tok == "-p" and re.fullmatch(r"\d+(?:,\d+)*", val):
+                pares.append("-p:{portas}")
+            else:
+                pares.append(f"{tok}:{val}")
+            i += 2
+            continue
+        if tok.startswith("-p") and len(tok) > 2 and tok != "-p-" and re.fullmatch(r"-p\d+(?:,\d+)*", tok):
+            pares.append("-p:{portas}")
+            i += 1
+            continue
+        pares.append(tok)
+        i += 1
+    return tuple(sorted(pares))
 
 
 _FERRAMENTAS_FLAG_W_WORDLIST = frozenset({
@@ -408,10 +492,12 @@ class MotorMLFerramentasNythral:
         db_gateway: Optional[Any] = None,
         alpha: float = ALPHA_LINUCB_PADRAO,
         max_receitas_por_ferramenta: int = MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
+        max_receitas_auto_por_ferramenta: int = MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA,
     ) -> None:
         self.db_gateway = db_gateway
         self.alpha = max(0.05, float(alpha))
         self.max_receitas_por_ferramenta = max(2, int(max_receitas_por_ferramenta))
+        self.max_receitas_auto_por_ferramenta = max(1, min(self.max_receitas_por_ferramenta, int(max_receitas_auto_por_ferramenta)))
         self._lock = threading.RLock()
         self._receitas: Dict[str, ReceitaFerramentaML] = {}
         self._penalidades_flag: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
@@ -818,9 +904,23 @@ class MotorMLFerramentasNythral:
                         ferr_low == "validador_ofensivo" or rec.receita_id == "curl:validacao_endpoint_js"
                     ):
                         bonus_tatica = 0.70 if ferr_low == "validador_ofensivo" else 0.45
-                score = media + self.alpha * incerteza + bonus_tatica - pen
+                to_cap = min(rec.timeout_sugerido_s, _teto_timeout_receita(rec.origem, rec.args_template))
+                to_res = self._ajustar_timeout_por_politica(to_cap, ctx)
+                if rec.origem != "seed":
+                    fator_conf = float(rec.usos) / (float(rec.usos) + AMOSTRAS_MIN_PRIOR_NYTHRAL)
+                    media_eff = fator_conf * media + (1.0 - fator_conf) * PRIOR_RECOMPENSA_AUTO_NYTHRAL
+                    incerteza_eff = incerteza * (0.35 + 0.65 * fator_conf)
+                    pen_to_auto = (
+                        0.08 * max(0.0, (to_res - 30.0) / 30.0)
+                        if tatica_norm != "recon_portas_ocultas_full"
+                        else 0.0
+                    )
+                else:
+                    media_eff = media
+                    incerteza_eff = incerteza
+                    pen_to_auto = 0.0
+                score = media_eff + self.alpha * incerteza_eff + bonus_tatica - pen - pen_to_auto
                 args_res = self._resolver_args_template(rec.args_template, alvo=alvo, ctx=ctx)
-                to_res = self._ajustar_timeout_por_politica(rec.timeout_sugerido_s, ctx)
                 cand = RecomendacaoFerramentaNythral(
                     ferramenta=ferr_low,
                     receita_id=rec.receita_id,
@@ -831,7 +931,7 @@ class MotorMLFerramentasNythral:
                     yield_medio=round(rec.yield_medio, 4),
                     usos=rec.usos,
                     penalidade_flags=round(pen, 4),
-                    motivo=f"LinUCB(mu={media:+.2f},ucb={self.alpha * incerteza:.2f},pen={pen:.2f})",
+                    motivo=f"LinUCB(mu={media_eff:+.2f},ucb={self.alpha * incerteza_eff:.2f},pen={pen:.2f})",
                 )
                 if melhor is None or cand.score_ucb > melhor.score_ucb:
                     melhor = cand
@@ -867,12 +967,86 @@ class MotorMLFerramentasNythral:
 
     def _aplicar_teto_receitas_ativas(self, ferramenta: str) -> List[str]:
         """
-        Garante o limite máximo de receitas ativas por ferramenta (`MAX_RECEITAS_ATIVAS_POR_FERRAMENTA = 10`),
-        arquivando (`ativa = False`) as de menor `recompensa_media` para não fragmentar o LinUCB.
+        Consolida receitas `auto_*` redundantes, limita `auto_*` ativas por ferramenta
+        (`max_receitas_auto_por_ferramenta`), contém timeouts e aplica o teto global
+        de receitas ativas por ferramenta (`MAX_RECEITAS_ATIVAS_POR_FERRAMENTA = 10`).
         """
         ferr_low = ferramenta.lower()
         arquivadas: List[str] = []
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._lock:
+            ativas = [
+                r for r in self._receitas.values()
+                if r.ativa and r.ferramenta == ferr_low
+            ]
+            # 1) Consolida receitas auto_* com mesma assinatura canônica ou porta efêmera única
+            por_assinatura: Dict[Tuple[str, ...], List[ReceitaFerramentaML]] = {}
+            assinaturas_seed = {
+                _assinatura_canonica_receita(ferr_low, r.args_template)
+                for r in ativas
+                if r.origem == "seed"
+            }
+            for r in ativas:
+                if r.origem == "seed":
+                    continue
+                teto_to = _teto_timeout_receita(r.origem, r.args_template)
+                if r.timeout_sugerido_s > teto_to:
+                    r.timeout_sugerido_s = round(teto_to, 2)
+                    r.atualizado_em = agora
+                    self._persistir_receita(r)
+                ass = _assinatura_canonica_receita(ferr_low, r.args_template)
+                if _eh_sonda_porta_efemera_unica(ferr_low, r.args_template) or ass in assinaturas_seed:
+                    r.ativa = False
+                    r.atualizado_em = agora
+                    arquivadas.append(r.receita_id)
+                    self._persistir_receita(r)
+                    continue
+                por_assinatura.setdefault(ass, []).append(r)
+
+            for grupo in por_assinatura.values():
+                if len(grupo) <= 1:
+                    continue
+                grupo.sort(
+                    key=lambda r: (
+                        float(r.recompensa_suavizada),
+                        int(r.usos),
+                        -float(r.timeout_sugerido_s),
+                        r.receita_id,
+                    ),
+                    reverse=True,
+                )
+                for dup in grupo[1:]:
+                    dup.ativa = False
+                    dup.atualizado_em = agora
+                    arquivadas.append(dup.receita_id)
+                    self._persistir_receita(dup)
+
+            # 2) Limite dedicado para receitas auto_* quando a ferramenta já possui seeds curadas
+            tem_seeds_ferr = any(
+                r.ferramenta == ferr_low and r.origem == "seed"
+                for r in self._receitas.values()
+            )
+            autos_ativas = [
+                r for r in self._receitas.values()
+                if r.ativa and r.ferramenta == ferr_low and r.origem != "seed"
+            ]
+            if tem_seeds_ferr and len(autos_ativas) > self.max_receitas_auto_por_ferramenta:
+                autos_ativas.sort(
+                    key=lambda r: (
+                        float(r.recompensa_suavizada),
+                        int(r.usos),
+                        -float(r.timeout_sugerido_s),
+                        r.receita_id,
+                    )
+                )
+                excesso_auto = len(autos_ativas) - self.max_receitas_auto_por_ferramenta
+                for vitima in autos_ativas[:excesso_auto]:
+                    vitima.ativa = False
+                    vitima.atualizado_em = agora
+                    arquivadas.append(vitima.receita_id)
+                    self._persistir_receita(vitima)
+
+            # 3) Teto global de receitas ativas por ferramenta (preserva seeds sobre auto_* de baixa evidência)
             ativas = [
                 r for r in self._receitas.values()
                 if r.ativa and r.ferramenta == ferr_low
@@ -881,20 +1055,33 @@ class MotorMLFerramentasNythral:
                 return arquivadas
             ativas.sort(
                 key=lambda r: (
-                    float(r.recompensa_media),
+                    1 if r.origem == "seed" else 0,
+                    float(r.recompensa_suavizada),
                     float(r.taxa_sucesso),
                     int(r.usos),
                     r.receita_id,
                 )
             )
             excesso = len(ativas) - self.max_receitas_por_ferramenta
-            agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             for vitima in ativas[:excesso]:
                 vitima.ativa = False
                 vitima.atualizado_em = agora
                 arquivadas.append(vitima.receita_id)
                 self._persistir_receita(vitima)
         return arquivadas
+
+    def consolidar_receitas_auto(self, ferramenta: Optional[str] = None) -> List[str]:
+        """Executa poda e consolidação de receitas `auto_*` redundantes para uma ou todas as ferramentas."""
+        with self._lock:
+            ferrs = (
+                [Path(str(ferramenta)).stem.lower()]
+                if ferramenta
+                else sorted({r.ferramenta for r in self._receitas.values() if r.ativa})
+            )
+            arquivadas_tot: List[str] = []
+            for f_nome in ferrs:
+                arquivadas_tot.extend(self._aplicar_teto_receitas_ativas(f_nome))
+            return arquivadas_tot
 
     def _atualizar_sherman_morrison(
         self,
@@ -923,9 +1110,14 @@ class MotorMLFerramentasNythral:
         rec.latencia_media_ms = rec.latencia_media_ms + (float(duracao_ms) - rec.latencia_media_ms) / n
         rec.recompensa_media = rec.recompensa_media + (float(recompensa) - rec.recompensa_media) / n
         if sucesso and duracao_ms > 0.0:
-            # Adapta timeout sugerido suavemente sem ultrapassar limites absurdos
-            alvo_to = max(10.0, min(180.0, (float(duracao_ms) / 1000.0) * 2.5 + 8.0))
-            rec.timeout_sugerido_s = round(0.8 * rec.timeout_sugerido_s + 0.2 * alvo_to, 2)
+            # Adapta timeout sugerido suavemente respeitando teto específico para receitas auto_*
+            teto_to = _teto_timeout_receita(rec.origem, rec.args_template)
+            alvo_to = max(10.0, min(teto_to, (float(duracao_ms) / 1000.0) * 2.2 + 8.0))
+            rec.timeout_sugerido_s = round(min(teto_to, 0.8 * rec.timeout_sugerido_s + 0.2 * alvo_to), 2)
+        elif rec.origem != "seed":
+            teto_to = _teto_timeout_receita(rec.origem, rec.args_template)
+            if rec.timeout_sugerido_s > teto_to:
+                rec.timeout_sugerido_s = round(teto_to, 2)
         rec.atualizado_em = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def registrar_execucao_real(
@@ -970,6 +1162,7 @@ class MotorMLFerramentasNythral:
 
         with self._lock:
             rec_alvo: Optional[ReceitaFerramentaML] = None
+            ass_tpl = _assinatura_canonica_receita(ferr_low, template)
             if receita_id and receita_id in self._receitas:
                 rec_alvo = self._receitas[receita_id]
             else:
@@ -977,8 +1170,18 @@ class MotorMLFerramentasNythral:
                     if cand.ferramenta == ferr_low and cand.args_template == template:
                         rec_alvo = cand
                         break
+                if rec_alvo is None:
+                    for cand in self._receitas.values():
+                        if cand.ferramenta == ferr_low and cand.ativa and _assinatura_canonica_receita(ferr_low, cand.args_template) == ass_tpl:
+                            rec_alvo = cand
+                            break
 
-            if rec_alvo is None and sucesso and evidencias_novas > 0:
+            if (
+                rec_alvo is None
+                and sucesso
+                and evidencias_novas > 0
+                and not _eh_sonda_porta_efemera_unica(ferr_low, template)
+            ):
                 digest = hashlib.sha256(
                     f"{ferr_low}|{' '.join(template)}".encode("utf-8")
                 ).hexdigest()[:8]
@@ -990,11 +1193,17 @@ class MotorMLFerramentasNythral:
                     prereqs_auto.append("requer_root")
                 if ferr_low in ("tcp_sonda", "probe"):
                     prereqs_auto.append("requer_porta_conhecida")
+                teto_auto = _teto_timeout_receita(origem_promocao, template)
+                if duracao_ms > 0.0:
+                    to_ini = min(teto_auto, max(12.0, (float(duracao_ms) / 1000.0) * 2.0 + 10.0))
+                    to_ini = min(to_ini, max(12.0, float(timeout_s)))
+                else:
+                    to_ini = max(12.0, min(teto_auto, float(timeout_s)))
                 rec_alvo = ReceitaFerramentaML(
                     receita_id=novo_id,
                     ferramenta=ferr_low,
                     args_template=template,
-                    timeout_sugerido_s=max(15.0, min(120.0, float(timeout_s))),
+                    timeout_sugerido_s=round(to_ini, 2),
                     prerequisitos=tuple(prereqs_auto),
                     A_inv=_identidade(DIM_CONTEXTO_NYTHRAL, 1.0),
                     b_vec=[0.0] * DIM_CONTEXTO_NYTHRAL,
@@ -1082,7 +1291,14 @@ class MotorMLFerramentasNythral:
                 if (not apenas_ativas or r.ativa)
                 and (ferr_filtro is None or r.ferramenta == ferr_filtro)
             ]
-        itens.sort(key=lambda d: (d["ferramenta"], -d["recompensa_media"], -d["usos"], d["receita_id"]))
+        itens.sort(
+            key=lambda d: (
+                d["ferramenta"],
+                -float(d.get("recompensa_suavizada", d["recompensa_media"])),
+                -d["usos"],
+                d["receita_id"],
+            )
+        )
         return itens
 
     def inspecionar_ferramenta(self, ferramenta: str) -> Dict[str, Any]:
@@ -1119,7 +1335,7 @@ class MotorMLFerramentasNythral:
             pen_ativas = sum(
                 1 for meta in self._penalidades_flag.values() if float(meta.get("penalidade", 0.0)) > 0.01
             )
-            top = sorted(ativas, key=lambda r: (r.usos, r.recompensa_media), reverse=True)[:5]
+            top = sorted(ativas, key=lambda r: (r.recompensa_suavizada, r.usos), reverse=True)[:5]
         return {
             "alpha_linucb": self.alpha,
             "teto_receitas_por_ferramenta": self.max_receitas_por_ferramenta,

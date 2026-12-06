@@ -178,7 +178,7 @@ export class MlAcademyTabController {
 
     // Card Nythral
     const nySt = ny.status || {};
-    const nyPen = ny.penalidades_flags || [];
+    const nyPen = (ny.penalidades_flags || []).filter((p) => Number(p && p.penalidade) > 0);
     triadeGrid.appendChild(
       el(
         "div",
@@ -287,7 +287,7 @@ export class MlAcademyTabController {
           el(
             "div",
             { className: "chart-box" },
-            el("div", { className: "chart-caption" }, el("span", { text: "Eixo X: Probabilidade Prevista · Eixo Y: Detecção Real (0 ou 1)" }), el("span", { text: `${mpExps.length} episódios` })),
+            el("div", { className: "chart-caption" }, el("span", { text: "Eixo X: P(prev) · Eixo Y: Real (0/1) · Curva âmbar: 5 faixas vs ideal" }), el("span", { text: `${mpExps.length} episódios` })),
             renderCalibrationScatterSVG(mpExps, { height: 165 })
           ),
           this._renderTable(

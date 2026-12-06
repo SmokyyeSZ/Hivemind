@@ -2437,23 +2437,43 @@ class TerminalToolHarness:
             aceita_alvo_posicional=False,
         )
 
-    @staticmethod
-    def _validar_caminho_lexico_lab(caminho_relativo: str) -> Path:
-        """Valida sintaxe e confinamento léxico de `caminho_relativo` sem tocar o disco."""
+    def _validar_caminho_lexico_lab(self, caminho_relativo: str) -> Path:
+        """Valida sintaxe e confinamento léxico/realpath de `caminho_relativo` sem criar diretórios."""
         raw = str(caminho_relativo or "").strip()
         if not raw:
             raise ValueError("Caminho vazio não permitido em escritor_lab.")
         if any(ch in raw for ch in ("\x00", "\r", "\n")):
             raise ValueError("Caracteres de controle proibidos no caminho do artefato.")
         norm = raw.replace("\\", "/")
-        if norm.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", norm):
+        if norm.startswith("~"):
             raise PermissionError(
                 f"Caminho absoluto/fora do laboratório vetado em escritor_lab: {caminho_relativo!r}"
             )
+        if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+            p_abs = Path(raw)
+            if ".." in p_abs.parts:
+                raise PermissionError(
+                    f"Travessia de diretório ('..') vetada em escritor_lab: {caminho_relativo!r}"
+                )
+            raiz_art = self.obter_diretorio_artefatos_lab()
+            if raiz_art.is_symlink():
+                raise PermissionError(f"Raiz Artefatos_Lab não pode ser symlink: {raiz_art}")
+            raiz_res = Path(os.path.realpath(str(raiz_art))).resolve()
+            dest_res = Path(os.path.realpath(str(p_abs))).resolve()
+            if dest_res == raiz_res or not dest_res.is_relative_to(raiz_res):
+                raise PermissionError(
+                    f"Caminho absoluto/fora do laboratório vetado em escritor_lab: {caminho_relativo!r}"
+                )
+            return dest_res.relative_to(raiz_res)
         while norm.startswith("./"):
             norm = norm[2:]
-        if norm.startswith("Artefatos_Lab/") and len(norm) > len("Artefatos_Lab/"):
-            norm = norm[len("Artefatos_Lab/"):]
+        norm_low = norm.lower()
+        if norm_low in ("artefatos_lab", "artefatos_lab/"):
+            raise ValueError(
+                f"Caminho aponta para a raiz Artefatos_Lab sem nome de arquivo: {caminho_relativo!r}"
+            )
+        if norm_low.startswith("artefatos_lab/") and len(norm) > len("artefatos_lab/"):
+            norm = norm[len("artefatos_lab/"):]
         rel_path = Path(norm)
         if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
             raise PermissionError(
@@ -2469,7 +2489,7 @@ class TerminalToolHarness:
         os.makedirs(raiz_art, mode=0o750, exist_ok=True)
         if raiz_art.is_symlink():
             raise PermissionError(f"Raiz Artefatos_Lab não pode ser symlink: {raiz_art}")
-        raiz_res = raiz_art.resolve()
+        raiz_res = Path(os.path.realpath(str(raiz_art))).resolve()
 
         cur = raiz_art
         for parte in rel_path.parts[:-1]:
@@ -2485,7 +2505,7 @@ class TerminalToolHarness:
         if destino.exists() and destino.is_dir():
             raise ValueError(f"Destino é um diretório existente: {destino}")
 
-        destino_res = destino.resolve()
+        destino_res = Path(os.path.realpath(str(destino))).resolve()
         if destino_res == raiz_res or not destino_res.is_relative_to(raiz_res):
             raise PermissionError(
                 f"Destino resolvido escapou de Artefatos_Lab: {destino_res}"

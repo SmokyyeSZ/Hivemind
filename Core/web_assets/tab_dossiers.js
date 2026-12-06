@@ -460,12 +460,21 @@ export class DossiersTabController {
       const coms = fp.comentarios_dev || [];
       const refsInt = fp.referencias_internas || [];
 
+      const rotasDesc = Array.isArray(sw.rotas_descobertas) ? sw.rotas_descobertas : [];
+      const count2xxRotas = rotasDesc.filter((r) => {
+        const st = Number(r && r.status_http);
+        return st >= 200 && st < 300;
+      }).length;
+      const count403Rotas = rotasDesc.filter((r) => Number(r && r.status_http) === 403).length;
+      const count2xx = Math.max(Number(sw.http_2xx_count || 0), count2xxRotas);
+      const count403 = Math.max(Number(sw.http_403_count || 0), count403Rotas);
+
       const cardBody = el("div", { className: "panel-body tab-container" });
       cardBody.appendChild(
         el(
           "div",
           { className: "kpi-grid" },
-          this._kpi("Rotas Testadas", sw.rotas_testadas || 0, `2xx=${sw.http_2xx_count || 0} · 403=${sw.http_403_count || 0}`),
+          this._kpi("Rotas Testadas", sw.rotas_testadas || 0, `2xx=${count2xx} · 403=${count403}`),
           this._kpi("Endpoints JS", jsEps.length, "extração passiva"),
           this._kpi("Formulários", forms.length, `${(fp.parametros_entrada || []).length} parâmetros`),
           this._kpi("Tokens Redigidos", tokens.length, "Regra 4 / OPSEC")

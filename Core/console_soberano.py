@@ -4075,7 +4075,7 @@ class ProcessadorSoberanoMotherMind:
         caminho_proposto: str,
         harness: Optional[TerminalToolHarness] = None,
     ) -> Optional[str]:
-        """Valida confinamento léxico/symlink de `escritor_lab` em `Artefatos_Lab/` sem criar diretórios."""
+        """Valida confinamento estrito (léxico + realpath/resolve + anti-symlink) em `Artefatos_Lab/`."""
         raw = str(caminho_proposto or "").strip()
         if not raw:
             return None
@@ -4084,41 +4084,71 @@ class ProcessadorSoberanoMotherMind:
                 f"[SCOPE-VETO] Caminho inválido com caracteres de controle vetado em escritor_lab: {raw!r}"
             )
         norm = raw.replace("\\", "/")
-        if norm.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", norm):
+        if norm.startswith("~"):
             return (
                 f"[SCOPE-VETO] Caminho absoluto ou externo ao laboratório vetado em escritor_lab: {raw!r}"
             )
-        while norm.startswith("./"):
-            norm = norm[2:]
-        if norm.startswith("Artefatos_Lab/") and len(norm) > len("Artefatos_Lab/"):
-            norm = norm[len("Artefatos_Lab/"):]
-        rel_path = Path(norm)
-        if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
-            return (
-                f"[SCOPE-VETO] Travessia de diretório ('..') fora de Artefatos_Lab vetada: {raw!r}"
-            )
+        eh_abs = norm.startswith("/") or bool(re.match(r"^[A-Za-z]:", norm))
+        if eh_abs:
+            if harness is None or not hasattr(harness, "obter_diretorio_artefatos_lab"):
+                return (
+                    f"[SCOPE-VETO] Caminho absoluto ou externo ao laboratório vetado em escritor_lab: {raw!r}"
+                )
+            p_abs = Path(raw)
+            if ".." in p_abs.parts:
+                return (
+                    f"[SCOPE-VETO] Travessia de diretório ('..') fora de Artefatos_Lab vetada: {raw!r}"
+                )
+            raiz_art = harness.obter_diretorio_artefatos_lab()
+            if raiz_art.is_symlink():
+                return f"[SCOPE-VETO] Raiz Artefatos_Lab inválida (symlink): {raiz_art}"
+            try:
+                raiz_res = Path(os.path.realpath(str(raiz_art))).resolve()
+                destino_res = Path(os.path.realpath(str(p_abs))).resolve()
+            except OSError as exc:
+                return f"[SCOPE-VETO] Falha ao validar confinamento de escritor_lab: {exc}"
+            if destino_res == raiz_res or not destino_res.is_relative_to(raiz_res):
+                return (
+                    f"[SCOPE-VETO] Caminho absoluto ou externo ao laboratório vetado em escritor_lab: {raw!r}"
+                )
+            rel_path = destino_res.relative_to(raiz_res)
+        else:
+            while norm.startswith("./"):
+                norm = norm[2:]
+            norm_low = norm.lower()
+            if norm_low in ("artefatos_lab", "artefatos_lab/"):
+                return (
+                    f"[SCOPE-VETO] Caminho aponta para a raiz Artefatos_Lab sem nome de arquivo: {raw!r}"
+                )
+            if norm_low.startswith("artefatos_lab/") and len(norm) > len("artefatos_lab/"):
+                norm = norm[len("artefatos_lab/"):]
+            rel_path = Path(norm)
+            if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+                return (
+                    f"[SCOPE-VETO] Travessia de diretório ('..') fora de Artefatos_Lab vetada: {raw!r}"
+                )
+
         if harness is not None and hasattr(harness, "obter_diretorio_artefatos_lab"):
             raiz_art = harness.obter_diretorio_artefatos_lab()
             if raiz_art.is_symlink():
                 return f"[SCOPE-VETO] Raiz Artefatos_Lab inválida (symlink): {raiz_art}"
-            if raiz_art.exists():
-                cur = raiz_art
-                for parte in rel_path.parts[:-1]:
-                    if not parte or parte in (".", ".."):
-                        return f"[SCOPE-VETO] Segmento inválido em escritor_lab: {parte!r}"
-                    cur = cur / parte
-                    if cur.is_symlink():
-                        return f"[SCOPE-VETO] Symlink não permitido no caminho de escritor_lab: {cur}"
-                destino = cur / rel_path.parts[-1]
-                if destino.is_symlink():
-                    return f"[SCOPE-VETO] Destino symlink não permitido em escritor_lab: {destino}"
-                try:
-                    raiz_res = raiz_art.resolve()
-                    destino_res = destino.resolve()
-                    if destino_res == raiz_res or not destino_res.is_relative_to(raiz_res):
-                        return f"[SCOPE-VETO] Destino resolvido escapou de Artefatos_Lab: {destino_res}"
-                except OSError as exc:
-                    return f"[SCOPE-VETO] Falha ao validar confinamento de escritor_lab: {exc}"
+            cur = raiz_art
+            for parte in rel_path.parts[:-1]:
+                if not parte or parte in (".", ".."):
+                    return f"[SCOPE-VETO] Segmento inválido em escritor_lab: {parte!r}"
+                cur = cur / parte
+                if cur.is_symlink():
+                    return f"[SCOPE-VETO] Symlink não permitido no caminho de escritor_lab: {cur}"
+            destino = cur / rel_path.parts[-1]
+            if destino.is_symlink():
+                return f"[SCOPE-VETO] Destino symlink não permitido em escritor_lab: {destino}"
+            try:
+                raiz_res = Path(os.path.realpath(str(raiz_art))).resolve()
+                destino_res = Path(os.path.realpath(str(destino))).resolve()
+                if destino_res == raiz_res or not destino_res.is_relative_to(raiz_res):
+                    return f"[SCOPE-VETO] Destino resolvido escapou de Artefatos_Lab: {destino_res}"
+            except OSError as exc:
+                return f"[SCOPE-VETO] Falha ao validar confinamento de escritor_lab: {exc}"
         return None
 
     def _executar_validador_controlado_terminal(
@@ -4689,6 +4719,10 @@ class ProcessadorSoberanoMotherMind:
                 i += 1
         if not caminho and pos:
             caminho = pos[0].strip()
+        if not caminho:
+            alvo_fallback = str(getattr(passo, "alvo_recurso", "") or "").strip()
+            if alvo_fallback and alvo_fallback.lower() not in ("local", "alvo_indefinido"):
+                caminho = alvo_fallback
         if not conteudo and len(pos) > 1:
             conteudo = pos[1]
         return caminho, conteudo, modo or "sobrescrever"
@@ -5936,13 +5970,13 @@ class ProcessadorSoberanoMotherMind:
             cont_sub = ""
             modo_sub = "sobrescrever"
             if eh_lab_sub:
-                alvo_sub_eff = str(alvo_sub or "local").strip() or "local"
+                alvo_sub_eff = "local"
                 passo_tmp_lab = PassoPlanoCognitivo(
                     passo_idx=passo.passo_idx,
                     modo="EXECUTAR_PASSO",
                     ferramenta="escritor_lab",
                     args=args_sub,
-                    alvo_recurso=alvo_sub_eff,
+                    alvo_recurso=str(alvo_sub or "local").strip() or "local",
                     porta=None,
                     dominio=DominioOperacional.CLI_TERMINAL,
                     justificativa="",
@@ -5954,14 +5988,15 @@ class ProcessadorSoberanoMotherMind:
                 )
                 cam_sub, cont_sub, modo_sub = self._extrair_params_escritor_lab(passo_tmp_lab)
 
-            veto = self._validar_escopo_passo(
-                alvo_proposto=alvo_sub,
-                escopo_pinado=escopo_pinado,
-                args_propostos=() if eh_lab_sub else args_sub,
-                veio_apos_observacao=veio_apos_observacao,
-            )
-            if veto is None and eh_lab_sub:
+            if eh_lab_sub:
                 veto = self._validar_escopo_escritor_lab(cam_sub, harness=harness)
+            else:
+                veto = self._validar_escopo_passo(
+                    alvo_proposto=alvo_sub,
+                    escopo_pinado=escopo_pinado,
+                    args_propostos=args_sub,
+                    veio_apos_observacao=veio_apos_observacao,
+                )
             if veto is not None:
                 self._auditar_soberania(
                     "MOTHER_SCOPE_VETO",
@@ -7281,15 +7316,16 @@ class ProcessadorSoberanoMotherMind:
 
             # modo == "EXECUTAR_PASSO"
             ferr_passo_low = str(passo.ferramenta or "").strip().lower()
-            veto_scope = self._validar_escopo_passo(
-                alvo_proposto=passo.alvo_recurso,
-                escopo_pinado=escopo_pinado,
-                args_propostos=() if ferr_passo_low == "escritor_lab" else passo.args,
-                veio_apos_observacao=(passos_executados > 0),
-            )
-            if veto_scope is None and ferr_passo_low == "escritor_lab":
+            if ferr_passo_low == "escritor_lab":
                 cam_lab_sc, _, _ = self._extrair_params_escritor_lab(passo)
                 veto_scope = self._validar_escopo_escritor_lab(cam_lab_sc, harness=harness)
+            else:
+                veto_scope = self._validar_escopo_passo(
+                    alvo_proposto=passo.alvo_recurso,
+                    escopo_pinado=escopo_pinado,
+                    args_propostos=passo.args,
+                    veio_apos_observacao=(passos_executados > 0),
+                )
             if veto_scope is not None:
                 self._auditar_soberania(
                     "MOTHER_SCOPE_VETO",
@@ -7391,7 +7427,7 @@ class ProcessadorSoberanoMotherMind:
 
             if ferr_passo_low == "escritor_lab":
                 cam_lab, cont_lab, modo_lab = self._extrair_params_escritor_lab(passo)
-                alvo_lab = str(passo.alvo_recurso or alvo_missao or "local").strip() or "local"
+                alvo_lab = "local"
                 argv_lab = ("escritor_lab", "--caminho", cam_lab, "--modo", modo_lab)
                 pre_lab = self.executar_pre_testes_passivos(
                     ferramenta="escritor_lab",

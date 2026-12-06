@@ -945,6 +945,44 @@ class EndpointExterno:
     superficie_web_resumo: Optional[Dict[str, Any]] = None
     estado_porta: str = "open"
 
+    @staticmethod
+    def _enriquecer_superficie_web_resumo(
+        raw_sw: Optional[Mapping[str, Any]],
+        achados_seguranca: Sequence[str] = (),
+    ) -> Optional[Dict[str, Any]]:
+        if not isinstance(raw_sw, Mapping):
+            return None
+        sw = dict(raw_sw)
+        rotas = sw.get("rotas_descobertas")
+        c2xx_rotas = 0
+        c403_rotas = 0
+        if isinstance(rotas, Sequence) and not isinstance(rotas, (str, bytes)):
+            for rt in rotas:
+                if isinstance(rt, Mapping):
+                    try:
+                        st = int(rt.get("status_http") or 0)
+                    except (TypeError, ValueError):
+                        st = 0
+                    if 200 <= st < 300:
+                        c2xx_rotas += 1
+                    elif st == 403:
+                        c403_rotas += 1
+        c2xx_cur = int(sw.get("http_2xx_count") or 0)
+        c403_cur = int(sw.get("http_403_count") or 0)
+        if c2xx_cur == 0 and c2xx_rotas == 0:
+            ach_all = list(sw.get("achados_web") or ()) + list(achados_seguranca or ())
+            c2xx_ach = sum(1 for a in ach_all if re.search(r"\bHTTP\s+2\d{2}\b", str(a), re.IGNORECASE))
+            c2xx_rotas = max(c2xx_rotas, c2xx_ach)
+        if c403_cur == 0 and c403_rotas == 0:
+            ach_all = list(sw.get("achados_web") or ()) + list(achados_seguranca or ())
+            c403_ach = sum(1 for a in ach_all if re.search(r"\bHTTP\s+403\b", str(a), re.IGNORECASE))
+            c403_rotas = max(c403_rotas, c403_ach)
+        sw["http_2xx_count"] = max(c2xx_cur, c2xx_rotas)
+        sw["http_403_count"] = max(c403_cur, c403_rotas)
+        if "waf_detectado" not in sw:
+            sw["waf_detectado"] = False
+        return sw
+
     def to_dict(self) -> Dict[str, Any]:
         res: Dict[str, Any] = {
             "proto": self.proto,
@@ -957,10 +995,9 @@ class EndpointExterno:
             "detalhes_tls": list(self.detalhes_tls),
             "rotas_web_descobertas": list(self.rotas_web_descobertas),
             "stack_web": list(self.stack_web),
-            "superficie_web_resumo": (
-                dict(self.superficie_web_resumo)
-                if isinstance(self.superficie_web_resumo, Mapping)
-                else None
+            "superficie_web_resumo": self._enriquecer_superficie_web_resumo(
+                self.superficie_web_resumo,
+                self.achados_seguranca,
             ),
             "estado_porta": str(self.estado_porta or "open").lower(),
         }
@@ -968,8 +1005,11 @@ class EndpointExterno:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "EndpointExterno":
-        raw_sw = raw.get("superficie_web_resumo")
-        sw_dict = dict(raw_sw) if isinstance(raw_sw, Mapping) else None
+        achados = tuple(str(x) for x in raw.get("achados_seguranca", ()))
+        sw_dict = cls._enriquecer_superficie_web_resumo(
+            raw.get("superficie_web_resumo"),
+            achados,
+        )
         return cls(
             proto=str(raw.get("proto", "tcp")),
             porta=int(raw.get("porta", 0)),
@@ -977,7 +1017,7 @@ class EndpointExterno:
             versao=str(raw.get("versao", "")),
             banner=str(raw.get("banner", "")),
             origem_ferramenta=str(raw.get("origem_ferramenta", "")),
-            achados_seguranca=tuple(str(x) for x in raw.get("achados_seguranca", ())),
+            achados_seguranca=achados,
             detalhes_tls=tuple(str(x) for x in raw.get("detalhes_tls", ())),
             rotas_web_descobertas=tuple(str(x) for x in raw.get("rotas_web_descobertas", ())),
             stack_web=tuple(str(x) for x in raw.get("stack_web", ())),

@@ -57,8 +57,13 @@ try:
         DIM_CONTEXTO_MURPHY,
         DIM_OCULTA_MURPHY,
         MotorMLOpsecMurphy,
+        _chave_prior_de_vetor,
     )
-    from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
+    from Core.ml_nythral_ferramentas import (
+        MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
+        MotorMLFerramentasNythral,
+        calcular_recompensa_suavizada,
+    )
     from Core.ml_yuki_taticas import (
         CATALOGO_TATICAS_REDTEAM,
         DIM_ESTADO_YUKI,
@@ -109,8 +114,13 @@ except ImportError:
         DIM_CONTEXTO_MURPHY,
         DIM_OCULTA_MURPHY,
         MotorMLOpsecMurphy,
+        _chave_prior_de_vetor,
     )
-    from ml_nythral_ferramentas import MotorMLFerramentasNythral  # type: ignore
+    from ml_nythral_ferramentas import (  # type: ignore
+        MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
+        MotorMLFerramentasNythral,
+        calcular_recompensa_suavizada,
+    )
     from ml_yuki_taticas import (  # type: ignore
         CATALOGO_TATICAS_REDTEAM,
         DIM_ESTADO_YUKI,
@@ -263,18 +273,19 @@ def _hidratar_yuki_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[MotorML
                 alpha = float(r[3] or 1.5)
                 beta = float(r[4] or 1.5)
                 soma_r = float(r[5] or 0.0)
-                yuki._transicoes[(ant, prox)] = {
+                st_tr = {
                     "usos": usos,
                     "alpha": alpha,
                     "beta": beta,
                     "soma_recompensa": soma_r,
                 }
+                yuki._transicoes[(ant, prox)] = st_tr
                 transicoes_lista.append(
                     {
                         "de": ant,
                         "para": prox,
                         "usos": int(usos),
-                        "p_bayes": round(alpha / max(1e-6, alpha + beta), 4),
+                        "p_bayes": round(MotorMLTaticasYuki.calcular_p_bayes_transicao(ant, prox, st_tr), 4),
                         "recompensa_media": round(soma_r / max(1.0, usos), 4) if usos > 0 else 0.0,
                         "atualizado_em": str(r[6] or ""),
                     }
@@ -344,6 +355,8 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
             if ativa:
                 total_usos += usos
                 total_sucessos += suc
+            rec_med = round(float(r[11] or 0.0), 4)
+            origem_rec = str(r[13] or "")
             item = {
                 "receita_id": str(r[0]),
                 "ferramenta": str(r[1]),
@@ -355,9 +368,10 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
                 "taxa_sucesso": round(float(suc) / float(usos), 4) if usos > 0 else 0.0,
                 "yield_medio": round(float(r[9] or 0.0), 3),
                 "latencia_media_ms": round(float(r[10] or 0.0), 1),
-                "recompensa_media": round(float(r[11] or 0.0), 4),
+                "recompensa_media": rec_med,
+                "recompensa_suavizada": calcular_recompensa_suavizada(rec_med, usos, origem_rec),
                 "ativa": ativa,
-                "origem": str(r[13] or ""),
+                "origem": origem_rec,
                 "atualizado_em": str(r[14] or ""),
             }
             if ativa:
@@ -365,16 +379,28 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
             else:
                 receitas_arquivadas.append(item)
 
+        receitas_ativas.sort(
+            key=lambda it: (
+                -float(it.get("recompensa_suavizada", it["recompensa_media"])),
+                -int(it["usos"]),
+                str(it["receita_id"]),
+            )
+        )
+
     if "ml_nythral_flag_penalidades" in tabs:
         rows_p = conn.execute(
             """
             SELECT ferramenta, flag, contexto_tag, falhas, sucessos, penalidade, ultima_causa, atualizado_em
             FROM ml_nythral_flag_penalidades
+            WHERE penalidade > 0
             ORDER BY penalidade DESC, falhas DESC
             LIMIT 80
             """
         ).fetchall()
         for r in rows_p:
+            pen_val = round(float(r[5] or 0.0), 3)
+            if pen_val <= 0.0:
+                continue
             penalidades.append(
                 {
                     "ferramenta": str(r[0]),
@@ -382,7 +408,7 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
                     "contexto": str(r[2]),
                     "falhas": int(r[3] or 0),
                     "sucessos": int(r[4] or 0),
-                    "penalidade": round(float(r[5] or 0.0), 3),
+                    "penalidade": pen_val,
                     "ultima_causa": str(r[6] or ""),
                     "atualizado_em": str(r[7] or ""),
                 }
@@ -392,10 +418,10 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
     status = {
         "receitas_ativas": len(receitas_ativas),
         "receitas_arquivadas": len(receitas_arquivadas),
-        "teto_receitas_por_ferramenta": 6,
+        "teto_receitas_por_ferramenta": MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
         "total_execucoes_aprendidas": total_usos,
         "taxa_sucesso_global": taxa_ok,
-        "penalidades_flags_ativas": sum(1 for p in penalidades if float(p["penalidade"]) > 0.0),
+        "penalidades_flags_ativas": len(penalidades),
         "matrizes_finitas": matrizes_finitas,
     }
     return {
@@ -469,10 +495,10 @@ def _hidratar_murphy_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[Motor
     if "ml_murphy_experiencias" in tabs:
         rows_e = conn.execute(
             """
-            SELECT id, ferramenta, tatica_id, alvo, perfil_opsec, prob_prevista, deteccao_real, sinais_json, criado_em
+            SELECT id, ferramenta, tatica_id, alvo, perfil_opsec, prob_prevista, deteccao_real, sinais_json, criado_em, contexto_json
             FROM ml_murphy_experiencias
             ORDER BY id DESC
-            LIMIT 80
+            LIMIT 200
             """
         ).fetchall()
         for r in reversed(rows_e):
@@ -480,6 +506,11 @@ def _hidratar_murphy_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[Motor
             y_real = float(r[6] or 0.0)
             brier_ep = (p_prev - y_real) ** 2
             murphy._brier_recentes.append(brier_ep)
+            vec_raw = _json_loads_seguro(r[9], [])
+            if isinstance(vec_raw, list) and len(vec_raw) == DIM_CONTEXTO_MURPHY:
+                vec_f = [float(v) for v in vec_raw]
+                murphy._replay_buffer.append((vec_f, y_real))
+                murphy._replay_chaves_prior.append(_chave_prior_de_vetor(str(r[1] or "generica"), vec_f))
             experiencias.append(
                 {
                     "id": int(r[0]),
@@ -496,6 +527,7 @@ def _hidratar_murphy_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[Motor
             )
         if len(murphy._brier_recentes) > 40:
             murphy._brier_recentes = murphy._brier_recentes[-40:]
+        murphy._recalibrar_platt_online()
 
     if "ml_murphy_auditorias" in tabs:
         row_cnt = conn.execute(

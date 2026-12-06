@@ -308,11 +308,11 @@ export function renderLabsEvolutionSVG(rodadas, { width = 620, height = 190 } = 
   return svg;
 }
 
-/** Dispersão de Calibração Murphy: P(detecção) prevista (X) vs Detecção Real (Y). */
+/** Dispersão de Calibração Murphy: P(detecção) prevista (X) vs Detecção Real (Y) + curva por faixas (bins). */
 export function renderCalibrationScatterSVG(experiencias, { width = 360, height = 170 } = {}) {
   const padL = 36;
   const padR = 16;
-  const padT = 14;
+  const padT = 24;
   const padB = 24;
   const svg = svgEl("svg", {
     className: "chart-svg",
@@ -340,7 +340,7 @@ export function renderCalibrationScatterSVG(experiencias, { width = 360, height 
   const xOf = (p) => padL + Math.max(0, Math.min(1, p)) * plotW;
   const yOf = (y) => padT + plotH - Math.max(0, Math.min(1, y)) * plotH;
 
-  // Moldura + diagonal y = x (calibração perfeita)
+  // Moldura + grades de faixas (bins de 0.2) + diagonal y = x (calibração ideal)
   svg.appendChild(
     svgEl("rect", {
       x: padL,
@@ -352,6 +352,19 @@ export function renderCalibrationScatterSVG(experiencias, { width = 360, height 
       "stroke-width": "1",
     })
   );
+  for (const edge of [0.2, 0.4, 0.6, 0.8]) {
+    svg.appendChild(
+      svgEl("line", {
+        x1: xOf(edge).toFixed(1),
+        y1: padT,
+        x2: xOf(edge).toFixed(1),
+        y2: padT + plotH,
+        stroke: "#1d1433",
+        "stroke-width": "0.8",
+        "stroke-dasharray": "2,3",
+      })
+    );
+  }
   svg.appendChild(
     svgEl("line", {
       x1: xOf(0),
@@ -359,12 +372,12 @@ export function renderCalibrationScatterSVG(experiencias, { width = 360, height 
       x2: xOf(1),
       y2: yOf(1),
       stroke: "#4c3575",
-      "stroke-width": "1",
+      "stroke-width": "1.1",
       "stroke-dasharray": "4,4",
     })
   );
 
-  for (const t of [0, 0.5, 1]) {
+  for (const t of [0, 0.2, 0.4, 0.6, 0.8, 1]) {
     svg.appendChild(
       svgEl("text", {
         x: xOf(t).toFixed(1),
@@ -372,10 +385,12 @@ export function renderCalibrationScatterSVG(experiencias, { width = 360, height 
         "text-anchor": "middle",
         fill: "#7c759a",
         "font-family": "monospace",
-        "font-size": "9.5",
+        "font-size": "9",
         text: t.toFixed(1),
       })
     );
+  }
+  for (const t of [0, 0.5, 1]) {
     svg.appendChild(
       svgEl("text", {
         x: padL - 6,
@@ -389,11 +404,26 @@ export function renderCalibrationScatterSVG(experiencias, { width = 360, height 
     );
   }
 
+  // Pontos crus individuais (0 ou 1) + agregação em 5 faixas de 0.2
+  const binCount = 5;
+  const bins = Array.from({ length: binCount }, (_, bi) => ({
+    lo: bi / binCount,
+    hi: (bi + 1) / binCount,
+    sumP: 0,
+    sumY: 0,
+    n: 0,
+  }));
+
   experiencias.forEach((exp, idx) => {
-    const p = Number(exp.prob_prevista || 0);
-    const y = Number(exp.deteccao_real || 0);
+    const p = Math.max(0, Math.min(1, Number(exp.prob_prevista || 0)));
+    const y = Math.max(0, Math.min(1, Number(exp.deteccao_real || 0)));
+    const bi = Math.min(binCount - 1, Math.floor(p * binCount));
+    bins[bi].sumP += p;
+    bins[bi].sumY += y;
+    bins[bi].n += 1;
+
     // Pequeno deslocamento determinístico vertical quando y=0/1 para evitar empilhamento invisível
-    const jitter = ((idx % 5) - 2) * 2.2;
+    const jitter = ((idx % 5) - 2) * 2.0;
     const cx = xOf(p);
     const cy = Math.max(padT + 4, Math.min(padT + plotH - 4, yOf(y) + jitter));
     const cor = y >= 0.5 ? "#ef4444" : "#10b981";
@@ -403,11 +433,11 @@ export function renderCalibrationScatterSVG(experiencias, { width = 360, height 
         {
           cx: cx.toFixed(1),
           cy: cy.toFixed(1),
-          r: "3.4",
+          r: "2.9",
           fill: cor,
-          "fill-opacity": "0.82",
+          "fill-opacity": "0.62",
           stroke: "#07060d",
-          "stroke-width": "0.8",
+          "stroke-width": "0.7",
         },
         svgEl("title", {
           text: `#${exp.id} ${exp.ferramenta} (${exp.perfil_opsec}) · P(prev)=${p.toFixed(3)} · Real=${y.toFixed(1)} · Brier=${Number(exp.brier_ep || 0).toFixed(3)}`,
@@ -415,6 +445,100 @@ export function renderCalibrationScatterSVG(experiencias, { width = 360, height 
       )
     );
   });
+
+  // Curva de calibração agrupada por faixas (bins) comparável diretamente à diagonal tracejada
+  const activeBins = bins
+    .filter((b) => b.n > 0)
+    .map((b) => ({
+      ...b,
+      meanP: b.sumP / b.n,
+      meanY: b.sumY / b.n,
+    }));
+
+  if (activeBins.length >= 2) {
+    const pathD = activeBins
+      .map((b, i) => `${i === 0 ? "M" : "L"}${xOf(b.meanP).toFixed(1)},${yOf(b.meanY).toFixed(1)}`)
+      .join(" ");
+    svg.appendChild(
+      svgEl("path", {
+        className: "murphy-calib-bin-curve",
+        d: pathD,
+        fill: "none",
+        stroke: "#f59e0b",
+        "stroke-width": "2.2",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      })
+    );
+  }
+
+  activeBins.forEach((b) => {
+    const bx = xOf(b.meanP);
+    const by = yOf(b.meanY);
+    const delta = b.meanY - b.meanP;
+    const deltaTxt = `${delta >= 0 ? "+" : ""}${delta.toFixed(3)}`;
+    const hiCh = b.hi >= 1.0 ? "]" : ")";
+    svg.appendChild(
+      svgEl(
+        "circle",
+        {
+          className: "murphy-calib-bin-point",
+          cx: bx.toFixed(1),
+          cy: by.toFixed(1),
+          r: "4.6",
+          fill: "#0a0914",
+          stroke: "#f59e0b",
+          "stroke-width": "2.1",
+        },
+        svgEl("title", {
+          text: `Faixa [${b.lo.toFixed(1)}, ${b.hi.toFixed(1)}${hiCh}: n=${b.n} · P(média)=${b.meanP.toFixed(3)} · Real=${b.meanY.toFixed(3)} (Δ=${deltaTxt})`,
+        })
+      )
+    );
+  });
+
+  // Legenda compacta acima da moldura (DOM SVG puro, zero sobreposição com pontos)
+  svg.appendChild(
+    svgEl("line", {
+      x1: (padL + 4).toFixed(1),
+      y1: "11.0",
+      x2: (padL + 18).toFixed(1),
+      y2: "11.0",
+      stroke: "#f59e0b",
+      "stroke-width": "2.2",
+    })
+  );
+  svg.appendChild(
+    svgEl("text", {
+      x: (padL + 22).toFixed(1),
+      y: "14.0",
+      fill: "#fcd34d",
+      "font-family": "monospace",
+      "font-size": "8.8",
+      text: "Curva 5 faixas",
+    })
+  );
+  svg.appendChild(
+    svgEl("line", {
+      x1: (padL + 108).toFixed(1),
+      y1: "11.0",
+      x2: (padL + 122).toFixed(1),
+      y2: "11.0",
+      stroke: "#4c3575",
+      "stroke-width": "1.2",
+      "stroke-dasharray": "3,2",
+    })
+  );
+  svg.appendChild(
+    svgEl("text", {
+      x: (padL + 126).toFixed(1),
+      y: "14.0",
+      fill: "#9c94bd",
+      "font-family": "monospace",
+      "font-size": "8.8",
+      text: "Ideal y=x",
+    })
+  );
 
   return svg;
 }

@@ -599,6 +599,29 @@ class MotorMLTaticasYuki:
         """Entropia de Shannon H(pi) em nats (>= 0)."""
         return round(-sum(p * math.log(max(1e-12, p)) for p in probs if p > 0.0), 6)
 
+    @staticmethod
+    def calcular_p_bayes_transicao(
+        tatica_anterior: str,
+        tatica_proxima: str,
+        st: Mapping[str, float],
+    ) -> float:
+        """
+        Calcula P(Bayes) da transição com amortecimento progressivo para auto-loops
+        repetidos (`A -> A`) cuja recompensa média histórica seja negativa.
+        """
+        alpha = float(st.get("alpha", 1.5) or 1.5)
+        beta = float(st.get("beta", 1.5) or 1.5)
+        p_base = alpha / max(1e-6, alpha + beta)
+        ant = str(tatica_anterior or "").strip()
+        prox = str(tatica_proxima or "").strip()
+        usos = float(st.get("usos", 0.0) or 0.0)
+        if ant and ant == prox and usos >= 2.0:
+            r_med = float(st.get("soma_recompensa", 0.0) or 0.0) / max(1.0, usos)
+            if r_med < 0.0:
+                fator_loop = math.exp(-min(4.0, (abs(r_med) * 4.5) + 0.08 * usos))
+                return max(0.005, min(1.0, p_base * fator_loop))
+        return max(0.0, min(1.0, p_base))
+
     def _calcular_priors_e_transicoes(self, estado: EstadoSituacionalAlvo) -> Tuple[List[float], List[str]]:
         """Combina priors situacionais de Red Team com a Matriz de Transição Bayesiana."""
         t_ant = str(estado.tatica_anterior or "INICIO").strip() or "INICIO"
@@ -695,13 +718,19 @@ class MotorMLTaticasYuki:
                 else:
                     sc -= 2.4
 
-            # Transição Bayesiana P(ganho | t_ant -> tid)
+            # Transição Bayesiana P(ganho | t_ant -> tid) com penalização de auto-loop negativo
             tr = self._transicoes.get((t_ant, tid))
             if tr is not None:
-                p_bayes = float(tr["alpha"]) / max(1e-6, float(tr["alpha"]) + float(tr["beta"]))
+                p_bayes = self.calcular_p_bayes_transicao(t_ant, tid, tr)
                 sc += (p_bayes - 0.5) * 1.8
                 if p_bayes >= 0.65:
                     m_tags.append(f"trans={p_bayes:.2f}")
+                usos_tr = float(tr.get("usos", 0.0) or 0.0)
+                if t_ant == tid and usos_tr >= 2.0:
+                    r_med_tr = float(tr.get("soma_recompensa", 0.0) or 0.0) / max(1.0, usos_tr)
+                    if r_med_tr < 0.0:
+                        sc -= min(2.5, 1.0 + abs(r_med_tr) * 3.0 + 0.08 * usos_tr)
+                        m_tags.append("auto_loop_neg")
 
             if tid in ja_exec:
                 sc -= 1.15
@@ -772,8 +801,17 @@ class MotorMLTaticasYuki:
                 p_comb = 0.0
             else:
                 p_comb = (1.0 - w_mlp) * probs_bayes[idx] + w_mlp * probs_mlp[idx]
-                # Amortecimento pós-fusão para táticas já executadas no turno, exceto web multi-porta pendente
-                if tid in ("mapeamento_web_wahh2e", "fuzzing_web_wordlist") and estado.tem_web_nao_auditada:
+                t_ant_est = str(estado.tatica_anterior or "INICIO").strip() or "INICIO"
+                tr_self = self._transicoes.get((t_ant_est, tid)) if t_ant_est == tid else None
+                eh_auto_loop_neg = False
+                if tr_self is not None:
+                    usos_s = float(tr_self.get("usos", 0.0) or 0.0)
+                    if usos_s >= 2.0 and (float(tr_self.get("soma_recompensa", 0.0) or 0.0) / max(1.0, usos_s)) < 0.0:
+                        eh_auto_loop_neg = True
+                # Amortecimento pós-fusão para auto-loops improdutivos e táticas já executadas
+                if eh_auto_loop_neg:
+                    p_comb *= 0.15
+                elif tid in ("mapeamento_web_wahh2e", "fuzzing_web_wordlist") and estado.tem_web_nao_auditada:
                     p_comb *= 1.15
                 elif tid == "enumeracao_servicos_versao" and (not estado.tem_porta_sem_banner) and estado.portas_abertas_norm > 0.0:
                     p_comb *= 0.25
@@ -954,7 +992,7 @@ class MotorMLTaticasYuki:
             if contar_como_episodio_real:
                 self.episodios_reais += 1
 
-            # Atualiza Matriz de Transição Bayesiana
+            # Atualiza Matriz de Transição Bayesiana (com penalização reforçada em auto-loop negativo)
             st_tr = self._transicoes.setdefault(
                 (t_ant, tatica_id),
                 {"usos": 0.0, "alpha": 1.5, "beta": 1.5, "soma_recompensa": 0.0},
@@ -963,6 +1001,10 @@ class MotorMLTaticasYuki:
             st_tr["soma_recompensa"] += r_clamped
             if r_clamped > 0.1:
                 st_tr["alpha"] += min(1.0, r_clamped)
+            elif t_ant == tatica_id:
+                st_tr["beta"] += min(1.8, (abs(r_clamped) + 0.25) * 1.75)
+                if st_tr["usos"] >= 2.0 and (st_tr["soma_recompensa"] / max(1.0, st_tr["usos"])) < 0.0:
+                    st_tr["alpha"] = max(0.5, st_tr["alpha"] * 0.88)
             else:
                 st_tr["beta"] += min(1.0, abs(r_clamped) + 0.2)
 
@@ -1186,7 +1228,12 @@ class MotorMLTaticasYuki:
                         "de": ant,
                         "para": prox,
                         "usos": int(st["usos"]),
-                        "p_bayes": round(st["alpha"] / max(1e-6, st["alpha"] + st["beta"]), 4),
+                        "p_bayes": round(self.calcular_p_bayes_transicao(ant, prox, st), 4),
+                        "recompensa_media": (
+                            round(float(st["soma_recompensa"]) / max(1.0, float(st["usos"])), 4)
+                            if float(st["usos"]) > 0.0
+                            else 0.0
+                        ),
                     }
                     for (ant, prox), st in self._transicoes.items()
                 ),
