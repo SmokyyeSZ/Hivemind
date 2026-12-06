@@ -39,6 +39,10 @@ Para evitar que o operador humano perca tempo copiando comandos manualmente entr
 4. **Anti-Alucinação Epistêmica (Regra 4):**
    - Nenhum agente pode citar caminho de arquivo, símbolo, endereço, flag, syscall, API ou resultado de comando que não tenha lido ou executado diretamente nesta sessão.
    - Se uma busca externa ou leitura falhar, reportar a lacuna explicitamente em vez de preencher com suposições plausíveis.
+5. **Arquitetura Evolutiva & Dados-Como-Código — Zero Engessamento (Regra 5 / ADR-032):**
+   - O núcleo em Python (`Core/*.py`) funciona exclusivamente como motor determinístico e genérico (executor HTTP/sessão, comparador diferencial de respostas, validador de esquema e gravador de evidências SHA-256), proibindo lógica de verificação específica *hardcoded* no código-fonte.
+   - Todas as definições de sondas e verificações residem em receitas declarativas externas (JSON em `Core/sondas_declarativas/*.json`) gerenciadas e pontuadas pela Nythral.
+   - A evolução autônoma ocorre exclusivamente na camada de receitas/templates externos (sintetizados via Ollama local e validados por esquema) e nos pesos da Tríade ML, mantendo o código-fonte do motor central imutável durante as missões.
 
 ---
 

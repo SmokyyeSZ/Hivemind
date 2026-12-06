@@ -1,0 +1,18 @@
+{
+  "id": "prometheus_metrics_exposicao",
+  "descricao": "Verifica exposição pública de telemetria Prometheus/OpenMetrics em /metrics divergindo do baseline Soft-404.",
+  "categoria_evidencia": "IMPACTO_CONFIRMADO",
+  "vetor": "telemetria_prometheus_exposta",
+  "metodo": "GET",
+  "path_template": "/metrics",
+  "headers": {
+    "Accept": "text/plain, */*;q=0.5"
+  },
+  "criterios": {
+    "status_esperado": [200],
+    "regex_corpo": "(?m)^#\\s*(?:HELP|TYPE)\\s+[a-zA-Z_:][a-zA-Z0-9_:]*",
+    "exigir_diferenca_soft404": true
+  },
+  "origem": "catalogo_base",
+  "ativo": true
+}

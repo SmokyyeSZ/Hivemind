@@ -33,7 +33,7 @@ MODO_WEB_BLOQUEADO = "BLOQUEADO_POLITICA"
 
 _MAX_BODY_BYTES = 262_144
 _MAX_JS_BUNDLE_BYTES = 4_194_304
-_MAX_BUNDLES_JS_BAIXAR = 6
+_MAX_BUNDLES_JS_BAIXAR = 10
 _CAP_SEGURANCA_ROTAS_SEM_LIMITE = 240
 _PROBES_SOFT404: Tuple[str, str] = (
     "/__hm_nonexistent_probe_a__",
@@ -384,6 +384,7 @@ class _ExtratorHTMLSuperficie(html.parser.HTMLParser):
         self._em_title = False
         self.links: List[str] = []
         self.scripts: List[str] = []
+        self.modulepreloads: List[str] = []
         self.generators: List[str] = []
         self.comentarios: List[str] = []
         self.forms: List[Dict[str, Any]] = []
@@ -403,6 +404,14 @@ class _ExtratorHTMLSuperficie(html.parser.HTMLParser):
             src = attr_map.get("src", "").strip()
             if src:
                 self.scripts.append(src)
+        elif tag_l == "link":
+            rel_tokens = {t.strip().lower() for t in attr_map.get("rel", "").split() if t.strip()}
+            href_l = attr_map.get("href", "").strip()
+            if href_l and (
+                "modulepreload" in rel_tokens
+                or ("preload" in rel_tokens and attr_map.get("as", "").strip().lower() == "script")
+            ):
+                self.modulepreloads.append(href_l)
         elif tag_l == "meta":
             nome_meta = attr_map.get("name", "").strip().lower()
             if nome_meta in ("generator", "framework") and attr_map.get("content", "").strip():
@@ -651,30 +660,42 @@ class BaselineSoft404:
         return False
 
 
-def _eh_resposta_html_falsa_para_js(caminho: str, content_type: str, corpo_bytes: bytes) -> bool:
-    """Detecta fallback SPA `text/html` (index.html) servido em resposta a um caminho `.js`."""
+_EXTENSOES_ESTATICAS_NAO_HTML: Tuple[str, ...] = (
+    ".js", ".mjs", ".cjs", ".json", ".map", ".yml", ".yaml",
+)
+
+
+def _eh_resposta_html_falsa_para_estatico(caminho: str, content_type: str, corpo_bytes: bytes) -> bool:
+    """Detecta fallback SPA `text/html` (index.html) servido para arquivos `.js/.json/.map/.yml`."""
     caminho_sem_q = str(caminho or "").split("?", 1)[0].strip().lower()
-    if not caminho_sem_q.endswith((".js", ".mjs", ".cjs")):
+    if not caminho_sem_q.endswith(_EXTENSOES_ESTATICAS_NAO_HTML):
         return False
     ct_low = str(content_type or "").lower()
     if "html" in ct_low:
         return True
-    if "javascript" in ct_low or "ecmascript" in ct_low:
+    if any(tok in ct_low for tok in ("javascript", "ecmascript", "json", "yaml", "x-yaml")):
         return False
     inicio = corpo_bytes[:256].decode("utf-8", errors="replace").lstrip().lower()
     return inicio.startswith(("<!doctype html", "<html"))
 
 
+def _eh_resposta_html_falsa_para_js(caminho: str, content_type: str, corpo_bytes: bytes) -> bool:
+    """Alias retrocompatível para detecção de fallback SPA `text/html` em ativos estáticos."""
+    return _eh_resposta_html_falsa_para_estatico(caminho, content_type, corpo_bytes)
+
+
 def _prioridade_bundle_js(caminho_js: str) -> Tuple[int, str]:
-    """Ordena bundles JS priorizando código da aplicação (`main.js`, `app.js`) antes de `vendor`/`polyfills`."""
+    """Ordena bundles JS priorizando `main.js` e `chunk-*.js` lazy-loaded antes de `vendor`/`polyfills`."""
     nome = str(caminho_js or "").split("?", 1)[0].rsplit("/", 1)[-1].lower()
     if any(tok in nome for tok in ("main", "app", "bundle", "index", "client")):
         return (0, caminho_js)
-    if any(tok in nome for tok in ("runtime", "chunk", "common", "config", "env")):
+    if any(tok in nome for tok in ("chunk", "page", "route", "view", "score", "admin", "api")):
         return (1, caminho_js)
-    if any(tok in nome for tok in ("polyfills", "vendor", "jquery", "bootstrap", "zone")):
-        return (3, caminho_js)
-    return (2, caminho_js)
+    if any(tok in nome for tok in ("polyfills", "vendor", "jquery", "bootstrap", "zone", "rolldown-runtime")):
+        return (4, caminho_js)
+    if any(tok in nome for tok in ("runtime", "common", "config", "env", "scripts")):
+        return (2, caminho_js)
+    return (3, caminho_js)
 
 
 def _requisicao_http_bruta(
@@ -1545,7 +1566,7 @@ def analisar_superficie_web_alvo(
             gens = parser_html.generators
             scripts_pag = parser_html.scripts
 
-            for sc in scripts_pag:
+            for sc in [*scripts_pag, *parser_html.modulepreloads]:
                 c_sc, ext_sc = _avaliar_link_same_origin(
                     sc,
                     host_alvo=host,

@@ -943,6 +943,8 @@ class MotorMLTaticasYuki:
         provas_validacao_verificadas: int = 0,
         armadilha_acionada: bool = False,
         tatica_id: str = "",
+        esquemas_invalidos: int = 0,
+        provas_ineditas_declarativas: int = 0,
     ) -> float:
         """Calcula recompensa tática R_yuki in [-1.0, +1.0] premiando informação nova e provas verificadas."""
         if armadilha_acionada:
@@ -951,24 +953,27 @@ class MotorMLTaticasYuki:
             return -0.75
         if not sucesso_execucao:
             return -0.55
-        if (
-            str(tatica_id or "").strip() == "validacao_ofensiva_controlada"
-            and int(provas_validacao_verificadas) <= 0
-        ):
-            return -0.35 if redundante else -0.15
+        n_esq_inv = max(0, int(esquemas_invalidos))
+        n_provas = max(0, int(provas_validacao_verificadas))
+        if str(tatica_id or "").strip() == "validacao_ofensiva_controlada" and n_provas <= 0:
+            if redundante:
+                return -0.35
+            return -0.22 if n_esq_inv > 0 else -0.15
         ganho = (
             0.35 * min(1.0, max(0, int(novas_portas_open)) / 2.0)
             + 0.30 * min(1.0, max(0, int(novas_portas_filtered)) / 2.0)
             + 0.25 * min(1.0, max(0, int(novos_banners_ou_rotas)) / 3.0)
             + 0.45 * min(1.0, max(0, int(novos_sockets_internos)) / 5.0)
-            + 0.65 * min(1.0, max(0, int(provas_validacao_verificadas)))
+            + 0.65 * min(1.0, n_provas)
+            + (0.12 if int(provas_ineditas_declarativas) > 0 else 0.0)
         )
+        pen_esq = 0.05 * min(2, n_esq_inv)
         if ganho > 0.0:
-            r = 0.20 + ganho
+            r = 0.20 + ganho - pen_esq
         elif redundante:
             r = -0.35
         else:
-            r = 0.05
+            r = 0.05 - pen_esq
         return round(max(-1.0, min(1.0, r)), 4)
 
     def registrar_episodio(

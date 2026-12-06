@@ -1,0 +1,19 @@
+{
+  "id": "api_rest_json_publica",
+  "descricao": "Verifica retorno JSON estruturado sem autenticação em endpoints REST descobertos em bundles JS, divergindo do Soft-404.",
+  "categoria_evidencia": "POC_VALIDADA",
+  "vetor": "api_rest_json_publica",
+  "metodo": "GET",
+  "path_template": "{api_endpoint}",
+  "headers": {
+    "Accept": "application/json"
+  },
+  "criterios": {
+    "status_esperado": [200],
+    "content_type_esperado": "application/json",
+    "regex_corpo": "[\\{\\[]\\s*\"[^\"]{1,64}\"\\s*:",
+    "exigir_diferenca_soft404": true
+  },
+  "origem": "catalogo_base",
+  "ativo": true
+}

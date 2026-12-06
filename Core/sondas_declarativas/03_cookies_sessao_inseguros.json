@@ -1,0 +1,18 @@
+{
+  "id": "cookies_sessao_inseguros",
+  "descricao": "Verifica emissão real de cabeçalho Set-Cookie ausente de flags de proteção de sessão (HttpOnly ou Secure).",
+  "categoria_evidencia": "POC_VALIDADA",
+  "vetor": "cookie_sessao_sem_flags",
+  "metodo": "GET",
+  "path_template": "/",
+  "headers": {
+    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8"
+  },
+  "criterios": {
+    "status_esperado": [200, 301, 302],
+    "cookie_sem_flags": ["httponly", "secure"],
+    "exigir_diferenca_soft404": false
+  },
+  "origem": "catalogo_base",
+  "ativo": true
+}

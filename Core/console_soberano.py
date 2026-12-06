@@ -500,14 +500,21 @@ class ProcessadorSoberanoMotherMind:
         with self._lock:
             lista = self._provas_validacao_alvo.setdefault(chave, [])
             ids_exist = {str(p.get("prova_id", "")) for p in lista if isinstance(p, Mapping)}
+            chaves_ep_exist = {
+                (str(p.get("vetor", "")), str(p.get("endpoint", "")), int(p.get("porta", 0) or 0))
+                for p in lista
+                if isinstance(p, Mapping)
+            }
             for pv in provas:
                 d = pv.to_dict() if hasattr(pv, "to_dict") else (dict(pv) if isinstance(pv, Mapping) else None)
                 if not d or d.get("verificada") is not True or not str(d.get("evidencia_sha256", "")).strip():
                     continue
                 pid = str(d.get("prova_id", "") or d.get("evidencia_sha256", "")[:16])
-                if pid in ids_exist:
+                chave_ep = (str(d.get("vetor", "")), str(d.get("endpoint", "")), int(d.get("porta", 0) or 0))
+                if pid in ids_exist or chave_ep in chaves_ep_exist:
                     continue
                 ids_exist.add(pid)
+                chaves_ep_exist.add(chave_ep)
                 lista.append(d)
                 novas += 1
         return novas
@@ -4379,14 +4386,175 @@ class ProcessadorSoberanoMotherMind:
                 return f"[SCOPE-VETO] Falha ao validar confinamento de escritor_lab: {exc}"
         return None
 
+    @staticmethod
+    def _construir_contexto_dossie_para_validacao(
+        mapa_endpoints_ext: Mapping[Tuple[str, int], EndpointExterno],
+        porta_alvo: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Consolida rotas, endpoints JS, rotas SPA e headers observados para o `ProbeRunner` (Regra 5)."""
+        rotas_desc: List[str] = []
+        endpoints_js: List[str] = []
+        rotas_spa: List[str] = []
+        headers_info: List[Dict[str, str]] = []
+        achados_web: List[str] = []
+
+        for (_, p_ep), ep in sorted(mapa_endpoints_ext.items()):
+            if porta_alvo is not None and int(p_ep) != int(porta_alvo):
+                continue
+            for r in ep.rotas_web_descobertas:
+                rs = str(r or "").strip()
+                if rs and rs not in rotas_desc:
+                    rotas_desc.append(rs)
+            for a in ep.achados_seguranca:
+                as_txt = str(a or "").strip()
+                if as_txt and as_txt not in achados_web:
+                    achados_web.append(as_txt)
+            sw = ep.superficie_web_resumo
+            if isinstance(sw, Mapping):
+                for r_obj in sw.get("rotas_descobertas", ()) or ():
+                    c_r = str(r_obj.get("caminho", "") if isinstance(r_obj, Mapping) else r_obj).strip()
+                    if c_r and c_r not in rotas_desc:
+                        rotas_desc.append(c_r)
+                for a_w in sw.get("achados_web", ()) or ():
+                    aw_s = str(a_w or "").strip()
+                    if aw_s and aw_s not in achados_web:
+                        achados_web.append(aw_s)
+                fp = sw.get("fluxo_profundo")
+                if isinstance(fp, Mapping):
+                    for ej in fp.get("endpoints_js", ()) or ():
+                        rj = str(ej.get("rota", "") if isinstance(ej, Mapping) else ej).strip()
+                        if rj and rj not in endpoints_js:
+                            endpoints_js.append(rj)
+                    for rsp in fp.get("rotas_spa", ()) or ():
+                        rsp_s = str(rsp or "").strip()
+                        if rsp_s and rsp_s not in rotas_spa:
+                            rotas_spa.append(rsp_s)
+                    for hi in fp.get("headers_informativos", ()) or ():
+                        if isinstance(hi, Mapping):
+                            headers_info.append({str(k): str(v) for k, v in hi.items()})
+
+        return {
+            "rotas_descobertas": rotas_desc[:30],
+            "endpoints_js": endpoints_js[:30],
+            "rotas_spa": rotas_spa[:20],
+            "headers_informativos": headers_info[:15],
+            "achados_web": achados_web[:20],
+        }
+
+    def _executar_validacao_declarativa_pos_enriquecimento(
+        self,
+        *,
+        alvo_missao: str,
+        mapa_endpoints_ext: Mapping[Tuple[str, int], EndpointExterno],
+        modo_web: str,
+        postura_missao: str,
+        coord_triade: Optional[Any],
+        log_op: Optional[Any],
+        adapter_llm: Optional[Any] = None,
+    ) -> Tuple[str, ...]:
+        """
+        Executa o motor declarativo `ProbeRunner` após a coleta profunda SPA/JS (`operador_web`),
+        verificando receitas JSON em `Core/sondas_declarativas/*.json` e síntese opcional Ollama,
+        propagando provas SHA-256 para `validacoes_ofensivas` e pontuando receitas na Nythral.
+        """
+        if not alvo_missao or str(modo_web or "").upper() == MODO_WEB_DESATIVADA or not mapa_endpoints_ext:
+            return ()
+        try:
+            from Core.validacao_controlada import ValidadorControlado, formatar_resumo_validacao
+        except ImportError:
+            from validacao_controlada import ValidadorControlado, formatar_resumo_validacao  # type: ignore
+
+        policy = getattr(self.mother, "policy_engine", None)
+        val = ValidadorControlado(policy_engine=policy)
+        linhas_val: List[str] = []
+
+        # Habilita sintetizador Ollama apenas quando há adaptador apontando para Ollama real em 127.0.0.1:11434
+        sint_llm = None
+        if adapter_llm is not None and hasattr(adapter_llm, "planejar_passo_cognitivo"):
+            ep_url = str(getattr(adapter_llm, "endpoint_url", "") or "").lower()
+            if "127.0.0.1:11434" in ep_url or "localhost:11434" in ep_url:
+                sint_llm = adapter_llm
+
+        portas_verificadas = 0
+        for (proto_e, porta_e), ep in sorted(mapa_endpoints_ext.items()):
+            if portas_verificadas >= 3 or proto_e != "tcp":
+                continue
+            if str(getattr(ep, "estado_porta", "open") or "open").lower() == "filtered":
+                continue
+            if not isinstance(ep.superficie_web_resumo, Mapping):
+                continue
+            ctx_val = self._construir_contexto_dossie_para_validacao(mapa_endpoints_ext, porta_alvo=porta_e)
+            if not (ctx_val["rotas_descobertas"] or ctx_val["endpoints_js"] or ctx_val["achados_web"]):
+                continue
+            portas_verificadas += 1
+            usar_tls_e = bool(ep.detalhes_tls or int(porta_e) in (443, 8443, 8444, 9443))
+            res_v = val.executar_verificacao(
+                alvo_missao,
+                int(porta_e),
+                usar_tls=usar_tls_e,
+                rota_status="",
+                rota_config_js="",
+                contexto_dossie=ctx_val,
+                executar_sondas_declarativas=True,
+                sintetizador_llm=sint_llm,
+                persistir_sintetizadas=True,
+            )
+            if not res_v.permitido_politica:
+                continue
+            if res_v.provas:
+                self._registrar_provas_validacao_alvo(alvo_missao, res_v.provas)
+            if res_v.sondas_executadas > 0 or res_v.provas:
+                linhas_val.append(
+                    f"[PROBE-RUNNER] {alvo_missao}:{porta_e} sondas={res_v.sondas_executadas} "
+                    f"provas_ok={res_v.total_provas_verificadas} aprovadas={list(res_v.sondas_aprovadas)} "
+                    f"sintetizadas={list(res_v.sondas_sintetizadas_salvas)} esq_inv={res_v.esquemas_invalidos}"
+                )
+            if log_op is not None and (res_v.sondas_executadas > 0 or res_v.provas):
+                log_op.registrar_execucao_ferramenta(
+                    ferramenta="validador_ofensivo",
+                    argv=("validador_ofensivo", "--declarativo", alvo_missao, str(porta_e)),
+                    alvo=alvo_missao,
+                    rc=0,
+                    causa="SUCESSO",
+                    duracao_ms=res_v.duracao_ms,
+                    stdout=formatar_resumo_validacao(res_v),
+                    stderr="",
+                )
+            if coord_triade is not None and (res_v.sondas_aprovadas or res_v.esquemas_invalidos > 0):
+                try:
+                    est_v, ctx_v = coord_triade.construir_estado_e_contexto(
+                        alvo_missao=alvo_missao,
+                        mapa_endpoints_ext=mapa_endpoints_ext,
+                        postura_missao=postura_missao,
+                        porta_alvo_explicita=int(porta_e),
+                    )
+                    for sid in (res_v.sondas_aprovadas or ("catalogo_declarativo",)):
+                        coord_triade.registrar_feedback_execucao(
+                            estado=est_v,
+                            ctx=ctx_v,
+                            ferramenta="validador_ofensivo",
+                            args_usados=("--sonda", str(sid)),
+                            rc=0,
+                            causa="SUCESSO",
+                            duracao_ms=res_v.duracao_ms,
+                            provas_validacao_verificadas=res_v.total_provas_verificadas,
+                            provas_declarativas_verificadas=res_v.total_provas_verificadas,
+                            esquemas_invalidos=res_v.esquemas_invalidos,
+                            logger_operacional=log_op,
+                        )
+                except (ValueError, RuntimeError, AttributeError) as exc_mlv:
+                    logger.debug("[CONSOLE-SOBERANO] Feedback ML ProbeRunner ignorado: %s", exc_mlv)
+        return tuple(linhas_val)
+
     def _executar_validador_controlado_terminal(
         self,
         alvo_recurso: str,
         argv_cmd: Tuple[str, ...],
         porta: Optional[int],
         delay_s: float = 0.0,
+        contexto_dossie: Optional[Mapping[str, Any]] = None,
     ) -> ResultadoExecucaoTerminal:
-        """Executa `ValidadorControlado` sob `PolicyEngine` retornando `ResultadoExecucaoTerminal`."""
+        """Executa `ValidadorControlado` + `ProbeRunner` sob `PolicyEngine` retornando `ResultadoExecucaoTerminal`."""
         try:
             from Core.validacao_controlada import ValidadorControlado, formatar_resumo_validacao
         except ImportError:
@@ -4406,6 +4574,8 @@ class ProcessadorSoberanoMotherMind:
             int(porta_eff),
             usar_tls=(int(porta_eff) in (443, 8443, 8444)),
             delay_s=delay_s,
+            contexto_dossie=contexto_dossie,
+            executar_sondas_declarativas=True,
         )
         if res_v.provas:
             self._registrar_provas_validacao_alvo(host_eff, res_v.provas)
@@ -4451,6 +4621,7 @@ class ProcessadorSoberanoMotherMind:
         caminho_escritor: str = "",
         conteudo_escritor: str = "",
         modo_escritor: str = "sobrescrever",
+        contexto_validacao: Optional[Mapping[str, Any]] = None,
     ) -> ResultadoExecucaoTerminal:
         """Executa missão real via OrquestradorColoniaViva (Spores Q2) ou MotherMind."""
         ferr_low_disp = str(ferramenta or "").strip().lower()
@@ -4492,6 +4663,7 @@ class ProcessadorSoberanoMotherMind:
                 alvo_recurso=alvo_recurso,
                 argv_cmd=argv_cmd,
                 porta=porta,
+                contexto_dossie=contexto_validacao,
             )
 
         if str(ferramenta or "").strip().lower() == "escritor_lab":
@@ -5080,12 +5252,22 @@ class ProcessadorSoberanoMotherMind:
                     tls_ativo=True if tls_url else None,
                 )
             )
+            m_ct_curl = re.search(r"(?im)^content-type\s*:\s*([^\r\n;]+)", stdout[:4096])
+            ct_curl_low = m_ct_curl.group(1).strip().lower() if m_ct_curl else ""
+            eh_html_curl = (
+                "text/html" in ct_curl_low
+                or ("<!doctype html" in stdout[:4096].lower())
+                or ("<html" in stdout[:4096].lower())
+            )
+            _ext_est_nao_html = (".js", ".mjs", ".cjs", ".json", ".map", ".yml", ".yaml")
             rotas_curl: List[str] = []
             for a_c in args_exec:
                 s_ac = str(a_c or "")
                 if "://" in s_ac:
                     p_ac = urllib.parse.urlparse(s_ac)
                     if p_ac.path and p_ac.path != "/" and p_ac.path not in rotas_curl:
+                        if eh_html_curl and p_ac.path.lower().endswith(_ext_est_nao_html):
+                            continue
                         rotas_curl.append(p_ac.path)
             if rotas_curl and ep_curl_list and "200 " in stdout[:80]:
                 ep0 = ep_curl_list[0]
@@ -8927,6 +9109,11 @@ class ProcessadorSoberanoMotherMind:
                 self._aborto_turno.wait(timeout=min(1.0, float(dec_murphy_passo.jitter_s)))
                 if self._aborto_turno.is_set():
                     return _resposta_abortada_turno()
+            ctx_val_passo = (
+                self._construir_contexto_dossie_para_validacao(mapa_endpoints_ext, porta_alvo=porta_passo_eff)
+                if ferr_passo_low == "validador_ofensivo"
+                else None
+            )
             res = self._despachar_execucao_real(
                 ferramenta=passo.ferramenta,
                 argv_cmd=argv_cmd,
@@ -8936,6 +9123,7 @@ class ProcessadorSoberanoMotherMind:
                 timeout_s=timeout_passo,
                 postura=postura_eff,
                 missao_desc=f"{passo.ferramenta}@{alvo_eff}",
+                contexto_validacao=ctx_val_passo,
             )
             passos_executados += 1
             ultimo_res = res
@@ -9016,6 +9204,10 @@ class ProcessadorSoberanoMotherMind:
                 except (ValueError, RuntimeError, AttributeError) as exc_pvc:
                     logger.debug("[CONSOLE-SOBERANO] Verificacao canary CLI ignorada: %s", exc_pvc)
 
+            m_esq_inv_p = re.search(r"\besq_inv=(\d+)\b", res.stdout or "")
+            esq_inv_passo = int(m_esq_inv_p.group(1)) if m_esq_inv_p else 0
+            m_sond_p = re.search(r"\bsondas=(\d+)\b", res.stdout or "")
+            provas_decl_passo = provas_verif_passo if (m_sond_p and int(m_sond_p.group(1)) > 0) else 0
             if ferr_passo_low == "validador_ofensivo" and provas_verif_passo == 0:
                 novos_ban_p = 0
                 novas_open_p = 0
@@ -9088,6 +9280,8 @@ class ProcessadorSoberanoMotherMind:
                         opsec_cadencia_reduzida=bool(dec_murphy_passo and dec_murphy_passo.cadencia_reduzida),
                         provas_validacao_verificadas=provas_verif_passo,
                         armadilha_acionada=armadilha_passo,
+                        esquemas_invalidos=esq_inv_passo,
+                        provas_declarativas_verificadas=provas_decl_passo,
                     )
                     if not fb_p.get("quarentenado"):
                         tatica_anterior_ml = str(fb_p.get("tatica_id") or tatica_anterior_ml)
@@ -9262,6 +9456,20 @@ class ProcessadorSoberanoMotherMind:
             )
             if linhas_comp_ext:
                 evidencias_linhas.extend(linhas_comp_ext)
+            if self._aborto_turno.is_set():
+                return _resposta_abortada_turno()
+
+            linhas_probe_pos = self._executar_validacao_declarativa_pos_enriquecimento(
+                alvo_missao=alvo_missao,
+                mapa_endpoints_ext=mapa_endpoints_ext,
+                modo_web=modo_web_eff,
+                postura_missao=postura_eff,
+                coord_triade=coord_triade,
+                log_op=log_op,
+                adapter_llm=(adapter_planejador or adapter),
+            )
+            if linhas_probe_pos:
+                evidencias_linhas.extend(linhas_probe_pos)
             if self._aborto_turno.is_set():
                 return _resposta_abortada_turno()
 

@@ -1,0 +1,19 @@
+{
+  "id": "openapi_schema_json_exposto",
+  "descricao": "Verifica exposição pública de especificação OpenAPI/Swagger JSON em rotas de documentação descobertas ou padrão.",
+  "categoria_evidencia": "POC_VALIDADA",
+  "vetor": "openapi_schema_exposto",
+  "metodo": "GET",
+  "path_template": "{openapi_endpoint}",
+  "headers": {
+    "Accept": "application/json"
+  },
+  "criterios": {
+    "status_esperado": [200],
+    "content_type_esperado": "json",
+    "regex_corpo": "\"(?:openapi|swagger)\"\\s*:\\s*\"[23]\\.",
+    "exigir_diferenca_soft404": true
+  },
+  "origem": "catalogo_base",
+  "ativo": true
+}

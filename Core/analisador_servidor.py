@@ -5085,10 +5085,13 @@ class CorrelatorExternoInterno:
         for idx_pv, pv in enumerate(provas_confirmadas):
             vetor_pv = str(pv.get("vetor") or pv.get("tipo") or "validacao").strip()
             ep_pv = str(pv.get("endpoint") or pv.get("alvo") or "").strip()
-            al_pv = f"[VALIDACAO-VERIFICADA] Prova ofensiva controlada confirmada ({vetor_pv} em {ep_pv or 'alvo'})."
+            cat_pv = str(pv.get("categoria_no") or "IMPACTO_CONFIRMADO").strip().upper()
+            al_pv = f"[VALIDACAO-VERIFICADA] Prova controlada confirmada ({cat_pv}: {vetor_pv} em {ep_pv or 'alvo'})."
             if al_pv not in alertas:
                 alertas.append(al_pv)
-            peso_pv = round(min(0.35, max(0.0, 0.50 - peso_valid_acum)), 4)
+            peso_unit = 0.20 if cat_pv == "POC_VALIDADA" else 0.35
+            teto_valid = 0.40 if cat_pv == "POC_VALIDADA" else 0.50
+            peso_pv = round(min(peso_unit, max(0.0, teto_valid - peso_valid_acum)), 4)
             if peso_pv > 0.0:
                 peso_valid_acum += peso_pv
                 fatores.append((f"validacao_ofensiva:{idx_pv}", peso_pv, al_pv))
