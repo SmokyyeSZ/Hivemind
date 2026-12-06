@@ -33,7 +33,10 @@ MODO_WEB_BLOQUEADO = "BLOQUEADO_POLITICA"
 
 _MAX_BODY_BYTES = 262_144
 _MAX_JS_BUNDLE_BYTES = 4_194_304
-_MAX_BUNDLES_JS_BAIXAR = 10
+_MAX_BUNDLES_JS_BAIXAR = 12
+_RE_LAZY_IMPORT_JS = re.compile(
+    r"""\bimport\s*\(\s*['"`]((?:\./|/)?[A-Za-z0-9._/@-]{2,140}\.(?:js|mjs|cjs))['"`]\s*\)"""
+)
 _CAP_SEGURANCA_ROTAS_SEM_LIMITE = 240
 _PROBES_SOFT404: Tuple[str, str] = (
     "/__hm_nonexistent_probe_a__",
@@ -492,8 +495,9 @@ def _conectar_tcp_ipv4_explicito(host: str, porta: int, timeout_s: float) -> soc
     raise OSError(f"Falha TCP web em {host}:{porta}: {ultimo_erro}")
 
 
-def _decodificar_chunked(payload: bytes) -> bytes:
+def _decodificar_chunked(payload: bytes, max_bytes: int = _MAX_BODY_BYTES) -> bytes:
     """Decodifica corpo HTTP com Transfer-Encoding: chunked de forma segura."""
+    limite = max(1024, int(max_bytes or _MAX_BODY_BYTES))
     saida = bytearray()
     pos = 0
     total = len(payload)
@@ -512,9 +516,9 @@ def _decodificar_chunked(payload: bytes) -> bytes:
         bloco = payload[pos:pos + tam]
         saida.extend(bloco)
         pos += tam + 2
-        if len(saida) >= _MAX_BODY_BYTES:
+        if len(saida) >= limite:
             break
-    return bytes(saida[:_MAX_BODY_BYTES])
+    return bytes(saida[:limite])
 
 
 def _chunked_completo(payload: bytes) -> bool:
@@ -569,8 +573,13 @@ def _analisar_metadados_cabecalho_bruto(cab_raw: bytes) -> Tuple[int, Optional[i
     return status_code, content_length, eh_chunked
 
 
-def _ler_resposta_http_stream(conn: Any, limite_leitura: int) -> bytes:
+def _ler_resposta_http_stream(
+    conn: Any,
+    limite_leitura: int,
+    max_corpo: int = _MAX_BODY_BYTES,
+) -> bytes:
     """Lê resposta HTTP/1.x encerrando imediatamente após Content-Length, chunk final ou EOF."""
+    limite_corpo = max(1024, int(max_corpo or _MAX_BODY_BYTES))
     buf = bytearray()
     cab_fim_idx = -1
     sep_len = 4
@@ -608,7 +617,7 @@ def _ler_resposta_http_stream(conn: Any, limite_leitura: int) -> bytes:
 
         if cab_fim_idx != -1:
             corpo_atual = bytes(buf[cab_fim_idx + sep_len:])
-            if content_length is not None and len(corpo_atual) >= min(content_length, _MAX_BODY_BYTES):
+            if content_length is not None and len(corpo_atual) >= min(content_length, limite_corpo):
                 break
             if eh_chunked and _chunked_completo(corpo_atual):
                 break
@@ -731,7 +740,7 @@ def _requisicao_http_bruta(
     if not usar_tls:
         with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as conn:
             conn.sendall(req_bytes)
-            bruto = _ler_resposta_http_stream(conn, limite_leitura)
+            bruto = _ler_resposta_http_stream(conn, limite_leitura, max_corpo=max_corpo_eff)
     else:
         sni = (hostname_sni or host).strip().strip("[]") or None
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -740,7 +749,7 @@ def _requisicao_http_bruta(
         with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as raw_sock:
             with ctx.wrap_socket(raw_sock, server_hostname=sni) as sconn:
                 sconn.sendall(req_bytes)
-                bruto = _ler_resposta_http_stream(sconn, limite_leitura)
+                bruto = _ler_resposta_http_stream(sconn, limite_leitura, max_corpo=max_corpo_eff)
 
     if not bruto:
         return 0, [], b""
@@ -789,7 +798,7 @@ def _requisicao_http_bruta(
                 logger.debug("[ANALISE-WEB] Content-Length inválido na resposta (%r): %s", v_s, exc)
 
     if eh_chunked:
-        corpo = _decodificar_chunked(corpo)[:max_corpo_eff]
+        corpo = _decodificar_chunked(corpo, max_bytes=max_corpo_eff)[:max_corpo_eff]
     elif content_length is not None:
         corpo = corpo[: min(content_length, max_corpo_eff)]
     else:
@@ -1766,12 +1775,20 @@ def analisar_superficie_web_alvo(
         if retry_after_429_s > 0.0:
             time.sleep(retry_after_429_s)
 
-    # Baixa e inspeciona dinamicamente bundles `<script src="...">` same-origin reais (limite seguro)
-    bundles_ordenados = sorted(
-        [b for b in bundles_js_candidatos if b not in visitadas],
-        key=_prioridade_bundle_js,
-    )[:_MAX_BUNDLES_JS_BAIXAR]
-    for bundle_js in bundles_ordenados:
+    # Baixa e inspeciona dinamicamente bundles `<script src>`, `<link rel="modulepreload">`
+    # e chunks lazy-loaded (`import("./*.js")`) same-origin dentro do limite seguro.
+    fila_bundles: deque[str] = deque(
+        sorted(
+            [b for b in bundles_js_candidatos if b not in visitadas],
+            key=_prioridade_bundle_js,
+        )
+    )
+    bundles_enfileirados: Set[str] = set(fila_bundles)
+    bundles_baixados = 0
+    while fila_bundles and bundles_baixados < _MAX_BUNDLES_JS_BAIXAR:
+        bundle_js = fila_bundles.popleft()
+        if bundle_js in visitadas:
+            continue
         if rate_pol > 0 and rotas_testadas >= max_rotas:
             break
         perm_js, _, to_js, _ = _avaliar_politica_web(
@@ -1801,6 +1818,7 @@ def analisar_superficie_web_alvo(
             continue
         visitadas.add(bundle_js)
         rotas_testadas += 1
+        bundles_baixados += 1
         if st_js != 200 or not corpo_js:
             continue
         ct_js = next((v for k, v in hdrs_js if k.lower() == "content-type"), "")
@@ -1817,6 +1835,24 @@ def analisar_superficie_web_alvo(
             headers=hdrs_js,
             corpo_texto=js_texto,
         )
+        # Descobre chunks lazy-loaded (`import("./*.js")`) referenciados dentro do bundle
+        if bundles_baixados + len(fila_bundles) < _MAX_BUNDLES_JS_BAIXAR + 4:
+            novos_lazy: List[str] = []
+            for m_imp in _RE_LAZY_IMPORT_JS.finditer(js_texto):
+                c_lz, _ = _avaliar_link_same_origin(
+                    m_imp.group(1),
+                    host_alvo=host,
+                    porta_alvo=int(porta),
+                    usar_tls=usar_tls,
+                    base_caminho=bundle_js,
+                )
+                if c_lz and c_lz not in visitadas and c_lz not in bundles_enfileirados:
+                    bundles_enfileirados.add(c_lz)
+                    novos_lazy.append(c_lz)
+                    if c_lz not in scripts_vistos:
+                        scripts_vistos.append(c_lz)
+            for c_lz in sorted(novos_lazy, key=_prioridade_bundle_js):
+                fila_bundles.append(c_lz)
 
     # Consolida achados agregados de corpo/formulários/comentários
     if debug_traces and not any(a.startswith("[WEB-DEBUG-TRACE-EXPOSTO]") for a in achados):

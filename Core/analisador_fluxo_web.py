@@ -30,8 +30,8 @@ import urllib.parse
 
 logger = logging.getLogger("Hivemind.AnalisadorFluxoWeb")
 
-_MAX_ENDPOINTS_JS = 60
-_MAX_ROTAS_SPA = 60
+_MAX_ENDPOINTS_JS = 120
+_MAX_ROTAS_SPA = 80
 _MAX_JWTS = 20
 _MAX_HEADERS_INFO = 20
 _MAX_PARAMETROS = 80
@@ -114,9 +114,20 @@ _RE_REF_INTERNA = re.compile(
 # Padrões de endpoints em JavaScript
 _RE_JS_FETCH = re.compile(
     r"\bfetch\s*\(\s*(?P<q>['\"`])(?P<url>[^'\"`\r\n]{1,240})(?P=q)"
-    r"(?:\s*,\s*\{(?P<opts>[^}]{0,300})\})?",
+    r"(?:\s*,\s*\{(?P<opts>[^}]{0,400})\})?",
     re.IGNORECASE | re.DOTALL,
 )
+_RE_JS_FETCH_EXPR = re.compile(
+    r"\bfetch\s*\(\s*(?P<arg1>[^,\)\r\n]{1,200})(?:\s*,\s*\{(?P<opts>[^}]{0,400})\})?",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_JS_HTTP_METHOD_CALL = re.compile(
+    r"\.\s*(?P<method>get|post|put|patch|delete|head|options)\s*(?:<[^>\r\n]{1,80}>)?\s*\(\s*"
+    r"(?P<arg1>[^,\)\r\n]{1,220})",
+    re.IGNORECASE,
+)
+_RE_JS_TEMPLATE_VAR = re.compile(r"\$\{[^}]{0,80}\}")
+_RE_JS_STRING_FRAGMENT = re.compile(r"(?P<q>['\"`])(?P<val>[^'\"`\r\n]{1,220})(?P=q)")
 _RE_JS_AXIOS_METODO = re.compile(
     r"\baxios\s*\.\s*(?P<method>get|post|put|patch|delete|head|options)\s*\(\s*"
     r"(?P<q>['\"`])(?P<url>[^'\"`\r\n]{1,240})(?P=q)",
@@ -145,20 +156,20 @@ _RE_JS_WEBSOCKET = re.compile(
     re.IGNORECASE,
 )
 _RE_JS_ROTA_LITERAL = re.compile(
-    r"(?P<q>['\"`])(?P<url>/(?:rest|api|v[1-9]\d*|b2b|ftp|encryptionkeys|graphql|graphiql|internal|admin|ws|wss|"
+    r"(?P<q>['\"`])(?P<url>/(?:rest|api|v[1-9]\d*|b2b|ftp|encryptionkeys|support|graphql|graphiql|internal|admin|ws|wss|"
     r"auth|oauth|metrics|actuator|debug|config|status|health|swagger|openapi|snippets|file-server|redirect|chatbot|socket\.io)"
     r"(?:/[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?(?:\?[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]*)?)(?P=q)",
     re.IGNORECASE,
 )
 _RE_JS_ROTA_RELATIVA_API = re.compile(
-    r"(?P<q>['\"`])(?P<url>(?:rest|api|b2b|ftp|encryptionkeys)/[A-Za-z0-9._~/%-]{1,120}(?:\?[A-Za-z0-9._~=&%-]{1,80})?)(?P=q)",
+    r"(?P<q>['\"`])(?P<url>(?:rest|api|b2b|ftp|encryptionkeys|support)/[A-Za-z0-9._~/%-]{1,120}(?:\?[A-Za-z0-9._~=&%-]{1,80})?)(?P=q)",
     re.IGNORECASE,
 )
 _RE_SPA_HASH_ROTA = re.compile(
-    r"(?:/#/|['\"`]#/)([A-Za-z0-9][A-Za-z0-9_./-]{1,78})",
+    r"(?:/#/|['\"`]#/)([A-Za-z0-9][A-Za-z0-9_./:-]{1,78})",
 )
 _RE_SPA_ROUTER_PATH = re.compile(
-    r"(?:\bpath\s*:\s*|\brouterLink\s*=\s*)['\"]([a-zA-Z0-9][a-zA-Z0-9_/-]{1,64})['\"]",
+    r"(?:\bpath\s*:\s*|\brouterLink\s*=\s*|\[['\"`]routerLink['\"`]\s*,\s*)['\"`]([a-zA-Z0-9][a-zA-Z0-9_/:.-]{1,72})['\"`]",
 )
 _EXTENSOES_ESTATICAS_IGNORAR: Tuple[str, ...] = (
     ".js", ".mjs", ".cjs", ".css", ".scss", ".less", ".map",
@@ -170,7 +181,18 @@ _SPA_RUIDO_EXATO: FrozenSet[str] = frozenset({
     "index", "assets", "static", "public", "node_modules", "vendor", "polyfills",
     "runtime", "main", "styles", "favicon", "utf-8", "utf8", "text", "html",
     "json", "xml", "svg", "div", "span", "img", "src", "href", "path", "full", "prefix",
+    "engine.io", "socket.io", "component", "module", "redirect", "match", "root",
+    "blank", "self", "parent", "top", "application", "javascript", "charset",
+    "bearer", "basic", "cookie", "header", "query", "body", "object", "string",
+    "number", "boolean", "undefined", "function", "window", "document",
 })
+_PREFIXOS_API_CONHECIDOS: Tuple[str, ...] = (
+    "/rest/", "/api/", "/b2b/", "/ftp", "/encryptionkeys", "/support/",
+    "/graphql", "/graphiql", "/internal/", "/admin/", "/auth/", "/oauth/",
+    "/metrics", "/actuator", "/debug", "/config", "/status", "/health",
+    "/swagger", "/openapi", "/snippets", "/file-server", "/redirect",
+    "/chatbot", "/v1/", "/v2/", "/v3/", "/v4/", "/v5/",
+)
 _HEADERS_CUSTOM_INFORMATIVOS: FrozenSet[str] = frozenset({
     "x-recruiting",
     "x-powered-by",
@@ -380,6 +402,50 @@ def _eh_parametro_sensivel(nome: str, tipo_campo: str) -> bool:
         tok in nl
         for tok in ("pass", "pwd", "token", "secret", "key", "auth", "csrf", "admin", "role", "debug", "node")
     )
+
+
+def _extrair_rota_de_arg_http(arg_raw: str) -> Optional[str]:
+    """
+    Extrai uma rota REST/HTTP válida do primeiro argumento de chamadas `.get/.post/.put/.delete/.patch`
+    ou `fetch(...)`, lidando com template literals (`` `${this.hostServer}/rest/user/login` ``) e
+    concatenações (`this.hostServer + "/api/Users/" + id`), descartando chamadas de Map/Headers/DOM.
+    """
+    bruto = str(arg_raw or "").strip()
+    if not bruto:
+        return None
+    for m_frag in _RE_JS_STRING_FRAGMENT.finditer(bruto):
+        val = m_frag.group("val").strip()
+        if not val:
+            continue
+        # Remove interpolação de host/base inicial em template literal (`${this.hostServer}/api/...`)
+        val_norm = re.sub(r"^\$\{[^}]{1,80}\}(?=/)", "", val)
+        # Normaliza interpolações de parâmetros internos (`${id}` -> `{param}`)
+        val_norm = _RE_JS_TEMPLATE_VAR.sub("{param}", val_norm)
+        if not val_norm or val_norm.startswith("//"):
+            continue
+        if "://" in val_norm:
+            parsed = urllib.parse.urlparse(val_norm)
+            val_norm = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        if not val_norm.startswith("/"):
+            low_rel = val_norm.lower()
+            if any(low_rel.startswith(p.lstrip("/")) for p in _PREFIXOS_API_CONHECIDOS if p.endswith("/")):
+                val_norm = "/" + val_norm
+            else:
+                continue
+        sem_q = val_norm.split("?", 1)[0]
+        if sem_q in ("/", "/{param}") or len(sem_q) < 3:
+            continue
+        if any(sem_q.lower().endswith(ext) for ext in _EXTENSOES_ESTATICAS_IGNORAR):
+            continue
+        if any(ch in sem_q for ch in (" ", "\t", "\r", "\n", "<", ">", "\\", "*", '"', "'", "`")):
+            continue
+        # Aceita se começa com prefixo de API/web conhecido ou se é caminho estruturado de 2+ segmentos
+        low_sq = sem_q.lower()
+        if any(low_sq.startswith(p) for p in _PREFIXOS_API_CONHECIDOS) or (
+            sem_q.count("/") >= 2 and re.fullmatch(r"/[A-Za-z0-9._~/{}:-]{2,140}", sem_q)
+        ):
+            return val_norm[:180]
+    return None
 
 
 def _normalizar_url_js_e_query(raw_url: str) -> Tuple[str, Tuple[str, ...]]:
@@ -611,6 +677,7 @@ class RelatorioFluxoWebProfundo:
     rotas_spa: Tuple[str, ...] = ()
     jwts_inspecionados: Tuple[Dict[str, Any], ...] = ()
     headers_informativos: Tuple[Dict[str, str], ...] = ()
+    bundles_js_analisados: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -626,6 +693,7 @@ class RelatorioFluxoWebProfundo:
             "rotas_spa": list(self.rotas_spa),
             "jwts_inspecionados": [dict(j) for j in self.jwts_inspecionados],
             "headers_informativos": [dict(h) for h in self.headers_informativos],
+            "bundles_js_analisados": list(self.bundles_js_analisados),
         }
 
     @classmethod
@@ -669,6 +737,7 @@ class RelatorioFluxoWebProfundo:
                 for h in raw.get("headers_informativos", ())
                 if isinstance(h, Mapping)
             ),
+            bundles_js_analisados=tuple(str(x) for x in raw.get("bundles_js_analisados", ())),
         )
 
 
@@ -825,10 +894,13 @@ class AnalisadorFluxoWebPassivo:
         self._chaves_jwt: Set[Tuple[str, str]] = set()
         self._headers_info: List[Dict[str, str]] = []
         self._chaves_hdr_info: Set[Tuple[str, str]] = set()
+        self._bundles_js_analisados: List[str] = []
 
     def _registrar_rota_spa(self, rota_raw: str) -> None:
         bruto = str(rota_raw or "").strip().strip("'\"`")
         if not bruto:
+            return
+        if "*" in bruto:
             return
         if bruto.startswith("/#/"):
             sub = bruto[3:].strip("/")
@@ -841,9 +913,13 @@ class AnalisadorFluxoWebPassivo:
         sub_low = sub.lower()
         if sub_low in _SPA_RUIDO_EXATO or any(sub_low.endswith(ext) for ext in _EXTENSOES_ESTATICAS_IGNORAR):
             return
-        if any(ch in sub for ch in (" ", "\t", "\r", "\n", ",", ";", "{", "}", "(", ")", "<", ">", "\\")):
+        if any(ch in sub for ch in (" ", "\t", "\r", "\n", ",", ";", "{", "}", "(", ")", "<", ">", "\\", "$", "*", "?", "=")):
             return
-        if sub_low.startswith(("assets/", "node_modules/", "http:", "https:", "mailto:")):
+        if "//" in sub or ".." in sub:
+            return
+        if sub_low.startswith(("assets/", "node_modules/", "http:", "https:", "mailto:", "api/", "rest/", "b2b/", "ftp/", "engine.io", "socket.io")):
+            return
+        if not re.search(r"[a-zA-Z]{2,}", sub):
             return
         rota_norm = f"/#/{sub}"
         if rota_norm not in self._rotas_spa and len(self._rotas_spa) < _MAX_ROTAS_SPA:
@@ -908,12 +984,12 @@ class AnalisadorFluxoWebPassivo:
             return
         met_u = str(metodo or "GET").strip().upper()
         chave_rota = (rota, origem_pagina)
-        if contexto == "literal" and chave_rota in self._rotas_js_explicitas:
+        if contexto in ("literal", "js_bundle_api") and chave_rota in self._rotas_js_explicitas:
             return
         chave = (rota, met_u, origem_pagina)
         if chave not in self._chaves_ep_js and len(self._endpoints_js) < _MAX_ENDPOINTS_JS:
             self._chaves_ep_js.add(chave)
-            if contexto != "literal":
+            if contexto not in ("literal", "js_bundle_api"):
                 self._rotas_js_explicitas.add(chave_rota)
             self._endpoints_js.append(
                 EndpointJSExtraido(
@@ -1054,6 +1130,14 @@ class AnalisadorFluxoWebPassivo:
             met = m_met.group(1).upper() if m_met else "GET"
             self._registrar_endpoint_js(m.group("url"), met, origem_pagina, "fetch")
 
+        for m in _RE_JS_FETCH_EXPR.finditer(codigo):
+            rota_fx = _extrair_rota_de_arg_http(m.group("arg1") or "")
+            if rota_fx:
+                opts = m.group("opts") or ""
+                m_met = _RE_OPT_METHOD.search(opts)
+                met = m_met.group(1).upper() if m_met else "GET"
+                self._registrar_endpoint_js(rota_fx, met, origem_pagina, "fetch")
+
         for m in _RE_JS_AXIOS_METODO.finditer(codigo):
             self._registrar_endpoint_js(m.group("url"), m.group("method").upper(), origem_pagina, "axios")
 
@@ -1079,6 +1163,11 @@ class AnalisadorFluxoWebPassivo:
                 m_met = _RE_OPT_METHOD.search(opts)
                 met = m_met.group(1).upper() if m_met else "GET"
                 self._registrar_endpoint_js(m_url.group("url"), met, origem_pagina, "jquery_ajax")
+
+        for m in _RE_JS_HTTP_METHOD_CALL.finditer(codigo):
+            rota_hc = _extrair_rota_de_arg_http(m.group("arg1") or "")
+            if rota_hc:
+                self._registrar_endpoint_js(rota_hc, m.group("method").upper(), origem_pagina, "http_client")
 
         for m in _RE_JS_WEBSOCKET.finditer(codigo):
             self._registrar_endpoint_js(m.group("url"), "WS", origem_pagina, "websocket")
@@ -1242,6 +1331,8 @@ class AnalisadorFluxoWebPassivo:
             self._varrer_segredos_texto(corpo_texto, origem)
 
         elif eh_js:
+            if origem not in self._bundles_js_analisados and len(self._bundles_js_analisados) < 40:
+                self._bundles_js_analisados.append(origem)
             self._analisar_js(corpo_texto, origem)
 
         elif eh_css:
@@ -1344,6 +1435,7 @@ class AnalisadorFluxoWebPassivo:
             rotas_spa=tuple(self._rotas_spa),
             jwts_inspecionados=tuple(self._jwts_inspecionados),
             headers_informativos=tuple(self._headers_info),
+            bundles_js_analisados=tuple(self._bundles_js_analisados),
         )
 
 

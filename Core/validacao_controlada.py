@@ -41,11 +41,22 @@ except ImportError:
 logger = logging.getLogger("Hivemind.ValidacaoControlada")
 
 DIRETORIO_SONDAS_PADRAO: Path = Path(__file__).resolve().parent / "sondas_declarativas"
-METODOS_HTTP_PERMITIDOS: Tuple[str, ...] = ("GET", "POST", "PUT", "HEAD")
+METODOS_HTTP_PERMITIDOS: Tuple[str, ...] = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD")
 CATEGORIAS_EVIDENCIA_PERMITIDAS: Tuple[str, ...] = ("POC_VALIDADA", "IMPACTO_CONFIRMADO")
 MODOS_DIFF_PERMITIDOS: Tuple[str, ...] = ("DIFERENTE", "IGUAL", "STATUS_DIFERENTE")
+FONTES_EXTRACAO_PERMITIDAS: Tuple[str, ...] = ("json", "header", "cookie", "regex")
 
 _RE_ID_SONDA = re.compile(r"^[a-zA-Z0-9._:-]{3,64}$")
+_RE_NOME_VAR_SESSAO = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,39}$")
+_RE_INTERP_VAR = re.compile(r"\{\{([a-zA-Z_][a-zA-Z0-9_]{0,39})\}\}")
+_RE_CHAVES_DUPLAS_QUALQUER = re.compile(r"\{\{([^}]*)\}\}")
+_PALAVRAS_VAR_SENSIVEL: Tuple[str, ...] = (
+    "token", "auth", "jwt", "cookie", "secret", "pass", "pwd", "key", "session", "sid", "cred",
+)
+_HEADERS_SENSIVEIS_REDACAO: Tuple[str, ...] = (
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "x-auth-token", "x-access-token", "x-csrf-token", "x-session-token",
+)
 _RE_JWT_REDACAO = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
 _RE_BEARER_REDACAO = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _RE_SEGREDO_KV_REDACAO = re.compile(
@@ -94,6 +105,31 @@ def redigir_amostra_evidencia(texto: str, limite: int = 84) -> str:
     return s
 
 
+def redigir_cabecalhos_opsec(headers: Mapping[str, str]) -> Tuple[Tuple[str, str], ...]:
+    """Redige valores de cabeçalhos sensíveis (Authorization, Cookie, tokens, chaves — Regra 4)."""
+    out: List[Tuple[str, str]] = []
+    for k, v in (headers or {}).items():
+        ks = str(k or "").strip()
+        vs = str(v or "").strip()
+        if not ks:
+            continue
+        kl = ks.lower()
+        if kl == "authorization" or kl == "proxy-authorization":
+            pref = vs.split(" ", 1)[0] if " " in vs else "Bearer"
+            out.append((ks, f"{pref} [TOKEN_REDIGIDO]"))
+        elif kl in ("cookie", "set-cookie"):
+            nomes_ck = [p.split("=", 1)[0].strip() for p in vs.split(";") if "=" in p]
+            if nomes_ck:
+                out.append((ks, "; ".join(f"{n}=[COOKIE_REDIGIDO]" for n in nomes_ck[:6])))
+            else:
+                out.append((ks, "[COOKIE_REDIGIDO]"))
+        elif kl in _HEADERS_SENSIVEIS_REDACAO or any(tok in kl for tok in ("token", "secret", "key", "auth", "session")):
+            out.append((ks, "[REDIGIDO]"))
+        else:
+            out.append((ks, redigir_amostra_evidencia(vs, limite=120)))
+    return tuple(out)
+
+
 def calcular_sha256_texto(texto: str) -> str:
     """Calcula digest SHA-256 hexadecimal determinístico sobre texto UTF-8."""
     return hashlib.sha256(str(texto or "").encode("utf-8", errors="replace")).hexdigest()
@@ -117,9 +153,13 @@ class ProvaValidacaoVerificada:
     detalhe: str
     coletado_em: str
     porta_interna_alvo: int = 0
+    metodo_http: str = "GET"
+    headers_redigidos: Tuple[Tuple[str, str], ...] = ()
+    etapas_executadas: Tuple[str, ...] = ()
+    usar_tls: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "prova_id": self.prova_id,
             "categoria_no": self.categoria_no,
             "vetor": self.vetor,
@@ -134,10 +174,27 @@ class ProvaValidacaoVerificada:
             "detalhe": self.detalhe,
             "coletado_em": self.coletado_em,
             "porta_interna_alvo": int(self.porta_interna_alvo),
+            "metodo_http": str(self.metodo_http or "GET").upper(),
+            "usar_tls": bool(self.usar_tls),
         }
+        if self.headers_redigidos:
+            out["headers_redigidos"] = [[str(k), str(v)] for k, v in self.headers_redigidos]
+        if self.etapas_executadas:
+            out["etapas_executadas"] = [str(e) for e in self.etapas_executadas]
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "ProvaValidacaoVerificada":
+        hdrs_raw = raw.get("headers_redigidos", ())
+        hdrs_t: List[Tuple[str, str]] = []
+        if isinstance(hdrs_raw, Mapping):
+            hdrs_t = [(str(k), str(v)) for k, v in hdrs_raw.items()]
+        elif isinstance(hdrs_raw, (list, tuple)):
+            for par in hdrs_raw:
+                if isinstance(par, (list, tuple)) and len(par) >= 2:
+                    hdrs_t.append((str(par[0]), str(par[1])))
+        etapas_raw = raw.get("etapas_executadas", ())
+        etapas_t = tuple(str(e) for e in (etapas_raw or ())) if isinstance(etapas_raw, (list, tuple)) else ()
         return cls(
             prova_id=str(raw.get("prova_id", "")),
             categoria_no=str(raw.get("categoria_no", "POC_VALIDADA")),
@@ -153,6 +210,10 @@ class ProvaValidacaoVerificada:
             detalhe=str(raw.get("detalhe", "")),
             coletado_em=str(raw.get("coletado_em", "")),
             porta_interna_alvo=int(raw.get("porta_interna_alvo", 0) or 0),
+            metodo_http=str(raw.get("metodo_http", "GET") or "GET").upper(),
+            headers_redigidos=tuple(hdrs_t),
+            etapas_executadas=etapas_t,
+            usar_tls=bool(raw.get("usar_tls", False)),
         )
 
 
@@ -176,6 +237,7 @@ class ResultadoValidacaoControlada:
     sondas_aprovadas: Tuple[str, ...] = ()
     esquemas_invalidos: int = 0
     sondas_sintetizadas_salvas: Tuple[str, ...] = ()
+    tentativas_autocorrecao_schema: int = 0
 
     @property
     def total_provas_verificadas(self) -> int:
@@ -200,15 +262,33 @@ class ResultadoValidacaoControlada:
             "sondas_aprovadas": list(self.sondas_aprovadas),
             "esquemas_invalidos": int(self.esquemas_invalidos),
             "sondas_sintetizadas_salvas": list(self.sondas_sintetizadas_salvas),
+            "tentativas_autocorrecao_schema": int(self.tentativas_autocorrecao_schema),
         }
 
 
 @dataclass(frozen=True)
-class EspecificacaoSondaDeclarativa:
-    """Contrato JSON declarativo de verificação HTTP/API (Regra 5 — Dados-Como-Código)."""
+class RegraExtracaoVariavel:
+    """Regra declarativa de captura de variável de sessão a partir de resposta HTTP."""
 
-    id: str
-    descricao: str
+    nome: str
+    fonte: str  # "json" | "header" | "cookie" | "regex"
+    expressao: str
+    obrigatoria: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "nome": self.nome,
+            "fonte": self.fonte,
+            "expressao": self.expressao,
+            "obrigatoria": bool(self.obrigatoria),
+        }
+
+
+@dataclass(frozen=True)
+class EtapaSondaDeclarativa:
+    """Etapa individual de uma sonda declarativa multi-step com estado compartilhado."""
+
+    nome: str
     metodo: str
     path_template: str
     headers: Tuple[Tuple[str, str], ...] = ()
@@ -222,10 +302,8 @@ class EspecificacaoSondaDeclarativa:
     exigir_diferenca_soft404: bool = True
     comparar_com_path: str = ""
     diff_esperado: str = "DIFERENTE"
-    categoria_evidencia: str = "POC_VALIDADA"
-    vetor: str = ""
-    origem: str = "catalogo_base"
-    ativo: bool = True
+    extrair_variaveis: Tuple[RegraExtracaoVariavel, ...] = ()
+    gerar_prova: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         criterios: Dict[str, Any] = {
@@ -247,19 +325,84 @@ class EspecificacaoSondaDeclarativa:
             criterios["comparar_com_path"] = self.comparar_com_path
             criterios["diff_esperado"] = self.diff_esperado
         out: Dict[str, Any] = {
-            "id": self.id,
-            "descricao": self.descricao,
-            "categoria_evidencia": self.categoria_evidencia,
-            "vetor": self.vetor or self.id,
+            "nome": self.nome,
             "metodo": self.metodo,
             "path_template": self.path_template,
             "headers": {k: v for k, v in self.headers},
             "criterios": criterios,
-            "origem": self.origem,
-            "ativo": bool(self.ativo),
+            "gerar_prova": bool(self.gerar_prova),
         }
         if self.body_json is not None:
             out["body_json"] = dict(self.body_json)
+        if self.extrair_variaveis:
+            out["extrair_variaveis"] = [r.to_dict() for r in self.extrair_variaveis]
+        return out
+
+
+@dataclass(frozen=True)
+class EspecificacaoSondaDeclarativa:
+    """Contrato JSON declarativo de verificação HTTP/API simples ou multi-step (Regra 5)."""
+
+    id: str
+    descricao: str
+    metodo: str
+    path_template: str
+    headers: Tuple[Tuple[str, str], ...] = ()
+    body_json: Optional[Dict[str, Any]] = None
+    status_esperado: Tuple[int, ...] = ()
+    content_type_esperado: str = ""
+    regex_corpo: str = ""
+    headers_esperados_presentes: Tuple[str, ...] = ()
+    headers_esperados_ausentes: Tuple[str, ...] = ()
+    cookie_sem_flags: Tuple[str, ...] = ()
+    exigir_diferenca_soft404: bool = True
+    comparar_com_path: str = ""
+    diff_esperado: str = "DIFERENTE"
+    categoria_evidencia: str = "POC_VALIDADA"
+    vetor: str = ""
+    origem: str = "catalogo_base"
+    ativo: bool = True
+    extrair_variaveis: Tuple[RegraExtracaoVariavel, ...] = ()
+    etapas: Tuple[EtapaSondaDeclarativa, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "id": self.id,
+            "descricao": self.descricao,
+            "categoria_evidencia": self.categoria_evidencia,
+            "vetor": self.vetor or self.id,
+            "origem": self.origem,
+            "ativo": bool(self.ativo),
+        }
+        if self.etapas:
+            out["etapas"] = [et.to_dict() for et in self.etapas]
+            return out
+        criterios: Dict[str, Any] = {
+            "exigir_diferenca_soft404": bool(self.exigir_diferenca_soft404),
+        }
+        if self.status_esperado:
+            criterios["status_esperado"] = [int(s) for s in self.status_esperado]
+        if self.content_type_esperado:
+            criterios["content_type_esperado"] = self.content_type_esperado
+        if self.regex_corpo:
+            criterios["regex_corpo"] = self.regex_corpo
+        if self.headers_esperados_presentes:
+            criterios["headers_esperados_presentes"] = list(self.headers_esperados_presentes)
+        if self.headers_esperados_ausentes:
+            criterios["headers_esperados_ausentes"] = list(self.headers_esperados_ausentes)
+        if self.cookie_sem_flags:
+            criterios["cookie_sem_flags"] = list(self.cookie_sem_flags)
+        if self.comparar_com_path:
+            criterios["comparar_com_path"] = self.comparar_com_path
+            criterios["diff_esperado"] = self.diff_esperado
+        out["metodo"] = self.metodo
+        out["path_template"] = self.path_template
+        out["headers"] = {k: v for k, v in self.headers}
+        out["criterios"] = criterios
+        if self.body_json is not None:
+            out["body_json"] = dict(self.body_json)
+        if self.extrair_variaveis:
+            out["extrair_variaveis"] = [r.to_dict() for r in self.extrair_variaveis]
         return out
 
 
@@ -275,34 +418,77 @@ def _validar_caminho_sonda(caminho: str, nome_campo: str) -> Optional[str]:
         return f"{nome_campo} contem caracteres proibidos"
     if ".." in s or "://" in s:
         return f"{nome_campo} contem travessia '..' ou esquema externo"
+    for m_var in _RE_CHAVES_DUPLAS_QUALQUER.finditer(s):
+        v_nm = m_var.group(1).strip()
+        if not _RE_NOME_VAR_SESSAO.fullmatch(v_nm):
+            return f"{nome_campo} contem variavel de sessao invalida: '{{{{{v_nm}}}}}'"
     return None
 
 
-def validar_esquema_sonda_declarativa(
-    raw: Any,
-) -> Tuple[Optional[EspecificacaoSondaDeclarativa], Tuple[str, ...]]:
-    """
-    Valida estritamente um contrato JSON de sonda declarativa antes de qualquer execução
-    de rede ou persistência (Regra 5). Retorna `(spec, ())` ou `(None, erros)`.
-    """
-    erros: List[str] = []
-    if not isinstance(raw, Mapping):
-        return None, ("especificacao deve ser um objeto JSON",)
+def _validar_regras_extracao(
+    raw_regras: Any,
+    erros: List[str],
+    prefixo: str = "",
+) -> Tuple[RegraExtracaoVariavel, ...]:
+    if raw_regras in (None, (), []):
+        return ()
+    if not isinstance(raw_regras, (list, tuple)):
+        erros.append(f"{prefixo}extrair_variaveis deve ser uma lista")
+        return ()
+    if len(raw_regras) > 8:
+        erros.append(f"{prefixo}extrair_variaveis excede o limite de 8 regras")
+    regras_ok: List[RegraExtracaoVariavel] = []
+    for idx_r, item in enumerate(raw_regras[:8]):
+        if not isinstance(item, Mapping):
+            erros.append(f"{prefixo}extrair_variaveis[{idx_r}] deve ser objeto JSON")
+            continue
+        nome_v = str(item.get("nome", "") or "").strip()
+        if not _RE_NOME_VAR_SESSAO.fullmatch(nome_v):
+            erros.append(f"{prefixo}extrair_variaveis[{idx_r}].nome invalido: {nome_v!r}")
+            continue
+        fonte_v = str(item.get("fonte", "json") or "json").strip().lower()
+        if fonte_v not in FONTES_EXTRACAO_PERMITIDAS:
+            erros.append(
+                f"{prefixo}extrair_variaveis[{idx_r}].fonte invalida: {fonte_v!r} "
+                f"(permitidas: {', '.join(FONTES_EXTRACAO_PERMITIDAS)})"
+            )
+            continue
+        expr_v = str(item.get("expressao", "") or "").strip()
+        if not expr_v or len(expr_v) > 160:
+            erros.append(f"{prefixo}extrair_variaveis[{idx_r}].expressao obrigatoria (1..160 chars)")
+            continue
+        if fonte_v == "regex":
+            try:
+                re.compile(expr_v)
+            except re.error as exc_re:
+                erros.append(f"{prefixo}extrair_variaveis[{idx_r}].expressao regex invalida: {exc_re}")
+                continue
+        regras_ok.append(
+            RegraExtracaoVariavel(
+                nome=nome_v,
+                fonte=fonte_v,
+                expressao=expr_v,
+                obrigatoria=bool(item.get("obrigatoria", False)),
+            )
+        )
+    return tuple(regras_ok)
 
-    s_id = str(raw.get("id", "") or "").strip()
-    if not _RE_ID_SONDA.fullmatch(s_id):
-        erros.append("id invalido (esperado ^[a-zA-Z0-9._:-]{3,64}$)")
 
-    desc = str(raw.get("descricao", "") or "").strip()
-    if not desc or len(desc) > 240:
-        erros.append("descricao obrigatoria (1..240 chars)")
-
+def _validar_bloco_http_e_criterios(
+    raw: Mapping[str, Any],
+    erros: List[str],
+    *,
+    prefixo: str = "",
+    exigir_asserto_concreto: bool = True,
+) -> Dict[str, Any]:
     metodo = str(raw.get("metodo", "GET") or "GET").strip().upper()
     if metodo not in METODOS_HTTP_PERMITIDOS:
-        erros.append(f"metodo nao permitido: {metodo!r} (permitidos: {', '.join(METODOS_HTTP_PERMITIDOS)})")
+        erros.append(
+            f"{prefixo}metodo nao permitido: {metodo!r} (permitidos: {', '.join(METODOS_HTTP_PERMITIDOS)})"
+        )
 
     path_tpl = str(raw.get("path_template", "") or "").strip()
-    err_path = _validar_caminho_sonda(path_tpl, "path_template")
+    err_path = _validar_caminho_sonda(path_tpl, f"{prefixo}path_template")
     if err_path:
         erros.append(err_path)
 
@@ -310,15 +496,15 @@ def validar_esquema_sonda_declarativa(
     headers_norm: List[Tuple[str, str]] = []
     if headers_raw is not None:
         if not isinstance(headers_raw, Mapping):
-            erros.append("headers deve ser um objeto chave-valor")
+            erros.append(f"{prefixo}headers deve ser um objeto chave-valor")
         elif len(headers_raw) > 12:
-            erros.append("headers excede o limite de 12 cabecalhos")
+            erros.append(f"{prefixo}headers excede o limite de 12 cabecalhos")
         else:
             for hk, hv in headers_raw.items():
                 ks = str(hk or "").strip()
                 vs = str(hv or "").strip()
                 if not ks or any(c in ks + vs for c in ("\r", "\n", "\x00")):
-                    erros.append(f"header invalido: {ks!r}")
+                    erros.append(f"{prefixo}header invalido: {ks!r}")
                     continue
                 headers_norm.append((ks[:64], vs[:256]))
 
@@ -326,20 +512,21 @@ def validar_esquema_sonda_declarativa(
     body_norm: Optional[Dict[str, Any]] = None
     if body_raw is not None:
         if not isinstance(body_raw, Mapping):
-            erros.append("body_json deve ser objeto JSON ou null")
+            erros.append(f"{prefixo}body_json deve ser objeto JSON ou null")
         else:
             try:
                 ser = json.dumps(dict(body_raw), ensure_ascii=False)
                 if len(ser.encode("utf-8")) > 4096:
-                    erros.append("body_json excede 4096 bytes")
+                    erros.append(f"{prefixo}body_json excede 4096 bytes")
                 else:
                     body_norm = dict(body_raw)
             except (TypeError, ValueError) as exc_b:
-                erros.append(f"body_json nao serializavel: {exc_b}")
+                erros.append(f"{prefixo}body_json nao serializavel: {exc_b}")
 
     crit_raw = raw.get("criterios")
     if not isinstance(crit_raw, Mapping):
-        erros.append("criterios obrigatorio como objeto JSON")
+        if exigir_asserto_concreto:
+            erros.append(f"{prefixo}criterios obrigatorio como objeto JSON")
         crit_raw = {}
 
     status_list: List[int] = []
@@ -349,28 +536,28 @@ def validar_esquema_sonda_declarativa(
     if isinstance(st_raw, (list, tuple)):
         for st_it in st_raw:
             if isinstance(st_it, bool) or not isinstance(st_it, int) or not (100 <= st_it <= 599):
-                erros.append(f"status_esperado invalido: {st_it!r}")
+                erros.append(f"{prefixo}status_esperado invalido: {st_it!r}")
             else:
                 status_list.append(int(st_it))
     elif st_raw not in (None, (), []):
-        erros.append("status_esperado deve ser lista de inteiros HTTP (100..599)")
+        erros.append(f"{prefixo}status_esperado deve ser lista de inteiros HTTP (100..599)")
 
     ct_esp = str(crit_raw.get("content_type_esperado", "") or "").strip()[:80]
     regex_corpo = str(crit_raw.get("regex_corpo", "") or "").strip()
     if regex_corpo:
         if len(regex_corpo) > 180:
-            erros.append("regex_corpo excede 180 caracteres")
+            erros.append(f"{prefixo}regex_corpo excede 180 caracteres")
         else:
             try:
                 re.compile(regex_corpo)
             except re.error as exc_re:
-                erros.append(f"regex_corpo invalida: {exc_re}")
+                erros.append(f"{prefixo}regex_corpo invalida: {exc_re}")
 
     def _norm_str_list(val: Any, campo: str) -> Tuple[str, ...]:
         if val in (None, (), []):
             return ()
         if not isinstance(val, (list, tuple)):
-            erros.append(f"{campo} deve ser lista de strings")
+            erros.append(f"{prefixo}{campo} deve ser lista de strings")
             return ()
         out_l: List[str] = []
         for it in val[:10]:
@@ -386,22 +573,62 @@ def validar_esquema_sonda_declarativa(
     exigir_s404 = bool(crit_raw.get("exigir_diferenca_soft404", True))
     comp_path = str(crit_raw.get("comparar_com_path", "") or "").strip()
     if comp_path:
-        err_cp = _validar_caminho_sonda(comp_path, "comparar_com_path")
+        err_cp = _validar_caminho_sonda(comp_path, f"{prefixo}comparar_com_path")
         if err_cp:
             erros.append(err_cp)
 
     diff_esp = str(crit_raw.get("diff_esperado", "DIFERENTE") or "DIFERENTE").strip().upper()
     if diff_esp not in MODOS_DIFF_PERMITIDOS:
-        erros.append(f"diff_esperado invalido: {diff_esp!r}")
+        erros.append(f"{prefixo}diff_esperado invalido: {diff_esp!r}")
 
     tem_asserto_concreto = bool(
         ct_esp or regex_corpo or hdrs_pres or hdrs_aus or cookies_sem or comp_path
     )
-    if not tem_asserto_concreto:
+    if exigir_asserto_concreto and not tem_asserto_concreto:
         erros.append(
-            "criterios exige ao menos um criterio verificavel alem de status_esperado "
+            f"{prefixo}criterios exige ao menos um criterio verificavel alem de status_esperado "
             "(content_type_esperado, regex_corpo, headers_esperados_*, cookie_sem_flags ou comparar_com_path)"
         )
+
+    regras_ext = _validar_regras_extracao(raw.get("extrair_variaveis"), erros, prefixo=prefixo)
+
+    return {
+        "metodo": metodo,
+        "path_template": path_tpl,
+        "headers": tuple(headers_norm),
+        "body_json": body_norm,
+        "status_esperado": tuple(status_list),
+        "content_type_esperado": ct_esp,
+        "regex_corpo": regex_corpo,
+        "headers_esperados_presentes": hdrs_pres,
+        "headers_esperados_ausentes": hdrs_aus,
+        "cookie_sem_flags": cookies_sem,
+        "exigir_diferenca_soft404": exigir_s404,
+        "comparar_com_path": comp_path,
+        "diff_esperado": diff_esp,
+        "extrair_variaveis": regras_ext,
+        "tem_asserto_concreto": tem_asserto_concreto,
+    }
+
+
+def validar_esquema_sonda_declarativa(
+    raw: Any,
+) -> Tuple[Optional[EspecificacaoSondaDeclarativa], Tuple[str, ...]]:
+    """
+    Valida estritamente um contrato JSON de sonda declarativa (simples ou multi-step `etapas`)
+    antes de qualquer execução de rede ou persistência (Regra 5). Retorna `(spec, ())` ou `(None, erros)`.
+    """
+    erros: List[str] = []
+    if not isinstance(raw, Mapping):
+        return None, ("especificacao deve ser um objeto JSON",)
+
+    s_id = str(raw.get("id", "") or "").strip()
+    if not _RE_ID_SONDA.fullmatch(s_id):
+        erros.append("id invalido (esperado ^[a-zA-Z0-9._:-]{3,64}$)")
+
+    desc = str(raw.get("descricao", "") or "").strip()
+    if not desc or len(desc) > 240:
+        erros.append("descricao obrigatoria (1..240 chars)")
 
     cat_ev = str(raw.get("categoria_evidencia", "POC_VALIDADA") or "POC_VALIDADA").strip().upper()
     if cat_ev not in CATEGORIAS_EVIDENCIA_PERMITIDAS:
@@ -411,6 +638,87 @@ def validar_esquema_sonda_declarativa(
     origem = str(raw.get("origem", "catalogo_base") or "catalogo_base").strip()[:40]
     ativo = bool(raw.get("ativo", True))
 
+    etapas_raw = raw.get("etapas")
+    if etapas_raw is not None:
+        if not isinstance(etapas_raw, list) or not (1 <= len(etapas_raw) <= 6):
+            erros.append("etapas deve ser uma lista com 1 a 6 etapas")
+            return None, tuple(erros)
+        etapas_norm: List[EtapaSondaDeclarativa] = []
+        algum_asserto_prova = False
+        alguma_marcada_prova = any(
+            isinstance(et, Mapping) and bool(et.get("gerar_prova", False))
+            for et in etapas_raw
+        )
+        for idx_et, et_raw in enumerate(etapas_raw):
+            pref = f"etapas[{idx_et}]."
+            if not isinstance(et_raw, Mapping):
+                erros.append(f"etapas[{idx_et}] deve ser um objeto JSON")
+                continue
+            eh_prova_et = bool(et_raw.get("gerar_prova", False)) or (
+                not alguma_marcada_prova and idx_et == len(etapas_raw) - 1
+            )
+            bloco = _validar_bloco_http_e_criterios(
+                et_raw,
+                erros,
+                prefixo=pref,
+                exigir_asserto_concreto=eh_prova_et,
+            )
+            if eh_prova_et and bloco["tem_asserto_concreto"]:
+                algum_asserto_prova = True
+            nome_et = str(et_raw.get("nome", f"etapa_{idx_et + 1}") or f"etapa_{idx_et + 1}").strip()[:48]
+            etapas_norm.append(
+                EtapaSondaDeclarativa(
+                    nome=nome_et,
+                    metodo=bloco["metodo"],
+                    path_template=bloco["path_template"],
+                    headers=bloco["headers"],
+                    body_json=bloco["body_json"],
+                    status_esperado=bloco["status_esperado"],
+                    content_type_esperado=bloco["content_type_esperado"],
+                    regex_corpo=bloco["regex_corpo"],
+                    headers_esperados_presentes=bloco["headers_esperados_presentes"],
+                    headers_esperados_ausentes=bloco["headers_esperados_ausentes"],
+                    cookie_sem_flags=bloco["cookie_sem_flags"],
+                    exigir_diferenca_soft404=bloco["exigir_diferenca_soft404"],
+                    comparar_com_path=bloco["comparar_com_path"],
+                    diff_esperado=bloco["diff_esperado"],
+                    extrair_variaveis=bloco["extrair_variaveis"],
+                    gerar_prova=eh_prova_et,
+                )
+            )
+        if not algum_asserto_prova:
+            erros.append("etapas exige ao menos uma etapa final/gerar_prova com criterio verificavel concreto")
+        if erros:
+            return None, tuple(erros)
+        et_ref = next((e for e in reversed(etapas_norm) if e.gerar_prova), etapas_norm[-1])
+        return (
+            EspecificacaoSondaDeclarativa(
+                id=s_id,
+                descricao=desc,
+                metodo=et_ref.metodo,
+                path_template=et_ref.path_template,
+                headers=et_ref.headers,
+                body_json=et_ref.body_json,
+                status_esperado=et_ref.status_esperado,
+                content_type_esperado=et_ref.content_type_esperado,
+                regex_corpo=et_ref.regex_corpo,
+                headers_esperados_presentes=et_ref.headers_esperados_presentes,
+                headers_esperados_ausentes=et_ref.headers_esperados_ausentes,
+                cookie_sem_flags=et_ref.cookie_sem_flags,
+                exigir_diferenca_soft404=any(e.exigir_diferenca_soft404 for e in etapas_norm),
+                comparar_com_path=et_ref.comparar_com_path,
+                diff_esperado=et_ref.diff_esperado,
+                categoria_evidencia=cat_ev,
+                vetor=vetor,
+                origem=origem,
+                ativo=ativo,
+                extrair_variaveis=(),
+                etapas=tuple(etapas_norm),
+            ),
+            (),
+        )
+
+    bloco_s = _validar_bloco_http_e_criterios(raw, erros, prefixo="", exigir_asserto_concreto=True)
     if erros:
         return None, tuple(erros)
 
@@ -418,26 +726,93 @@ def validar_esquema_sonda_declarativa(
         EspecificacaoSondaDeclarativa(
             id=s_id,
             descricao=desc,
-            metodo=metodo,
-            path_template=path_tpl,
-            headers=tuple(headers_norm),
-            body_json=body_norm,
-            status_esperado=tuple(status_list),
-            content_type_esperado=ct_esp,
-            regex_corpo=regex_corpo,
-            headers_esperados_presentes=hdrs_pres,
-            headers_esperados_ausentes=hdrs_aus,
-            cookie_sem_flags=cookies_sem,
-            exigir_diferenca_soft404=exigir_s404,
-            comparar_com_path=comp_path,
-            diff_esperado=diff_esp,
+            metodo=bloco_s["metodo"],
+            path_template=bloco_s["path_template"],
+            headers=bloco_s["headers"],
+            body_json=bloco_s["body_json"],
+            status_esperado=bloco_s["status_esperado"],
+            content_type_esperado=bloco_s["content_type_esperado"],
+            regex_corpo=bloco_s["regex_corpo"],
+            headers_esperados_presentes=bloco_s["headers_esperados_presentes"],
+            headers_esperados_ausentes=bloco_s["headers_esperados_ausentes"],
+            cookie_sem_flags=bloco_s["cookie_sem_flags"],
+            exigir_diferenca_soft404=bloco_s["exigir_diferenca_soft404"],
+            comparar_com_path=bloco_s["comparar_com_path"],
+            diff_esperado=bloco_s["diff_esperado"],
             categoria_evidencia=cat_ev,
             vetor=vetor,
             origem=origem,
             ativo=ativo,
+            extrair_variaveis=bloco_s["extrair_variaveis"],
+            etapas=(),
         ),
         (),
     )
+
+
+def calcular_assinatura_canonica_sonda(spec: EspecificacaoSondaDeclarativa) -> str:
+    """Calcula assinatura SHA-256 canônica funcional da sonda para deduplicação independente de `id`."""
+    if spec.etapas:
+        nucleo: Any = {
+            "tipo": "multi_step",
+            "etapas": [
+                {
+                    "metodo": e.metodo.upper(),
+                    "path_template": e.path_template.strip(),
+                    "status_esperado": sorted(int(s) for s in e.status_esperado),
+                    "content_type_esperado": e.content_type_esperado.lower(),
+                    "regex_corpo": e.regex_corpo,
+                    "headers_pres": sorted(e.headers_esperados_presentes),
+                    "headers_aus": sorted(e.headers_esperados_ausentes),
+                    "cookie_sem_flags": sorted(e.cookie_sem_flags),
+                    "comparar_com_path": e.comparar_com_path.strip(),
+                    "diff_esperado": e.diff_esperado.upper(),
+                    "extrair": [
+                        (r.nome, r.fonte, r.expressao)
+                        for r in e.extrair_variaveis
+                    ],
+                }
+                for e in spec.etapas
+            ],
+        }
+    else:
+        nucleo = {
+            "tipo": "single_step",
+            "metodo": spec.metodo.upper(),
+            "path_template": spec.path_template.strip(),
+            "status_esperado": sorted(int(s) for s in spec.status_esperado),
+            "content_type_esperado": spec.content_type_esperado.lower(),
+            "regex_corpo": spec.regex_corpo,
+            "headers_pres": sorted(spec.headers_esperados_presentes),
+            "headers_aus": sorted(spec.headers_esperados_ausentes),
+            "cookie_sem_flags": sorted(spec.cookie_sem_flags),
+            "comparar_com_path": spec.comparar_com_path.strip(),
+            "diff_esperado": spec.diff_esperado.upper(),
+            "extrair": [(r.nome, r.fonte, r.expressao) for r in spec.extrair_variaveis],
+        }
+    canon = json.dumps(nucleo, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def _localizar_sonda_canonica_equivalente(
+    spec: EspecificacaoSondaDeclarativa,
+    raiz: Path,
+) -> Optional[Path]:
+    alvo_sig = calcular_assinatura_canonica_sonda(spec)
+    candidatos_arq: List[Path] = sorted(raiz.glob("*.json"))
+    sub_sint = raiz / "sintetizadas"
+    if sub_sint.is_dir():
+        candidatos_arq.extend(sorted(sub_sint.glob("*.json")))
+    for arq in candidatos_arq:
+        try:
+            with open(arq, "r", encoding="utf-8") as f:
+                raw_o = json.load(f)
+        except (OSError, ValueError):
+            continue
+        sp_ex, _ = validar_esquema_sonda_declarativa(raw_o)
+        if sp_ex is not None and calcular_assinatura_canonica_sonda(sp_ex) == alvo_sig:
+            return arq.resolve()
+    return None
 
 
 def carregar_catalogo_sondas(
@@ -481,11 +856,18 @@ def persistir_sonda_sintetizada(
     spec: EspecificacaoSondaDeclarativa,
     diretorio: Optional[Path] = None,
 ) -> Path:
-    """Persiste uma receita sintetizada validada e comprovada em `<diretorio>/sintetizadas/`."""
+    """
+    Persiste uma receita sintetizada validada e comprovada em `<diretorio>/sintetizadas/`.
+    Executa deduplicação canônica prévia (Regra 5): se já existir receita funcionalmente
+    equivalente no catálogo base ou em `sintetizadas/`, retorna o caminho existente sem duplicar.
+    """
     raiz = (Path(diretorio) if diretorio is not None else DIRETORIO_SONDAS_PADRAO).resolve()
     pasta_sint = (raiz / "sintetizadas").resolve()
     if not pasta_sint.is_relative_to(raiz):
         raise ValueError("Diretorio sintetizadas fora da raiz autorizada.")
+    existente = _localizar_sonda_canonica_equivalente(spec, raiz)
+    if existente is not None:
+        return existente
     pasta_sint.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", spec.id).strip("._-")[:56] or "sonda_auto"
     destino = (pasta_sint / f"{slug}.json").resolve()
@@ -505,8 +887,86 @@ def persistir_sonda_sintetizada(
     return destino
 
 
+def _extrair_valor_caminho_json(obj: Any, caminho: str) -> Optional[str]:
+    """Navega caminho pontuado em JSON (ex.: `authentication.token`, `data.0.id`)."""
+    atual = obj
+    for seg in str(caminho or "").strip().split("."):
+        if not seg:
+            continue
+        if isinstance(atual, Mapping):
+            if seg not in atual:
+                return None
+            atual = atual[seg]
+        elif isinstance(atual, list):
+            if not seg.isdigit():
+                return None
+            idx = int(seg)
+            if idx < 0 or idx >= len(atual):
+                return None
+            atual = atual[idx]
+        else:
+            return None
+    if atual is None or isinstance(atual, (dict, list)):
+        return None
+    return str(atual).strip()
+
+
+def _interpolar_variaveis_texto(
+    texto: str,
+    variaveis: Mapping[str, str],
+) -> Tuple[str, Tuple[str, ...]]:
+    """Substitui `{{var}}` em texto usando o contexto da sessão; reporta nomes faltantes."""
+    s = str(texto or "")
+    if "{{" not in s:
+        return s, ()
+    faltantes: List[str] = []
+
+    def _rep(m: re.Match[str]) -> str:
+        nome = m.group(1)
+        if nome in variaveis and str(variaveis[nome]).strip() != "":
+            return str(variaveis[nome])
+        if nome not in faltantes:
+            faltantes.append(nome)
+        return m.group(0)
+
+    res = _RE_INTERP_VAR.sub(_rep, s)
+    return res, tuple(faltantes)
+
+
+def _interpolar_variaveis_obj(
+    obj: Any,
+    variaveis: Mapping[str, str],
+) -> Tuple[Any, Tuple[str, ...]]:
+    """Interpola `{{var}}` recursivamente em dicts/lists/strings (ex.: `body_json`)."""
+    if obj is None:
+        return None, ()
+    if isinstance(obj, str):
+        return _interpolar_variaveis_texto(obj, variaveis)
+    if isinstance(obj, list):
+        out_l: List[Any] = []
+        falt: List[str] = []
+        for it in obj:
+            v_i, f_i = _interpolar_variaveis_obj(it, variaveis)
+            out_l.append(v_i)
+            for fn in f_i:
+                if fn not in falt:
+                    falt.append(fn)
+        return out_l, tuple(falt)
+    if isinstance(obj, Mapping):
+        out_d: Dict[str, Any] = {}
+        falt_d: List[str] = []
+        for k, v in obj.items():
+            v_i, f_i = _interpolar_variaveis_obj(v, variaveis)
+            out_d[str(k)] = v_i
+            for fn in f_i:
+                if fn not in falt_d:
+                    falt_d.append(fn)
+        return out_d, tuple(falt_d)
+    return obj, ()
+
+
 class SessaoHTTPVerificacao:
-    """Sessão HTTP stdlib stateful (cookies, Bearer, GET/POST/PUT/HEAD, cleanup garantido)."""
+    """Sessão HTTP stdlib stateful (cookies, Bearer, variáveis multi-step, cleanup garantido)."""
 
     def __init__(
         self,
@@ -514,6 +974,7 @@ class SessaoHTTPVerificacao:
         cookies_iniciais: Optional[Mapping[str, str]] = None,
         bearer_token: str = "",
         headers_padrao: Optional[Mapping[str, str]] = None,
+        variaveis_iniciais: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.cookies: Dict[str, str] = {
             str(k).strip(): str(v).strip()
@@ -526,6 +987,93 @@ class SessaoHTTPVerificacao:
             for k, v in (headers_padrao or {}).items()
             if str(k).strip()
         }
+        self.variaveis: Dict[str, str] = {
+            str(k).strip(): str(v).strip()[:512]
+            for k, v in (variaveis_iniciais or {}).items()
+            if _RE_NOME_VAR_SESSAO.fullmatch(str(k).strip()) and str(v).strip()
+        }
+
+    def definir_variavel(self, nome: str, valor: str) -> None:
+        nm = str(nome or "").strip()
+        vl = str(valor or "").replace("\r", "").replace("\n", "").replace("\x00", "").strip()[:512]
+        if _RE_NOME_VAR_SESSAO.fullmatch(nm) and vl:
+            self.variaveis[nm] = vl
+
+    def obter_variaveis_redigidas(self) -> Dict[str, str]:
+        """Retorna visão redigida (Regra 4 OPSEC) das variáveis armazenadas na sessão."""
+        out: Dict[str, str] = {}
+        for k, v in self.variaveis.items():
+            kl = k.lower()
+            if any(tok in kl for tok in _PALAVRAS_VAR_SENSIVEL):
+                out[k] = f"[REDIGIDO len={len(v)} sha={calcular_sha256_texto(v)[:8]}]"
+            else:
+                out[k] = redigir_amostra_evidencia(v, limite=48)
+        return out
+
+    def extrair_variaveis_de_resposta(
+        self,
+        regras: Sequence[RegraExtracaoVariavel],
+        *,
+        headers: Mapping[str, str],
+        set_cookies: Sequence[str],
+        corpo_txt: str,
+    ) -> Tuple[Dict[str, str], Tuple[str, ...]]:
+        """
+        Extrai variáveis declaradas (`json`, `header`, `cookie`, `regex`) para `self.variaveis`.
+        Retorna `(extraidas_redigidas, obrigatorias_faltantes)`.
+        """
+        if not regras:
+            return {}, ()
+        parsed_json: Optional[Any] = None
+        json_tentado = False
+        extraidas_red: Dict[str, str] = {}
+        faltantes_obrig: List[str] = []
+
+        for regra in regras:
+            valor: Optional[str] = None
+            if regra.fonte == "json":
+                if not json_tentado:
+                    json_tentado = True
+                    try:
+                        parsed_json = json.loads(corpo_txt) if corpo_txt else None
+                    except ValueError:
+                        parsed_json = None
+                if parsed_json is not None:
+                    valor = _extrair_valor_caminho_json(parsed_json, regra.expressao)
+            elif regra.fonte == "header":
+                hdr_val = headers.get(regra.expressao.lower())
+                if hdr_val is not None and str(hdr_val).strip():
+                    valor = str(hdr_val).strip()
+            elif regra.fonte == "cookie":
+                alvo_ck = regra.expressao.strip()
+                for raw_sc in set_cookies:
+                    jar = SimpleCookie()
+                    try:
+                        jar.load(str(raw_sc))
+                        if alvo_ck in jar and jar[alvo_ck].value:
+                            valor = str(jar[alvo_ck].value)
+                            break
+                    except Exception:
+                        continue
+                if valor is None and alvo_ck in self.cookies:
+                    valor = self.cookies[alvo_ck]
+            elif regra.fonte == "regex":
+                try:
+                    m_r = re.search(regra.expressao, corpo_txt)
+                    if m_r is not None:
+                        valor = m_r.group(1) if m_r.lastindex else m_r.group(0)
+                except re.error:
+                    valor = None
+
+            if valor:
+                self.definir_variavel(regra.nome, valor)
+                extraidas_red[regra.nome] = self.obter_variaveis_redigidas().get(regra.nome, "[REDIGIDO]")
+            elif regra.obrigatoria:
+                faltantes_obrig.append(regra.nome)
+
+        if extraidas_red:
+            logger.debug("[VALIDACAO] Variaveis de sessao capturadas (redigidas): %s", extraidas_red)
+        return extraidas_red, tuple(faltantes_obrig)
 
     def _atualizar_cookies_de_resposta(self, set_cookies: Sequence[str]) -> None:
         for raw_sc in set_cookies:
@@ -584,7 +1132,7 @@ class SessaoHTTPVerificacao:
                 hdrs_req["Cookie"] = "; ".join(f"{k}={v}" for k, v in sorted(self.cookies.items()))
 
             payload_bytes: Optional[bytes] = None
-            if body_json is not None and met_u in ("POST", "PUT"):
+            if body_json is not None and met_u in ("POST", "PUT", "PATCH", "DELETE"):
                 payload_bytes = json.dumps(dict(body_json), ensure_ascii=False).encode("utf-8")
                 if "content-type" not in hdrs_low_keys:
                     hdrs_req["Content-Type"] = "application/json"
@@ -769,13 +1317,32 @@ def _expandir_caminhos_sonda(
     contexto_alvo: Optional[Mapping[str, Any]],
     *,
     max_candidatos: int = 4,
+    preservar_vars_sessao: bool = True,
 ) -> Tuple[str, ...]:
-    """Expande placeholders declarativos (`{api_endpoint}`, `{openapi_endpoint}`, `{endpoint}`, `{id}`, etc.)."""
+    """Expande placeholders declarativos (`{api_endpoint}`, `{openapi_endpoint}`, `{endpoint}`, `{id}`, etc.) preservando `{{var}}` de sessão."""
     tpl = str(template or "").strip()
     if not tpl:
         return ()
-    if "{" not in tpl:
-        return (tpl,)
+
+    # Protege placeholders de sessão `{{var}}` durante a expansão estática de `{placeholder}`
+    mapa_sessao: Dict[str, str] = {}
+    tpl_work = tpl
+    if preservar_vars_sessao and "{{" in tpl_work:
+        def _prot(m: re.Match[str]) -> str:
+            chave_tok = f"__HM_SVAR_{len(mapa_sessao)}__"
+            mapa_sessao[chave_tok] = m.group(0)
+            return chave_tok
+        tpl_work = _RE_INTERP_VAR.sub(_prot, tpl_work)
+
+    def _restaurar(s: str) -> str:
+        out = s
+        for k_t, orig in mapa_sessao.items():
+            out = out.replace(k_t, orig)
+        return out
+
+    if "{" not in tpl_work:
+        res_u = _restaurar(tpl_work)
+        return (res_u,) if res_u.startswith("/") else ()
 
     ctx = contexto_alvo if isinstance(contexto_alvo, Mapping) else {}
     vars_map = ctx.get("variaveis") if isinstance(ctx.get("variaveis"), Mapping) else {}
@@ -797,24 +1364,25 @@ def _expandir_caminhos_sonda(
     rotas_desc = _norm_lista_rotas("rotas_descobertas")
     todas_rotas = list(dict.fromkeys([*endpoints_js, *rotas_desc]))
 
-    # Substitui primeiro variáveis escalares explícitas (ex.: {id}, {recurso})
-    tpl_sub = tpl
+    # Substitui primeiro variáveis escalares explícitas (ex.: {id}, {session_init_endpoint})
+    tpl_sub = tpl_work
     for k_v, v_v in vars_map.items():
         ph = "{" + str(k_v).strip() + "}"
         if ph in tpl_sub:
             tpl_sub = tpl_sub.replace(ph, str(v_v).strip())
     if "{" not in tpl_sub:
-        return (tpl_sub,) if tpl_sub.startswith("/") else ()
+        res_u = _restaurar(tpl_sub)
+        return (res_u,) if res_u.startswith("/") else ()
 
     candidatos: List[str] = []
     if "{api_endpoint}" in tpl_sub:
         for r in todas_rotas:
             r_sem_q = r.split("?", 1)[0]
             r_low = r_sem_q.lower()
-            if r_sem_q.endswith("/"):
+            if r_sem_q.endswith("/") or "{param}" in r_sem_q:
                 continue
             if any(r_low.startswith(p) for p in ("/api/", "/rest/", "/v1/", "/v2/", "/v3/", "/b2b/")):
-                cand = tpl_sub.replace("{api_endpoint}", r)
+                cand = tpl_sub.replace("{api_endpoint}", r_sem_q)
                 if cand not in candidatos:
                     candidatos.append(cand)
             if len(candidatos) >= max_candidatos:
@@ -832,13 +1400,17 @@ def _expandir_caminhos_sonda(
     elif "{endpoint}" in tpl_sub or "{rota}" in tpl_sub:
         ph_alvo = "{endpoint}" if "{endpoint}" in tpl_sub else "{rota}"
         for r in todas_rotas:
-            if r != "/":
+            if r != "/" and "{param}" not in r:
                 cand = tpl_sub.replace(ph_alvo, r)
                 if cand not in candidatos:
                     candidatos.append(cand)
             if len(candidatos) >= max_candidatos:
                 break
-    return tuple(c for c in candidatos if c.startswith("/") and "{" not in c)
+    out_final: List[str] = []
+    for c in candidatos:
+        if c.startswith("/") and "{" not in c:
+            out_final.append(_restaurar(c))
+    return tuple(out_final)
 
 
 def _avaliar_cookie_sem_flags(
@@ -897,6 +1469,309 @@ class ProbeRunner:
             return False, motivo, timeout_eff
         return True, str(getattr(dec, "motivo", "PERMITIDO")), timeout_eff
 
+    def _executar_etapa_unica(
+        self,
+        *,
+        spec_id: str,
+        spec_desc: str,
+        categoria_evidencia: str,
+        vetor: str,
+        metodo: str,
+        caminho_tpl: str,
+        headers_raw: Sequence[Tuple[str, str]],
+        body_json_raw: Optional[Mapping[str, Any]],
+        status_esperado: Sequence[int],
+        content_type_esperado: str,
+        regex_corpo: str,
+        headers_esperados_presentes: Sequence[str],
+        headers_esperados_ausentes: Sequence[str],
+        cookie_sem_flags: Sequence[str],
+        exigir_diferenca_soft404: bool,
+        comparar_com_path: str,
+        diff_esperado: str,
+        regras_extracao: Sequence[RegraExtracaoVariavel],
+        alvo: str,
+        porta: int,
+        usar_tls: bool,
+        pausa: float,
+        contexto_alvo: Optional[Mapping[str, Any]],
+        sess: SessaoHTTPVerificacao,
+        baseline_soft404: Optional[BaselineSoft404],
+        sinais_tot: Dict[str, Any],
+        erros: List[str],
+        reqs_previos: int,
+        gerar_prova: bool,
+        etapas_anteriores: Sequence[str] = (),
+    ) -> Tuple[bool, Optional[ProvaValidacaoVerificada], int, str]:
+        """Executa uma requisição HTTP interpolada com sessão, valida critérios e extrai variáveis."""
+        caminho_interp, falt_p = _interpolar_variaveis_texto(caminho_tpl, sess.variaveis)
+        if falt_p or not caminho_interp.startswith("/") or ".." in caminho_interp or "://" in caminho_interp:
+            return False, None, 0, ""
+
+        hdrs_interp: Dict[str, str] = {}
+        for hk, hv in headers_raw:
+            hv_i, falt_h = _interpolar_variaveis_texto(hv, sess.variaveis)
+            if falt_h:
+                return False, None, 0, ""
+            hdrs_interp[hk] = hv_i
+
+        body_interp: Optional[Dict[str, Any]] = None
+        if body_json_raw is not None:
+            b_i, falt_b = _interpolar_variaveis_obj(dict(body_json_raw), sess.variaveis)
+            if falt_b or not isinstance(b_i, Mapping):
+                return False, None, 0, ""
+            body_interp = dict(b_i)
+
+        perm, mot_p, to_eff = self._avaliar_politica(alvo, int(porta))
+        if not perm:
+            erros.append(f"sonda {spec_id} bloqueada: {mot_p}")
+            return False, None, 0, ""
+        if pausa > 0.0 and reqs_previos > 0:
+            time.sleep(pausa)
+
+        st, hdrs_r, set_cookies, corpo_b, corpo_txt, err_r = sess.requisitar(
+            alvo,
+            int(porta),
+            metodo,
+            caminho_interp,
+            headers=hdrs_interp,
+            body_json=body_interp,
+            usar_tls=usar_tls,
+            timeout_s=to_eff,
+        )
+        reqs_et = 1
+        sin = _analisar_sinais_resposta(st, hdrs_r, corpo_txt)
+        sinais_tot["http_429"] += int(sin["http_429"])
+        sinais_tot["http_403"] += int(sin["http_403"])
+        sinais_tot["waf_detectado"] = bool(sinais_tot["waf_detectado"] or sin["waf_detectado"])
+        sinais_tot["armadilha_detectada"] = bool(sinais_tot["armadilha_detectada"] or sin["armadilha_detectada"])
+        if err_r or st <= 0:
+            if err_r:
+                erros.append(f"{spec_id}({caminho_interp}): {err_r[:100]}")
+            return False, None, reqs_et, ""
+
+        if status_esperado and st not in status_esperado:
+            return False, None, reqs_et, ""
+
+        ct_resp = str(hdrs_r.get("content-type", "") or "")
+        if content_type_esperado and content_type_esperado.lower() not in ct_resp.lower():
+            return False, None, reqs_et, ""
+
+        if (
+            exigir_diferenca_soft404
+            and baseline_soft404 is not None
+            and baseline_soft404.corresponde_soft404(st, ct_resp, corpo_b)
+        ):
+            return False, None, reqs_et, ""
+
+        trecho_match = ""
+        if regex_corpo:
+            m_body = re.search(regex_corpo, corpo_txt)
+            if m_body is None:
+                return False, None, reqs_et, ""
+            trecho_match = m_body.group(0)
+
+        if headers_esperados_presentes:
+            if any(h_req not in hdrs_r for h_req in headers_esperados_presentes):
+                return False, None, reqs_et, ""
+
+        if headers_esperados_ausentes:
+            if any(h_aus in hdrs_r for h_aus in headers_esperados_ausentes):
+                return False, None, reqs_et, ""
+
+        detalhe_extra_partes: List[str] = []
+        if cookie_sem_flags:
+            ok_ck, det_ck = _avaliar_cookie_sem_flags(set_cookies, cookie_sem_flags)
+            if not ok_ck:
+                return False, None, reqs_et, ""
+            detalhe_extra_partes.append(det_ck)
+
+        if regras_extracao:
+            ext_red, falt_obrig = sess.extrair_variaveis_de_resposta(
+                regras_extracao,
+                headers=hdrs_r,
+                set_cookies=set_cookies,
+                corpo_txt=corpo_txt,
+            )
+            if falt_obrig:
+                return False, None, reqs_et, ""
+            if ext_red:
+                detalhe_extra_partes.append(
+                    "vars=" + ",".join(f"{k}={v}" for k, v in sorted(ext_red.items()))
+                )
+
+        evidencia_composta = corpo_txt or "\n".join(f"{k}: {v}" for k, v in sorted(hdrs_r.items()))
+        resumo_etapa = f"{metodo} {caminho_interp} [{st}]"
+        if comparar_com_path:
+            caminhos_cmp = _expandir_caminhos_sonda(comparar_com_path, contexto_alvo, max_candidatos=1)
+            caminho_b_raw = caminhos_cmp[0] if caminhos_cmp else ""
+            caminho_b, falt_cmp = _interpolar_variaveis_texto(caminho_b_raw, sess.variaveis)
+            if falt_cmp or not caminho_b or not caminho_b.startswith("/"):
+                return False, None, reqs_et, ""
+            perm_b, _, to_b = self._avaliar_politica(alvo, int(porta))
+            if not perm_b:
+                return False, None, reqs_et, ""
+            if pausa > 0.0:
+                time.sleep(pausa)
+            st_b, _, _, corpo_b2, corpo_txt2, err_b = sess.requisitar(
+                alvo,
+                int(porta),
+                metodo,
+                caminho_b,
+                headers=hdrs_interp,
+                body_json=body_interp,
+                usar_tls=usar_tls,
+                timeout_s=to_b,
+            )
+            reqs_et += 1
+            if err_b or st_b <= 0:
+                return False, None, reqs_et, ""
+            sha_a = calcular_sha256_texto(corpo_txt)
+            sha_b = calcular_sha256_texto(corpo_txt2)
+            sim_ab = difflib.SequenceMatcher(None, corpo_txt[:4096], corpo_txt2[:4096]).ratio()
+            if diff_esperado == "DIFERENTE":
+                if sha_a == sha_b or sim_ab >= 0.98:
+                    return False, None, reqs_et, ""
+            elif diff_esperado == "IGUAL":
+                if sha_a != sha_b and sim_ab < 0.98:
+                    return False, None, reqs_et, ""
+            elif diff_esperado == "STATUS_DIFERENTE":
+                if st == st_b:
+                    return False, None, reqs_et, ""
+            detalhe_extra_partes.append(
+                f"diff(A={caminho_interp}[{st},{len(corpo_b)}B] vs B={caminho_b}[{st_b},{len(corpo_b2)}B], sim={sim_ab:.2f})"
+            )
+            resumo_etapa += f" vs {caminho_b} [{st_b}]"
+            evidencia_composta = f"A:{sha_a[:16]}({st},{len(corpo_b)}B)|B:{sha_b[:16]}({st_b},{len(corpo_b2)}B)|{corpo_txt[:512]}"
+
+        if not gerar_prova:
+            return True, None, reqs_et, resumo_etapa
+
+        amostra_bruta = trecho_match or (detalhe_extra_partes[0] if detalhe_extra_partes else corpo_txt[:96])
+        amostra_red = redigir_amostra_evidencia(amostra_bruta, limite=72) or f"{spec_id}:HTTP{st}"
+        ev_sha = calcular_sha256_texto(evidencia_composta)
+        am_sha = calcular_sha256_texto(amostra_red)
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        detalhe_final = f"[{spec_id}] {spec_desc}"
+        if detalhe_extra_partes:
+            detalhe_final += " | " + "; ".join(detalhe_extra_partes)
+        hdrs_red = redigir_cabecalhos_opsec(hdrs_interp)
+        cadeia = tuple([*etapas_anteriores, resumo_etapa]) if etapas_anteriores else ()
+        prova = ProvaValidacaoVerificada(
+            prova_id=f"decl_{ev_sha[:12]}",
+            categoria_no=categoria_evidencia,
+            vetor=vetor or spec_id,
+            alvo=str(alvo),
+            porta=int(porta),
+            endpoint=caminho_interp,
+            canary_redigido=amostra_red,
+            canary_sha256=am_sha,
+            evidencia_sha256=ev_sha,
+            status_http=int(st),
+            verificada=True,
+            detalhe=detalhe_final[:240],
+            coletado_em=agora,
+            porta_interna_alvo=0,
+            metodo_http=str(metodo or "GET").upper(),
+            headers_redigidos=hdrs_red,
+            etapas_executadas=cadeia,
+            usar_tls=bool(usar_tls),
+        )
+        return True, prova, reqs_et, resumo_etapa
+
+    def _executar_sonda_multistep(
+        self,
+        spec: EspecificacaoSondaDeclarativa,
+        alvo: str,
+        porta: int,
+        *,
+        usar_tls: bool,
+        pausa: float,
+        contexto_alvo: Optional[Mapping[str, Any]],
+        sess: SessaoHTTPVerificacao,
+        baseline_soft404: Optional[BaselineSoft404],
+    ) -> Tuple[Tuple[ProvaValidacaoVerificada, ...], int, Dict[str, Any], Tuple[str, ...]]:
+        """Executa fluxo declarativo multi-step mantendo variáveis e cookies na `SessaoHTTPVerificacao`."""
+        sinais_tot: Dict[str, Any] = {
+            "http_429": 0,
+            "http_403": 0,
+            "waf_detectado": False,
+            "armadilha_detectada": False,
+        }
+        provas: List[ProvaValidacaoVerificada] = []
+        erros: List[str] = []
+        reqs = 0
+
+        # Expande contexto compartilhado por candidato quando `{api_endpoint}` / `{endpoint}` aparece nas etapas
+        templates_str = " ".join(
+            f"{et.path_template} {et.comparar_com_path}" for et in spec.etapas
+        )
+        contextos_exec: List[Mapping[str, Any]] = []
+        if "{api_endpoint}" in templates_str:
+            cands_api = _expandir_caminhos_sonda("{api_endpoint}", contexto_alvo, max_candidatos=4)
+            base_ctx = dict(contexto_alvo or {})
+            base_vars = dict(base_ctx.get("variaveis") or {}) if isinstance(base_ctx.get("variaveis"), Mapping) else {}
+            for cand_r in cands_api:
+                ctx_i = dict(base_ctx)
+                v_i = dict(base_vars)
+                v_i["api_endpoint"] = cand_r
+                ctx_i["variaveis"] = v_i
+                contextos_exec.append(ctx_i)
+        else:
+            contextos_exec.append(dict(contexto_alvo or {}))
+
+        if not contextos_exec:
+            return (), 0, sinais_tot, ()
+
+        for ctx_run in contextos_exec:
+            resumos_et: List[str] = []
+            for idx_et, et in enumerate(spec.etapas):
+                caminhos_et = _expandir_caminhos_sonda(et.path_template, ctx_run, max_candidatos=1)
+                if not caminhos_et:
+                    break
+                ok_et, pv_et, n_req_et, resumo_et = self._executar_etapa_unica(
+                    spec_id=spec.id,
+                    spec_desc=spec.descricao,
+                    categoria_evidencia=spec.categoria_evidencia,
+                    vetor=spec.vetor or spec.id,
+                    metodo=et.metodo,
+                    caminho_tpl=caminhos_et[0],
+                    headers_raw=et.headers,
+                    body_json_raw=et.body_json,
+                    status_esperado=et.status_esperado,
+                    content_type_esperado=et.content_type_esperado,
+                    regex_corpo=et.regex_corpo,
+                    headers_esperados_presentes=et.headers_esperados_presentes,
+                    headers_esperados_ausentes=et.headers_esperados_ausentes,
+                    cookie_sem_flags=et.cookie_sem_flags,
+                    exigir_diferenca_soft404=et.exigir_diferenca_soft404,
+                    comparar_com_path=et.comparar_com_path,
+                    diff_esperado=et.diff_esperado,
+                    regras_extracao=et.extrair_variaveis,
+                    alvo=alvo,
+                    porta=porta,
+                    usar_tls=usar_tls,
+                    pausa=pausa,
+                    contexto_alvo=ctx_run,
+                    sess=sess,
+                    baseline_soft404=baseline_soft404,
+                    sinais_tot=sinais_tot,
+                    erros=erros,
+                    reqs_previos=reqs,
+                    gerar_prova=bool(et.gerar_prova),
+                    etapas_anteriores=tuple(resumos_et),
+                )
+                reqs += n_req_et
+                if not ok_et:
+                    break
+                resumos_et.append(f"{idx_et + 1}:{resumo_et}")
+                if pv_et is not None:
+                    provas.append(pv_et)
+            if len(provas) >= 2:
+                break
+
+        return tuple(provas), reqs, sinais_tot, tuple(erros)
+
     def executar_sonda(
         self,
         spec: EspecificacaoSondaDeclarativa,
@@ -909,9 +1784,21 @@ class ProbeRunner:
         sessao: Optional[SessaoHTTPVerificacao] = None,
         baseline_soft404: Optional[BaselineSoft404] = None,
     ) -> Tuple[Tuple[ProvaValidacaoVerificada, ...], int, Dict[str, Any], Tuple[str, ...]]:
-        """Executa uma sonda declarativa JSON validada contra o alvo autorizado."""
+        """Executa uma sonda declarativa JSON validada (simples ou multi-step) contra o alvo autorizado."""
         sess = sessao if sessao is not None else SessaoHTTPVerificacao()
         pausa = max(0.0, min(1.0, float(delay_s or 0.0)))
+        if spec.etapas:
+            return self._executar_sonda_multistep(
+                spec,
+                alvo,
+                porta,
+                usar_tls=usar_tls,
+                pausa=pausa,
+                contexto_alvo=contexto_alvo,
+                sess=sess,
+                baseline_soft404=baseline_soft404,
+            )
+
         caminhos = _expandir_caminhos_sonda(spec.path_template, contexto_alvo, max_candidatos=4)
         sinais_tot: Dict[str, Any] = {
             "http_429": 0,
@@ -925,142 +1812,41 @@ class ProbeRunner:
         provas: List[ProvaValidacaoVerificada] = []
         erros: List[str] = []
         reqs = 0
-        hdrs_spec = dict(spec.headers)
-        re_comp = re.compile(spec.regex_corpo) if spec.regex_corpo else None
-
         for caminho in caminhos:
-            perm, mot_p, to_eff = self._avaliar_politica(alvo, int(porta))
-            if not perm:
-                erros.append(f"sonda {spec.id} bloqueada: {mot_p}")
-                break
-            if pausa > 0.0 and reqs > 0:
-                time.sleep(pausa)
-
-            st, hdrs_r, set_cookies, corpo_b, corpo_txt, err_r = sess.requisitar(
-                alvo,
-                int(porta),
-                spec.metodo,
-                caminho,
-                headers=hdrs_spec,
-                body_json=spec.body_json,
+            _, pv, n_req, _ = self._executar_etapa_unica(
+                spec_id=spec.id,
+                spec_desc=spec.descricao,
+                categoria_evidencia=spec.categoria_evidencia,
+                vetor=spec.vetor or spec.id,
+                metodo=spec.metodo,
+                caminho_tpl=caminho,
+                headers_raw=spec.headers,
+                body_json_raw=spec.body_json,
+                status_esperado=spec.status_esperado,
+                content_type_esperado=spec.content_type_esperado,
+                regex_corpo=spec.regex_corpo,
+                headers_esperados_presentes=spec.headers_esperados_presentes,
+                headers_esperados_ausentes=spec.headers_esperados_ausentes,
+                cookie_sem_flags=spec.cookie_sem_flags,
+                exigir_diferenca_soft404=spec.exigir_diferenca_soft404,
+                comparar_com_path=spec.comparar_com_path,
+                diff_esperado=spec.diff_esperado,
+                regras_extracao=spec.extrair_variaveis,
+                alvo=alvo,
+                porta=porta,
                 usar_tls=usar_tls,
-                timeout_s=to_eff,
+                pausa=pausa,
+                contexto_alvo=contexto_alvo,
+                sess=sess,
+                baseline_soft404=baseline_soft404,
+                sinais_tot=sinais_tot,
+                erros=erros,
+                reqs_previos=reqs,
+                gerar_prova=True,
             )
-            reqs += 1
-            sin = _analisar_sinais_resposta(st, hdrs_r, corpo_txt)
-            sinais_tot["http_429"] += int(sin["http_429"])
-            sinais_tot["http_403"] += int(sin["http_403"])
-            sinais_tot["waf_detectado"] = bool(sinais_tot["waf_detectado"] or sin["waf_detectado"])
-            sinais_tot["armadilha_detectada"] = bool(sinais_tot["armadilha_detectada"] or sin["armadilha_detectada"])
-            if err_r or st <= 0:
-                if err_r:
-                    erros.append(f"{spec.id}({caminho}): {err_r[:100]}")
-                continue
-
-            if spec.status_esperado and st not in spec.status_esperado:
-                continue
-
-            ct_resp = str(hdrs_r.get("content-type", "") or "")
-            if spec.content_type_esperado and spec.content_type_esperado.lower() not in ct_resp.lower():
-                continue
-
-            if (
-                spec.exigir_diferenca_soft404
-                and baseline_soft404 is not None
-                and baseline_soft404.corresponde_soft404(st, ct_resp, corpo_b)
-            ):
-                continue
-
-            trecho_match = ""
-            if re_comp is not None:
-                m_body = re_comp.search(corpo_txt)
-                if m_body is None:
-                    continue
-                trecho_match = m_body.group(0)
-
-            if spec.headers_esperados_presentes:
-                if any(h_req not in hdrs_r for h_req in spec.headers_esperados_presentes):
-                    continue
-
-            if spec.headers_esperados_ausentes:
-                if any(h_aus in hdrs_r for h_aus in spec.headers_esperados_ausentes):
-                    continue
-
-            detalhe_extra_partes: List[str] = []
-            if spec.cookie_sem_flags:
-                ok_ck, det_ck = _avaliar_cookie_sem_flags(set_cookies, spec.cookie_sem_flags)
-                if not ok_ck:
-                    continue
-                detalhe_extra_partes.append(det_ck)
-
-            evidencia_composta = corpo_txt or "\n".join(f"{k}: {v}" for k, v in sorted(hdrs_r.items()))
-            if spec.comparar_com_path:
-                caminhos_cmp = _expandir_caminhos_sonda(spec.comparar_com_path, contexto_alvo, max_candidatos=1)
-                caminho_b = caminhos_cmp[0] if caminhos_cmp else ""
-                if not caminho_b:
-                    continue
-                perm_b, _, to_b = self._avaliar_politica(alvo, int(porta))
-                if not perm_b:
-                    continue
-                if pausa > 0.0:
-                    time.sleep(pausa)
-                st_b, hdrs_b, _, corpo_b2, corpo_txt2, err_b = sess.requisitar(
-                    alvo,
-                    int(porta),
-                    spec.metodo,
-                    caminho_b,
-                    headers=hdrs_spec,
-                    body_json=spec.body_json,
-                    usar_tls=usar_tls,
-                    timeout_s=to_b,
-                )
-                reqs += 1
-                if err_b or st_b <= 0:
-                    continue
-                sha_a = calcular_sha256_texto(corpo_txt)
-                sha_b = calcular_sha256_texto(corpo_txt2)
-                sim_ab = difflib.SequenceMatcher(None, corpo_txt[:4096], corpo_txt2[:4096]).ratio()
-                if spec.diff_esperado == "DIFERENTE":
-                    if sha_a == sha_b or sim_ab >= 0.98:
-                        continue
-                elif spec.diff_esperado == "IGUAL":
-                    if sha_a != sha_b and sim_ab < 0.98:
-                        continue
-                elif spec.diff_esperado == "STATUS_DIFERENTE":
-                    if st == st_b:
-                        continue
-                detalhe_extra_partes.append(
-                    f"diff(A={caminho}[{st},{len(corpo_b)}B] vs B={caminho_b}[{st_b},{len(corpo_b2)}B], sim={sim_ab:.2f})"
-                )
-                evidencia_composta = f"A:{sha_a[:16]}({st},{len(corpo_b)}B)|B:{sha_b[:16]}({st_b},{len(corpo_b2)}B)|{corpo_txt[:512]}"
-
-            amostra_bruta = trecho_match or (detalhe_extra_partes[0] if detalhe_extra_partes else corpo_txt[:96])
-            amostra_red = redigir_amostra_evidencia(amostra_bruta, limite=72) or f"{spec.id}:HTTP{st}"
-            ev_sha = calcular_sha256_texto(evidencia_composta)
-            am_sha = calcular_sha256_texto(amostra_red)
-            agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            detalhe_final = f"[{spec.id}] {spec.descricao}"
-            if detalhe_extra_partes:
-                detalhe_final += " | " + "; ".join(detalhe_extra_partes)
-            provas.append(
-                ProvaValidacaoVerificada(
-                    prova_id=f"decl_{ev_sha[:12]}",
-                    categoria_no=spec.categoria_evidencia,
-                    vetor=spec.vetor or spec.id,
-                    alvo=str(alvo),
-                    porta=int(porta),
-                    endpoint=caminho,
-                    canary_redigido=amostra_red,
-                    canary_sha256=am_sha,
-                    evidencia_sha256=ev_sha,
-                    status_http=int(st),
-                    verificada=True,
-                    detalhe=detalhe_final[:240],
-                    coletado_em=agora,
-                    porta_interna_alvo=0,
-                )
-            )
-            # Evita multiplicar provas idênticas da mesma sonda sobre vários caminhos no mesmo alvo
+            reqs += n_req
+            if pv is not None:
+                provas.append(pv)
             if len(provas) >= 2:
                 break
 
@@ -1161,20 +1947,31 @@ class ProbeRunner:
 
 class SintetizadorSondasOllama:
     """
-    Sintetizador opcional de novas receitas declarativas JSON via Ollama local (Regra 5).
-    Valida rigorosamente cada proposta pelo esquema do `ProbeRunner` antes de qualquer execução.
+    Sintetizador guiado por exemplos (few-shot) de novas receitas declarativas JSON via Ollama local
+    com 1 tentativa de autocorreção de esquema e deduplicação canônica (Regra 5 — ADR-033).
     """
 
     _SYSTEM_PROMPT_SINTESE: str = (
-        "Voce e um engenheiro de conformidade e verificacao HTTP/API (Regra 5 — Dados-Como-Codigo). "
-        "Dado um resumo de achados passivos de um alvo, proponha ate 2 novas especificacoes JSON "
-        "nao destrutivas (somente verificacao de postura, telemetria, cabecalhos, retorno JSON ou Response Diff) "
-        "no formato exato:\n"
-        '{"sondas":[{"id":"slug_unico","descricao":"curta","categoria_evidencia":"POC_VALIDADA","vetor":"slug",'
-        '"metodo":"GET","path_template":"/rota/observada","headers":{"Accept":"application/json"},'
+        "Voce e um engenheiro de verificacao HTTP/API (Regra 5 — Dados-Como-Codigo). "
+        "Dado o resumo estruturado de achados passivos, proponha ate 2 novas receitas JSON "
+        "nao destrutivas (verificacao de postura, telemetria, cabecalhos, JSON ou Response Diff). "
+        "Use APENAS rotas/endpoints reais do contexto e nunca duplique ids_ja_existentes. "
+        "Responda EXCLUSIVAMENTE JSON RFC 8259 no envelope {\"sondas\":[...]}.\n"
+        "Exemplo 1 (sonda simples):\n"
+        '{"sondas":[{"id":"api_versao_publica","descricao":"Valida JSON em rota de versao observada",'
+        '"categoria_evidencia":"POC_VALIDADA","vetor":"api_versao_exposta","metodo":"GET",'
+        '"path_template":"/rest/version","headers":{"Accept":"application/json"},'
         '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json",'
-        '"regex_corpo":"regex_segura","exigir_diferenca_soft404":true}}]}\n'
-        "Use APENAS rotas/endpoints reais presentes no contexto. Responda exclusivamente JSON RFC 8259."
+        '"regex_corpo":"\\"version\\"","exigir_diferenca_soft404":true}}]}\n'
+        "Exemplo 2 (sonda multi-step com extrair_variaveis, {{var}} e comparar_com_path):\n"
+        '{"sondas":[{"id":"diff_recurso_api","descricao":"Extrai ID da colecao e valida diff de recurso",'
+        '"categoria_evidencia":"POC_VALIDADA","vetor":"api_diff_recurso","etapas":['
+        '{"nome":"listar","metodo":"GET","path_template":"/api/items","headers":{"Accept":"application/json"},'
+        '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json"},'
+        '"extrair_variaveis":[{"nome":"item_id","fonte":"json","expressao":"data.0.id","obrigatoria":true}],"gerar_prova":false},'
+        '{"nome":"comparar","metodo":"GET","path_template":"/api/items/{{item_id}}","headers":{"Accept":"application/json"},'
+        '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json",'
+        '"comparar_com_path":"/api/items/999999","diff_esperado":"DIFERENTE","exigir_diferenca_soft404":true},"gerar_prova":true}]}]}'
     )
 
     def __init__(
@@ -1189,20 +1986,29 @@ class SintetizadorSondasOllama:
         self.ollama_host = str(ollama_host or "127.0.0.1").strip()
         self.ollama_porta = int(ollama_porta or 11434)
         self.modelo = str(modelo or "qwen2.5-coder:3b").strip()
+        self.ultimas_tentativas_autocorrecao: int = 0
 
-    def _consultar_ollama_direto(self, prompt_usuario: str, timeout_s: float) -> Optional[Dict[str, Any]]:
+    def _consultar_ollama_direto(
+        self,
+        prompt_ou_mensagens: Any,
+        timeout_s: float,
+    ) -> Optional[Dict[str, Any]]:
         conn: Optional[http.client.HTTPConnection] = None
+        if isinstance(prompt_ou_mensagens, str):
+            msgs_env = [
+                {"role": "system", "content": self._SYSTEM_PROMPT_SINTESE},
+                {"role": "user", "content": prompt_ou_mensagens},
+            ]
+        else:
+            msgs_env = [{"role": "system", "content": self._SYSTEM_PROMPT_SINTESE}] + list(prompt_ou_mensagens)
         try:
             payload = json.dumps(
                 {
                     "model": self.modelo,
                     "stream": False,
                     "format": "json",
-                    "messages": [
-                        {"role": "system", "content": self._SYSTEM_PROMPT_SINTESE},
-                        {"role": "user", "content": prompt_usuario},
-                    ],
-                    "options": {"temperature": 0.15, "num_predict": 384},
+                    "messages": msgs_env,
+                    "options": {"temperature": 0.15, "num_predict": 480},
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -1228,70 +2034,59 @@ class SintetizadorSondasOllama:
                 except OSError as exc_c:
                     logger.debug("[SINTESE-SONDAS] Fechamento de conexao Ollama ignorado: %s", exc_c)
 
-    def propor_sondas(
+    def _invocar_modelo(
         self,
-        contexto_alvo: Mapping[str, Any],
-        *,
-        ids_existentes: Sequence[str] = (),
-        max_sondas: int = 2,
-        timeout_s: float = 30.0,
-    ) -> Tuple[Tuple[EspecificacaoSondaDeclarativa, ...], int, Tuple[str, ...]]:
-        """Consulta o Ollama local, valida cada proposta por esquema e retorna `(validas, n_invalidas, erros)`."""
-        resumo_ctx = {
-            "rotas_descobertas": list(contexto_alvo.get("rotas_descobertas", ()) or ())[:15],
-            "endpoints_js": list(contexto_alvo.get("endpoints_js", ()) or ())[:15],
-            "rotas_spa": list(contexto_alvo.get("rotas_spa", ()) or ())[:10],
-            "headers_informativos": list(contexto_alvo.get("headers_informativos", ()) or ())[:8],
-            "achados_web": list(contexto_alvo.get("achados_web", ()) or ())[:10],
-            "ids_ja_existentes": list(ids_existentes)[:20],
-        }
-        prompt_u = (
-            "Contexto passivo observado no dossie:\n"
-            + json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))[:2400]
-            + "\nProponha receitas JSON novas que nao dupliquem ids_ja_existentes."
-        )
-
-        obj_resp: Optional[Dict[str, Any]] = None
+        mensagens: Sequence[Mapping[str, str]],
+        timeout_s: float,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if self.llm_adapter is not None and hasattr(self.llm_adapter, "planejar_passo_cognitivo"):
             try:
                 obj_raw = self.llm_adapter.planejar_passo_cognitivo(
                     system_prompt=self._SYSTEM_PROMPT_SINTESE,
-                    mensagens=[{"role": "user", "content": prompt_u}],
+                    mensagens=[dict(m) for m in mensagens],
                     timeout_s=float(timeout_s),
-                    num_predict_override=384,
+                    num_predict_override=480,
                     temperature_override=0.15,
                 )
                 if isinstance(obj_raw, Mapping):
-                    obj_resp = dict(obj_raw)
+                    return dict(obj_raw), None
+                return None, "sintetizador nao retornou objeto JSON"
             except (RuntimeError, ValueError, OSError, TypeError) as exc_adp:
                 logger.debug("[SINTESE-SONDAS] Falha via llm_adapter: %s", exc_adp)
-                return (), 0, (f"sintetizador indisponivel: {exc_adp}",)
-        else:
-            obj_resp = self._consultar_ollama_direto(prompt_u, timeout_s=float(timeout_s))
+                return None, f"sintetizador indisponivel: {exc_adp}"
+        obj = self._consultar_ollama_direto(mensagens, timeout_s=float(timeout_s))
+        if not isinstance(obj, Mapping):
+            return None, "sintetizador nao retornou objeto JSON"
+        return dict(obj), None
 
-        if not isinstance(obj_resp, Mapping):
-            return (), 0, ("sintetizador nao retornou objeto JSON",)
-
+    @staticmethod
+    def _avaliar_envelope_propostas(
+        obj_resp: Mapping[str, Any],
+        *,
+        existentes_ids: set[str],
+        existentes_sigs: set[str],
+        max_sondas: int,
+    ) -> Tuple[List[EspecificacaoSondaDeclarativa], int, List[str]]:
         lista_raw = obj_resp.get("sondas")
-        if lista_raw is None and "id" in obj_resp and "path_template" in obj_resp:
+        if lista_raw is None and "id" in obj_resp and ("path_template" in obj_resp or "etapas" in obj_resp):
             lista_raw = [obj_resp]
         if not isinstance(lista_raw, list):
-            return (), 1, ("resposta JSON sem lista 'sondas'",)
+            return [], 1, ["resposta JSON sem lista 'sondas'"]
 
-        existentes_set = {str(i).strip().lower() for i in ids_existentes if str(i).strip()}
         validas: List[EspecificacaoSondaDeclarativa] = []
         erros: List[str] = []
         n_invalidas = 0
-
         for idx_s, item in enumerate(lista_raw[: max(1, int(max_sondas)) + 2]):
             spec, errs_v = validar_esquema_sonda_declarativa(item)
             if spec is None:
                 n_invalidas += 1
                 erros.append(f"proposta[{idx_s}] invalida: {'; '.join(errs_v)}")
                 continue
-            if spec.id.lower() in existentes_set:
+            sig_c = calcular_assinatura_canonica_sonda(spec)
+            if spec.id.lower() in existentes_ids or sig_c in existentes_sigs:
                 continue
-            existentes_set.add(spec.id.lower())
+            existentes_ids.add(spec.id.lower())
+            existentes_sigs.add(sig_c)
             validas.append(
                 EspecificacaoSondaDeclarativa(
                     **{**spec.__dict__, "origem": "sintese_ollama"}
@@ -1299,6 +2094,94 @@ class SintetizadorSondasOllama:
             )
             if len(validas) >= max(1, int(max_sondas)):
                 break
+        return validas, n_invalidas, erros
+
+    def propor_sondas(
+        self,
+        contexto_alvo: Mapping[str, Any],
+        *,
+        ids_existentes: Sequence[str] = (),
+        assinaturas_existentes: Sequence[str] = (),
+        max_sondas: int = 2,
+        timeout_s: float = 75.0,
+        permitir_autocorrecao: bool = True,
+    ) -> Tuple[Tuple[EspecificacaoSondaDeclarativa, ...], int, Tuple[str, ...]]:
+        """
+        Consulta o Ollama local com prompt few-shot estruturado, valida por esquema,
+        executa ate 1 tentativa de autocorrecao em caso de erro de esquema e deduplica
+        canonicamente. Retorna `(validas, n_invalidas, erros)`.
+        """
+        self.ultimas_tentativas_autocorrecao = 0
+        rotas_200 = list(contexto_alvo.get("rotas_200", ()) or ())[:12]
+        rotas_403 = list(contexto_alvo.get("rotas_403", ()) or ())[:10]
+        eps_por_met = contexto_alvo.get("endpoints_js_por_metodo")
+        if isinstance(eps_por_met, Mapping):
+            eps_met_resumo = {
+                str(m).upper(): list(v)[:10]
+                for m, v in eps_por_met.items()
+                if isinstance(v, (list, tuple)) and v
+            }
+        else:
+            eps_met_resumo = {}
+
+        resumo_ctx: Dict[str, Any] = {
+            "rotas_200": rotas_200 or list(contexto_alvo.get("rotas_descobertas", ()) or ())[:12],
+            "rotas_403": rotas_403,
+            "endpoints_js_por_metodo": eps_met_resumo or {"GET": list(contexto_alvo.get("endpoints_js", ()) or ())[:12]},
+            "rotas_spa": list(contexto_alvo.get("rotas_spa", ()) or ())[:12],
+            "headers_informativos": list(contexto_alvo.get("headers_informativos", ()) or ())[:8],
+            "achados_web": list(contexto_alvo.get("achados_web", ()) or ())[:8],
+            "ids_ja_existentes": list(ids_existentes)[:20],
+        }
+        prompt_u = (
+            "Contexto passivo estruturado do dossie:\n"
+            + json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))[:2600]
+            + "\nProponha receitas JSON novas validas (simples ou multi-step) sem duplicar ids_ja_existentes."
+        )
+
+        mensagens: List[Dict[str, str]] = [{"role": "user", "content": prompt_u}]
+        obj_resp, err_inv = self._invocar_modelo(mensagens, timeout_s=float(timeout_s))
+        if obj_resp is None:
+            return (), 0, (err_inv or "sintetizador nao retornou objeto JSON",)
+
+        existentes_ids = {str(i).strip().lower() for i in ids_existentes if str(i).strip()}
+        existentes_sigs = {str(s).strip() for s in assinaturas_existentes if str(s).strip()}
+
+        validas, n_invalidas, erros = self._avaliar_envelope_propostas(
+            obj_resp,
+            existentes_ids=existentes_ids,
+            existentes_sigs=existentes_sigs,
+            max_sondas=max_sondas,
+        )
+
+        # 1 tentativa de autocorreção devolvendo os erros exatos de validação de esquema ao Ollama local
+        if permitir_autocorrecao and not validas and n_invalidas > 0 and erros:
+            self.ultimas_tentativas_autocorrecao = 1
+            prev_json = json.dumps(obj_resp, ensure_ascii=False, separators=(",", ":"))[:1400]
+            msg_correcao = (
+                "Sua resposta anterior falhou na validacao de esquema com os erros exatos:\n- "
+                + "\n- ".join(erros[:6])
+                + "\nCorrija o JSON mantendo o envelope {\"sondas\":[...]} e cumprindo rigorosamente o esquema."
+            )
+            msgs_retry = [
+                {"role": "user", "content": prompt_u},
+                {"role": "assistant", "content": prev_json},
+                {"role": "user", "content": msg_correcao},
+            ]
+            obj_retry, err_retry_inv = self._invocar_modelo(msgs_retry, timeout_s=float(timeout_s))
+            if obj_retry is not None:
+                validas_r, n_inv_r, erros_r = self._avaliar_envelope_propostas(
+                    obj_retry,
+                    existentes_ids=existentes_ids,
+                    existentes_sigs=existentes_sigs,
+                    max_sondas=max_sondas,
+                )
+                if validas_r:
+                    return tuple(validas_r), n_inv_r, tuple(erros_r)
+                erros.extend(f"retry: {e}" for e in erros_r)
+                n_invalidas += n_inv_r
+            elif err_retry_inv:
+                erros.append(f"retry: {err_retry_inv}")
 
         return tuple(validas), n_invalidas, tuple(erros)
 
@@ -1577,6 +2460,7 @@ class ValidadorControlado:
             erros.extend(res_cat.erros)
 
             # 3) Síntese opcional via Ollama local (quando contexto passivo disponível)
+            tentativas_autocorr = 0
             if sintetizador_llm is not None and isinstance(contexto_dossie, Mapping):
                 sint_obj = (
                     sintetizador_llm
@@ -1586,8 +2470,10 @@ class ValidadorControlado:
                 specs_prop, n_inv, errs_sint = sint_obj.propor_sondas(
                     contexto_dossie,
                     ids_existentes=[s.id for s in specs_cat],
+                    assinaturas_existentes=[calcular_assinatura_canonica_sonda(s) for s in specs_cat],
                     max_sondas=2,
                 )
+                tentativas_autocorr = int(getattr(sint_obj, "ultimas_tentativas_autocorrecao", 0) or 0)
                 esquemas_inv += int(n_inv)
                 erros.extend(errs_sint)
                 for sp_sint in specs_prop:
@@ -1612,8 +2498,10 @@ class ValidadorControlado:
                             sondas_ok.append(sp_sint.id)
                         if persistir_sintetizadas:
                             try:
+                                ja_existe = _localizar_sonda_canonica_equivalente(sp_sint, dir_s) is not None
                                 persistir_sonda_sintetizada(sp_sint, diretorio=dir_s)
-                                sondas_salvas.append(sp_sint.id)
+                                if not ja_existe:
+                                    sondas_salvas.append(sp_sint.id)
                             except (OSError, ValueError) as exc_ps:
                                 erros.append(f"falha ao persistir sonda {sp_sint.id}: {exc_ps}")
 
@@ -1634,6 +2522,7 @@ class ValidadorControlado:
             sondas_aprovadas=tuple(sondas_ok),
             esquemas_invalidos=esquemas_inv,
             sondas_sintetizadas_salvas=tuple(sondas_salvas),
+            tentativas_autocorrecao_schema=tentativas_autocorr if rodar_decl else 0,
         )
 
 

@@ -482,6 +482,7 @@ class ProcessadorSoberanoMotherMind:
         self._lab_treino_ativo: Optional[int] = None
         self._aborto_turno = threading.Event()
         self._provas_validacao_alvo: Dict[str, List[Dict[str, Any]]] = {}
+        self._telemetria_declarativa_alvo: Dict[str, Dict[str, Any]] = {}
 
         yuki_init = getattr(self.mother, "yuki", None)
         if yuki_init is not None and hasattr(self.mother, "sincronizar_todas_sinapses_disco"):
@@ -526,12 +527,62 @@ class ProcessadorSoberanoMotherMind:
         with self._lock:
             return tuple(dict(p) for p in self._provas_validacao_alvo.get(chave, ()))
 
+    def _registrar_telemetria_declarativa_alvo(self, alvo: str, res_v: Any) -> None:
+        chave = self._extrair_host_para_rede(str(alvo or "")) or str(alvo or "").strip().lower()
+        if not chave or res_v is None:
+            return
+        with self._lock:
+            atual = self._telemetria_declarativa_alvo.setdefault(
+                chave,
+                {
+                    "sondas_executadas": 0,
+                    "sondas_aprovadas": [],
+                    "sondas_sintetizadas_salvas": [],
+                    "esquemas_invalidos": 0,
+                    "tentativas_autocorrecao_schema": 0,
+                },
+            )
+            atual["sondas_executadas"] = int(atual.get("sondas_executadas", 0)) + int(
+                getattr(res_v, "sondas_executadas", 0) or 0
+            )
+            atual["esquemas_invalidos"] = int(atual.get("esquemas_invalidos", 0)) + int(
+                getattr(res_v, "esquemas_invalidos", 0) or 0
+            )
+            atual["tentativas_autocorrecao_schema"] = int(
+                atual.get("tentativas_autocorrecao_schema", 0)
+            ) + int(getattr(res_v, "tentativas_autocorrecao_schema", 0) or 0)
+            for sid in (getattr(res_v, "sondas_aprovadas", ()) or ()):
+                s_s = str(sid or "").strip()
+                if s_s and s_s not in atual["sondas_aprovadas"]:
+                    atual["sondas_aprovadas"].append(s_s)
+            for sid in (getattr(res_v, "sondas_sintetizadas_salvas", ()) or ()):
+                s_s = str(sid or "").strip()
+                if s_s and s_s not in atual["sondas_sintetizadas_salvas"]:
+                    atual["sondas_sintetizadas_salvas"].append(s_s)
+
+    def _obter_telemetria_declarativa_alvo(self, alvo: str) -> Optional[Dict[str, Any]]:
+        chave = self._extrair_host_para_rede(str(alvo or "")) or str(alvo or "").strip().lower()
+        if not chave:
+            return None
+        with self._lock:
+            dados = self._telemetria_declarativa_alvo.get(chave)
+            if not isinstance(dados, Mapping):
+                return None
+            return {
+                "sondas_executadas": int(dados.get("sondas_executadas", 0)),
+                "sondas_aprovadas": list(dados.get("sondas_aprovadas", ())),
+                "sondas_sintetizadas_salvas": list(dados.get("sondas_sintetizadas_salvas", ())),
+                "esquemas_invalidos": int(dados.get("esquemas_invalidos", 0)),
+                "tentativas_autocorrecao_schema": int(dados.get("tentativas_autocorrecao_schema", 0)),
+            }
+
     def _limpar_provas_validacao_alvo(self, alvo: str) -> None:
         chave = self._extrair_host_para_rede(str(alvo or "")) or str(alvo or "").strip().lower()
         if not chave:
             return
         with self._lock:
             self._provas_validacao_alvo.pop(chave, None)
+            self._telemetria_declarativa_alvo.pop(chave, None)
 
     def _obter_logger_operacional(self) -> Optional[LoggerOperacionalSessao]:
         return self._logger_operacional or getattr(self.mother, "logger_operacional", None)
@@ -4391,9 +4442,19 @@ class ProcessadorSoberanoMotherMind:
         mapa_endpoints_ext: Mapping[Tuple[str, int], EndpointExterno],
         porta_alvo: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Consolida rotas, endpoints JS, rotas SPA e headers observados para o `ProbeRunner` (Regra 5)."""
+        """Consolida rotas 200/403, endpoints JS por método, bundles, rotas SPA e headers para o `ProbeRunner` e Ollama (Regra 5)."""
         rotas_desc: List[str] = []
+        rotas_200: List[str] = []
+        rotas_403: List[str] = []
         endpoints_js: List[str] = []
+        endpoints_js_por_metodo: Dict[str, List[str]] = {
+            "GET": [],
+            "POST": [],
+            "PUT": [],
+            "DELETE": [],
+            "PATCH": [],
+        }
+        bundles_js: List[str] = []
         rotas_spa: List[str] = []
         headers_info: List[Dict[str, str]] = []
         achados_web: List[str] = []
@@ -4412,7 +4473,15 @@ class ProcessadorSoberanoMotherMind:
             sw = ep.superficie_web_resumo
             if isinstance(sw, Mapping):
                 for r_obj in sw.get("rotas_descobertas", ()) or ():
-                    c_r = str(r_obj.get("caminho", "") if isinstance(r_obj, Mapping) else r_obj).strip()
+                    if isinstance(r_obj, Mapping):
+                        c_r = str(r_obj.get("caminho", "")).strip()
+                        st_r = int(r_obj.get("status_http", 0) or 0)
+                        if c_r and st_r == 200 and c_r not in rotas_200:
+                            rotas_200.append(c_r)
+                        elif c_r and st_r == 403 and c_r not in rotas_403:
+                            rotas_403.append(c_r)
+                    else:
+                        c_r = str(r_obj).strip()
                     if c_r and c_r not in rotas_desc:
                         rotas_desc.append(c_r)
                 for a_w in sw.get("achados_web", ()) or ():
@@ -4421,10 +4490,23 @@ class ProcessadorSoberanoMotherMind:
                         achados_web.append(aw_s)
                 fp = sw.get("fluxo_profundo")
                 if isinstance(fp, Mapping):
+                    for b_js in fp.get("bundles_js_analisados", ()) or ():
+                        bs = str(b_js or "").strip()
+                        if bs and bs not in bundles_js:
+                            bundles_js.append(bs)
                     for ej in fp.get("endpoints_js", ()) or ():
-                        rj = str(ej.get("rota", "") if isinstance(ej, Mapping) else ej).strip()
+                        if isinstance(ej, Mapping):
+                            rj = str(ej.get("rota", "")).strip()
+                            mj = str(ej.get("metodo_inferido", "GET") or "GET").strip().upper()
+                        else:
+                            rj = str(ej).strip()
+                            mj = "GET"
                         if rj and rj not in endpoints_js:
                             endpoints_js.append(rj)
+                        if rj:
+                            lst_m = endpoints_js_por_metodo.setdefault(mj, [])
+                            if rj not in lst_m:
+                                lst_m.append(rj)
                     for rsp in fp.get("rotas_spa", ()) or ():
                         rsp_s = str(rsp or "").strip()
                         if rsp_s and rsp_s not in rotas_spa:
@@ -4435,8 +4517,12 @@ class ProcessadorSoberanoMotherMind:
 
         return {
             "rotas_descobertas": rotas_desc[:30],
-            "endpoints_js": endpoints_js[:30],
-            "rotas_spa": rotas_spa[:20],
+            "rotas_200": rotas_200[:20],
+            "rotas_403": rotas_403[:15],
+            "endpoints_js": endpoints_js[:40],
+            "endpoints_js_por_metodo": {k: v[:15] for k, v in endpoints_js_por_metodo.items() if v},
+            "bundles_js_analisados": bundles_js[:15],
+            "rotas_spa": rotas_spa[:25],
             "headers_informativos": headers_info[:15],
             "achados_web": achados_web[:20],
         }
@@ -4501,6 +4587,7 @@ class ProcessadorSoberanoMotherMind:
             )
             if not res_v.permitido_politica:
                 continue
+            self._registrar_telemetria_declarativa_alvo(alvo_missao, res_v)
             if res_v.provas:
                 self._registrar_provas_validacao_alvo(alvo_missao, res_v.provas)
             if res_v.sondas_executadas > 0 or res_v.provas:
@@ -4577,6 +4664,8 @@ class ProcessadorSoberanoMotherMind:
             contexto_dossie=contexto_dossie,
             executar_sondas_declarativas=True,
         )
+        if res_v.permitido_politica:
+            self._registrar_telemetria_declarativa_alvo(host_eff, res_v)
         if res_v.provas:
             self._registrar_provas_validacao_alvo(host_eff, res_v.provas)
         resumo_out = formatar_resumo_validacao(res_v)
@@ -7432,8 +7521,12 @@ class ProcessadorSoberanoMotherMind:
                     )
                     sup_salva = tuple(mapa_endpoints_ext[k] for k in sorted(mapa_endpoints_ext))
                     provas_val_rec = self._obter_provas_validacao_alvo(alvo_missao)
+                    tel_decl_rec = self._obter_telemetria_declarativa_alvo(alvo_missao)
                     corr_salva = CorrelatorExternoInterno.correlacionar(
-                        sup_salva, post_salva, validacoes_ofensivas=provas_val_rec
+                        sup_salva,
+                        post_salva,
+                        validacoes_ofensivas=provas_val_rec,
+                        telemetria_declarativa=tel_decl_rec,
                     )
                     dos_salvo = DossieServidorAlvo(
                         id=None,
@@ -9527,8 +9620,12 @@ class ProcessadorSoberanoMotherMind:
                 status_ext = "NAO_EXECUTADA"
 
             provas_val_dossie = self._obter_provas_validacao_alvo(alvo_missao)
+            tel_decl_dossie = self._obter_telemetria_declarativa_alvo(alvo_missao)
             correlacao = CorrelatorExternoInterno.correlacionar(
-                superficie_ext, postura_interna_coletada, validacoes_ofensivas=provas_val_dossie
+                superficie_ext,
+                postura_interna_coletada,
+                validacoes_ofensivas=provas_val_dossie,
+                telemetria_declarativa=tel_decl_dossie,
             )
             if permitir_coleta_interna_lab and correlacao.loopback_ocultos:
                 pe_lb: Optional[PolicyEngine] = getattr(self.mother, "policy_engine", None)
@@ -9977,8 +10074,12 @@ class ProcessadorSoberanoMotherMind:
                 erro="Missão externa concluída sem coleta interna.",
             )
             provas_val_ext = self._obter_provas_validacao_alvo(alvo_missao)
+            tel_decl_ext = self._obter_telemetria_declarativa_alvo(alvo_missao)
             correlacao_ext_only = CorrelatorExternoInterno.correlacionar(
-                superficie_ext_auto, postura_ext_only, validacoes_ofensivas=provas_val_ext
+                superficie_ext_auto,
+                postura_ext_only,
+                validacoes_ofensivas=provas_val_ext,
+                telemetria_declarativa=tel_decl_ext,
             )
             dossie_ext_only = DossieServidorAlvo(
                 id=None,

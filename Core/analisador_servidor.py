@@ -1325,6 +1325,7 @@ class ResultadoCorrelacao:
     achados_classificados: Tuple[Dict[str, str], ...] = ()
     score_postura: float = 0.0
     score_impacto: float = 0.0
+    telemetria_declarativa: Optional[Dict[str, Any]] = None
 
     def resumo_certeza(self) -> Dict[str, int]:
         cont = {
@@ -1360,6 +1361,11 @@ class ResultadoCorrelacao:
             "resumo_certeza": self.resumo_certeza(),
             "score_postura": float(self.score_postura),
             "score_impacto": float(self.score_impacto),
+            **(
+                {"telemetria_declarativa": dict(self.telemetria_declarativa)}
+                if isinstance(self.telemetria_declarativa, Mapping)
+                else {}
+            ),
         }
 
     @classmethod
@@ -1394,6 +1400,11 @@ class ResultadoCorrelacao:
             achados_classificados=ach_cls_norm,
             score_postura=float(raw.get("score_postura", 0.0)),
             score_impacto=float(raw.get("score_impacto", 0.0)),
+            telemetria_declarativa=(
+                dict(raw["telemetria_declarativa"])
+                if isinstance(raw.get("telemetria_declarativa"), Mapping)
+                else None
+            ),
         )
 
 
@@ -4408,6 +4419,7 @@ class CorrelatorExternoInterno:
         externos: Sequence[EndpointExterno],
         postura: PosturaInternaSnapshot,
         validacoes_ofensivas: Sequence[Mapping[str, Any]] = (),
+        telemetria_declarativa: Optional[Mapping[str, Any]] = None,
     ) -> ResultadoCorrelacao:
         mapa_ext: Dict[Tuple[str, int], EndpointExterno] = {}
         for ext in externos:
@@ -5170,7 +5182,275 @@ class CorrelatorExternoInterno:
             achados_classificados=tuple(achados_classificados),
             score_postura=score_postura,
             score_impacto=score_impacto,
+            telemetria_declarativa=(
+                dict(telemetria_declarativa)
+                if isinstance(telemetria_declarativa, Mapping)
+                else None
+            ),
         )
+
+
+_RE_CURL_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
+_RE_CURL_BEARER = re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"']+")
+_RE_CURL_COOKIE_HDR = re.compile(r"(?i)((?:Cookie|Set-Cookie)\s*:\s*)([^\"'\r\n]+)")
+_RE_CURL_SECRET_KV = re.compile(
+    r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?id)\"?\s*[:=]\s*\"?)([^\"',\s&}\]]{3,})"
+)
+_RE_CURL_EMAIL = re.compile(r"\b([A-Za-z0-9._%+-]{2})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+
+
+def sanitizar_comando_curl_opsec(cmd: str) -> str:
+    """Aplica redação OPSEC (Regra 4) sobre comandos `curl` reprodutíveis antes de persistir no dossiê."""
+    s = " ".join(str(cmd or "").split()).strip()
+    if not s:
+        return ""
+    s = _RE_CURL_JWT.sub("[JWT_REDIGIDO]", s)
+    s = _RE_CURL_BEARER.sub(r"\1[TOKEN_REDIGIDO]", s)
+
+    def _red_cookie(m: re.Match[str]) -> str:
+        pref = m.group(1)
+        corpo = m.group(2)
+        pares = [p.split("=", 1)[0].strip() for p in corpo.split(";") if "=" in p]
+        if pares:
+            return pref + "; ".join(f"{n}=[COOKIE_REDIGIDO]" for n in pares[:6])
+        return pref + "[COOKIE_REDIGIDO]"
+
+    s = _RE_CURL_COOKIE_HDR.sub(_red_cookie, s)
+    s = _RE_CURL_SECRET_KV.sub(r"\1[REDIGIDO]", s)
+    s = _RE_CURL_EMAIL.sub(r"\1***@\2", s)
+    return s
+
+
+def _classificar_ficha_redteam_prova(pv: Mapping[str, Any]) -> Tuple[str, int, str, str]:
+    """
+    Classifica genericamente severidade, impacto técnico e remediação de uma prova `IMPACTO_VERIFICADO`
+    com base apenas em categoria e vetor declarativos (Regra 5 — zero acoplamento a alvo específico).
+    """
+    cat = str(pv.get("categoria_no", "POC_VALIDADA") or "POC_VALIDADA").strip().upper()
+    vet = str(pv.get("vetor", "") or "").strip().lower()
+
+    if any(tok in vet for tok in ("prometheus", "metric", "telemetria")):
+        return (
+            "ALTA" if cat == "IMPACTO_CONFIRMADO" else "MEDIA",
+            1 if cat == "IMPACTO_CONFIRMADO" else 2,
+            "Exposição não autenticada de métricas operacionais (Prometheus/OpenMetrics) revela contadores internos, rotas ativas, versões de runtime e padrões de uso da aplicação.",
+            "Restringir o endpoint de métricas à interface de loopback/rede administrativa (ACL/firewall ou mTLS) e remover seu roteamento do proxy público.",
+        )
+    if any(tok in vet for tok in ("cookie", "sessao_sem_flags")):
+        return (
+            "MEDIA",
+            2,
+            "Cookies de sessão emitidos sem flags de proteção (`HttpOnly`/`Secure`) ampliam a superfície de sequestro de sessão em tráfego não cifrado ou execução de scripts no navegador.",
+            "Configurar obrigatoriamente os atributos `HttpOnly`, `Secure` e `SameSite=Lax` (ou `Strict`) em todos os cookies de sessão emitidos pela aplicação.",
+        )
+    if any(tok in vet for tok in ("openapi", "swagger", "schema")):
+        return (
+            "MEDIA",
+            2,
+            "Publicação aberta do esquema OpenAPI/Swagger documenta integralmente contratos REST, parâmetros aceitos e modelos internos para enumeração automatizada.",
+            "Desabilitar a exposição pública de documentação OpenAPI/Swagger em produção ou exigir autenticação administrativa com controle de acesso.",
+        )
+    if any(tok in vet for tok in ("diferencial", "diff", "recurso", "bola", "idor")):
+        return (
+            "ALTA" if cat == "IMPACTO_CONFIRMADO" else "MEDIA",
+            1 if cat == "IMPACTO_CONFIRMADO" else 2,
+            "Endpoint paramétrico responde de forma diferenciada por identificador de recurso sem validação restritiva de escopo/propriedade, expondo registros individuais a enumeração.",
+            "Implementar verificação obrigatória de autorização no nível de objeto (BOLA/IDOR) validando o titular autenticado contra o recurso solicitado e substituir IDs sequenciais previsíveis por UUIDs.",
+        )
+    if any(tok in vet for tok in ("sessao_autenticada", "auth", "token")):
+        return (
+            "ALTA" if cat == "IMPACTO_CONFIRMADO" else "MEDIA",
+            1 if cat == "IMPACTO_CONFIRMADO" else 2,
+            "Fluxo autenticado multi-step confirmado com emissão e reutilização de token de sessão sobre endpoint de API.",
+            "Aplicar expiração curta de tokens, validação rigorosa de escopo/claims no backend e rotação/revogação explícita de sessões.",
+        )
+    if any(tok in vet for tok in ("api_rest", "json_publica", "api_")):
+        return (
+            "MEDIA",
+            2,
+            "Endpoint REST descoberto em ativos client-side retorna payload JSON estruturado sem exigir autenticação prévia, expondo dados da aplicação diretamente via HTTP.",
+            "Revisar a matriz de controle de acesso do endpoint, exigir autenticação/autorização quando o dado não for estritamente público e aplicar paginação, filtragem de campos e rate limiting.",
+        )
+    if any(tok in vet for tok in ("canary", "loopback", "ssrf", "diag")):
+        return (
+            "CRITICA",
+            0,
+            "Validação controlada confirmou alcance direto a recurso interno/diagnóstico com evidência criptográfica verificada (SHA-256).",
+            "Isolar endpoints de diagnóstico da superfície externa, validar destinos contra allowlist estrita (bloqueando loopback/RFC1918/metadata) e exigir autenticação forte.",
+        )
+    if cat == "IMPACTO_CONFIRMADO":
+        return (
+            "ALTA",
+            1,
+            "Comportamento de alto impacto confirmado ativamente com evidência criptográfica SHA-256 reproduzível.",
+            "Aplicar validação rigorosa de entrada, controle de acesso por princípio de menor privilégio e monitoramento de regressão contínua.",
+        )
+    return (
+        "MEDIA",
+        2,
+        "Evidência funcional validada ativamente por sonda declarativa com digest SHA-256.",
+        "Revisar a configuração do endpoint afetado, restringir exposição desnecessária e adicionar teste automatizado de segurança no pipeline.",
+    )
+
+
+def _montar_comando_curl_reproducao(pv: Mapping[str, Any], alvo_padrao: str) -> str:
+    """Constrói comando `curl` reprodutível e sanitizado (OPSEC Regra 4) para uma prova verificada."""
+    metodo = str(pv.get("metodo_http", "GET") or "GET").strip().upper()
+    if metodo not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"):
+        metodo = "GET"
+    alvo_v = str(pv.get("alvo") or alvo_padrao or "127.0.0.1").strip()
+    porta_v = int(pv.get("porta", 0) or 0)
+    usar_tls = bool(pv.get("usar_tls", False)) or porta_v in (443, 8443, 9443)
+    esquema = "https" if usar_tls else "http"
+    endpoint = str(pv.get("endpoint", "/") or "/").strip()
+    if not endpoint.startswith("/"):
+        endpoint = "/" + endpoint
+    host_url = f"[{alvo_v}]" if (":" in alvo_v and not alvo_v.startswith("[")) else alvo_v
+    porta_suf = "" if (porta_v <= 0 or (usar_tls and porta_v == 443) or (not usar_tls and porta_v == 80)) else f":{porta_v}"
+    url_alvo = f"{esquema}://{host_url}{porta_suf}{endpoint}"
+
+    partes: List[str] = ["curl", "-i", "-sS"]
+    if usar_tls:
+        partes.append("-k")
+    partes.extend(["-X", metodo])
+
+    hdrs_raw = pv.get("headers_redigidos") or ()
+    pares_hdr: List[Tuple[str, str]] = []
+    if isinstance(hdrs_raw, Mapping):
+        pares_hdr = [(str(k), str(v)) for k, v in hdrs_raw.items()]
+    elif isinstance(hdrs_raw, (list, tuple)):
+        for it in hdrs_raw:
+            if isinstance(it, (list, tuple)) and len(it) >= 2:
+                pares_hdr.append((str(it[0]), str(it[1])))
+    for hk, hv in pares_hdr[:6]:
+        hk_c = hk.replace('"', "").strip()
+        hv_c = hv.replace('"', "'").strip()
+        if hk_c and hv_c:
+            partes.extend(["-H", f'"{hk_c}: {hv_c}"'])
+    partes.append(f'"{url_alvo}"')
+    return sanitizar_comando_curl_opsec(" ".join(partes))
+
+
+def _construir_secao_relatorio_redteam(
+    dossie: DossieServidorAlvo,
+    provas_verif_md: Sequence[Mapping[str, Any]],
+) -> List[str]:
+    """Gera seção estruturada estilo Red Team / Bug Bounty (cobertura + fichas de reprodução OPSEC)."""
+    bundles_set: List[str] = []
+    rotas_spa_set: List[str] = []
+    metodos_cont: Dict[str, int] = {"GET": 0, "POST": 0, "PUT": 0, "DELETE": 0, "PATCH": 0}
+    outros_metodos: Dict[str, int] = {}
+
+    for ep in dossie.superficie_externa:
+        sw = ep.superficie_web_resumo if isinstance(ep.superficie_web_resumo, Mapping) else {}
+        fp = sw.get("fluxo_profundo") if isinstance(sw.get("fluxo_profundo"), Mapping) else {}
+        for b_js in (fp.get("bundles_js_analisados") or ()):
+            bs = str(b_js or "").strip()
+            if bs and bs not in bundles_set:
+                bundles_set.append(bs)
+        if not bundles_set:
+            for sc in (sw.get("scripts_js") or ()):
+                scs = str(sc or "").strip()
+                if scs and scs.lower().endswith((".js", ".mjs", ".cjs")) and scs not in bundles_set:
+                    bundles_set.append(scs)
+        for rsp in (fp.get("rotas_spa") or ()):
+            rs = str(rsp or "").strip()
+            if rs and rs not in rotas_spa_set:
+                rotas_spa_set.append(rs)
+        for ej in (fp.get("endpoints_js") or ()):
+            if isinstance(ej, Mapping):
+                met = str(ej.get("metodo_inferido", "GET") or "GET").strip().upper()
+                if met in metodos_cont:
+                    metodos_cont[met] += 1
+                else:
+                    outros_metodos[met] = outros_metodos.get(met, 0) + 1
+                orig_ej = str(ej.get("origem_pagina", "") or "").strip()
+                if orig_ej.lower().endswith((".js", ".mjs", ".cjs")) and orig_ej not in bundles_set:
+                    bundles_set.append(orig_ej)
+
+    tel_decl = dossie.correlacao.telemetria_declarativa if isinstance(dossie.correlacao.telemetria_declarativa, Mapping) else {}
+    sondas_exec = int(tel_decl.get("sondas_executadas", 0) or 0)
+    sondas_aprov = [str(s) for s in (tel_decl.get("sondas_aprovadas") or ()) if str(s).strip()]
+    sondas_sint = [str(s) for s in (tel_decl.get("sondas_sintetizadas_salvas") or ()) if str(s).strip()]
+    if sondas_exec == 0 and provas_verif_md:
+        sondas_exec = len({str(p.get("vetor", p.get("prova_id", ""))) for p in provas_verif_md})
+
+    metodos_resumo_partes = [f"{m}={metodos_cont[m]}" for m in ("GET", "POST", "PUT", "DELETE", "PATCH")]
+    for m_ex, c_ex in sorted(outros_metodos.items()):
+        metodos_resumo_partes.append(f"{m_ex}={c_ex}")
+    total_eps_met = sum(metodos_cont.values()) + sum(outros_metodos.values())
+
+    bundles_amostra = ", ".join(f"`{_sanitizar_celula_md(b, 48)}`" for b in bundles_set[:8])
+    if len(bundles_set) > 8:
+        bundles_amostra += f" (+{len(bundles_set) - 8})"
+    rotas_spa_amostra = ", ".join(f"`{_sanitizar_celula_md(r, 48)}`" for r in rotas_spa_set[:10])
+    if len(rotas_spa_set) > 10:
+        rotas_spa_amostra += f" (+{len(rotas_spa_set) - 10})"
+
+    linhas: List[str] = [
+        "",
+        "## Relatório Operacional & Reprodução (Red Team / Bug Bounty)",
+        "",
+        "### Cadeia de Execução & Cobertura",
+        f"- **Bundles JS Analisados:** `{len(bundles_set)}`" + (f" ({bundles_amostra})" if bundles_amostra else ""),
+        f"- **Rotas SPA Descobertas:** `{len(rotas_spa_set)}`" + (f" ({rotas_spa_amostra})" if rotas_spa_amostra else ""),
+        f"- **Endpoints REST por Método HTTP (`{total_eps_met}` total):** `{', '.join(metodos_resumo_partes)}`",
+        f"- **Sondas Declarativas Executadas:** `{sondas_exec}` | **Aprovadas:** `{len(sondas_aprov)}`"
+        + (f" ({', '.join(f'`{_sanitizar_celula_md(s, 48)}`' for s in sondas_aprov[:8])})" if sondas_aprov else ""),
+        f"- **Receitas Sintetizadas via Ollama Local:** `{len(sondas_sint)}`"
+        + (f" ({', '.join(f'`{_sanitizar_celula_md(s, 48)}`' for s in sondas_sint[:6])})" if sondas_sint else " (nenhuma nova receita persistida nesta sessão)"),
+        "",
+        "### Fichas de Reprodução (`IMPACTO_VERIFICADO`)",
+    ]
+
+    if not provas_verif_md:
+        linhas.append(
+            "- Nenhum achado `IMPACTO_VERIFICADO` confirmado para emissão de ficha de reprodução (apenas evidências verificadas com SHA-256 são reportadas)."
+        )
+        return linhas
+
+    fichas_ord = sorted(
+        provas_verif_md,
+        key=lambda pv: (
+            _classificar_ficha_redteam_prova(pv)[1],
+            str(pv.get("vetor", "")),
+            str(pv.get("endpoint", "")),
+        ),
+    )
+
+    for idx_f, pv in enumerate(fichas_ord[:12], start=1):
+        sev, _, impacto, recomendacao = _classificar_ficha_redteam_prova(pv)
+        vetor_s = _sanitizar_celula_md(pv.get("vetor", "verificacao"), 64)
+        endpoint_s = _sanitizar_celula_md(pv.get("endpoint", "/"), 100)
+        alvo_v = _sanitizar_celula_md(pv.get("alvo") or dossie.alvo_canonico, 64)
+        porta_v = int(pv.get("porta", 0) or 0)
+        esquema = "https" if (bool(pv.get("usar_tls", False)) or porta_v in (443, 8443, 9443)) else "http"
+        ativo_fmt = f"{esquema}://{alvo_v}:{porta_v}{endpoint_s}" if porta_v > 0 else f"{esquema}://{alvo_v}{endpoint_s}"
+        sha_pref = _sanitizar_celula_md(str(pv.get("evidencia_sha256", ""))[:16], 16)
+        status_h = int(pv.get("status_http", 0) or 0)
+        amostra_r = _sanitizar_celula_md(pv.get("canary_redigido", "-"), 90)
+        curl_cmd = _montar_comando_curl_reproducao(pv, dossie.alvo_canonico)
+        etapas_ex = pv.get("etapas_executadas") if isinstance(pv.get("etapas_executadas"), (list, tuple)) else ()
+
+        linhas.extend([
+            "",
+            f"#### Achado V{idx_f:02d} — `{vetor_s}` em `{endpoint_s}`",
+            f"- **Severidade Estimada:** `{sev}` | **Status:** `Confirmado (SHA-256: {sha_pref})` | **Ativo Afetado:** `{ativo_fmt}`",
+            f"- **Evidência Observada (Regra 4):** HTTP `{status_h}` · Amostra redigida: `{amostra_r}`",
+        ])
+        if etapas_ex:
+            cadeia_txt = " → ".join(f"`{_sanitizar_celula_md(str(e), 72)}`" for e in etapas_ex[:6])
+            linhas.append(f"- **Cadeia Multi-Step Executada:** {cadeia_txt}")
+        linhas.extend([
+            "- **Comando de Reprodução (`curl` — Redigido OPSEC Regra 4):**",
+            "```bash",
+            curl_cmd,
+            "```",
+            f"- **Impacto Técnico:** {impacto}",
+            f"- **Recomendação de Remediação:** {recomendacao}",
+        ])
+
+    return linhas
 
 
 def _sanitizar_segmento_arquivo(valor: str, padrao: str = "alvo") -> str:
@@ -5510,6 +5790,8 @@ def formatar_dossie_obsidian_md(
         linhas.append(
             "- Nenhuma validação de impacto confirmada neste dossiê (Regra 4 — somente evidências criptográficas verificadas são promovidas)."
         )
+
+    linhas.extend(_construir_secao_relatorio_redteam(dossie, provas_verif_md))
 
     if incluir_grafo_mermaid:
         grafo_md = construir_grafo_superficie(dossie, cves_offline=matches_cve_md)

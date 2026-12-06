@@ -1,0 +1,47 @@
+{
+  "id": "sessao_token_verificacao_autenticada",
+  "descricao": "Fluxo multi-step genérico que obtém token/cookie de sessão na etapa 1 e valida endpoint autenticado na etapa 2 usando interpolação {{session_token}}.",
+  "categoria_evidencia": "POC_VALIDADA",
+  "vetor": "sessao_autenticada_verificada",
+  "etapas": [
+    {
+      "nome": "obter_token_sessao",
+      "metodo": "GET",
+      "path_template": "{session_init_endpoint}",
+      "headers": {
+        "Accept": "application/json"
+      },
+      "criterios": {
+        "status_esperado": [200, 201],
+        "exigir_diferenca_soft404": false
+      },
+      "extrair_variaveis": [
+        {
+          "nome": "session_token",
+          "fonte": "json",
+          "expressao": "authentication.token",
+          "obrigatoria": true
+        }
+      ],
+      "gerar_prova": false
+    },
+    {
+      "nome": "validar_endpoint_autenticado",
+      "metodo": "GET",
+      "path_template": "{auth_check_endpoint}",
+      "headers": {
+        "Accept": "application/json",
+        "Authorization": "Bearer {{session_token}}"
+      },
+      "criterios": {
+        "status_esperado": [200],
+        "content_type_esperado": "application/json",
+        "regex_corpo": "[\\{\\[]\\s*\"[^\"]{1,64}\"\\s*:",
+        "exigir_diferenca_soft404": true
+      },
+      "gerar_prova": true
+    }
+  ],
+  "origem": "catalogo_base",
+  "ativo": true
+}

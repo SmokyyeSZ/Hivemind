@@ -1,0 +1,48 @@
+{
+  "id": "comparacao_diferencial_recursos_api",
+  "descricao": "Fluxo multi-step somente leitura que extrai identificador de coleção REST na etapa 1 e valida resposta diferencial do item na etapa 2 contra identificador inexistente.",
+  "categoria_evidencia": "POC_VALIDADA",
+  "vetor": "api_recurso_diferencial_publico",
+  "etapas": [
+    {
+      "nome": "coletar_identificador_colecao",
+      "metodo": "GET",
+      "path_template": "{api_endpoint}",
+      "headers": {
+        "Accept": "application/json"
+      },
+      "criterios": {
+        "status_esperado": [200],
+        "content_type_esperado": "application/json",
+        "exigir_diferenca_soft404": true
+      },
+      "extrair_variaveis": [
+        {
+          "nome": "resource_id",
+          "fonte": "json",
+          "expressao": "data.0.id",
+          "obrigatoria": true
+        }
+      ],
+      "gerar_prova": false
+    },
+    {
+      "nome": "comparar_recurso_por_id",
+      "metodo": "GET",
+      "path_template": "{api_endpoint}/{{resource_id}}",
+      "headers": {
+        "Accept": "application/json"
+      },
+      "criterios": {
+        "status_esperado": [200],
+        "content_type_esperado": "application/json",
+        "comparar_com_path": "{api_endpoint}/999999",
+        "diff_esperado": "DIFERENTE",
+        "exigir_diferenca_soft404": true
+      },
+      "gerar_prova": true
+    }
+  ],
+  "origem": "catalogo_base",
+  "ativo": true
+}
