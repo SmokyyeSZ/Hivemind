@@ -475,6 +475,7 @@ class CoordenadorTriadeML:
         armadilha_acionada: bool = False,
         esquemas_invalidos: int = 0,
         provas_declarativas_verificadas: int = 0,
+        provas_sintetizadas_ineditas: int = 0,
     ) -> Dict[str, Any]:
         """Alimenta simultaneamente Yuki ML e Nythral ML após cada execução real (com Admission Gate)."""
         t_id = tatica_id or self.inferir_tatica_de_ferramenta(
@@ -560,6 +561,7 @@ class CoordenadorTriadeML:
                 validacao_sem_provas=eh_validacao_vazia,
                 esquemas_invalidos=esquemas_invalidos,
                 provas_declarativas_verificadas=provas_declarativas_verificadas,
+                provas_sintetizadas_ineditas=provas_sintetizadas_ineditas,
             )
             r_nyth = float(res_nyth.get("recompensa", 0.0))
 
@@ -580,6 +582,7 @@ class CoordenadorTriadeML:
                 tatica_id=t_id,
                 esquemas_invalidos=esquemas_invalidos,
                 provas_ineditas_declarativas=provas_declarativas_verificadas,
+                provas_sintetizadas_ineditas=provas_sintetizadas_ineditas,
             )
             res_yuki = yuki_ml.registrar_episodio(
                 estado=estado,

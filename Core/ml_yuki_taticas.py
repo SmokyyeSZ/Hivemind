@@ -945,6 +945,7 @@ class MotorMLTaticasYuki:
         tatica_id: str = "",
         esquemas_invalidos: int = 0,
         provas_ineditas_declarativas: int = 0,
+        provas_sintetizadas_ineditas: int = 0,
     ) -> float:
         """Calcula recompensa tática R_yuki in [-1.0, +1.0] premiando informação nova e provas verificadas."""
         if armadilha_acionada:
@@ -966,6 +967,7 @@ class MotorMLTaticasYuki:
             + 0.45 * min(1.0, max(0, int(novos_sockets_internos)) / 5.0)
             + 0.65 * min(1.0, n_provas)
             + (0.12 if int(provas_ineditas_declarativas) > 0 else 0.0)
+            + (0.15 if int(provas_sintetizadas_ineditas) > 0 else 0.0)
         )
         pen_esq = 0.05 * min(2, n_esq_inv)
         if ganho > 0.0:

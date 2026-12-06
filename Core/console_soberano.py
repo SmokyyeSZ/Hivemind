@@ -538,6 +538,10 @@ class ProcessadorSoberanoMotherMind:
                     "sondas_executadas": 0,
                     "sondas_aprovadas": [],
                     "sondas_sintetizadas_salvas": [],
+                    "receitas_persistidas": [],
+                    "sondas_sintetizadas_geradas": 0,
+                    "sondas_sintetizadas_aprovadas": [],
+                    "modelo_sintetizador": "",
                     "esquemas_invalidos": 0,
                     "tentativas_autocorrecao_schema": 0,
                 },
@@ -545,20 +549,32 @@ class ProcessadorSoberanoMotherMind:
             atual["sondas_executadas"] = int(atual.get("sondas_executadas", 0)) + int(
                 getattr(res_v, "sondas_executadas", 0) or 0
             )
+            atual["sondas_sintetizadas_geradas"] = int(
+                atual.get("sondas_sintetizadas_geradas", 0)
+            ) + int(getattr(res_v, "sondas_sintetizadas_geradas", 0) or 0)
             atual["esquemas_invalidos"] = int(atual.get("esquemas_invalidos", 0)) + int(
                 getattr(res_v, "esquemas_invalidos", 0) or 0
             )
             atual["tentativas_autocorrecao_schema"] = int(
                 atual.get("tentativas_autocorrecao_schema", 0)
             ) + int(getattr(res_v, "tentativas_autocorrecao_schema", 0) or 0)
+            mod_s = str(getattr(res_v, "modelo_sintetizador", "") or "").strip()
+            if mod_s:
+                atual["modelo_sintetizador"] = mod_s
             for sid in (getattr(res_v, "sondas_aprovadas", ()) or ()):
                 s_s = str(sid or "").strip()
                 if s_s and s_s not in atual["sondas_aprovadas"]:
                     atual["sondas_aprovadas"].append(s_s)
+            for sid in (getattr(res_v, "sondas_sintetizadas_aprovadas", ()) or ()):
+                s_s = str(sid or "").strip()
+                if s_s and s_s not in atual["sondas_sintetizadas_aprovadas"]:
+                    atual["sondas_sintetizadas_aprovadas"].append(s_s)
             for sid in (getattr(res_v, "sondas_sintetizadas_salvas", ()) or ()):
                 s_s = str(sid or "").strip()
                 if s_s and s_s not in atual["sondas_sintetizadas_salvas"]:
                     atual["sondas_sintetizadas_salvas"].append(s_s)
+                if s_s and s_s not in atual["receitas_persistidas"]:
+                    atual["receitas_persistidas"].append(s_s)
 
     def _obter_telemetria_declarativa_alvo(self, alvo: str) -> Optional[Dict[str, Any]]:
         chave = self._extrair_host_para_rede(str(alvo or "")) or str(alvo or "").strip().lower()
@@ -572,6 +588,10 @@ class ProcessadorSoberanoMotherMind:
                 "sondas_executadas": int(dados.get("sondas_executadas", 0)),
                 "sondas_aprovadas": list(dados.get("sondas_aprovadas", ())),
                 "sondas_sintetizadas_salvas": list(dados.get("sondas_sintetizadas_salvas", ())),
+                "receitas_persistidas": list(dados.get("receitas_persistidas", ())),
+                "sondas_sintetizadas_geradas": int(dados.get("sondas_sintetizadas_geradas", 0)),
+                "sondas_sintetizadas_aprovadas": list(dados.get("sondas_sintetizadas_aprovadas", ())),
+                "modelo_sintetizador": str(dados.get("modelo_sintetizador", "") or ""),
                 "esquemas_invalidos": int(dados.get("esquemas_invalidos", 0)),
                 "tentativas_autocorrecao_schema": int(dados.get("tentativas_autocorrecao_schema", 0)),
             }
@@ -4546,20 +4566,42 @@ class ProcessadorSoberanoMotherMind:
         if not alvo_missao or str(modo_web or "").upper() == MODO_WEB_DESATIVADA or not mapa_endpoints_ext:
             return ()
         try:
-            from Core.validacao_controlada import ValidadorControlado, formatar_resumo_validacao
+            from Core.validacao_controlada import (
+                SintetizadorSondasOllama,
+                ValidadorControlado,
+                formatar_resumo_validacao,
+            )
         except ImportError:
-            from validacao_controlada import ValidadorControlado, formatar_resumo_validacao  # type: ignore
+            from validacao_controlada import (  # type: ignore
+                SintetizadorSondasOllama,
+                ValidadorControlado,
+                formatar_resumo_validacao,
+            )
 
         policy = getattr(self.mother, "policy_engine", None)
         val = ValidadorControlado(policy_engine=policy)
         linhas_val: List[str] = []
 
-        # Habilita sintetizador Ollama apenas quando há adaptador apontando para Ollama real em 127.0.0.1:11434
-        sint_llm = None
-        if adapter_llm is not None and hasattr(adapter_llm, "planejar_passo_cognitivo"):
-            ep_url = str(getattr(adapter_llm, "endpoint_url", "") or "").lower()
-            if "127.0.0.1:11434" in ep_url or "localhost:11434" in ep_url:
-                sint_llm = adapter_llm
+        # Roteamento dedicado de modelo leve local via /api/tags (zero evicção de KV cache do modelo principal — ADR-034)
+        sint_llm: Optional[Any] = None
+        if isinstance(adapter_llm, SintetizadorSondasOllama):
+            sint_llm = adapter_llm
+        elif adapter_llm is not None and hasattr(adapter_llm, "planejar_passo_cognitivo"):
+            ep_url = str(getattr(adapter_llm, "endpoint_url", "") or "").strip()
+            ep_low = ep_url.lower()
+            if "127.0.0.1:11434" in ep_low or "localhost:11434" in ep_low:
+                parsed_ol = urllib.parse.urlparse(ep_url if "://" in ep_url else f"http://{ep_url}")
+                host_ol = parsed_ol.hostname or "127.0.0.1"
+                porta_ol = int(parsed_ol.port or 11434)
+                modelo_ativo = str(getattr(adapter_llm, "modelo", "") or "qwen2.5-coder:3b").strip()
+                sint_llm = SintetizadorSondasOllama(
+                    ollama_host=host_ol,
+                    ollama_porta=porta_ol,
+                    modelo="auto",
+                    modelo_fallback=modelo_ativo,
+                    keep_alive="10m",
+                    auto_selecionar_modelo=True,
+                )
 
         portas_verificadas = 0
         for (proto_e, porta_e), ep in sorted(mapa_endpoints_ext.items()):
@@ -4594,7 +4636,9 @@ class ProcessadorSoberanoMotherMind:
                 linhas_val.append(
                     f"[PROBE-RUNNER] {alvo_missao}:{porta_e} sondas={res_v.sondas_executadas} "
                     f"provas_ok={res_v.total_provas_verificadas} aprovadas={list(res_v.sondas_aprovadas)} "
-                    f"sintetizadas={list(res_v.sondas_sintetizadas_salvas)} esq_inv={res_v.esquemas_invalidos}"
+                    f"sint_ger={res_v.sondas_sintetizadas_geradas} sint_ok={list(res_v.sondas_sintetizadas_aprovadas)} "
+                    f"persistidas={list(res_v.sondas_sintetizadas_salvas)} modelo_sint={res_v.modelo_sintetizador or '-'} "
+                    f"esq_inv={res_v.esquemas_invalidos}"
                 )
             if log_op is not None and (res_v.sondas_executadas > 0 or res_v.provas):
                 log_op.registrar_execucao_ferramenta(
@@ -4607,7 +4651,11 @@ class ProcessadorSoberanoMotherMind:
                     stdout=formatar_resumo_validacao(res_v),
                     stderr="",
                 )
-            if coord_triade is not None and (res_v.sondas_aprovadas or res_v.esquemas_invalidos > 0):
+            # Não penaliza a sessão na Yuki/Nythral quando o sintetizador local está indisponível sem erros de esquema
+            tem_sinal_ml = bool(res_v.sondas_aprovadas) or (
+                res_v.esquemas_invalidos > 0 and not res_v.sintetizador_indisponivel
+            )
+            if coord_triade is not None and tem_sinal_ml:
                 try:
                     est_v, ctx_v = coord_triade.construir_estado_e_contexto(
                         alvo_missao=alvo_missao,
@@ -4615,7 +4663,9 @@ class ProcessadorSoberanoMotherMind:
                         postura_missao=postura_missao,
                         porta_alvo_explicita=int(porta_e),
                     )
+                    sint_ok_set = set(res_v.sondas_sintetizadas_aprovadas)
                     for sid in (res_v.sondas_aprovadas or ("catalogo_declarativo",)):
+                        n_sint_ined = 1 if sid in sint_ok_set else 0
                         coord_triade.registrar_feedback_execucao(
                             estado=est_v,
                             ctx=ctx_v,
@@ -4626,6 +4676,7 @@ class ProcessadorSoberanoMotherMind:
                             duracao_ms=res_v.duracao_ms,
                             provas_validacao_verificadas=res_v.total_provas_verificadas,
                             provas_declarativas_verificadas=res_v.total_provas_verificadas,
+                            provas_sintetizadas_ineditas=n_sint_ined,
                             esquemas_invalidos=res_v.esquemas_invalidos,
                             logger_operacional=log_op,
                         )

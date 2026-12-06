@@ -5371,7 +5371,14 @@ def _construir_secao_relatorio_redteam(
     tel_decl = dossie.correlacao.telemetria_declarativa if isinstance(dossie.correlacao.telemetria_declarativa, Mapping) else {}
     sondas_exec = int(tel_decl.get("sondas_executadas", 0) or 0)
     sondas_aprov = [str(s) for s in (tel_decl.get("sondas_aprovadas") or ()) if str(s).strip()]
-    sondas_sint = [str(s) for s in (tel_decl.get("sondas_sintetizadas_salvas") or ()) if str(s).strip()]
+    receitas_pers = [
+        str(s)
+        for s in (tel_decl.get("receitas_persistidas") or tel_decl.get("sondas_sintetizadas_salvas") or ())
+        if str(s).strip()
+    ]
+    sondas_sint_geradas = int(tel_decl.get("sondas_sintetizadas_geradas", 0) or 0)
+    sondas_sint_aprov = [str(s) for s in (tel_decl.get("sondas_sintetizadas_aprovadas") or ()) if str(s).strip()]
+    modelo_sint = str(tel_decl.get("modelo_sintetizador", "") or "").strip()
     if sondas_exec == 0 and provas_verif_md:
         sondas_exec = len({str(p.get("vetor", p.get("prova_id", ""))) for p in provas_verif_md})
 
@@ -5387,6 +5394,18 @@ def _construir_secao_relatorio_redteam(
     if len(rotas_spa_set) > 10:
         rotas_spa_amostra += f" (+{len(rotas_spa_set) - 10})"
 
+    det_sint_partes: List[str] = []
+    if sondas_sint_geradas > 0 or sondas_sint_aprov:
+        det_sint_partes.append(f"geradas=`{max(sondas_sint_geradas, len(sondas_sint_aprov))}`")
+        det_sint_partes.append(f"aprovadas_na_rodada=`{len(sondas_sint_aprov)}`")
+    if modelo_sint:
+        det_sint_partes.append(f"modelo=`{_sanitizar_celula_md(modelo_sint, 48)}`")
+    if receitas_pers:
+        det_sint_partes.append(", ".join(f"`{_sanitizar_celula_md(s, 48)}`" for s in receitas_pers[:6]))
+    elif not det_sint_partes:
+        det_sint_partes.append("nenhuma nova receita persistida nesta sessão")
+    sufixo_sint = f" ({' · '.join(det_sint_partes)})"
+
     linhas: List[str] = [
         "",
         "## Relatório Operacional & Reprodução (Red Team / Bug Bounty)",
@@ -5397,8 +5416,7 @@ def _construir_secao_relatorio_redteam(
         f"- **Endpoints REST por Método HTTP (`{total_eps_met}` total):** `{', '.join(metodos_resumo_partes)}`",
         f"- **Sondas Declarativas Executadas:** `{sondas_exec}` | **Aprovadas:** `{len(sondas_aprov)}`"
         + (f" ({', '.join(f'`{_sanitizar_celula_md(s, 48)}`' for s in sondas_aprov[:8])})" if sondas_aprov else ""),
-        f"- **Receitas Sintetizadas via Ollama Local:** `{len(sondas_sint)}`"
-        + (f" ({', '.join(f'`{_sanitizar_celula_md(s, 48)}`' for s in sondas_sint[:6])})" if sondas_sint else " (nenhuma nova receita persistida nesta sessão)"),
+        f"- **Receitas Sintetizadas via Ollama Local:** `{len(receitas_pers)}`{sufixo_sint}",
         "",
         "### Fichas de Reprodução (`IMPACTO_VERIFICADO`)",
     ]

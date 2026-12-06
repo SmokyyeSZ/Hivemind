@@ -949,6 +949,7 @@ class MotorMLFerramentasNythral:
         validacao_sem_provas: bool = False,
         esquemas_invalidos: int = 0,
         provas_declarativas_verificadas: int = 0,
+        provas_sintetizadas_ineditas: int = 0,
     ) -> float:
         """Calcula recompensa empírica R_nythral em [-1.0, +1.0]."""
         causa_u = str(causa or "").upper()
@@ -970,10 +971,11 @@ class MotorMLFerramentasNythral:
         base = 0.35
         yield_bonus = 0.45 * min(1.0, max(0, int(evidencias_novas)) / 3.0)
         decl_bonus = 0.15 if int(provas_declarativas_verificadas) > 0 else 0.0
+        sint_bonus = 0.12 if int(provas_sintetizadas_ineditas) > 0 else 0.0
         pen_esq = 0.05 * min(2, n_esq_inv)
         denom_ms = max(1000.0, float(timeout_s) * 1000.0)
         speed_bonus = 0.20 * max(0.0, 1.0 - (max(0.0, float(duracao_ms)) / denom_ms))
-        return round(max(-1.0, min(1.0, base + yield_bonus + decl_bonus + speed_bonus - pen_esq)), 4)
+        return round(max(-1.0, min(1.0, base + yield_bonus + decl_bonus + sint_bonus + speed_bonus - pen_esq)), 4)
 
     def _aplicar_teto_receitas_ativas(self, ferramenta: str) -> List[str]:
         """
@@ -1148,6 +1150,7 @@ class MotorMLFerramentasNythral:
         validacao_sem_provas: bool = False,
         esquemas_invalidos: int = 0,
         provas_declarativas_verificadas: int = 0,
+        provas_sintetizadas_ineditas: int = 0,
     ) -> Dict[str, Any]:
         """
         Atualiza LinUCB via Sherman-Morrison + penalidades de flag e promove receitas
@@ -1169,6 +1172,7 @@ class MotorMLFerramentasNythral:
             validacao_sem_provas=validacao_sem_provas,
             esquemas_invalidos=esquemas_invalidos,
             provas_declarativas_verificadas=provas_declarativas_verificadas,
+            provas_sintetizadas_ineditas=provas_sintetizadas_ineditas,
         )
         sucesso = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
         x = ctx.como_vetor()

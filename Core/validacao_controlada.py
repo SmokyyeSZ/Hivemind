@@ -238,6 +238,10 @@ class ResultadoValidacaoControlada:
     esquemas_invalidos: int = 0
     sondas_sintetizadas_salvas: Tuple[str, ...] = ()
     tentativas_autocorrecao_schema: int = 0
+    sondas_sintetizadas_geradas: int = 0
+    sondas_sintetizadas_aprovadas: Tuple[str, ...] = ()
+    sintetizador_indisponivel: bool = False
+    modelo_sintetizador: str = ""
 
     @property
     def total_provas_verificadas(self) -> int:
@@ -263,6 +267,10 @@ class ResultadoValidacaoControlada:
             "esquemas_invalidos": int(self.esquemas_invalidos),
             "sondas_sintetizadas_salvas": list(self.sondas_sintetizadas_salvas),
             "tentativas_autocorrecao_schema": int(self.tentativas_autocorrecao_schema),
+            "sondas_sintetizadas_geradas": int(self.sondas_sintetizadas_geradas),
+            "sondas_sintetizadas_aprovadas": list(self.sondas_sintetizadas_aprovadas),
+            "sintetizador_indisponivel": bool(self.sintetizador_indisponivel),
+            "modelo_sintetizador": str(self.modelo_sintetizador or ""),
         }
 
 
@@ -1945,33 +1953,231 @@ class ProbeRunner:
         )
 
 
+_MODELOS_LEVES_PREFERENCIAIS: Tuple[str, ...] = (
+    "qwen2.5-coder:3b",
+    "qwen2.5-coder:1.5b",
+    "qwen2.5:3b",
+    "qwen2.5:1.5b",
+    "llama3.2:3b",
+    "llama3.2:1b",
+    "phi3:mini",
+    "gemma2:2b",
+    "deepseek-coder:1.3b",
+    "qwen3:4b",
+)
+
+_EXTENSOES_SENSIVEIS_403: Tuple[str, ...] = (
+    ".bak", ".pyc", ".yml", ".yaml", ".json", ".kdbx", ".env",
+    ".sql", ".key", ".pem", ".log", ".conf", ".ini", ".xml", ".zip", ".tar",
+)
+
+_PALAVRAS_ALTO_VALOR_ENDPOINT: Tuple[str, ...] = (
+    "login", "auth", "session", "token", "password", "reset", "user",
+    "admin", "account", "2fa", "whoami", "profile", "checkout", "order",
+    "payment", "card", "basket", "coupon", "feedback", "challenge", "config",
+    "continue-code", "encryption", "support", "secret", "key",
+)
+
+
+def selecionar_modelo_leve_ollama(
+    ollama_host: str = "127.0.0.1",
+    ollama_porta: int = 11434,
+    *,
+    modelo_env: Optional[str] = None,
+    modelo_fallback: str = "qwen2.5-coder:3b",
+    timeout_s: float = 3.0,
+) -> Tuple[str, str]:
+    """
+    Seleciona o modelo leve local mais rápido do Ollama (`127.0.0.1:11434/api/tags`)
+    para o `SintetizadorSondasOllama`, evitando evicção do KV cache do modelo principal (ADR-034).
+    Retorna `(nome_modelo, origem)`.
+    """
+    env_val = str(
+        modelo_env if modelo_env is not None else os.environ.get("HIVEMIND_MODELO_SINTETIZADOR", "")
+    ).strip()
+    if env_val and env_val.lower() != "auto":
+        return env_val, "env"
+
+    conn: Optional[http.client.HTTPConnection] = None
+    try:
+        conn = http.client.HTTPConnection(str(ollama_host or "127.0.0.1").strip(), int(ollama_porta or 11434), timeout=float(timeout_s))
+        conn.request("GET", "/api/tags", headers={"Accept": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        raw = resp.read(131072).decode("utf-8", errors="replace")
+        if resp.status != 200 or not raw:
+            return str(modelo_fallback or "qwen2.5-coder:3b").strip(), "fallback"
+        dados = json.loads(raw)
+        modelos = dados.get("models") if isinstance(dados, Mapping) else None
+        if not isinstance(modelos, list) or not modelos:
+            return str(modelo_fallback or "qwen2.5-coder:3b").strip(), "fallback"
+
+        ranqueados: List[Tuple[int, int, str]] = []
+        for item in modelos:
+            if not isinstance(item, Mapping):
+                continue
+            nome = str(item.get("name") or item.get("model") or "").strip()
+            if not nome:
+                continue
+            nome_low = nome.lower()
+            try:
+                tam_bytes = int(item.get("size", 0) or 0)
+            except (TypeError, ValueError):
+                tam_bytes = 0
+            if tam_bytes <= 0:
+                tam_bytes = 10**12
+            if nome_low in _MODELOS_LEVES_PREFERENCIAIS:
+                tier = _MODELOS_LEVES_PREFERENCIAIS.index(nome_low)
+            elif any(tok in nome_low for tok in (":1b", ":1.5b", ":2b", ":3b", "mini", "tiny")):
+                tier = 20
+            elif "coder" in nome_low and tam_bytes < 3_500_000_000:
+                tier = 25
+            elif "mothermind" in nome_low:
+                tier = 90
+            else:
+                tier = 50
+            ranqueados.append((tier, tam_bytes, nome))
+
+        if ranqueados:
+            ranqueados.sort(key=lambda t: (t[0], t[1], t[2]))
+            return ranqueados[0][2], "api_tags_leve"
+    except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_tags:
+        logger.debug("[SINTESE-SONDAS] Falha ao consultar /api/tags para selecao de modelo leve: %s", exc_tags)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError as exc_c:
+                logger.debug("[SINTESE-SONDAS] Fechamento /api/tags ignorado: %s", exc_c)
+    return str(modelo_fallback or "qwen2.5-coder:3b").strip(), "fallback"
+
+
+def selecionar_alvos_prioritarios_sintese(
+    contexto_alvo: Mapping[str, Any],
+    *,
+    k: int = 8,
+) -> Tuple[Dict[str, Any], ...]:
+    """
+    Seletor determinístico Top-K (ADR-034) que prioriza os alvos de maior sinal do dossiê:
+    (a) rotas 403 com extensões sensíveis (.bak, .pyc, .yml, .json, .kdbx, ...);
+    (b) endpoints POST/PUT/DELETE/PATCH de bundles JS (especialmente auth/sessão/dados);
+    (c) endpoints REST parametrizados (?param=, :id, {param});
+    (d) demais endpoints REST JS e rotas 200 relevantes.
+    """
+    limite = max(1, min(16, int(k or 8)))
+    candidatos: Dict[Tuple[str, str], Tuple[int, str]] = {}
+
+    def _registrar(metodo: str, rota_raw: str, score: int, categoria: str) -> None:
+        met = str(metodo or "GET").strip().upper()
+        if met not in METODOS_HTTP_PERMITIDOS:
+            met = "GET"
+        r = str(rota_raw or "").strip()
+        if not r or not r.startswith("/") or r == "/" or ".." in r or "://" in r or " " in r:
+            return
+        chave = (met, r)
+        ant = candidatos.get(chave)
+        if ant is None or score > ant[0]:
+            candidatos[chave] = (score, categoria)
+
+    # (a) Rotas 403 (com bônus forte para extensões sensíveis)
+    for r403 in (contexto_alvo.get("rotas_403", ()) or ()):
+        rs = str(r403 or "").strip()
+        r_sem_q = rs.split("?", 1)[0].lower()
+        if any(r_sem_q.endswith(ext) for ext in _EXTENSOES_SENSIVEIS_403):
+            _registrar("GET", rs, 100, "rota_403_sensivel")
+        else:
+            _registrar("GET", rs, 72, "rota_403")
+
+    # (b) + (c) + (d) Endpoints JS agrupados por método HTTP
+    eps_por_met = contexto_alvo.get("endpoints_js_por_metodo")
+    if isinstance(eps_por_met, Mapping):
+        for met_k, lista_r in eps_por_met.items():
+            met_u = str(met_k or "GET").strip().upper()
+            if not isinstance(lista_r, (list, tuple)):
+                continue
+            for r_ep in lista_r:
+                rs = str(r_ep or "").strip()
+                r_low = rs.lower()
+                tem_param = ("?" in rs) or ("{param}" in rs) or (":" in rs)
+                tem_alto_valor = any(tok in r_low for tok in _PALAVRAS_ALTO_VALOR_ENDPOINT)
+                if met_u in ("POST", "PUT", "DELETE", "PATCH"):
+                    sc = 96 if tem_alto_valor else 88
+                    if tem_param:
+                        sc += 2
+                    _registrar(met_u, rs, sc, "endpoint_mutacao_js")
+                elif tem_param:
+                    sc = 86 if tem_alto_valor else 82
+                    _registrar(met_u, rs, sc, "endpoint_parametrizado")
+                else:
+                    sc = 74 if tem_alto_valor else 66
+                    _registrar(met_u, rs, sc, "endpoint_rest_js")
+
+    # Retrocompatibilidade quando apenas `endpoints_js` plano for fornecido
+    for r_ep in (contexto_alvo.get("endpoints_js", ()) or ()):
+        rs = str(r_ep.get("rota", "") if isinstance(r_ep, Mapping) else r_ep).strip()
+        met_u = str(r_ep.get("metodo_inferido", "GET") if isinstance(r_ep, Mapping) else "GET").strip().upper()
+        r_low = rs.lower()
+        tem_param = ("?" in rs) or ("{param}" in rs) or (":" in rs)
+        tem_alto_valor = any(tok in r_low for tok in _PALAVRAS_ALTO_VALOR_ENDPOINT)
+        if met_u in ("POST", "PUT", "DELETE", "PATCH"):
+            _registrar(met_u, rs, 94 if tem_alto_valor else 86, "endpoint_mutacao_js")
+        elif tem_param:
+            _registrar(met_u, rs, 84 if tem_alto_valor else 80, "endpoint_parametrizado")
+        else:
+            _registrar(met_u, rs, 70 if tem_alto_valor else 64, "endpoint_rest_js")
+
+    # (e) Rotas 200 / descobertas relevantes
+    for chave_r in ("rotas_200", "rotas_descobertas"):
+        for r200 in (contexto_alvo.get(chave_r, ()) or ()):
+            rs = str(r200 or "").strip()
+            r_low = rs.split("?", 1)[0].lower()
+            if r_low in ("/", "/robots.txt", "/favicon.ico", "/.well-known/security.txt"):
+                continue
+            if any(r_low.endswith(ext) for ext in (".js", ".css", ".png", ".svg", ".ico", ".woff2")):
+                continue
+            tem_param = ("?" in rs) or (":" in rs)
+            sc = 80 if tem_param else (68 if any(tok in r_low for tok in _PALAVRAS_ALTO_VALOR_ENDPOINT) else 52)
+            _registrar("GET", rs, sc, "rota_200")
+
+    ordenados = sorted(
+        candidatos.items(),
+        key=lambda kv: (-kv[1][0], kv[0][0], kv[0][1]),
+    )[:limite]
+    return tuple(
+        {
+            "metodo": met,
+            "rota": rota,
+            "categoria": cat,
+            "prioridade": int(sc),
+        }
+        for (met, rota), (sc, cat) in ordenados
+    )
+
+
 class SintetizadorSondasOllama:
     """
-    Sintetizador guiado por exemplos (few-shot) de novas receitas declarativas JSON via Ollama local
-    com 1 tentativa de autocorreção de esquema e deduplicação canônica (Regra 5 — ADR-033).
+    Sintetizador leve guiado por exemplos (few-shot) via Ollama local com roteamento dedicado
+    de modelo leve (`/api/tags`, zero evicção de KV cache), seleção Top-K (< 2.500 chars),
+    1 tentativa de autocorreção de esquema e deduplicação canônica (Regra 5 — ADR-034).
     """
 
     _SYSTEM_PROMPT_SINTESE: str = (
-        "Voce e um engenheiro de verificacao HTTP/API (Regra 5 — Dados-Como-Codigo). "
-        "Dado o resumo estruturado de achados passivos, proponha ate 2 novas receitas JSON "
-        "nao destrutivas (verificacao de postura, telemetria, cabecalhos, JSON ou Response Diff). "
-        "Use APENAS rotas/endpoints reais do contexto e nunca duplique ids_ja_existentes. "
-        "Responda EXCLUSIVAMENTE JSON RFC 8259 no envelope {\"sondas\":[...]}.\n"
-        "Exemplo 1 (sonda simples):\n"
-        '{"sondas":[{"id":"api_versao_publica","descricao":"Valida JSON em rota de versao observada",'
-        '"categoria_evidencia":"POC_VALIDADA","vetor":"api_versao_exposta","metodo":"GET",'
-        '"path_template":"/rest/version","headers":{"Accept":"application/json"},'
+        "Engenheiro de verificacao HTTP/API (Regra 5). Proponha 1 ou 2 receitas JSON nao destrutivas "
+        "(postura, JSON, headers ou Response Diff) usando APENAS rotas reais de alvos_prioritarios, "
+        "sem duplicar ids_ja_existentes nem copiar o exemplo. "
+        "Responda EXCLUSIVAMENTE JSON COMPACTO em 1 unica linha sem indentacao.\n"
+        'Exemplo 1 (simples): {"sondas":[{"id":"api_alvo_json","descricao":"Valida JSON em rota real",'
+        '"categoria_evidencia":"POC_VALIDADA","vetor":"api_json_verificado","metodo":"GET",'
+        '"path_template":"/ROTA_REAL_A","headers":{"Accept":"application/json"},'
         '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json",'
-        '"regex_corpo":"\\"version\\"","exigir_diferenca_soft404":true}}]}\n'
-        "Exemplo 2 (sonda multi-step com extrair_variaveis, {{var}} e comparar_com_path):\n"
-        '{"sondas":[{"id":"diff_recurso_api","descricao":"Extrai ID da colecao e valida diff de recurso",'
-        '"categoria_evidencia":"POC_VALIDADA","vetor":"api_diff_recurso","etapas":['
-        '{"nome":"listar","metodo":"GET","path_template":"/api/items","headers":{"Accept":"application/json"},'
+        '"regex_corpo":"\\"[a-zA-Z0-9_]+\\"\\s*:","exigir_diferenca_soft404":true}}]}\n'
+        'Exemplo 2 (multi-step): {"sondas":[{"id":"diff_alvo_api","descricao":"Extrai ID e valida diff",'
+        '"categoria_evidencia":"POC_VALIDADA","vetor":"api_diff_verificado","etapas":['
+        '{"nome":"s1","metodo":"GET","path_template":"/ROTA_REAL_B","headers":{"Accept":"application/json"},'
         '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json"},'
-        '"extrair_variaveis":[{"nome":"item_id","fonte":"json","expressao":"data.0.id","obrigatoria":true}],"gerar_prova":false},'
-        '{"nome":"comparar","metodo":"GET","path_template":"/api/items/{{item_id}}","headers":{"Accept":"application/json"},'
+        '"extrair_variaveis":[{"nome":"rid","fonte":"json","expressao":"data.0.id","obrigatoria":true}],"gerar_prova":false},'
+        '{"nome":"s2","metodo":"GET","path_template":"/ROTA_REAL_B/{{rid}}","headers":{"Accept":"application/json"},'
         '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json",'
-        '"comparar_com_path":"/api/items/999999","diff_esperado":"DIFERENTE","exigir_diferenca_soft404":true},"gerar_prova":true}]}]}'
+        '"comparar_com_path":"/ROTA_REAL_B/999999","diff_esperado":"DIFERENTE","exigir_diferenca_soft404":true},"gerar_prova":true}]}]}'
     )
 
     def __init__(
@@ -1981,12 +2187,40 @@ class SintetizadorSondasOllama:
         ollama_host: str = "127.0.0.1",
         ollama_porta: int = 11434,
         modelo: str = "qwen2.5-coder:3b",
+        modelo_fallback: str = "qwen2.5-coder:3b",
+        keep_alive: str = "10m",
+        auto_selecionar_modelo: bool = False,
     ) -> None:
         self.llm_adapter = llm_adapter
         self.ollama_host = str(ollama_host or "127.0.0.1").strip()
         self.ollama_porta = int(ollama_porta or 11434)
-        self.modelo = str(modelo or "qwen2.5-coder:3b").strip()
+        self.modelo_fallback = str(modelo_fallback or "qwen2.5-coder:3b").strip()
+        self.keep_alive = str(keep_alive or "10m").strip()
+        mod_in = str(modelo or "").strip()
+        self._auto_selecionar = bool(auto_selecionar_modelo or not mod_in or mod_in.lower() == "auto")
+        self.modelo = mod_in if (mod_in and mod_in.lower() != "auto") else self.modelo_fallback
+        self.origem_modelo: str = "explicito" if not self._auto_selecionar else "pendente"
         self.ultimas_tentativas_autocorrecao: int = 0
+        self.ultimo_erro_indisponibilidade: bool = False
+        self.ultimo_prompt_chars: int = 0
+
+    def resolver_modelo_efetivo(self) -> str:
+        """Resolve e memoriza o modelo leve local via `HIVEMIND_MODELO_SINTETIZADOR` / `/api/tags`."""
+        if not self._auto_selecionar and self.origem_modelo != "pendente":
+            env_override = os.environ.get("HIVEMIND_MODELO_SINTETIZADOR", "").strip()
+            if env_override and env_override.lower() != "auto":
+                self.modelo = env_override
+                self.origem_modelo = "env"
+            return self.modelo
+        escolhido, origem = selecionar_modelo_leve_ollama(
+            self.ollama_host,
+            self.ollama_porta,
+            modelo_fallback=self.modelo_fallback,
+        )
+        self.modelo = escolhido
+        self.origem_modelo = origem
+        self._auto_selecionar = False
+        return self.modelo
 
     def _consultar_ollama_direto(
         self,
@@ -1994,6 +2228,7 @@ class SintetizadorSondasOllama:
         timeout_s: float,
     ) -> Optional[Dict[str, Any]]:
         conn: Optional[http.client.HTTPConnection] = None
+        modelo_eff = self.resolver_modelo_efetivo()
         if isinstance(prompt_ou_mensagens, str):
             msgs_env = [
                 {"role": "system", "content": self._SYSTEM_PROMPT_SINTESE},
@@ -2004,11 +2239,12 @@ class SintetizadorSondasOllama:
         try:
             payload = json.dumps(
                 {
-                    "model": self.modelo,
+                    "model": modelo_eff,
                     "stream": False,
                     "format": "json",
+                    "keep_alive": self.keep_alive,
                     "messages": msgs_env,
-                    "options": {"temperature": 0.15, "num_predict": 480},
+                    "options": {"temperature": 0.1, "num_predict": 450},
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -2025,7 +2261,7 @@ class SintetizadorSondasOllama:
             obj = json.loads(conteudo)
             return obj if isinstance(obj, dict) else None
         except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
-            logger.debug("[SINTESE-SONDAS] Falha ao consultar Ollama local: %s", exc)
+            logger.debug("[SINTESE-SONDAS] Falha ao consultar Ollama local (%s): %s", modelo_eff, exc)
             return None
         finally:
             if conn is not None:
@@ -2045,8 +2281,8 @@ class SintetizadorSondasOllama:
                     system_prompt=self._SYSTEM_PROMPT_SINTESE,
                     mensagens=[dict(m) for m in mensagens],
                     timeout_s=float(timeout_s),
-                    num_predict_override=480,
-                    temperature_override=0.15,
+                    num_predict_override=450,
+                    temperature_override=0.1,
                 )
                 if isinstance(obj_raw, Mapping):
                     return dict(obj_raw), None
@@ -2056,7 +2292,7 @@ class SintetizadorSondasOllama:
                 return None, f"sintetizador indisponivel: {exc_adp}"
         obj = self._consultar_ollama_direto(mensagens, timeout_s=float(timeout_s))
         if not isinstance(obj, Mapping):
-            return None, "sintetizador nao retornou objeto JSON"
+            return None, "sintetizador indisponivel ou resposta JSON invalida"
         return dict(obj), None
 
     @staticmethod
@@ -2082,6 +2318,12 @@ class SintetizadorSondasOllama:
                 n_invalidas += 1
                 erros.append(f"proposta[{idx_s}] invalida: {'; '.join(errs_v)}")
                 continue
+            # Rejeita cópias literais do placeholder do exemplo
+            caminhos_chk = [spec.path_template] + [e.path_template for e in spec.etapas]
+            if any("ROTA_REAL" in c for c in caminhos_chk):
+                n_invalidas += 1
+                erros.append(f"proposta[{idx_s}] invalida: substitua /ROTA_REAL por uma rota real de alvos_prioritarios")
+                continue
             sig_c = calcular_assinatura_canonica_sonda(spec)
             if spec.id.lower() in existentes_ids or sig_c in existentes_sigs:
                 continue
@@ -2096,6 +2338,35 @@ class SintetizadorSondasOllama:
                 break
         return validas, n_invalidas, erros
 
+    def construir_prompt_usuario(
+        self,
+        contexto_alvo: Mapping[str, Any],
+        *,
+        ids_existentes: Sequence[str] = (),
+        top_k: int = 8,
+    ) -> str:
+        """Constrói prompt compacto (< 2.500 chars somado ao system prompt) com os Top-K alvos prioritários."""
+        alvos_top = selecionar_alvos_prioritarios_sintese(contexto_alvo, k=top_k)
+        orcamento_u = max(320, 2450 - len(self._SYSTEM_PROMPT_SINTESE))
+        resumo_ctx: Dict[str, Any] = {
+            "alvos_prioritarios": [
+                {"m": a["metodo"], "r": a["rota"], "c": a["categoria"]}
+                for a in alvos_top
+            ],
+            "rotas_spa": list(contexto_alvo.get("rotas_spa", ()) or ())[:6],
+            "ids_ja_existentes": list(ids_existentes)[:12],
+        }
+        corpo_json = json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))
+        prefixo = "Contexto Top-8:\n"
+        sufixo = "\nGere 1 ou 2 sondas novas em JSON compacto de 1 linha usando rotas de alvos_prioritarios."
+        max_json = max(120, orcamento_u - len(prefixo) - len(sufixo))
+        if len(corpo_json) > max_json:
+            resumo_ctx["rotas_spa"] = []
+            corpo_json = json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))[:max_json]
+        prompt_u = f"{prefixo}{corpo_json}{sufixo}"
+        self.ultimo_prompt_chars = len(self._SYSTEM_PROMPT_SINTESE) + len(prompt_u)
+        return prompt_u
+
     def propor_sondas(
         self,
         contexto_alvo: Mapping[str, Any],
@@ -2103,46 +2374,27 @@ class SintetizadorSondasOllama:
         ids_existentes: Sequence[str] = (),
         assinaturas_existentes: Sequence[str] = (),
         max_sondas: int = 2,
-        timeout_s: float = 75.0,
+        timeout_s: float = 35.0,
         permitir_autocorrecao: bool = True,
     ) -> Tuple[Tuple[EspecificacaoSondaDeclarativa, ...], int, Tuple[str, ...]]:
         """
-        Consulta o Ollama local com prompt few-shot estruturado, valida por esquema,
-        executa ate 1 tentativa de autocorrecao em caso de erro de esquema e deduplica
+        Consulta o modelo leve do Ollama local com seleção Top-K (< 2.500 chars), valida por esquema,
+        executa até 1 tentativa de autocorreção em caso de erro de esquema e deduplica
         canonicamente. Retorna `(validas, n_invalidas, erros)`.
         """
         self.ultimas_tentativas_autocorrecao = 0
-        rotas_200 = list(contexto_alvo.get("rotas_200", ()) or ())[:12]
-        rotas_403 = list(contexto_alvo.get("rotas_403", ()) or ())[:10]
-        eps_por_met = contexto_alvo.get("endpoints_js_por_metodo")
-        if isinstance(eps_por_met, Mapping):
-            eps_met_resumo = {
-                str(m).upper(): list(v)[:10]
-                for m, v in eps_por_met.items()
-                if isinstance(v, (list, tuple)) and v
-            }
-        else:
-            eps_met_resumo = {}
-
-        resumo_ctx: Dict[str, Any] = {
-            "rotas_200": rotas_200 or list(contexto_alvo.get("rotas_descobertas", ()) or ())[:12],
-            "rotas_403": rotas_403,
-            "endpoints_js_por_metodo": eps_met_resumo or {"GET": list(contexto_alvo.get("endpoints_js", ()) or ())[:12]},
-            "rotas_spa": list(contexto_alvo.get("rotas_spa", ()) or ())[:12],
-            "headers_informativos": list(contexto_alvo.get("headers_informativos", ()) or ())[:8],
-            "achados_web": list(contexto_alvo.get("achados_web", ()) or ())[:8],
-            "ids_ja_existentes": list(ids_existentes)[:20],
-        }
-        prompt_u = (
-            "Contexto passivo estruturado do dossie:\n"
-            + json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))[:2600]
-            + "\nProponha receitas JSON novas validas (simples ou multi-step) sem duplicar ids_ja_existentes."
+        self.ultimo_erro_indisponibilidade = False
+        prompt_u = self.construir_prompt_usuario(
+            contexto_alvo,
+            ids_existentes=ids_existentes,
+            top_k=8,
         )
 
         mensagens: List[Dict[str, str]] = [{"role": "user", "content": prompt_u}]
         obj_resp, err_inv = self._invocar_modelo(mensagens, timeout_s=float(timeout_s))
         if obj_resp is None:
-            return (), 0, (err_inv or "sintetizador nao retornou objeto JSON",)
+            self.ultimo_erro_indisponibilidade = True
+            return (), 0, (err_inv or "sintetizador indisponivel",)
 
         existentes_ids = {str(i).strip().lower() for i in ids_existentes if str(i).strip()}
         existentes_sigs = {str(s).strip() for s in assinaturas_existentes if str(s).strip()}
@@ -2154,14 +2406,14 @@ class SintetizadorSondasOllama:
             max_sondas=max_sondas,
         )
 
-        # 1 tentativa de autocorreção devolvendo os erros exatos de validação de esquema ao Ollama local
+        # 1 tentativa de autocorreção devolvendo os erros exatos de validação de esquema ao modelo leve
         if permitir_autocorrecao and not validas and n_invalidas > 0 and erros:
             self.ultimas_tentativas_autocorrecao = 1
-            prev_json = json.dumps(obj_resp, ensure_ascii=False, separators=(",", ":"))[:1400]
+            prev_json = json.dumps(obj_resp, ensure_ascii=False, separators=(",", ":"))[:1000]
             msg_correcao = (
-                "Sua resposta anterior falhou na validacao de esquema com os erros exatos:\n- "
-                + "\n- ".join(erros[:6])
-                + "\nCorrija o JSON mantendo o envelope {\"sondas\":[...]} e cumprindo rigorosamente o esquema."
+                "Erros de esquema na resposta anterior:\n- "
+                + "\n- ".join(erros[:5])
+                + '\nRetorne apenas JSON compacto em 1 linha corrigido no envelope {"sondas":[...]}.'
             )
             msgs_retry = [
                 {"role": "user", "content": prompt_u},
@@ -2181,6 +2433,7 @@ class SintetizadorSondasOllama:
                 erros.extend(f"retry: {e}" for e in erros_r)
                 n_invalidas += n_inv_r
             elif err_retry_inv:
+                self.ultimo_erro_indisponibilidade = True
                 erros.append(f"retry: {err_retry_inv}")
 
         return tuple(validas), n_invalidas, tuple(erros)
@@ -2459,8 +2712,12 @@ class ValidadorControlado:
             provas.extend(res_cat.provas)
             erros.extend(res_cat.erros)
 
-            # 3) Síntese opcional via Ollama local (quando contexto passivo disponível)
+            # 3) Síntese opcional via Ollama local (modelo leve dedicado + execução imediata na mesma rodada)
             tentativas_autocorr = 0
+            sint_geradas = 0
+            sint_aprovadas: List[str] = []
+            sint_indisp = False
+            modelo_sint_usado = ""
             if sintetizador_llm is not None and isinstance(contexto_dossie, Mapping):
                 sint_obj = (
                     sintetizador_llm
@@ -2474,6 +2731,9 @@ class ValidadorControlado:
                     max_sondas=2,
                 )
                 tentativas_autocorr = int(getattr(sint_obj, "ultimas_tentativas_autocorrecao", 0) or 0)
+                sint_indisp = bool(getattr(sint_obj, "ultimo_erro_indisponibilidade", False))
+                modelo_sint_usado = str(getattr(sint_obj, "modelo", "") or "")
+                sint_geradas = len(specs_prop)
                 esquemas_inv += int(n_inv)
                 erros.extend(errs_sint)
                 for sp_sint in specs_prop:
@@ -2496,6 +2756,8 @@ class ValidadorControlado:
                         provas.extend(pvs_s)
                         if sp_sint.id not in sondas_ok:
                             sondas_ok.append(sp_sint.id)
+                        if sp_sint.id not in sint_aprovadas:
+                            sint_aprovadas.append(sp_sint.id)
                         if persistir_sintetizadas:
                             try:
                                 ja_existe = _localizar_sonda_canonica_equivalente(sp_sint, dir_s) is not None
@@ -2523,6 +2785,10 @@ class ValidadorControlado:
             esquemas_invalidos=esquemas_inv,
             sondas_sintetizadas_salvas=tuple(sondas_salvas),
             tentativas_autocorrecao_schema=tentativas_autocorr if rodar_decl else 0,
+            sondas_sintetizadas_geradas=sint_geradas if rodar_decl else 0,
+            sondas_sintetizadas_aprovadas=tuple(sint_aprovadas) if rodar_decl else (),
+            sintetizador_indisponivel=sint_indisp if rodar_decl else False,
+            modelo_sintetizador=modelo_sint_usado if rodar_decl else "",
         )
 
 
