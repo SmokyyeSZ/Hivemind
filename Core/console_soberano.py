@@ -9592,6 +9592,14 @@ class ProcessadorSoberanoMotherMind:
                     origem_ferramenta="alvo_explicito",
                     estado_porta="open",
                 )
+            if getattr(adapter, "endpoint_url", None):
+                try:
+                    from Core.validacao_controlada import preaquecer_modelos_ollama
+                    from urllib.parse import urlsplit as _us_pw
+                    _p_pw = _us_pw(str(adapter.endpoint_url))
+                    preaquecer_modelos_ollama(_p_pw.hostname or "127.0.0.1", int(_p_pw.port or 11434), assincrono=True)
+                except (ValueError, OSError, RuntimeError) as exc_pw:
+                    logger.debug("[CONSOLE-SOBERANO] Pre-aquecimento leve ignorado: %s", exc_pw)
             linhas_comp_ext = self._enriquecer_superficie_externa_tls_http(
                 alvo_missao=alvo_missao,
                 escopo_pinado=escopo_pinado,
@@ -11491,6 +11499,13 @@ class ProcessadorSoberanoMotherMind:
         ):
             return self._processar_dossie(rest)
 
+        if head == "pedir" and rest:
+            from Core.despachante_cirurgico import tentar_despacho_cirurgico_console
+
+            res_ped = tentar_despacho_cirurgico_console(" ".join(rest), mother=self.mother, logger_operacional=self._obter_logger_operacional(), exigir_modelo_leve_dedicado=False)
+            if res_ped is not None:
+                return RespostaSoberana(rota=TipoRotaInteracao.ACAO_ATIVA, executado_autonomamente=res_ped.sucesso, requer_escolha_operador=False, modo_motor=f"DESPACHO_{res_ped.intencao}", resumo_texto=res_ped.resumo_texto, linhas_detalhe=res_ped.linhas_detalhe)
+
         if tem_barra:
             return RespostaSoberana(
                 rota=TipoRotaInteracao.CONTROLE_LOCAL,
@@ -11522,12 +11537,21 @@ class ProcessadorSoberanoMotherMind:
             )
 
         adapter_nat = getattr(self.mother, "llm_adapter", None)
+        eh_consulta_pura = self._eh_consulta_explicativa_ou_codigo_puro(bruto)
+        menciona_ficha_dossie = bool(re.search(r"(?:\bV0*\d+\b|dossi[eê]\s*#?\d+)", bruto, re.IGNORECASE))
+        if ssh_cfg_nat is None and not aud_nat and (not eh_consulta_pura or menciona_ficha_dossie):
+            from Core.despachante_cirurgico import tentar_despacho_cirurgico_console
+
+            res_cir = tentar_despacho_cirurgico_console(bruto, mother=self.mother, logger_operacional=self._obter_logger_operacional())
+            if res_cir is not None:
+                return RespostaSoberana(rota=TipoRotaInteracao.CONSULTA_READONLY if res_cir.intencao == "EXPLICAR_DOSSIE" else TipoRotaInteracao.ACAO_ATIVA, executado_autonomamente=res_cir.sucesso, requer_escolha_operador=False, modo_motor=f"DESPACHO_{res_cir.intencao}", resumo_texto=res_cir.resumo_texto, linhas_detalhe=res_cir.linhas_detalhe)
+
         if (
             ssh_cfg_nat is None
             and not aud_nat
             and not esc_nat
             and hasattr(adapter_nat, "responder_consulta_natural")
-            and self._eh_consulta_explicativa_ou_codigo_puro(bruto)
+            and eh_consulta_pura
         ):
             _, linhas_ctx_ro = self._coletar_resumo_estado_real()
             linhas_mem_ro = self._coletar_memoria_recente_e_dossie(

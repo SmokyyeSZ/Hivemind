@@ -458,6 +458,73 @@ def _cmd_explicar(args: argparse.Namespace) -> int:
         )
 
 
+def _cmd_pedir(args: argparse.Namespace) -> int:
+    """Modo Parceira / Despachante Cirúrgico Ad-Hoc via modelo leve local (ADR-036)."""
+    from urllib.parse import urlsplit
+
+    from Core.despachante_cirurgico import DespachanteCirurgico, formatar_resultado_cirurgico_terminal
+
+    ordem_partes = getattr(args, "ordem", ()) or ()
+    ordem = (
+        " ".join(str(p) for p in ordem_partes).strip()
+        if isinstance(ordem_partes, (list, tuple))
+        else str(ordem_partes).strip()
+    )
+    usar_json = bool(getattr(args, "json", False))
+    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+    logs_dir = getattr(args, "logs_dir", None)
+    endpoint = str(getattr(args, "endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434").strip()
+    if "://" not in endpoint:
+        endpoint = f"http://{endpoint}"
+    parsed = urlsplit(endpoint)
+    ol_host = parsed.hostname or "127.0.0.1"
+    ol_porta = int(parsed.port or 11434)
+    modelo = str(getattr(args, "modelo", "auto") or "auto").strip()
+    persistir_s = bool(getattr(args, "persistir_sondas", False))
+
+    if not ordem:
+        return _emitir_erro_estruturado(
+            "pedir",
+            'Informe uma ordem em linguagem natural. Ex.: python3 main.py pedir "explique o achado V01 do dossie 48"',
+            usar_json,
+            CodigoSaidaCLI.ERRO_USO,
+        )
+
+    gw: Optional[GerenciadorSQLiteWAL] = None
+    policy: Optional[PolicyEngine] = None
+    try:
+        if os.path.isfile(db_path):
+            gw = GerenciadorSQLiteWAL(db_path)
+            policy = PolicyEngine(gw)
+        desp = DespachanteCirurgico(
+            db_path=db_path,
+            logs_dir=logs_dir,
+            policy_engine=policy,
+            ollama_host=ol_host,
+            ollama_porta=ol_porta,
+            modelo=modelo,
+        )
+        res = desp.processar_ordem(ordem, persistir_sintetizadas=persistir_s)
+        if usar_json:
+            _emitir_saida(res.to_dict(), usar_json=True)
+        else:
+            _emitir_saida(formatar_resultado_cirurgico_terminal(res), usar_json=False)
+        if res.bloqueado_politica:
+            return int(CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA)
+        return int(CodigoSaidaCLI.SUCESSO) if res.sucesso else int(CodigoSaidaCLI.ERRO_OPERACIONAL)
+    except (FileNotFoundError, sqlite3.Error, OSError, ValueError) as exc:
+        return _emitir_erro_estruturado(
+            "pedir",
+            str(exc),
+            usar_json,
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+            db_path=db_path,
+        )
+    finally:
+        if gw is not None:
+            gw.fechar()
+
+
 def _cmd_meta(args: argparse.Namespace) -> int:
     acao = str(args.acao_meta)
     db_path = str(args.db)
@@ -3112,37 +3179,6 @@ def _cmd_cve(args: argparse.Namespace) -> int:
             conn.close()
 
 
-def _cmd_explicar(args: argparse.Namespace) -> int:
-    """Introspecção cognitiva read-only de um dossiê (`--dossie N`) ou da sessão mais recente (`--ultima`)."""
-    from Core.introspecao_cognitiva import explicar_dossie, formatar_explicacao_terminal
-
-    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
-    usar_json = bool(getattr(args, "json", False))
-    dossie_id = getattr(args, "dossie", None)
-    ultima = bool(getattr(args, "ultima", False)) or (dossie_id is None)
-    logs_dir = getattr(args, "logs_dir", None)
-    try:
-        rel = explicar_dossie(
-            db_path,
-            dossie_id=int(dossie_id) if dossie_id is not None else None,
-            logs_dir=logs_dir,
-            ultima=ultima,
-        )
-        if usar_json:
-            _emitir_saida(rel, usar_json=True)
-        else:
-            _emitir_saida(formatar_explicacao_terminal(rel), usar_json=False)
-        return int(CodigoSaidaCLI.SUCESSO)
-    except (FileNotFoundError, LookupError, sqlite3.Error, OSError, ValueError) as exc:
-        return _emitir_erro_estruturado(
-            "explicar",
-            str(exc),
-            usar_json,
-            CodigoSaidaCLI.ERRO_OPERACIONAL,
-            db_path=db_path,
-        )
-
-
 def _cmd_logs(args: argparse.Namespace) -> int:
     """Inspeciona trilhas operacionais forenses (`Logs_Operacionais/`)."""
     from Core.logger_operacional import ler_sessao_operacional, listar_sessoes_operacionais
@@ -3637,6 +3673,18 @@ def construir_parser() -> argparse.ArgumentParser:
     p_explicar.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
     p_explicar.add_argument("--json", action="store_true", help="Saída estruturada compacta em JSON.")
 
+    p_pedir = sub.add_parser(
+        "pedir",
+        help="Modo Parceira / Despachante Cirúrgico Ad-Hoc via modelo leve local (ADR-036).",
+    )
+    p_pedir.add_argument("ordem", nargs="+", help="Ordem pontual em linguagem natural.")
+    p_pedir.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite existente.")
+    p_pedir.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
+    p_pedir.add_argument("--endpoint", default="http://127.0.0.1:11434", help="Endpoint HTTP do Ollama local.")
+    p_pedir.add_argument("--modelo", default="auto", help="Modelo leve classificador/sintetizador (padrão: auto -> qwen2.5-coder:3b).")
+    p_pedir.add_argument("--persistir-sondas", dest="persistir_sondas", action="store_true", help="Persiste sondas sintetizadas confirmadas no catálogo.")
+    p_pedir.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+
     p_meta = sub.add_parser("meta", help="Operações de catálogo, dataset e cura do Meta-Córtex.")
     p_meta.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
     p_meta.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
@@ -3861,6 +3909,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "operar": _cmd_operar,
         "status": _cmd_status,
         "explicar": _cmd_explicar,
+        "pedir": _cmd_pedir,
         "meta": _cmd_meta,
         "demo": _cmd_demo,
         "policy": _cmd_policy,

@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.parse
@@ -2150,6 +2151,181 @@ def selecionar_modelo_leve_ollama(
             except OSError as exc_c:
                 logger.debug("[SINTESE-SONDAS] Fechamento /api/tags ignorado: %s", exc_c)
     return str(modelo_fallback or "qwen2.5-coder:3b").strip(), "fallback"
+
+
+_LOCK_PREWARM_OLLAMA = threading.Lock()
+_PREWARM_EM_CURSO: set[Tuple[str, int, str]] = set()
+
+
+def _normalizar_nome_modelo_ollama(nome: str) -> str:
+    s = str(nome or "").strip().lower()
+    if s and ":" not in s:
+        return f"{s}:latest"
+    return s
+
+
+def preaquecer_modelos_ollama(
+    ollama_host: str = "127.0.0.1",
+    ollama_porta: int = 11434,
+    *,
+    modelos: Optional[Sequence[str]] = None,
+    keep_alive: str = "15m",
+    assincrono: bool = True,
+    timeout_s: float = 45.0,
+) -> Dict[str, Any]:
+    """
+    Pré-aquece o modelo leve local (`qwen2.5-coder:3b` via `/api/tags`) aproveitando
+    `OLLAMA_MAX_LOADED_MODELS=2` sem travar o boot/execução (ADR-036).
+
+    Consulta `/api/ps` antes de disparar `POST /api/chat` (`num_predict=1`, `keep_alive="15m"`),
+    pulando modelos já residentes em RAM (0 ms de sobrecarga).
+    """
+    host = str(ollama_host or "127.0.0.1").strip() or "127.0.0.1"
+    porta = int(ollama_porta or 11434)
+    t0 = time.perf_counter()
+
+    carregados: List[str] = []
+    conn_ps: Optional[http.client.HTTPConnection] = None
+    try:
+        conn_ps = http.client.HTTPConnection(host, porta, timeout=2.0)
+        conn_ps.request("GET", "/api/ps", headers={"Accept": "application/json", "Connection": "close"})
+        resp_ps = conn_ps.getresponse()
+        raw_ps = resp_ps.read(65536).decode("utf-8", errors="replace")
+        if resp_ps.status != 200:
+            return {
+                "online": False,
+                "disparado": False,
+                "assincrono": bool(assincrono),
+                "ja_carregados": [],
+                "modelos_alvo": [],
+                "aquecidos": [],
+                "erros": [f"HTTP {resp_ps.status} em /api/ps"],
+                "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        dados_ps = json.loads(raw_ps) if raw_ps else {}
+        for item in (dados_ps.get("models") or []):
+            if isinstance(item, Mapping) and str(item.get("name") or "").strip():
+                carregados.append(str(item["name"]).strip())
+    except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_ps:
+        logger.debug("[PREWARM-OLLAMA] Ollama indisponível em %s:%d: %s", host, porta, exc_ps)
+        return {
+            "online": False,
+            "disparado": False,
+            "assincrono": bool(assincrono),
+            "ja_carregados": [],
+            "modelos_alvo": [],
+            "aquecidos": [],
+            "erros": [str(exc_ps)],
+            "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    finally:
+        if conn_ps is not None:
+            try:
+                conn_ps.close()
+            except OSError as exc_c:
+                logger.debug("[PREWARM-OLLAMA] Fechamento /api/ps ignorado: %s", exc_c)
+
+    if modelos is None:
+        mod_leve, _ = selecionar_modelo_leve_ollama(host, porta, timeout_s=2.0)
+        alvos_raw = [mod_leve] if mod_leve else []
+    else:
+        alvos_raw = [str(m).strip() for m in modelos if str(m).strip()]
+
+    carregados_norm = {_normalizar_nome_modelo_ollama(m) for m in carregados}
+    pendentes: List[str] = []
+    for mod in alvos_raw:
+        if _normalizar_nome_modelo_ollama(mod) not in carregados_norm and mod not in pendentes:
+            pendentes.append(mod)
+
+    if not pendentes:
+        return {
+            "online": True,
+            "disparado": False,
+            "assincrono": bool(assincrono),
+            "ja_carregados": carregados,
+            "modelos_alvo": [],
+            "aquecidos": [],
+            "erros": [],
+            "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def _aquecer_lista(lista_mods: Sequence[str]) -> Tuple[List[str], List[str]]:
+        aquecidos_l: List[str] = []
+        erros_l: List[str] = []
+        for mod_m in lista_mods:
+            chave = (host, porta, _normalizar_nome_modelo_ollama(mod_m))
+            with _LOCK_PREWARM_OLLAMA:
+                if chave in _PREWARM_EM_CURSO:
+                    continue
+                _PREWARM_EM_CURSO.add(chave)
+            conn_w: Optional[http.client.HTTPConnection] = None
+            try:
+                corpo = json.dumps(
+                    {
+                        "model": mod_m,
+                        "stream": False,
+                        "keep_alive": str(keep_alive or "15m"),
+                        "messages": [{"role": "user", "content": "ok"}],
+                        "options": {"num_predict": 1, "temperature": 0.0},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                conn_w = http.client.HTTPConnection(host, porta, timeout=float(timeout_s))
+                conn_w.request(
+                    "POST",
+                    "/api/chat",
+                    body=corpo,
+                    headers={"Content-Type": "application/json", "Connection": "close"},
+                )
+                resp_w = conn_w.getresponse()
+                resp_w.read(16384)
+                if resp_w.status == 200:
+                    aquecidos_l.append(mod_m)
+                else:
+                    erros_l.append(f"{mod_m}: HTTP {resp_w.status}")
+            except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_w:
+                logger.debug("[PREWARM-OLLAMA] Falha ao aquecer %s: %s", mod_m, exc_w)
+                erros_l.append(f"{mod_m}: {exc_w}")
+            finally:
+                if conn_w is not None:
+                    try:
+                        conn_w.close()
+                    except OSError as exc_cw:
+                        logger.debug("[PREWARM-OLLAMA] Fechamento warmup ignorado: %s", exc_cw)
+                with _LOCK_PREWARM_OLLAMA:
+                    _PREWARM_EM_CURSO.discard(chave)
+        return aquecidos_l, erros_l
+
+    if assincrono:
+        th = threading.Thread(
+            target=_aquecer_lista,
+            args=(tuple(pendentes),),
+            name="hivemind-prewarm-ollama",
+            daemon=True,
+        )
+        th.start()
+        return {
+            "online": True,
+            "disparado": True,
+            "assincrono": True,
+            "ja_carregados": carregados,
+            "modelos_alvo": pendentes,
+            "aquecidos": [],
+            "erros": [],
+            "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    aquecidos_sync, erros_sync = _aquecer_lista(pendentes)
+    return {
+        "online": True,
+        "disparado": True,
+        "assincrono": False,
+        "ja_carregados": carregados,
+        "modelos_alvo": pendentes,
+        "aquecidos": aquecidos_sync,
+        "erros": erros_sync,
+        "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
 
 
 def selecionar_alvos_prioritarios_sintese(
