@@ -11412,6 +11412,12 @@ class ProcessadorSoberanoMotherMind:
             ok_i, res_i, lin_i = executar_comando_introspecao_console(head, rest, db_path=db_p)
             return RespostaSoberana(rota=TipoRotaInteracao.CONSULTA_READONLY, executado_autonomamente=ok_i, requer_escolha_operador=False, modo_motor="CONSULTA_READONLY", resumo_texto=res_i, linhas_detalhe=lin_i)
 
+        if head == "vigilia":
+            from Core.sentinela_vigilia import executar_comando_vigilia_console
+
+            ok_v, res_v, lin_v = executar_comando_vigilia_console(rest)
+            return RespostaSoberana(rota=TipoRotaInteracao.CONSULTA_READONLY, executado_autonomamente=ok_v, requer_escolha_operador=False, modo_motor="CONSULTA_READONLY", resumo_texto=res_v, linhas_detalhe=lin_v)
+
         if head in ("status", "spores", "escudo", "slots", "epigenetica", "audit"):
             resumo, linhas = self._coletar_resumo_estado_real()
             return RespostaSoberana(

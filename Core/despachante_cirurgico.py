@@ -52,6 +52,7 @@ try:
         explicar_dossie,
         formatar_explicacao_terminal,
     )
+    from Core.sentinela_vigilia import construir_contexto_passivo_vigilia
     from Core.validacao_controlada import (
         DIRETORIO_SONDAS_PADRAO,
         ProbeRunner,
@@ -80,6 +81,7 @@ except ImportError:
         explicar_dossie,
         formatar_explicacao_terminal,
     )
+    from sentinela_vigilia import construir_contexto_passivo_vigilia  # type: ignore
     from validacao_controlada import (  # type: ignore
         DIRETORIO_SONDAS_PADRAO,
         ProbeRunner,
@@ -119,7 +121,8 @@ _SYSTEM_PROMPT_CLASSIFICADOR: str = (
     'Esquema: {"intencao":"...","alvo":"","porta":null,"usar_tls":false,"dossie_id":null,"dossie_id_comparar":null,'
     '"achado_ref":"","rota_alvo":"","filtro":"","filtro_termos":[],"confianca":0.9,"justificativa":""}\n'
     "Regra: para INSPECIONAR_WEB_JS preencha filtro_termos com 2-6 palavras-chave inglesas/portuguesas do tema pedido "
-    '(ex: autenticacao -> ["login","auth","password","2fa","token","session"]).\n'
+    '(ex: autenticacao -> ["login","auth","password","2fa","token","session"]). '
+    "Se a ordem citar lab/container ativo sem IP explicito, use o alvo do Contexto passivo Vigilia se presente.\n"
     "Responda SOMENTE JSON valido em 1 linha."
 )
 
@@ -345,6 +348,7 @@ class DespachanteCirurgico:
         timeout_sintese_s: float = 30.0,
         diretorio_sondas: Optional[Path] = None,
         logger_operacional: Optional[Any] = None,
+        vigilia_estado_path: Optional[Path | str] = None,
     ) -> None:
         self.db_path = str(db_path or "hivemind.db")
         self.logs_dir = Path(logs_dir) if logs_dir is not None else None
@@ -356,6 +360,8 @@ class DespachanteCirurgico:
         self.timeout_sintese_s = max(2.0, float(timeout_sintese_s))
         self.diretorio_sondas = Path(diretorio_sondas) if diretorio_sondas is not None else DIRETORIO_SONDAS_PADRAO
         self.logger_operacional = logger_operacional
+        self.vigilia_estado_path = Path(vigilia_estado_path) if vigilia_estado_path is not None else None
+        self._ultimo_contexto_vigilia: Dict[str, Any] = {}
         mod_in = str(modelo or "").strip()
         self._auto_modelo = (not mod_in or mod_in.lower() == "auto")
         self.modelo = mod_in if not self._auto_modelo else "qwen2.5-coder:3b"
@@ -535,8 +541,14 @@ class DespachanteCirurgico:
                 "", erro="Ordem vazia.", modelo=modelo_eff, latencia_ms=0.0
             )
 
+        ctx_vig = construir_contexto_passivo_vigilia(self.vigilia_estado_path)
+        self._ultimo_contexto_vigilia = ctx_vig
+        conteudo_user = f"Ordem do operador: {ordem_limpa}"
+        if ctx_vig.get("disponivel") and ctx_vig.get("texto_compacto"):
+            conteudo_user = f"{conteudo_user}\n{ctx_vig['texto_compacto']}"
+
         msgs: List[Dict[str, str]] = [
-            {"role": "user", "content": f"Ordem do operador: {ordem_limpa}"}
+            {"role": "user", "content": conteudo_user}
         ]
         raw1, err1 = self._chamar_ollama_chat(
             system_prompt=_SYSTEM_PROMPT_CLASSIFICADOR,
@@ -577,7 +589,7 @@ class DespachanteCirurgico:
 
         # 1 tentativa de autocorreção de esquema JSON
         msgs_retry = [
-            {"role": "user", "content": f"Ordem do operador: {ordem_limpa}"},
+            {"role": "user", "content": conteudo_user},
             {"role": "assistant", "content": raw1[:600]},
             {
                 "role": "user",
@@ -1231,7 +1243,15 @@ class DespachanteCirurgico:
                         else ()
                     ),
                 ),
-                dados={"encaminhar_para": classif.intencao, "alvo": classif.alvo},
+                dados={
+                    "encaminhar_para": classif.intencao,
+                    "alvo": classif.alvo,
+                    **(
+                        {"contexto_vigilia": dict(self._ultimo_contexto_vigilia)}
+                        if self._ultimo_contexto_vigilia.get("disponivel")
+                        else {}
+                    ),
+                },
                 classificacao=classif,
                 duracao_total_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )

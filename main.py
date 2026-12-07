@@ -366,6 +366,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 db_path,
                 ollama_endpoint=str(getattr(args, "endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434"),
                 logs_dir=getattr(args, "logs_dir", None),
+                vigilia_estado_path=getattr(args, "vigilia_estado", None),
+                vigilia_pid_path=getattr(args, "vigilia_pid", None),
             )
             if usar_json:
                 _emitir_saida(st_vivo, usar_json=True)
@@ -523,6 +525,128 @@ def _cmd_pedir(args: argparse.Namespace) -> int:
     finally:
         if gw is not None:
             gw.fechar()
+
+
+def _cmd_vigilia(args: argparse.Namespace) -> int:
+    """Gerencia a Sentinela de Vigília Residente passiva Zero-WAL (ADR-038)."""
+    import subprocess as _subp_vig
+
+    from Core.sentinela_vigilia import (
+        INTERVALO_PADRAO_S,
+        SentinelaVigilia,
+        formatar_status_vigilia_terminal,
+        iniciar_daemon_vigilia,
+        instalar_unit_systemd_usuario,
+        ler_estado_vigilia_readonly,
+        parar_daemon_vigilia,
+    )
+
+    acao = str(getattr(args, "acao_vigilia", "status") or "status").strip().lower()
+    usar_json = bool(getattr(args, "json", False))
+    estado_path = getattr(args, "estado_path", None)
+    log_path = getattr(args, "log_path", None)
+    pid_path = getattr(args, "pid_path", None)
+    intervalo = float(getattr(args, "intervalo", INTERVALO_PADRAO_S) or INTERVALO_PADRAO_S)
+
+    try:
+        if acao == "status":
+            st = ler_estado_vigilia_readonly(estado_path=estado_path, pid_path=pid_path)
+            if usar_json:
+                _emitir_saida(st, usar_json=True)
+            else:
+                _emitir_saida(formatar_status_vigilia_terminal(st), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "ciclo":
+            sent = SentinelaVigilia(
+                estado_path=estado_path,
+                log_path=log_path,
+                pid_path=pid_path,
+                intervalo_s=intervalo,
+            )
+            snap = sent.ciclo_unico(ativo_daemon=False)
+            if usar_json:
+                _emitir_saida(snap, usar_json=True)
+            else:
+                st_pos = ler_estado_vigilia_readonly(estado_path=estado_path, pid_path=pid_path)
+                _emitir_saida(formatar_status_vigilia_terminal(st_pos), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "start":
+            if bool(getattr(args, "daemon", False)):
+                res = iniciar_daemon_vigilia(
+                    estado_path=estado_path,
+                    log_path=log_path,
+                    pid_path=pid_path,
+                    intervalo_s=intervalo,
+                )
+                if usar_json:
+                    _emitir_saida(res, usar_json=True)
+                else:
+                    lbl = "JÁ ATIVA" if res.get("ja_ativo") else ("INICIADA" if res.get("daemon_ativo") else "FALHOU")
+                    rss_t = f"{float(res['rss_mb']):.1f}MB" if isinstance(res.get("rss_mb"), (int, float)) else "-"
+                    _emitir_saida(
+                        f"[VIGILIA-START] {lbl} | PID={res.get('pid')} | RSS={rss_t} | estado={res.get('estado_path')}",
+                        usar_json=False,
+                    )
+                return int(CodigoSaidaCLI.SUCESSO) if res.get("daemon_ativo") else int(CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+            sent_fg = SentinelaVigilia(
+                estado_path=estado_path,
+                log_path=log_path,
+                pid_path=pid_path,
+                intervalo_s=intervalo,
+            )
+            max_ciclos = getattr(args, "max_ciclos", None)
+            if not usar_json:
+                _emitir_saida(
+                    f"[VIGILIA] Modo residente em primeiro plano (intervalo={intervalo:.1f}s). Pressione Ctrl+C para encerrar.",
+                    usar_json=False,
+                )
+            ult = sent_fg.executar_daemon(max_ciclos=max_ciclos, escrever_pid=True, instalar_sinais=True)
+            if usar_json:
+                _emitir_saida(ult, usar_json=True)
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "stop":
+            res_st = parar_daemon_vigilia(pid_path=pid_path, estado_path=estado_path)
+            if usar_json:
+                _emitir_saida(res_st, usar_json=True)
+            else:
+                msg = (
+                    f"[VIGILIA-STOP] Sentinela já estava inativa (pid={res_st.get('pid') or '-'})."
+                    if res_st.get("ja_inativo")
+                    else f"[VIGILIA-STOP] Sentinela encerrada (PID={res_st.get('pid')}, sinal={res_st.get('sinal')})."
+                )
+                _emitir_saida(msg, usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO) if res_st.get("parado") else int(CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+        if acao == "instalar-systemd":
+            res_sd = instalar_unit_systemd_usuario(
+                unit_dir=getattr(args, "unit_dir", None),
+                intervalo_s=intervalo,
+                estado_path=estado_path,
+                log_path=log_path,
+                pid_path=pid_path,
+            )
+            if usar_json:
+                _emitir_saida(res_sd, usar_json=True)
+            else:
+                cmds = "\n  ".join(res_sd["comandos_ativacao"])
+                _emitir_saida(
+                    f"[VIGILIA-SYSTEMD] Unit instalada com segurança (0600) em: {res_sd['unit_path']}\n"
+                    f"Ative no Arch Linux (sem sudo):\n  {cmds}",
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        return _emitir_erro_estruturado(
+            "vigilia", f"Ação vigilia desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    except (OSError, ValueError, _subp_vig.SubprocessError) as exc:
+        return _emitir_erro_estruturado(
+            f"vigilia:{acao}", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
+        )
 
 
 def _cmd_meta(args: argparse.Namespace) -> int:
@@ -3658,9 +3782,11 @@ def construir_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Sumariza tabelas do SQLite em modo somente leitura (?mode=ro).")
     p_status.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite existente.")
-    p_status.add_argument("--vivo", action="store_true", help="Exibe estado vivo completo (Tríade ML, WAL, último dossiê e Ollama local).")
+    p_status.add_argument("--vivo", action="store_true", help="Exibe estado vivo completo (Tríade ML, WAL, último dossiê, Ollama local e Sentinela).")
     p_status.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
     p_status.add_argument("--endpoint", default="http://127.0.0.1:11434", help="Endpoint HTTP do Ollama local para --vivo.")
+    p_status.add_argument("--vigilia-estado", dest="vigilia_estado", default=None, help="Caminho alternativo para vigilia_estado.json.")
+    p_status.add_argument("--vigilia-pid", dest="vigilia_pid", default=None, help="Caminho alternativo para sentinela_vigilia.pid.")
     p_status.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
 
     p_explicar = sub.add_parser(
@@ -3684,6 +3810,35 @@ def construir_parser() -> argparse.ArgumentParser:
     p_pedir.add_argument("--modelo", default="auto", help="Modelo leve classificador/sintetizador (padrão: auto -> qwen2.5-coder:3b).")
     p_pedir.add_argument("--persistir-sondas", dest="persistir_sondas", action="store_true", help="Persiste sondas sintetizadas confirmadas no catálogo.")
     p_pedir.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+
+    p_vig = sub.add_parser(
+        "vigilia",
+        help="Sentinela de Vigília Residente passiva Zero-WAL (`status`, `ciclo`, `start`, `stop`, `instalar-systemd`).",
+    )
+    p_vig.add_argument("--estado-path", dest="estado_path", default=None, help="Caminho alternativo para vigilia_estado.json.")
+    p_vig.add_argument("--log-path", dest="log_path", default=None, help="Caminho alternativo para vigilia_eventos.jsonl.")
+    p_vig.add_argument("--pid-path", dest="pid_path", default=None, help="Caminho alternativo para sentinela_vigilia.pid.")
+    p_vig.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub_vig = p_vig.add_subparsers(dest="acao_vigilia", required=True)
+    for nm_vg, aj_vg in (
+        ("status", "Exibe estado atual da Sentinela e do snapshot vigilia_estado.json (read-only)."),
+        ("ciclo", "Executa 1 varredura passiva imediata e atualiza vigilia_estado.json."),
+        ("start", "Inicia a Sentinela de Vigília em primeiro plano ou em background (--daemon)."),
+        ("stop", "Encerra o daemon ativo da Sentinela via SIGTERM."),
+        ("instalar-systemd", "Gera unit segura para `~/.config/systemd/user/hivemind-vigilia.service` (sem sudo)."),
+    ):
+        p_va = sub_vig.add_parser(nm_vg, help=aj_vg)
+        p_va.add_argument("--estado-path", dest="estado_path", default=argparse.SUPPRESS)
+        p_va.add_argument("--log-path", dest="log_path", default=argparse.SUPPRESS)
+        p_va.add_argument("--pid-path", dest="pid_path", default=argparse.SUPPRESS)
+        p_va.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if nm_vg in ("ciclo", "start", "instalar-systemd"):
+            p_va.add_argument("--intervalo", type=float, default=5.0, help="Intervalo entre varreduras em segundos (padrão: 5.0).")
+        if nm_vg == "start":
+            p_va.add_argument("--daemon", action="store_true", help="Executa em background desacoplado com PID file seguro.")
+            p_va.add_argument("--max-ciclos", dest="max_ciclos", type=int, default=None, help="Encerra após N ciclos no modo foreground.")
+        if nm_vg == "instalar-systemd":
+            p_va.add_argument("--unit-dir", dest="unit_dir", default=None, help="Diretório alternativo para gravar a unit systemd --user.")
 
     p_meta = sub.add_parser("meta", help="Operações de catálogo, dataset e cura do Meta-Córtex.")
     p_meta.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
@@ -3910,6 +4065,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "status": _cmd_status,
         "explicar": _cmd_explicar,
         "pedir": _cmd_pedir,
+        "vigilia": _cmd_vigilia,
         "meta": _cmd_meta,
         "demo": _cmd_demo,
         "policy": _cmd_policy,

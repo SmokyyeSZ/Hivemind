@@ -36,9 +36,11 @@ from urllib.parse import urlsplit
 
 try:
     from Core.logger_operacional import listar_sessoes_operacionais
+    from Core.sentinela_vigilia import ler_estado_vigilia_readonly
     from Core.validacao_controlada import redigir_amostra_evidencia, redigir_estrutura_opsec
 except ImportError:
     from logger_operacional import listar_sessoes_operacionais  # type: ignore
+    from sentinela_vigilia import ler_estado_vigilia_readonly  # type: ignore
     from validacao_controlada import redigir_amostra_evidencia, redigir_estrutura_opsec  # type: ignore
 
 logger = logging.getLogger("Hivemind.IntrospecaoCognitiva")
@@ -945,6 +947,8 @@ def obter_status_vivo(
     ollama_endpoint: str = "http://127.0.0.1:11434",
     logs_dir: Optional[Path | str] = None,
     timeout_ollama_s: float = 1.5,
+    vigilia_estado_path: Optional[Path | str] = None,
+    vigilia_pid_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """
     Retorna o estado vivo da colônia estritamente em modo `?mode=ro` (zero writes no SQLite):
@@ -1182,6 +1186,10 @@ def obter_status_vivo(
         else None
     )
     ollama_info = _sondar_ollama_local(ollama_endpoint, timeout_s=timeout_ollama_s)
+    vigilia_info = ler_estado_vigilia_readonly(
+        estado_path=vigilia_estado_path,
+        pid_path=vigilia_pid_path,
+    )
 
     return {
         "versao_esquema": VERSAO_ESQUEMA_INTROSPECAO,
@@ -1206,6 +1214,7 @@ def obter_status_vivo(
         "ultimo_dossie": ultimo_dossie,
         "ultima_sessao": ultima_sessao,
         "ollama": ollama_info,
+        "vigilia": vigilia_info,
     }
 
 
@@ -1311,6 +1320,20 @@ def formatar_status_vivo_terminal(status: Mapping[str, Any]) -> str:
         linhas.append(
             f"  Último Dossiê: #{ud.get('id')} alvo={ud.get('alvo')} risco={ud.get('risco_score')} "
             f"provas={ud.get('provas_verificadas')} em={ud.get('criado_em')} sessao={ud.get('session_id') or '-'}"
+        )
+    vg = status.get("vigilia") if isinstance(status.get("vigilia"), Mapping) else None
+    if vg is not None:
+        vg_st = "ATIVA" if vg.get("daemon_ativo") else ("SNAPSHOT" if vg.get("snapshot_disponivel") else "INATIVA")
+        ecos_v = [
+            f"{e.get('alvo')}({e.get('container_nome')})" if e.get("container_nome") else str(e.get("alvo"))
+            for e in (vg.get("ecossistemas_loopback") or [])[:4]
+            if isinstance(e, Mapping) and e.get("alvo")
+        ]
+        rss_v = f"{float(vg['rss_mb']):.1f}MB" if isinstance(vg.get("rss_mb"), (int, float)) else "-"
+        linhas.append(
+            f"  Sentinela  : {vg_st} (pid={vg.get('pid_daemon') or vg.get('ultimo_pid') or '-'}, rss={rss_v}) | "
+            f"LISTEN={vg.get('portas_listen_qtd', 0)} TCP_ESTAB={vg.get('conexoes_estabelecidas_total', 0)} "
+            f"Containers={vg.get('containers_ativos', 0)} | loopback={ecos_v}"
         )
     return "\n".join(linhas)
 
