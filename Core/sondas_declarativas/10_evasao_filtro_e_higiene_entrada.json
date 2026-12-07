@@ -1,0 +1,40 @@
+{
+  "id": "evasao_filtro_e_higiene_entrada",
+  "descricao": "Sondas neutras de higiene sintática em query (vazamento de erro de parser/SQL) e normalização de rota 403.",
+  "categoria_evidencia": "IMPACTO_CONFIRMADO",
+  "vetor": "evasao_filtro_e_higiene_entrada",
+  "origem": "catalogo_base",
+  "ativo": true,
+  "manter_cookies": false,
+  "etapas": [
+    {
+      "nome": "higiene_entrada_sintaxe_parser",
+      "metodo": "GET",
+      "path_template": "{query_param_prefix}'",
+      "headers": {"Accept": "application/json"},
+      "criterios": {
+        "status_esperado": [500, 502],
+        "regex_corpo": "(?i)(sqlite_error|sql syntax|syntaxerror|unclosed quotation|pg::syntaxerror|ora-[0-9]{4,5}|mysql|sequelize|unrecognized token|incomplete input|sqlstate)",
+        "exigir_diferenca_soft404": true
+      },
+      "opcional": true,
+      "continuar_ao_falhar": true,
+      "gerar_prova": true
+    },
+    {
+      "nome": "normalizacao_path_403",
+      "metodo": "GET",
+      "path_template": "{rota_403}/.",
+      "headers": {"Accept": "*/*"},
+      "criterios": {
+        "status_esperado": [200],
+        "comparar_com_path": "{rota_403}",
+        "diff_esperado": "STATUS_DIFERENTE",
+        "exigir_diferenca_soft404": true
+      },
+      "opcional": true,
+      "continuar_ao_falhar": true,
+      "gerar_prova": true
+    }
+  ]
+}

@@ -628,6 +628,12 @@ def _reconstruir_narrativa_eventos(
         trace_decl = dict(tel_decl["trace_sintetizador"])
 
     probes_brutos = trace_decl.get("resultado_probes") if isinstance(trace_decl.get("resultado_probes"), list) else []
+    probes_ordenados = sorted(
+        [p for p in probes_brutos if isinstance(p, Mapping)],
+        key=lambda p: (
+            0 if p.get("confirmada") else (1 if str(p.get("origem") or "") == "sintetizada" else 2),
+        ),
+    )
     probes_compactos = [
         {
             "sonda_id": str(p.get("sonda_id") or ""),
@@ -643,6 +649,11 @@ def _reconstruir_narrativa_eventos(
                 else {}
             ),
             **(
+                {"usa_autenticacao": bool(p["usa_autenticacao"])}
+                if "usa_autenticacao" in p
+                else {}
+            ),
+            **(
                 {"b_nov": round(float(p["b_nov"]), 4)}
                 if isinstance(p.get("b_nov"), (int, float))
                 else {}
@@ -653,8 +664,7 @@ def _reconstruir_narrativa_eventos(
                 else {}
             ),
         }
-        for p in probes_brutos[:16]
-        if isinstance(p, Mapping)
+        for p in probes_ordenados[:28]
     ]
     conselho_bruto = (
         trace_decl.get("conselho_candidatas")
@@ -665,6 +675,14 @@ def _reconstruir_narrativa_eventos(
         {
             "sonda_id": str(c.get("sonda_id") or ""),
             "assinatura_estrutural": str(c.get("assinatura_estrutural") or ""),
+            "usa_autenticacao": bool(
+                c.get("usa_autenticacao")
+                or (
+                    isinstance(c.get("assinatura_campos"), Mapping)
+                    and c["assinatura_campos"].get("usa_autenticacao")
+                )
+                or ("|auth=1" in str(c.get("assinatura_estrutural") or ""))
+            ),
             "r_beta": round(float(c.get("r_beta", 0.5) or 0.5), 4),
             "b_nov": round(float(c.get("b_nov", 0.0) or 0.0), 4),
             "prob_det_murphy": round(float(c.get("prob_det_murphy", 0.0) or 0.0), 4),
@@ -1052,10 +1070,21 @@ def obter_status_vivo(
                     ).fetchone()[0]
                 )
             pad_sondas_n = 0
+            pad_sondas_auth_n = 0
             if "ml_nythral_sondas_padroes" in existentes:
                 pad_sondas_n = int(
                     conn.execute("SELECT COUNT(*) FROM ml_nythral_sondas_padroes").fetchone()[0]
                 )
+                cols_sp_vivo = {
+                    str(c[1])
+                    for c in conn.execute("PRAGMA table_info(ml_nythral_sondas_padroes)").fetchall()
+                }
+                if "usa_autenticacao" in cols_sp_vivo:
+                    pad_sondas_auth_n = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM ml_nythral_sondas_padroes WHERE usa_autenticacao = 1"
+                        ).fetchone()[0]
+                    )
             nyth_info = {
                 "receitas_ativas": ativas_n,
                 "receitas_arquivadas": arq_n,
@@ -1063,6 +1092,7 @@ def obter_status_vivo(
                 "taxa_sucesso_global": round(tot_suc / tot_usos, 4) if tot_usos > 0 else 0.0,
                 "penalidades_ativas": pen_n,
                 "padroes_sondas": pad_sondas_n,
+                "padroes_sondas_autenticados": pad_sondas_auth_n,
                 "por_ferramenta": dict(sorted(por_ferr.items())),
             }
 
@@ -1272,7 +1302,8 @@ def formatar_explicacao_terminal(relatorio: Mapping[str, Any]) -> str:
         conselho = diag.get("conselho_candidatas") if isinstance(diag.get("conselho_candidatas"), list) else []
         if conselho:
             res_c = ", ".join(
-                f"{c.get('sonda_id')}[B_nov={float(c.get('b_nov', 0.0)):.2f}, "
+                f"{c.get('sonda_id')}[{'AUTH ' if c.get('usa_autenticacao') else ''}"
+                f"B_nov={float(c.get('b_nov', 0.0)):.2f}, "
                 f"score={float(c.get('score_cand', 0.0)):.2f}, Murphy={c.get('decisao_murphy', '-')}, "
                 f"ok={c.get('confirmada', False)}]"
                 for c in conselho[:4]

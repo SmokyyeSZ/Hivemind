@@ -166,8 +166,8 @@ class RecomendacaoFerramentaNythral:
 
 def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[str, Any]]:
     """
-    Normaliza uma assinatura estrutural agnóstica de alvo (ADR-037 / Regra 5):
-    `(metodo, eh_multistep, usa_response_diff, usa_extracao_var, tipo_criterio, classe_rota)`.
+    Normaliza uma assinatura estrutural agnóstica de alvo (ADR-037 / ADR-039 / Regra 5):
+    `(metodo, eh_multistep, usa_response_diff, usa_extracao_var, tipo_criterio, classe_rota, usa_autenticacao)`.
     Retorna `(assinatura_chave, campos_dict)`.
     """
     metodo = "GET"
@@ -176,6 +176,7 @@ def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[s
     usa_extracao_var = False
     tipo_criterio = "status_only"
     classe_rota = "colecao_ou_raiz"
+    usa_autenticacao = False
 
     if hasattr(assinatura, "como_tupla") and callable(assinatura.como_tupla):
         assinatura = assinatura.como_tupla()
@@ -195,6 +196,8 @@ def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[s
                 tipo_criterio = tok[5:].strip().lower() or "status_only"
             elif tok.startswith("rota="):
                 classe_rota = tok[5:].strip().lower() or "colecao_ou_raiz"
+            elif tok.startswith("auth="):
+                usa_autenticacao = tok[5:] in ("1", "true", "True")
     elif isinstance(assinatura, Mapping):
         metodo = str(assinatura.get("metodo", "GET") or "GET").strip().upper()
         eh_multistep = bool(assinatura.get("eh_multistep", False))
@@ -202,6 +205,7 @@ def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[s
         usa_extracao_var = bool(assinatura.get("usa_extracao_var", False))
         tipo_criterio = str(assinatura.get("tipo_criterio", "status_only") or "status_only").strip().lower()
         classe_rota = str(assinatura.get("classe_rota", "colecao_ou_raiz") or "colecao_ou_raiz").strip().lower()
+        usa_autenticacao = bool(assinatura.get("usa_autenticacao", False))
     elif isinstance(assinatura, (tuple, list)) and len(assinatura) >= 6:
         metodo = str(assinatura[0] or "GET").strip().upper()
         eh_multistep = bool(assinatura[1])
@@ -209,6 +213,7 @@ def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[s
         usa_extracao_var = bool(assinatura[3])
         tipo_criterio = str(assinatura[4] or "status_only").strip().lower()
         classe_rota = str(assinatura[5] or "colecao_ou_raiz").strip().lower()
+        usa_autenticacao = bool(assinatura[6]) if len(assinatura) >= 7 else False
 
     if metodo not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"):
         metodo = "GET"
@@ -218,6 +223,8 @@ def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[s
         f"{metodo}|ms={1 if eh_multistep else 0}|diff={1 if usa_response_diff else 0}"
         f"|ext={1 if usa_extracao_var else 0}|crit={tipo_criterio}|rota={classe_rota}"
     )
+    if usa_autenticacao:
+        chave = f"{chave}|auth=1"
     campos = {
         "metodo": metodo,
         "eh_multistep": eh_multistep,
@@ -225,6 +232,7 @@ def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[s
         "usa_extracao_var": usa_extracao_var,
         "tipo_criterio": tipo_criterio,
         "classe_rota": classe_rota,
+        "usa_autenticacao": usa_autenticacao,
     }
     return chave, campos
 
@@ -629,6 +637,7 @@ class MotorMLFerramentasNythral:
                     usa_extracao_var    INTEGER NOT NULL DEFAULT 0,
                     tipo_criterio       TEXT NOT NULL,
                     classe_rota         TEXT NOT NULL,
+                    usa_autenticacao    INTEGER NOT NULL DEFAULT 0,
                     n_exec              INTEGER NOT NULL DEFAULT 0,
                     k_provas            INTEGER NOT NULL DEFAULT 0,
                     n_erros_esquema     INTEGER NOT NULL DEFAULT 0,
@@ -638,6 +647,15 @@ class MotorMLFerramentasNythral:
                 )
                 """
             )
+            cols_sp = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(ml_nythral_sondas_padroes)").fetchall()
+            }
+            if "usa_autenticacao" not in cols_sp:
+                conn.execute(
+                    "ALTER TABLE ml_nythral_sondas_padroes "
+                    "ADD COLUMN usa_autenticacao INTEGER NOT NULL DEFAULT 0"
+                )
 
     def _carregar_do_banco(self) -> None:
         if self.db_gateway is None:
@@ -663,10 +681,15 @@ class MotorMLFerramentasNythral:
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
             if "ml_nythral_sondas_padroes" in tabs_exist:
+                cols_sp_r = {
+                    str(c[1])
+                    for c in conn.execute("PRAGMA table_info(ml_nythral_sondas_padroes)").fetchall()
+                }
+                col_auth_expr = "usa_autenticacao" if "usa_autenticacao" in cols_sp_r else "0 AS usa_autenticacao"
                 s_rows = conn.execute(
-                    """
+                    f"""
                     SELECT assinatura_chave, metodo, eh_multistep, usa_response_diff, usa_extracao_var,
-                           tipo_criterio, classe_rota, n_exec, k_provas, n_erros_esquema,
+                           tipo_criterio, classe_rota, {col_auth_expr}, n_exec, k_provas, n_erros_esquema,
                            n_negacoes_politica, ultimo_status_http, atualizado_em
                     FROM ml_nythral_sondas_padroes
                     """
@@ -730,12 +753,13 @@ class MotorMLFerramentasNythral:
                     "usa_extracao_var": bool(int(sp[4] or 0)),
                     "tipo_criterio": str(sp[5] or "status_only"),
                     "classe_rota": str(sp[6] or "colecao_ou_raiz"),
-                    "n_exec": max(0, int(sp[7] or 0)),
-                    "k_provas": max(0, int(sp[8] or 0)),
-                    "n_erros_esquema": max(0, int(sp[9] or 0)),
-                    "n_negacoes_politica": max(0, int(sp[10] or 0)),
-                    "ultimo_status_http": int(sp[11] or 0),
-                    "atualizado_em": str(sp[12] or ""),
+                    "usa_autenticacao": bool(int(sp[7] or 0)),
+                    "n_exec": max(0, int(sp[8] or 0)),
+                    "k_provas": max(0, int(sp[9] or 0)),
+                    "n_erros_esquema": max(0, int(sp[10] or 0)),
+                    "n_negacoes_politica": max(0, int(sp[11] or 0)),
+                    "ultimo_status_http": int(sp[12] or 0),
+                    "atualizado_em": str(sp[13] or ""),
                 }
 
     def _garantir_seeds(self) -> None:
@@ -840,9 +864,9 @@ class MotorMLFerramentasNythral:
                 """
                 INSERT OR REPLACE INTO ml_nythral_sondas_padroes (
                     assinatura_chave, metodo, eh_multistep, usa_response_diff, usa_extracao_var,
-                    tipo_criterio, classe_rota, n_exec, k_provas, n_erros_esquema,
+                    tipo_criterio, classe_rota, usa_autenticacao, n_exec, k_provas, n_erros_esquema,
                     n_negacoes_politica, ultimo_status_http, atualizado_em
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(chave),
@@ -852,6 +876,7 @@ class MotorMLFerramentasNythral:
                     1 if meta.get("usa_extracao_var") else 0,
                     str(meta.get("tipo_criterio", "status_only")),
                     str(meta.get("classe_rota", "colecao_ou_raiz")),
+                    1 if meta.get("usa_autenticacao") else 0,
                     max(0, int(meta.get("n_exec", 0) or 0)),
                     max(0, int(meta.get("k_provas", 0) or 0)),
                     max(0, int(meta.get("n_erros_esquema", 0) or 0)),

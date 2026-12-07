@@ -1079,12 +1079,14 @@ class DespachanteCirurgico:
         trace_probes: List[Dict[str, Any]] = []
         provas_conf: List[Dict[str, Any]] = []
         conselho_pontual: List[Dict[str, Any]] = []
+        segs_pontuais: set[str] = set(sess.segredos_em_memoria())
         cands_p = avaliar_conselho_sondas_declarativas(specs_prop, host)
         for cand_p in cands_p:
             sp = cand_p["spec"]
             sig_p = cand_p["sig"]
             pont_p = cand_p["pontuacao"]
             idx_tp = len(trace_probes)
+            sess_cand = sess.clonar_limpa(manter_cookies=bool(getattr(sp, "manter_cookies", True)))
             pvs, _, _, _ = runner.executar_sonda(
                 sp,
                 host,
@@ -1092,13 +1094,15 @@ class DespachanteCirurgico:
                 usar_tls=usar_tls,
                 delay_s=float(cand_p["delay_s_murphy"]),
                 contexto_alvo=contexto_pontual,
-                sessao=sess,
+                sessao=sess_cand,
                 baseline_soft404=base_s404,
                 trace_execucoes=trace_probes,
                 origem_sonda="sintetizada",
             )
+            segs_pontuais.update(sess_cand.segredos_em_memoria())
             for item_tp in trace_probes[idx_tp:]:
                 item_tp["assinatura_estrutural"] = sig_p.chave
+                item_tp["usa_autenticacao"] = bool(sig_p.usa_autenticacao)
                 item_tp["b_nov"] = float(pont_p["b_nov"])
                 item_tp["decisao_murphy"] = str(cand_p["decisao_murphy"])
             for pv in pvs:
@@ -1115,6 +1119,7 @@ class DespachanteCirurgico:
                 {
                     "sonda_id": sp.id,
                     "assinatura_estrutural": sig_p.chave,
+                    "usa_autenticacao": bool(sig_p.usa_autenticacao),
                     "r_beta": float(pont_p["r_beta"]),
                     "b_nov": float(pont_p["b_nov"]),
                     "score_cand": float(pont_p["score_cand"]),
@@ -1164,7 +1169,9 @@ class DespachanteCirurgico:
                 f"Probe Sintetizada : {t0_p['sonda_id']} -> HTTP {t0_p['status_http']} ({t0_p['motivo']})"
             )
 
-        dados_out = redigir_estrutura_opsec(
+        from Core.validacao_controlada import redigir_estrutura_com_segredos
+
+        dados_out = redigir_estrutura_com_segredos(
             {
                 "alvo": host,
                 "porta": int(porta_eff),
@@ -1188,6 +1195,7 @@ class DespachanteCirurgico:
                 },
                 "erros_sintese": list(errs_sint)[:5],
             },
+            segs_pontuais,
             limite_str=360,
         )
         return ResultadoDespachoCirurgico(

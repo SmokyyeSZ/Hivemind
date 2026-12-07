@@ -1,0 +1,85 @@
+{
+  "id": "quebra_isolamento_idor_bola",
+  "descricao": "Verifica BOLA/IDOR comparando recurso próprio autenticado vs recurso de outro identificador.",
+  "categoria_evidencia": "IMPACTO_CONFIRMADO",
+  "vetor": "quebra_isolamento_idor_bola",
+  "origem": "catalogo_base",
+  "ativo": true,
+  "manter_cookies": true,
+  "etapas": [
+    {
+      "nome": "registro_efemero",
+      "metodo": "POST",
+      "path_template": "{register_endpoint}",
+      "headers": {"Accept": "application/json"},
+      "body_json": {
+        "email": "{{rand_email}}",
+        "username": "{{rand_user}}",
+        "password": "{{rand_pass}}",
+        "passwordRepeat": "{{rand_pass}}"
+      },
+      "criterios": {
+        "status_esperado": [200, 201, 400, 409],
+        "exigir_diferenca_soft404": false
+      },
+      "extrair_variaveis": [
+        {"nome": "own_id", "expressao": "json:data.id|id|user.id", "obrigatoria": false}
+      ],
+      "opcional": true,
+      "continuar_ao_falhar": true,
+      "gerar_prova": false
+    },
+    {
+      "nome": "autenticacao",
+      "metodo": "POST",
+      "path_template": "{login_endpoint}",
+      "headers": {"Accept": "application/json"},
+      "body_json": {
+        "email": "{{rand_email}}",
+        "username": "{{rand_user}}",
+        "password": "{{rand_pass}}"
+      },
+      "criterios": {
+        "status_esperado": [200, 201],
+        "content_type_esperado": "application/json",
+        "exigir_diferenca_soft404": false
+      },
+      "extrair_variaveis": [
+        {"nome": "session_token", "expressao": "json:authentication.token|token|access_token|jwt|data.token", "obrigatoria": false},
+        {"nome": "own_id", "expressao": "json:authentication.bid|data.bid|bid|user.id", "obrigatoria": false}
+      ],
+      "gerar_prova": false
+    },
+    {
+      "nome": "recurso_proprio",
+      "metodo": "GET",
+      "path_template": "{idor_base}/{{own_id}}",
+      "headers": {"Accept": "application/json"},
+      "criterios": {
+        "status_esperado": [200],
+        "content_type_esperado": "application/json",
+        "exigir_diferenca_soft404": false
+      },
+      "gerar_prova": false
+    },
+    {
+      "nome": "recurso_terceiro",
+      "metodo": "GET",
+      "path_template": "{idor_base}/{{alt_id}}",
+      "headers": {"Accept": "application/json"},
+      "criterios": {
+        "status_esperado": [200],
+        "content_type_esperado": "application/json",
+        "exigir_diferenca_soft404": true,
+        "comparar_com_etapa": "recurso_proprio",
+        "diff_esperado": "DIFERENTE",
+        "criterio_diferencial": {
+          "status_igual": [200],
+          "sha_corpo_diferente": true,
+          "chaves_diferentes": true
+        }
+      },
+      "gerar_prova": true
+    }
+  ]
+}

@@ -4481,6 +4481,8 @@ class ProcessadorSoberanoMotherMind:
         rotas_spa: List[str] = []
         headers_info: List[Dict[str, str]] = []
         achados_web: List[str] = []
+        formularios: List[Dict[str, Any]] = []
+        parametros_entrada: List[Dict[str, Any]] = []
 
         for (_, p_ep), ep in sorted(mapa_endpoints_ext.items()):
             if porta_alvo is not None and int(p_ep) != int(porta_alvo):
@@ -4537,6 +4539,15 @@ class ProcessadorSoberanoMotherMind:
                     for hi in fp.get("headers_informativos", ()) or ():
                         if isinstance(hi, Mapping):
                             headers_info.append({str(k): str(v) for k, v in hi.items()})
+                    for fm in fp.get("formularios_detalhados", ()) or ():
+                        if isinstance(fm, Mapping):
+                            formularios.append(dict(fm))
+                    for pin in fp.get("parametros_entrada", ()) or ():
+                        if isinstance(pin, Mapping):
+                            parametros_entrada.append(dict(pin))
+                for fm_sw in sw.get("formularios", ()) or ():
+                    if isinstance(fm_sw, Mapping):
+                        formularios.append(dict(fm_sw))
 
         return {
             "rotas_descobertas": rotas_desc[:30],
@@ -4547,6 +4558,8 @@ class ProcessadorSoberanoMotherMind:
             "bundles_js_analisados": bundles_js[:15],
             "rotas_spa": rotas_spa[:25],
             "headers_informativos": headers_info[:15],
+            "formularios": formularios[:12],
+            "parametros_entrada": parametros_entrada[:20],
             "achados_web": achados_web[:20],
         }
 

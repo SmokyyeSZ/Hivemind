@@ -5266,7 +5266,21 @@ def _classificar_ficha_redteam_prova(pv: Mapping[str, Any]) -> Tuple[str, int, s
             "Endpoint paramétrico responde de forma diferenciada por identificador de recurso sem validação restritiva de escopo/propriedade, expondo registros individuais a enumeração.",
             "Implementar verificação obrigatória de autorização no nível de objeto (BOLA/IDOR) validando o titular autenticado contra o recurso solicitado e substituir IDs sequenciais previsíveis por UUIDs.",
         )
-    if any(tok in vet for tok in ("sessao_autenticada", "auth", "token")):
+    if any(tok in vet for tok in ("mass_assignment", "privilegio")):
+        return (
+            "ALTA",
+            1,
+            "Endpoint de cadastro ou atualização aceita atributos sensíveis de privilégio/papel fornecidos pelo cliente (Mass Assignment) sem filtragem de esquema.",
+            "Implementar allowlist explícita (DTO/schema estrito) para campos editáveis no registro/perfil, descartando ou rejeitando atributos administrativos como role/isAdmin.",
+        )
+    if any(tok in vet for tok in ("evasao_filtro", "higiene_entrada", "normalizacao")):
+        return (
+            "ALTA" if cat == "IMPACTO_CONFIRMADO" else "MEDIA",
+            1 if cat == "IMPACTO_CONFIRMADO" else 2,
+            "Validação ativa detectou resposta de erro interno/parser a sintaxe anômala de entrada ou divergência de normalização em rota previamente bloqueada (403).",
+            "Utilizar consultas parametrizadas/ORM seguro sem interpolação direta, suprimir detalhes internos de erro em produção e aplicar normalização canônica de path antes da checagem de ACL.",
+        )
+    if any(tok in vet for tok in ("sessao_autenticada", "fluxo_autenticacao", "auth", "token")):
         return (
             "ALTA" if cat == "IMPACTO_CONFIRMADO" else "MEDIA",
             1 if cat == "IMPACTO_CONFIRMADO" else 2,

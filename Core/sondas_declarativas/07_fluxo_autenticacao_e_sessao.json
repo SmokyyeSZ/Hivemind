@@ -1,0 +1,70 @@
+{
+  "id": "fluxo_autenticacao_e_sessao",
+  "descricao": "Valida auto-cadastro efêmero, emissão de token/cookie de sessão e acesso a endpoint autenticado.",
+  "categoria_evidencia": "POC_VALIDADA",
+  "vetor": "fluxo_autenticacao_e_sessao",
+  "origem": "catalogo_base",
+  "ativo": true,
+  "manter_cookies": true,
+  "etapas": [
+    {
+      "nome": "registro_efemero",
+      "metodo": "POST",
+      "path_template": "{register_endpoint}",
+      "headers": {"Accept": "application/json"},
+      "body_json": {
+        "email": "{{rand_email}}",
+        "username": "{{rand_user}}",
+        "password": "{{rand_pass}}",
+        "passwordRepeat": "{{rand_pass}}"
+      },
+      "criterios": {
+        "status_esperado": [200, 201, 400, 409],
+        "exigir_diferenca_soft404": false
+      },
+      "extrair_variaveis": [
+        {"nome": "own_id", "expressao": "json:data.id|id|user.id", "obrigatoria": false}
+      ],
+      "opcional": true,
+      "continuar_ao_falhar": true,
+      "gerar_prova": false
+    },
+    {
+      "nome": "autenticacao",
+      "metodo": "POST",
+      "path_template": "{login_endpoint}",
+      "headers": {"Accept": "application/json"},
+      "body_json": {
+        "email": "{{rand_email}}",
+        "username": "{{rand_user}}",
+        "password": "{{rand_pass}}"
+      },
+      "criterios": {
+        "status_esperado": [200, 201],
+        "content_type_esperado": "application/json",
+        "regex_corpo": "\"(token|access_token|jwt|authentication|session)\"\\s*:",
+        "exigir_diferenca_soft404": true
+      },
+      "extrair_variaveis": [
+        {"nome": "session_token", "expressao": "json:authentication.token|token|access_token|jwt|data.token", "obrigatoria": false},
+        {"nome": "own_id", "expressao": "json:authentication.bid|data.bid|bid|user.id", "obrigatoria": false}
+      ],
+      "gerar_prova": true
+    },
+    {
+      "nome": "verificacao_sessao",
+      "metodo": "GET",
+      "path_template": "{auth_check_endpoint}",
+      "headers": {"Accept": "application/json"},
+      "criterios": {
+        "status_esperado": [200],
+        "content_type_esperado": "application/json",
+        "regex_corpo": "\"(email|user|id|role|sub|umail)\"\\s*:",
+        "exigir_diferenca_soft404": true
+      },
+      "opcional": true,
+      "continuar_ao_falhar": true,
+      "gerar_prova": true
+    }
+  ]
+}

@@ -28,10 +28,11 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import ssl
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import urllib.parse
 
 try:
@@ -53,6 +54,10 @@ _RE_INTERP_VAR = re.compile(r"\{\{([a-zA-Z_][a-zA-Z0-9_]{0,39})\}\}")
 _RE_CHAVES_DUPLAS_QUALQUER = re.compile(r"\{\{([^}]*)\}\}")
 _PALAVRAS_VAR_SENSIVEL: Tuple[str, ...] = (
     "token", "auth", "jwt", "cookie", "secret", "pass", "pwd", "key", "session", "sid", "cred",
+    "csrf", "email", "umail",
+)
+_VARIAVEIS_EFEMERAS_INTERNAS: Tuple[str, ...] = (
+    "rand_hex", "rand_user", "rand_email", "rand_pass", "alt_id",
 )
 _HEADERS_SENSIVEIS_REDACAO: Tuple[str, ...] = (
     "authorization", "proxy-authorization", "cookie", "set-cookie",
@@ -106,6 +111,51 @@ def redigir_amostra_evidencia(texto: str, limite: int = 84) -> str:
     if len(s) > limite:
         return s[: max(8, limite - 3)] + "..."
     return s
+
+
+def redigir_texto_com_segredos(texto: str, segredos: Iterable[str] = ()) -> str:
+    """Remove valores secretos efêmeros conhecidos da sessão (`[REDIGIDO_OPSEC]`) além de regex OPSEC."""
+    s = str(texto or "")
+    if not s:
+        return ""
+    itens = sorted(
+        {str(seg).strip() for seg in (segredos or ()) if seg and len(str(seg).strip()) >= 4},
+        key=len,
+        reverse=True,
+    )
+    for seg in itens:
+        if seg in s:
+            s = s.replace(seg, "[REDIGIDO_OPSEC]")
+    return s
+
+
+def redigir_estrutura_com_segredos(
+    obj: Any,
+    segredos: Iterable[str] = (),
+    *,
+    limite_str: int = 1200,
+) -> Any:
+    """Aplica redação OPSEC estrutural + limpeza literal de segredos de sessão em payloads/traces."""
+    itens = tuple(
+        sorted(
+            {str(seg).strip() for seg in (segredos or ()) if seg and len(str(seg).strip()) >= 4},
+            key=len,
+            reverse=True,
+        )
+    )
+    if isinstance(obj, str):
+        limpo = redigir_texto_com_segredos(obj, itens)
+        return redigir_amostra_evidencia(limpo, limite=limite_str)
+    if isinstance(obj, Mapping):
+        out_m: Dict[str, Any] = {}
+        for k, v in obj.items():
+            out_m[str(k)] = redigir_estrutura_com_segredos(v, itens, limite_str=limite_str)
+        return redigir_estrutura_opsec(out_m, limite_str=limite_str)
+    if isinstance(obj, (list, tuple)):
+        return [redigir_estrutura_com_segredos(item, itens, limite_str=limite_str) for item in obj]
+    if isinstance(obj, (int, float, bool)) or obj is None:
+        return obj
+    return redigir_amostra_evidencia(redigir_texto_com_segredos(str(obj), itens), limite=limite_str)
 
 
 def redigir_estrutura_opsec(obj: Any, *, limite_str: int = 1200) -> Any:
@@ -352,6 +402,13 @@ class EtapaSondaDeclarativa:
     diff_esperado: str = "DIFERENTE"
     extrair_variaveis: Tuple[RegraExtracaoVariavel, ...] = ()
     gerar_prova: bool = False
+    body_form: Optional[Dict[str, str]] = None
+    body_raw: Optional[str] = None
+    manter_cookies: bool = True
+    comparar_com_etapa: str = ""
+    criterio_diferencial: Optional[Dict[str, Any]] = None
+    continuar_ao_falhar: bool = False
+    opcional: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         criterios: Dict[str, Any] = {
@@ -372,6 +429,11 @@ class EtapaSondaDeclarativa:
         if self.comparar_com_path:
             criterios["comparar_com_path"] = self.comparar_com_path
             criterios["diff_esperado"] = self.diff_esperado
+        if self.comparar_com_etapa:
+            criterios["comparar_com_etapa"] = self.comparar_com_etapa
+            criterios["diff_esperado"] = self.diff_esperado
+        if self.criterio_diferencial is not None:
+            criterios["criterio_diferencial"] = dict(self.criterio_diferencial)
         out: Dict[str, Any] = {
             "nome": self.nome,
             "metodo": self.metodo,
@@ -382,6 +444,16 @@ class EtapaSondaDeclarativa:
         }
         if self.body_json is not None:
             out["body_json"] = dict(self.body_json)
+        if self.body_form is not None:
+            out["body_form"] = dict(self.body_form)
+        if self.body_raw is not None:
+            out["body_raw"] = self.body_raw
+        if not self.manter_cookies:
+            out["manter_cookies"] = False
+        if self.continuar_ao_falhar:
+            out["continuar_ao_falhar"] = True
+        if self.opcional:
+            out["opcional"] = True
         if self.extrair_variaveis:
             out["extrair_variaveis"] = [r.to_dict() for r in self.extrair_variaveis]
         return out
@@ -412,6 +484,11 @@ class EspecificacaoSondaDeclarativa:
     ativo: bool = True
     extrair_variaveis: Tuple[RegraExtracaoVariavel, ...] = ()
     etapas: Tuple[EtapaSondaDeclarativa, ...] = ()
+    body_form: Optional[Dict[str, str]] = None
+    body_raw: Optional[str] = None
+    manter_cookies: bool = True
+    comparar_com_etapa: str = ""
+    criterio_diferencial: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -422,6 +499,8 @@ class EspecificacaoSondaDeclarativa:
             "origem": self.origem,
             "ativo": bool(self.ativo),
         }
+        if not self.manter_cookies:
+            out["manter_cookies"] = False
         if self.etapas:
             out["etapas"] = [et.to_dict() for et in self.etapas]
             return out
@@ -443,12 +522,18 @@ class EspecificacaoSondaDeclarativa:
         if self.comparar_com_path:
             criterios["comparar_com_path"] = self.comparar_com_path
             criterios["diff_esperado"] = self.diff_esperado
+        if self.criterio_diferencial is not None:
+            criterios["criterio_diferencial"] = dict(self.criterio_diferencial)
         out["metodo"] = self.metodo
         out["path_template"] = self.path_template
         out["headers"] = {k: v for k, v in self.headers}
         out["criterios"] = criterios
         if self.body_json is not None:
             out["body_json"] = dict(self.body_json)
+        if self.body_form is not None:
+            out["body_form"] = dict(self.body_form)
+        if self.body_raw is not None:
+            out["body_raw"] = self.body_raw
         if self.extrair_variaveis:
             out["extrair_variaveis"] = [r.to_dict() for r in self.extrair_variaveis]
         return out
@@ -480,34 +565,61 @@ def _validar_regras_extracao(
 ) -> Tuple[RegraExtracaoVariavel, ...]:
     if raw_regras in (None, (), []):
         return ()
-    if not isinstance(raw_regras, (list, tuple)):
-        erros.append(f"{prefixo}extrair_variaveis deve ser uma lista")
+    itens_raw: List[Tuple[str, Any]] = []
+    if isinstance(raw_regras, Mapping):
+        for k_m, v_m in list(raw_regras.items())[:8]:
+            itens_raw.append((str(k_m or "").strip(), v_m))
+        if len(raw_regras) > 8:
+            erros.append(f"{prefixo}extrair_variaveis excede o limite de 8 regras")
+    elif isinstance(raw_regras, (list, tuple)):
+        if len(raw_regras) > 8:
+            erros.append(f"{prefixo}extrair_variaveis excede o limite de 8 regras")
+        for it in raw_regras[:8]:
+            itens_raw.append(("", it))
+    else:
+        erros.append(f"{prefixo}extrair_variaveis deve ser lista ou mapeamento")
         return ()
-    if len(raw_regras) > 8:
-        erros.append(f"{prefixo}extrair_variaveis excede o limite de 8 regras")
+
     regras_ok: List[RegraExtracaoVariavel] = []
-    for idx_r, item in enumerate(raw_regras[:8]):
-        if not isinstance(item, Mapping):
+    for idx_r, (nome_map, item) in enumerate(itens_raw):
+        if isinstance(item, str) and nome_map:
+            nome_v = nome_map
+            expr_bruta = item.strip()
+            fonte_v = "json"
+            obrig_v = False
+        elif isinstance(item, Mapping):
+            nome_v = str(item.get("nome", "") or nome_map).strip()
+            fonte_v = str(item.get("fonte", "") or "").strip().lower()
+            expr_bruta = str(item.get("expressao", "") or "").strip()
+            obrig_v = bool(item.get("obrigatoria", False))
+        else:
             erros.append(f"{prefixo}extrair_variaveis[{idx_r}] deve ser objeto JSON")
             continue
-        nome_v = str(item.get("nome", "") or "").strip()
+
+        if ":" in expr_bruta:
+            pref_f, resto_f = expr_bruta.split(":", 1)
+            pref_low = pref_f.strip().lower()
+            if pref_low in FONTES_EXTRACAO_PERMITIDAS and (not fonte_v or fonte_v == pref_low):
+                fonte_v = pref_low
+                expr_bruta = resto_f.strip()
+        if not fonte_v:
+            fonte_v = "json"
+
         if not _RE_NOME_VAR_SESSAO.fullmatch(nome_v):
             erros.append(f"{prefixo}extrair_variaveis[{idx_r}].nome invalido: {nome_v!r}")
             continue
-        fonte_v = str(item.get("fonte", "json") or "json").strip().lower()
         if fonte_v not in FONTES_EXTRACAO_PERMITIDAS:
             erros.append(
                 f"{prefixo}extrair_variaveis[{idx_r}].fonte invalida: {fonte_v!r} "
                 f"(permitidas: {', '.join(FONTES_EXTRACAO_PERMITIDAS)})"
             )
             continue
-        expr_v = str(item.get("expressao", "") or "").strip()
-        if not expr_v or len(expr_v) > 160:
-            erros.append(f"{prefixo}extrair_variaveis[{idx_r}].expressao obrigatoria (1..160 chars)")
+        if not expr_bruta or len(expr_bruta) > 240:
+            erros.append(f"{prefixo}extrair_variaveis[{idx_r}].expressao obrigatoria (1..240 chars)")
             continue
         if fonte_v == "regex":
             try:
-                re.compile(expr_v)
+                re.compile(expr_bruta)
             except re.error as exc_re:
                 erros.append(f"{prefixo}extrair_variaveis[{idx_r}].expressao regex invalida: {exc_re}")
                 continue
@@ -515,8 +627,8 @@ def _validar_regras_extracao(
             RegraExtracaoVariavel(
                 nome=nome_v,
                 fonte=fonte_v,
-                expressao=expr_v,
-                obrigatoria=bool(item.get("obrigatoria", False)),
+                expressao=expr_bruta,
+                obrigatoria=obrig_v,
             )
         )
     return tuple(regras_ok)
@@ -528,6 +640,7 @@ def _validar_bloco_http_e_criterios(
     *,
     prefixo: str = "",
     exigir_asserto_concreto: bool = True,
+    manter_cookies_padrao: bool = True,
 ) -> Dict[str, Any]:
     metodo = str(raw.get("metodo", "GET") or "GET").strip().upper()
     if metodo not in METODOS_HTTP_PERMITIDOS:
@@ -571,6 +684,49 @@ def _validar_bloco_http_e_criterios(
             except (TypeError, ValueError) as exc_b:
                 erros.append(f"{prefixo}body_json nao serializavel: {exc_b}")
 
+    body_form_raw = raw.get("body_form", None)
+    body_form_norm: Optional[Dict[str, str]] = None
+    if body_form_raw is not None:
+        if not isinstance(body_form_raw, Mapping):
+            erros.append(f"{prefixo}body_form deve ser objeto chave-valor")
+        else:
+            bf_tmp: Dict[str, str] = {}
+            for fk, fv in list(body_form_raw.items())[:24]:
+                fks = str(fk or "").strip()
+                if not fks or any(c in fks for c in ("\r", "\n", "\x00")):
+                    erros.append(f"{prefixo}body_form chave invalida: {fks!r}")
+                    continue
+                if isinstance(fv, (dict, list)):
+                    erros.append(f"{prefixo}body_form[{fks}] deve ser escalar")
+                    continue
+                fvs = "" if fv is None else str(fv)
+                if "\x00" in fvs:
+                    erros.append(f"{prefixo}body_form[{fks}] contem byte nulo")
+                    continue
+                bf_tmp[fks[:80]] = fvs[:512]
+            if len(urllib.parse.urlencode(bf_tmp).encode("utf-8")) > 4096:
+                erros.append(f"{prefixo}body_form excede 4096 bytes")
+            else:
+                body_form_norm = bf_tmp
+
+    body_raw_in = raw.get("body_raw", None)
+    body_raw_norm: Optional[str] = None
+    if body_raw_in is not None:
+        if not isinstance(body_raw_in, str):
+            erros.append(f"{prefixo}body_raw deve ser string")
+        elif "\x00" in body_raw_in or len(body_raw_in.encode("utf-8")) > 4096:
+            erros.append(f"{prefixo}body_raw invalido ou excede 4096 bytes")
+        else:
+            body_raw_norm = body_raw_in
+
+    n_bodies = sum(1 for x in (body_raw, body_form_raw, body_raw_in) if x is not None)
+    if n_bodies > 1:
+        erros.append(f"{prefixo}use apenas um dentre body_json, body_form ou body_raw")
+
+    manter_ck = bool(raw.get("manter_cookies", manter_cookies_padrao))
+    continuar_falhar = bool(raw.get("continuar_ao_falhar", False))
+    opcional_et = bool(raw.get("opcional", False))
+
     crit_raw = raw.get("criterios")
     if not isinstance(crit_raw, Mapping):
         if exigir_asserto_concreto:
@@ -593,8 +749,8 @@ def _validar_bloco_http_e_criterios(
     ct_esp = str(crit_raw.get("content_type_esperado", "") or "").strip()[:80]
     regex_corpo = str(crit_raw.get("regex_corpo", "") or "").strip()
     if regex_corpo:
-        if len(regex_corpo) > 180:
-            erros.append(f"{prefixo}regex_corpo excede 180 caracteres")
+        if len(regex_corpo) > 240:
+            erros.append(f"{prefixo}regex_corpo excede 240 caracteres")
         else:
             try:
                 re.compile(regex_corpo)
@@ -625,17 +781,58 @@ def _validar_bloco_http_e_criterios(
         if err_cp:
             erros.append(err_cp)
 
+    comp_etapa = str(crit_raw.get("comparar_com_etapa", "") or "").strip()[:48]
+    if comp_etapa and any(c in comp_etapa for c in ("\r", "\n", "\x00", " ")):
+        erros.append(f"{prefixo}comparar_com_etapa invalido: {comp_etapa!r}")
+
+    crit_diff_raw = crit_raw.get("criterio_diferencial")
+    crit_diff_norm: Optional[Dict[str, Any]] = None
+    if crit_diff_raw is not None:
+        if not isinstance(crit_diff_raw, Mapping):
+            erros.append(f"{prefixo}criterio_diferencial deve ser objeto JSON")
+        else:
+            cd_tmp: Dict[str, Any] = {}
+            if "status_igual" in crit_diff_raw:
+                st_eq_in = crit_diff_raw.get("status_igual")
+                if isinstance(st_eq_in, int) and not isinstance(st_eq_in, bool):
+                    st_eq_in = [st_eq_in]
+                if not isinstance(st_eq_in, (list, tuple)):
+                    erros.append(f"{prefixo}criterio_diferencial.status_igual deve ser lista")
+                else:
+                    cd_tmp["status_igual"] = [
+                        int(s) for s in st_eq_in if not isinstance(s, bool) and isinstance(s, int) and 100 <= s <= 599
+                    ]
+            for flag_b in ("status_diferente", "sha_corpo_diferente", "chaves_diferentes"):
+                if flag_b in crit_diff_raw:
+                    cd_tmp[flag_b] = bool(crit_diff_raw.get(flag_b))
+            for lst_k in ("chaves_presentes", "chaves_ausentes"):
+                if lst_k in crit_diff_raw:
+                    v_lk = crit_diff_raw.get(lst_k)
+                    if not isinstance(v_lk, (list, tuple)):
+                        erros.append(f"{prefixo}criterio_diferencial.{lst_k} deve ser lista")
+                    else:
+                        cd_tmp[lst_k] = [str(x).strip()[:64] for x in v_lk[:12] if str(x).strip()]
+            if "similaridade_maxima" in crit_diff_raw:
+                try:
+                    sm_v = float(crit_diff_raw.get("similaridade_maxima", 1.0))
+                    if not (0.0 <= sm_v <= 1.0):
+                        raise ValueError("fora [0,1]")
+                    cd_tmp["similaridade_maxima"] = sm_v
+                except (TypeError, ValueError):
+                    erros.append(f"{prefixo}criterio_diferencial.similaridade_maxima invalido")
+            crit_diff_norm = cd_tmp
+
     diff_esp = str(crit_raw.get("diff_esperado", "DIFERENTE") or "DIFERENTE").strip().upper()
     if diff_esp not in MODOS_DIFF_PERMITIDOS:
         erros.append(f"{prefixo}diff_esperado invalido: {diff_esp!r}")
 
     tem_asserto_concreto = bool(
-        ct_esp or regex_corpo or hdrs_pres or hdrs_aus or cookies_sem or comp_path
+        ct_esp or regex_corpo or hdrs_pres or hdrs_aus or cookies_sem or comp_path or comp_etapa or crit_diff_norm
     )
     if exigir_asserto_concreto and not tem_asserto_concreto:
         erros.append(
             f"{prefixo}criterios exige ao menos um criterio verificavel alem de status_esperado "
-            "(content_type_esperado, regex_corpo, headers_esperados_*, cookie_sem_flags ou comparar_com_path)"
+            "(content_type_esperado, regex_corpo, headers_esperados_*, cookie_sem_flags, comparar_com_path ou comparar_com_etapa)"
         )
 
     regras_ext = _validar_regras_extracao(raw.get("extrair_variaveis"), erros, prefixo=prefixo)
@@ -645,6 +842,11 @@ def _validar_bloco_http_e_criterios(
         "path_template": path_tpl,
         "headers": tuple(headers_norm),
         "body_json": body_norm,
+        "body_form": body_form_norm,
+        "body_raw": body_raw_norm,
+        "manter_cookies": manter_ck,
+        "continuar_ao_falhar": continuar_falhar,
+        "opcional": opcional_et,
         "status_esperado": tuple(status_list),
         "content_type_esperado": ct_esp,
         "regex_corpo": regex_corpo,
@@ -653,6 +855,8 @@ def _validar_bloco_http_e_criterios(
         "cookie_sem_flags": cookies_sem,
         "exigir_diferenca_soft404": exigir_s404,
         "comparar_com_path": comp_path,
+        "comparar_com_etapa": comp_etapa,
+        "criterio_diferencial": crit_diff_norm,
         "diff_esperado": diff_esp,
         "extrair_variaveis": regras_ext,
         "tem_asserto_concreto": tem_asserto_concreto,
@@ -685,6 +889,7 @@ def validar_esquema_sonda_declarativa(
     vetor = str(raw.get("vetor", s_id) or s_id).strip()[:64]
     origem = str(raw.get("origem", "catalogo_base") or "catalogo_base").strip()[:40]
     ativo = bool(raw.get("ativo", True))
+    manter_ck_spec = bool(raw.get("manter_cookies", True))
 
     etapas_raw = raw.get("etapas")
     if etapas_raw is not None:
@@ -692,6 +897,7 @@ def validar_esquema_sonda_declarativa(
             erros.append("etapas deve ser uma lista com 1 a 6 etapas")
             return None, tuple(erros)
         etapas_norm: List[EtapaSondaDeclarativa] = []
+        nomes_anteriores: set[str] = set()
         algum_asserto_prova = False
         alguma_marcada_prova = any(
             isinstance(et, Mapping) and bool(et.get("gerar_prova", False))
@@ -710,10 +916,15 @@ def validar_esquema_sonda_declarativa(
                 erros,
                 prefixo=pref,
                 exigir_asserto_concreto=eh_prova_et,
+                manter_cookies_padrao=manter_ck_spec,
             )
             if eh_prova_et and bloco["tem_asserto_concreto"]:
                 algum_asserto_prova = True
             nome_et = str(et_raw.get("nome", f"etapa_{idx_et + 1}") or f"etapa_{idx_et + 1}").strip()[:48]
+            comp_et = str(bloco.get("comparar_com_etapa") or "").strip()
+            if comp_et and comp_et not in nomes_anteriores:
+                erros.append(f"{pref}comparar_com_etapa referencia etapa anterior inexistente: {comp_et!r}")
+            nomes_anteriores.add(nome_et)
             etapas_norm.append(
                 EtapaSondaDeclarativa(
                     nome=nome_et,
@@ -732,6 +943,13 @@ def validar_esquema_sonda_declarativa(
                     diff_esperado=bloco["diff_esperado"],
                     extrair_variaveis=bloco["extrair_variaveis"],
                     gerar_prova=eh_prova_et,
+                    body_form=bloco["body_form"],
+                    body_raw=bloco["body_raw"],
+                    manter_cookies=bool(bloco["manter_cookies"]),
+                    comparar_com_etapa=comp_et,
+                    criterio_diferencial=bloco["criterio_diferencial"],
+                    continuar_ao_falhar=bool(bloco["continuar_ao_falhar"]),
+                    opcional=bool(bloco["opcional"]),
                 )
             )
         if not algum_asserto_prova:
@@ -762,11 +980,24 @@ def validar_esquema_sonda_declarativa(
                 ativo=ativo,
                 extrair_variaveis=(),
                 etapas=tuple(etapas_norm),
+                body_form=et_ref.body_form,
+                body_raw=et_ref.body_raw,
+                manter_cookies=manter_ck_spec,
+                comparar_com_etapa=et_ref.comparar_com_etapa,
+                criterio_diferencial=et_ref.criterio_diferencial,
             ),
             (),
         )
 
-    bloco_s = _validar_bloco_http_e_criterios(raw, erros, prefixo="", exigir_asserto_concreto=True)
+    bloco_s = _validar_bloco_http_e_criterios(
+        raw,
+        erros,
+        prefixo="",
+        exigir_asserto_concreto=True,
+        manter_cookies_padrao=manter_ck_spec,
+    )
+    if bloco_s.get("comparar_com_etapa"):
+        erros.append("comparar_com_etapa exige sonda multi-step com etapas")
     if erros:
         return None, tuple(erros)
 
@@ -793,6 +1024,11 @@ def validar_esquema_sonda_declarativa(
             ativo=ativo,
             extrair_variaveis=bloco_s["extrair_variaveis"],
             etapas=(),
+            body_form=bloco_s["body_form"],
+            body_raw=bloco_s["body_raw"],
+            manter_cookies=bool(bloco_s["manter_cookies"]),
+            comparar_com_etapa="",
+            criterio_diferencial=bloco_s["criterio_diferencial"],
         ),
         (),
     )
@@ -814,7 +1050,11 @@ def calcular_assinatura_canonica_sonda(spec: EspecificacaoSondaDeclarativa) -> s
                     "headers_aus": sorted(e.headers_esperados_ausentes),
                     "cookie_sem_flags": sorted(e.cookie_sem_flags),
                     "comparar_com_path": e.comparar_com_path.strip(),
+                    "comparar_com_etapa": getattr(e, "comparar_com_etapa", "") or "",
                     "diff_esperado": e.diff_esperado.upper(),
+                    "body_form": sorted(getattr(e, "body_form", None).items()) if getattr(e, "body_form", None) else None,
+                    "body_raw": getattr(e, "body_raw", None),
+                    "manter_cookies": bool(getattr(e, "manter_cookies", True)),
                     "extrair": [
                         (r.nome, r.fonte, r.expressao)
                         for r in e.extrair_variaveis
@@ -836,6 +1076,9 @@ def calcular_assinatura_canonica_sonda(spec: EspecificacaoSondaDeclarativa) -> s
             "cookie_sem_flags": sorted(spec.cookie_sem_flags),
             "comparar_com_path": spec.comparar_com_path.strip(),
             "diff_esperado": spec.diff_esperado.upper(),
+            "body_form": sorted(getattr(spec, "body_form", None).items()) if getattr(spec, "body_form", None) else None,
+            "body_raw": getattr(spec, "body_raw", None),
+            "manter_cookies": bool(getattr(spec, "manter_cookies", True)),
             "extrair": [(r.nome, r.fonte, r.expressao) for r in spec.extrair_variaveis],
         }
     canon = json.dumps(nucleo, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -855,17 +1098,19 @@ class AssinaturaEstruturalSonda:
     usa_extracao_var: bool
     tipo_criterio: str
     classe_rota: str
+    usa_autenticacao: bool = False
 
     @property
     def chave(self) -> str:
-        return (
+        base = (
             f"{self.metodo}|ms={1 if self.eh_multistep else 0}"
             f"|diff={1 if self.usa_response_diff else 0}"
             f"|ext={1 if self.usa_extracao_var else 0}"
             f"|crit={self.tipo_criterio}|rota={self.classe_rota}"
         )
+        return f"{base}|auth=1" if self.usa_autenticacao else base
 
-    def como_tupla(self) -> Tuple[str, bool, bool, bool, str, str]:
+    def como_tupla(self) -> Tuple[str, bool, bool, bool, str, str, bool]:
         return (
             self.metodo,
             self.eh_multistep,
@@ -873,6 +1118,7 @@ class AssinaturaEstruturalSonda:
             self.usa_extracao_var,
             self.tipo_criterio,
             self.classe_rota,
+            self.usa_autenticacao,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -884,6 +1130,7 @@ class AssinaturaEstruturalSonda:
             "usa_extracao_var": self.usa_extracao_var,
             "tipo_criterio": self.tipo_criterio,
             "classe_rota": self.classe_rota,
+            "usa_autenticacao": self.usa_autenticacao,
         }
 
 
@@ -905,6 +1152,28 @@ def _classificar_rota_estrutural(path_template: str) -> str:
     return "colecao_ou_raiz"
 
 
+def _bloco_usa_autenticacao(bloco: Any) -> bool:
+    for hk, _ in (getattr(bloco, "headers", ()) or ()):
+        if str(hk or "").strip().lower() in ("authorization", "cookie", "x-csrf-token", "x-xsrf-token"):
+            return True
+    if getattr(bloco, "body_form", None) is not None:
+        return True
+    for r in (getattr(bloco, "extrair_variaveis", ()) or ()):
+        if getattr(r, "fonte", "") == "cookie":
+            return True
+        if any(t in str(getattr(r, "nome", "") or "").lower() for t in ("token", "session", "auth", "jwt", "csrf", "cookie", "sid", "own_")):
+            return True
+    p_tpl = str(getattr(bloco, "path_template", "") or "")
+    if any(ph in p_tpl for ph in ("{login_endpoint}", "{register_endpoint}", "{auth_check_endpoint}", "{idor_base}", "{{session_token}}", "{{csrf")):
+        return True
+    b_js = getattr(bloco, "body_json", None)
+    if isinstance(b_js, Mapping):
+        txt_b = json.dumps(b_js, ensure_ascii=False)
+        if any(v in txt_b for v in ("{{rand_pass}}", "{{rand_email}}", "{{csrf", "{{session_token}}")):
+            return True
+    return False
+
+
 def extrair_assinatura_estrutural_sonda(
     spec: EspecificacaoSondaDeclarativa,
 ) -> AssinaturaEstruturalSonda:
@@ -913,17 +1182,30 @@ def extrair_assinatura_estrutural_sonda(
         etapas_prova = [e for e in spec.etapas if e.gerar_prova]
         et_foco: Any = etapas_prova[-1] if etapas_prova else spec.etapas[-1]
         eh_ms = len(spec.etapas) > 1
-        usa_diff = any(bool(e.comparar_com_path) for e in spec.etapas)
+        usa_diff = any(
+            bool(
+                e.comparar_com_path
+                or getattr(e, "comparar_com_etapa", "")
+                or getattr(e, "criterio_diferencial", None)
+            )
+            for e in spec.etapas
+        )
         usa_ext = any(bool(e.extrair_variaveis) for e in spec.etapas)
         tem_cookie = any(bool(e.cookie_sem_flags) for e in spec.etapas)
         tem_hdr = any(bool(e.headers_esperados_presentes or e.headers_esperados_ausentes) for e in spec.etapas)
+        usa_auth = any(_bloco_usa_autenticacao(e) for e in spec.etapas)
     else:
         et_foco = spec
         eh_ms = False
-        usa_diff = bool(spec.comparar_com_path)
+        usa_diff = bool(
+            spec.comparar_com_path
+            or getattr(spec, "comparar_com_etapa", "")
+            or getattr(spec, "criterio_diferencial", None)
+        )
         usa_ext = bool(spec.extrair_variaveis)
         tem_cookie = bool(spec.cookie_sem_flags)
         tem_hdr = bool(spec.headers_esperados_presentes or spec.headers_esperados_ausentes)
+        usa_auth = _bloco_usa_autenticacao(spec)
 
     metodo = str(getattr(et_foco, "metodo", "GET") or "GET").strip().upper()
     ct = str(getattr(et_foco, "content_type_esperado", "") or "").strip().lower()
@@ -954,6 +1236,7 @@ def extrair_assinatura_estrutural_sonda(
         usa_extracao_var=usa_ext,
         tipo_criterio=tipo_crit,
         classe_rota=_classificar_rota_estrutural(path_foco),
+        usa_autenticacao=usa_auth,
     )
 
 
@@ -1257,27 +1540,36 @@ def persistir_sonda_sintetizada(
 
 
 def _extrair_valor_caminho_json(obj: Any, caminho: str) -> Optional[str]:
-    """Navega caminho pontuado em JSON (ex.: `authentication.token`, `data.0.id`)."""
-    atual = obj
-    for seg in str(caminho or "").strip().split("."):
-        if not seg:
-            continue
-        if isinstance(atual, Mapping):
-            if seg not in atual:
-                return None
-            atual = atual[seg]
-        elif isinstance(atual, list):
-            if not seg.isdigit():
-                return None
-            idx = int(seg)
-            if idx < 0 or idx >= len(atual):
-                return None
-            atual = atual[idx]
-        else:
-            return None
-    if atual is None or isinstance(atual, (dict, list)):
-        return None
-    return str(atual).strip()
+    """Navega caminho pontuado em JSON com suporte a fallback via `|` (ex.: `authentication.token|token`)."""
+    alternativas = [alt.strip() for alt in str(caminho or "").split("|") if alt.strip()]
+    for alt in alternativas:
+        atual = obj
+        valido = True
+        for seg in alt.split("."):
+            if not seg:
+                continue
+            if isinstance(atual, Mapping):
+                if seg not in atual:
+                    valido = False
+                    break
+                atual = atual[seg]
+            elif isinstance(atual, list):
+                if not seg.isdigit():
+                    valido = False
+                    break
+                idx = int(seg)
+                if idx < 0 or idx >= len(atual):
+                    valido = False
+                    break
+                atual = atual[idx]
+            else:
+                valido = False
+                break
+        if valido and atual is not None and not isinstance(atual, (dict, list)):
+            s_val = str(atual).strip()
+            if s_val:
+                return s_val
+    return None
 
 
 def _interpolar_variaveis_texto(
@@ -1335,7 +1627,7 @@ def _interpolar_variaveis_obj(
 
 
 class SessaoHTTPVerificacao:
-    """Sessão HTTP stdlib stateful (cookies, Bearer, variáveis multi-step, cleanup garantido)."""
+    """Sessão HTTP stdlib stateful (cookies, Bearer, variáveis efêmeras/multi-step, cleanup garantido)."""
 
     def __init__(
         self,
@@ -1344,7 +1636,9 @@ class SessaoHTTPVerificacao:
         bearer_token: str = "",
         headers_padrao: Optional[Mapping[str, str]] = None,
         variaveis_iniciais: Optional[Mapping[str, str]] = None,
+        manter_cookies: bool = True,
     ) -> None:
+        self.manter_cookies: bool = bool(manter_cookies)
         self.cookies: Dict[str, str] = {
             str(k).strip(): str(v).strip()
             for k, v in (cookies_iniciais or {}).items()
@@ -1356,17 +1650,61 @@ class SessaoHTTPVerificacao:
             for k, v in (headers_padrao or {}).items()
             if str(k).strip()
         }
+        self._segredos_runtime: set[str] = set()
+        for cv in self.cookies.values():
+            if len(cv) >= 4:
+                self._segredos_runtime.add(cv)
+        if len(self.bearer_token) >= 4:
+            self._segredos_runtime.add(self.bearer_token)
+
+        rand_hex = secrets.token_hex(5)
         self.variaveis: Dict[str, str] = {
-            str(k).strip(): str(v).strip()[:512]
-            for k, v in (variaveis_iniciais or {}).items()
-            if _RE_NOME_VAR_SESSAO.fullmatch(str(k).strip()) and str(v).strip()
+            "rand_hex": rand_hex,
+            "rand_user": f"probe_{rand_hex}",
+            "rand_email": f"probe_{rand_hex}@lab.invalid",
+            "rand_pass": f"Hm!{rand_hex}9Aa",
         }
+        for seg_ef in (self.variaveis["rand_user"], self.variaveis["rand_email"], self.variaveis["rand_pass"]):
+            self._segredos_runtime.add(seg_ef)
+
+        for k, v in (variaveis_iniciais or {}).items():
+            ks = str(k).strip()
+            vs = str(v).strip()[:512]
+            if _RE_NOME_VAR_SESSAO.fullmatch(ks) and vs:
+                self.definir_variavel(ks, vs)
 
     def definir_variavel(self, nome: str, valor: str) -> None:
         nm = str(nome or "").strip()
         vl = str(valor or "").replace("\r", "").replace("\n", "").replace("\x00", "").strip()[:512]
         if _RE_NOME_VAR_SESSAO.fullmatch(nm) and vl:
             self.variaveis[nm] = vl
+            kl = nm.lower()
+            if any(tok in kl for tok in _PALAVRAS_VAR_SENSIVEL) and len(vl) >= 4:
+                self._segredos_runtime.add(vl)
+            if nm in ("own_id", "own_bid") and "alt_id" not in self.variaveis:
+                self.variaveis["alt_id"] = "2" if vl == "1" else "1"
+
+    def registrar_segredo(self, valor: str) -> None:
+        s = str(valor or "").strip()
+        if len(s) >= 4:
+            self._segredos_runtime.add(s)
+
+    def segredos_em_memoria(self) -> Tuple[str, ...]:
+        """Retorna valores efêmeros/sensíveis vistos na sessão para redação OPSEC (Regra 4)."""
+        out = set(self._segredos_runtime)
+        if len(self.bearer_token) >= 4:
+            out.add(self.bearer_token)
+        for cv in self.cookies.values():
+            if len(cv) >= 4:
+                out.add(cv)
+        return tuple(sorted(out, key=len, reverse=True))
+
+    def clonar_limpa(self, *, manter_cookies: Optional[bool] = None) -> "SessaoHTTPVerificacao":
+        """Cria sessão isolada por sonda preservando apenas `headers_padrao` e gerando novas credenciais efêmeras."""
+        return SessaoHTTPVerificacao(
+            headers_padrao=self.headers_padrao,
+            manter_cookies=self.manter_cookies if manter_cookies is None else bool(manter_cookies),
+        )
 
     def obter_variaveis_redigidas(self) -> Dict[str, str]:
         """Retorna visão redigida (Regra 4 OPSEC) das variáveis armazenadas na sessão."""
@@ -1374,7 +1712,7 @@ class SessaoHTTPVerificacao:
         for k, v in self.variaveis.items():
             kl = k.lower()
             if any(tok in kl for tok in _PALAVRAS_VAR_SENSIVEL):
-                out[k] = f"[REDIGIDO len={len(v)} sha={calcular_sha256_texto(v)[:8]}]"
+                out[k] = f"[REDIGIDO_OPSEC len={len(v)} sha={calcular_sha256_texto(v)[:8]}]"
             else:
                 out[k] = redigir_amostra_evidencia(v, limite=48)
         return out
@@ -1410,9 +1748,13 @@ class SessaoHTTPVerificacao:
                 if parsed_json is not None:
                     valor = _extrair_valor_caminho_json(parsed_json, regra.expressao)
             elif regra.fonte == "header":
-                hdr_val = headers.get(regra.expressao.lower())
-                if hdr_val is not None and str(hdr_val).strip():
-                    valor = str(hdr_val).strip()
+                exp_low = regra.expressao.lower()
+                if exp_low == "set-cookie" and set_cookies:
+                    valor = "; ".join(str(sc).strip() for sc in set_cookies if str(sc).strip())
+                else:
+                    hdr_val = headers.get(exp_low)
+                    if hdr_val is not None and str(hdr_val).strip():
+                        valor = str(hdr_val).strip()
             elif regra.fonte == "cookie":
                 alvo_ck = regra.expressao.strip()
                 for raw_sc in set_cookies:
@@ -1436,13 +1778,29 @@ class SessaoHTTPVerificacao:
 
             if valor:
                 self.definir_variavel(regra.nome, valor)
-                extraidas_red[regra.nome] = self.obter_variaveis_redigidas().get(regra.nome, "[REDIGIDO]")
+                if regra.fonte in ("cookie", "header") or any(tok in regra.nome.lower() for tok in _PALAVRAS_VAR_SENSIVEL):
+                    self.registrar_segredo(valor)
+                if regra.nome.lower() in ("session_token", "access_token", "bearer_token", "jwt", "auth_token"):
+                    self.bearer_token = str(valor).strip()
+                    self.registrar_segredo(self.bearer_token)
+                extraidas_red[regra.nome] = self.obter_variaveis_redigidas().get(regra.nome, "[REDIGIDO_OPSEC]")
             elif regra.obrigatoria:
                 faltantes_obrig.append(regra.nome)
 
         if extraidas_red:
             logger.debug("[VALIDACAO] Variaveis de sessao capturadas (redigidas): %s", extraidas_red)
         return extraidas_red, tuple(faltantes_obrig)
+
+    def _registrar_segredos_set_cookies(self, set_cookies: Sequence[str]) -> None:
+        for raw_sc in set_cookies:
+            jar = SimpleCookie()
+            try:
+                jar.load(str(raw_sc))
+                for _, morsel in jar.items():
+                    if morsel.value:
+                        self.registrar_segredo(str(morsel.value))
+            except Exception as exc_ck:
+                logger.debug("[VALIDACAO] Set-Cookie ignorado ao catalogar segredo: %s", exc_ck)
 
     def _atualizar_cookies_de_resposta(self, set_cookies: Sequence[str]) -> None:
         for raw_sc in set_cookies:
@@ -1451,7 +1809,9 @@ class SessaoHTTPVerificacao:
                 jar.load(str(raw_sc))
                 for nome_c, morsel in jar.items():
                     if nome_c and morsel.value is not None:
-                        self.cookies[str(nome_c)] = str(morsel.value)
+                        v_ck = str(morsel.value)
+                        self.cookies[str(nome_c)] = v_ck
+                        self.registrar_segredo(v_ck)
             except Exception as exc_ck:
                 logger.debug("[VALIDACAO] Set-Cookie ignorado ao atualizar sessao: %s", exc_ck)
 
@@ -1464,15 +1824,19 @@ class SessaoHTTPVerificacao:
         *,
         headers: Optional[Mapping[str, str]] = None,
         body_json: Optional[Mapping[str, Any]] = None,
+        body_form: Optional[Mapping[str, Any]] = None,
+        body_raw: Optional[str] = None,
+        manter_cookies: Optional[bool] = None,
         usar_tls: bool = False,
         timeout_s: float = 4.0,
         max_bytes: int = 65536,
     ) -> Tuple[int, Dict[str, str], Tuple[str, ...], bytes, str, Optional[str]]:
-        """Executa requisição HTTP(S) delimitada atualizando cookies de sessão."""
+        """Executa requisição HTTP(S) delimitada com cookies isolados e suporte JSON/Form/Raw."""
         conn: Optional[http.client.HTTPConnection] = None
         met_u = str(metodo or "GET").strip().upper()
         if met_u not in METODOS_HTTP_PERMITIDOS:
             return 0, {}, (), b"", "", f"metodo HTTP nao permitido: {met_u}"
+        manter_ck_eff = self.manter_cookies if manter_cookies is None else bool(manter_cookies)
         try:
             if usar_tls:
                 ctx_tls = ssl.create_default_context()
@@ -1497,14 +1861,24 @@ class SessaoHTTPVerificacao:
             hdrs_low_keys = {k.lower() for k in hdrs_req}
             if self.bearer_token and "authorization" not in hdrs_low_keys:
                 hdrs_req["Authorization"] = f"Bearer {self.bearer_token}"
-            if self.cookies and "cookie" not in hdrs_low_keys:
+            if manter_ck_eff and self.cookies and "cookie" not in hdrs_low_keys:
                 hdrs_req["Cookie"] = "; ".join(f"{k}={v}" for k, v in sorted(self.cookies.items()))
 
             payload_bytes: Optional[bytes] = None
-            if body_json is not None and met_u in ("POST", "PUT", "PATCH", "DELETE"):
-                payload_bytes = json.dumps(dict(body_json), ensure_ascii=False).encode("utf-8")
-                if "content-type" not in hdrs_low_keys:
-                    hdrs_req["Content-Type"] = "application/json"
+            if met_u in ("POST", "PUT", "PATCH", "DELETE"):
+                if body_json is not None:
+                    payload_bytes = json.dumps(dict(body_json), ensure_ascii=False).encode("utf-8")
+                    if "content-type" not in hdrs_low_keys:
+                        hdrs_req["Content-Type"] = "application/json"
+                elif body_form is not None:
+                    pares_form = [(str(k), "" if v is None else str(v)) for k, v in body_form.items()]
+                    payload_bytes = urllib.parse.urlencode(pares_form).encode("utf-8")
+                    if "content-type" not in hdrs_low_keys:
+                        hdrs_req["Content-Type"] = "application/x-www-form-urlencoded"
+                elif body_raw is not None:
+                    payload_bytes = str(body_raw).encode("utf-8")
+                    if "content-type" not in hdrs_low_keys:
+                        hdrs_req["Content-Type"] = "text/plain; charset=utf-8"
 
             conn.request(met_u, caminho, body=payload_bytes, headers=hdrs_req)
             resp = conn.getresponse()
@@ -1512,7 +1886,9 @@ class SessaoHTTPVerificacao:
             hdrs_resp = {str(k).lower(): str(v) for k, v in hdrs_pares}
             set_cookies = tuple(str(v) for k, v in hdrs_pares if str(k).lower() == "set-cookie")
             if set_cookies:
-                self._atualizar_cookies_de_resposta(set_cookies)
+                self._registrar_segredos_set_cookies(set_cookies)
+                if manter_ck_eff:
+                    self._atualizar_cookies_de_resposta(set_cookies)
             corpo_bytes = b"" if met_u == "HEAD" else resp.read(max_bytes)
             corpo_txt = corpo_bytes.decode("utf-8", errors="replace")
             return int(resp.status), hdrs_resp, set_cookies, corpo_bytes, corpo_txt, None
@@ -1681,6 +2057,140 @@ def construir_prova_verificada(
     )
 
 
+_RE_AUTH_LOGIN_ROTA = re.compile(r"/(?:login|signin|sign-in|authenticate|auth/form-login|auth/token|oauth/token|sessions?)/?$", re.IGNORECASE)
+_RE_AUTH_REG_ROTA = re.compile(r"/(?:register|signup|sign-up|create-account|register-user)/?$", re.IGNORECASE)
+_RE_AUTH_USER_COLL = re.compile(r"^/(?:(?:api|rest)(?:/v\d+)?|v\d+)/?(?:users?|accounts?|members?)/?$", re.IGNORECASE)
+_RE_AUTH_CHECK_ROTA = re.compile(r"(?:whoami|/(?:me|profile|account|current-?user|user/info|session/me))/?$", re.IGNORECASE)
+_RECURSOS_IDOR_PRIORITARIOS: Tuple[str, ...] = (
+    "basket", "cart", "order", "invoice", "wallet", "account", "profile",
+    "user", "address", "card", "ticket", "message", "document", "item",
+)
+
+
+def _coletar_rotas_metodos_contexto(ctx: Mapping[str, Any]) -> Tuple[List[Tuple[str, str, int]], List[str]]:
+    """Extrai pares `(metodo, rota, bonus_fonte)` normalizados do `contexto_alvo` (100% Regra 5)."""
+    pares: List[Tuple[str, str, int]] = []
+    vistas: set[Tuple[str, str]] = set()
+
+    def _add(met: str, rota_raw: str, bonus: int) -> None:
+        r = str(rota_raw or "").strip().split("#", 1)[0].strip()
+        if not r or not r.startswith("/") or ".." in r or "://" in r or " " in r:
+            return
+        m = str(met or "GET").strip().upper()
+        ch = (m, r)
+        if ch not in vistas:
+            vistas.add(ch)
+            pares.append((m, r, bonus))
+
+    for fm in (ctx.get("formularios", ()) or ()):
+        if isinstance(fm, Mapping):
+            act = str(fm.get("action") or "").strip()
+            met_f = str(fm.get("metodo") or "POST").strip().upper()
+            bonus_f = 30 if fm.get("tem_password") else 12
+            if act:
+                _add(met_f, act, bonus_f)
+
+    eps_pm = ctx.get("endpoints_js_por_metodo")
+    if isinstance(eps_pm, Mapping):
+        for met_k, lst in eps_pm.items():
+            if not isinstance(lst, (list, tuple)):
+                continue
+            for r in lst:
+                _add(str(met_k), str(r), 18)
+
+    for r_ep in (ctx.get("endpoints_js", ()) or ()):
+        if isinstance(r_ep, Mapping):
+            _add(str(r_ep.get("metodo_inferido") or "GET"), str(r_ep.get("rota") or ""), 10)
+        else:
+            _add("GET", str(r_ep), 10)
+
+    for r_oa in (ctx.get("openapi_paths", ()) or ()):
+        _add("GET", str(r_oa), 8)
+
+    query_prefixes: List[str] = []
+    for p_in in (ctx.get("parametros_entrada", ()) or ()):
+        if isinstance(p_in, Mapping):
+            rt_d = str(p_in.get("rota_destino") or "").strip()
+            nm_p = str(p_in.get("nome") or "").strip()
+            if rt_d.startswith("/") and nm_p and "{" not in rt_d and ".." not in rt_d:
+                qp = f"{rt_d.split('?', 1)[0]}?{nm_p}="
+                if qp not in query_prefixes:
+                    query_prefixes.append(qp)
+    return pares, query_prefixes
+
+
+def _resolver_tokens_semanticos_alvo(ctx: Mapping[str, Any], *, max_candidatos: int = 4) -> Dict[str, Tuple[str, ...]]:
+    """Classifica dinamicamente endpoints descobertos em papéis REST genéricos sem hardcoding de alvo."""
+    pares, query_extra = _coletar_rotas_metodos_contexto(ctx)
+    login_cands: List[Tuple[int, str]] = []
+    reg_cands: List[Tuple[int, str]] = []
+    chk_cands: List[Tuple[int, str]] = []
+    idor_cands: List[Tuple[int, str]] = []
+    q_cands: List[Tuple[int, str]] = []
+
+    for met, rota, bonus in pares:
+        r_sem_q = rota.split("?", 1)[0]
+        r_low = r_sem_q.lower()
+        tem_param = ("{param}" in r_sem_q) or ("{id}" in r_sem_q) or bool(re.search(r"/:\w+", r_sem_q))
+
+        if not tem_param and "?" not in rota:
+            if not any(b in r_low for b in ("logout", "forgot", "reset", "change-pass", "register", "signup")):
+                if _RE_AUTH_LOGIN_ROTA.search(r_sem_q) or "/login" in r_low or "/signin" in r_low:
+                    sc = bonus + (25 if met == "POST" else 5)
+                    login_cands.append((sc, r_sem_q))
+            if not any(b in r_low for b in ("login", "logout", "forgot", "reset", "whoami", "profile", "password")):
+                if _RE_AUTH_REG_ROTA.search(r_sem_q):
+                    sc = bonus + (28 if met == "POST" else 10)
+                    reg_cands.append((sc, r_sem_q))
+                elif _RE_AUTH_USER_COLL.fullmatch(r_sem_q):
+                    sc = bonus + (22 if met == "POST" else 8)
+                    reg_cands.append((sc, r_sem_q))
+            if not any(b in r_low for b in ("login", "logout", "register", "signup")):
+                if _RE_AUTH_CHECK_ROTA.search(r_sem_q):
+                    sc = bonus + (20 if met == "GET" else 4)
+                    chk_cands.append((sc, r_sem_q))
+
+        if tem_param and not any(b in r_low for b in ("login", "logout", "register", "search", "static", "assets", "metrics", "health")):
+            base_id = re.sub(r"/(?:\{param\}|\{id\}|:[a-zA-Z0-9_]+)/?$", "", r_sem_q).rstrip("/")
+            if base_id and base_id.startswith("/") and "{" not in base_id:
+                sc = bonus + (16 if met == "GET" else 0)
+                if any(re_id in base_id.lower() for re_id in _RECURSOS_IDOR_PRIORITARIOS):
+                    sc += 24
+                idor_cands.append((sc, base_id))
+
+        if "?" in rota and "=" in rota:
+            pref_q = re.sub(r"\{param\}$", "", rota.strip())
+            if pref_q.startswith("/") and "{" not in pref_q and "}" not in pref_q:
+                sc = bonus + (20 if any(t in pref_q.lower() for t in ("search", "query", "find", "filter", "q=", "id=")) else 6)
+                q_cands.append((sc, pref_q))
+
+    for qp in query_extra:
+        sc = 15 if any(t in qp.lower() for t in ("search", "query", "find", "q=", "id=")) else 6
+        q_cands.append((sc, qp))
+
+    def _top_dedup(itens: List[Tuple[int, str]]) -> Tuple[str, ...]:
+        melhor: Dict[str, int] = {}
+        for sc_i, val_i in itens:
+            if val_i not in melhor or sc_i > melhor[val_i]:
+                melhor[val_i] = sc_i
+        return tuple(k for k, _ in sorted(melhor.items(), key=lambda kv: (-kv[1], kv[0]))[:max_candidatos])
+
+    r403_norm: List[str] = []
+    for r4 in (ctx.get("rotas_403", ()) or ()):
+        rs = str(r4 or "").strip().split("?", 1)[0].rstrip("/")
+        if rs and rs.startswith("/") and ".." not in rs and "://" not in rs and rs not in r403_norm:
+            r403_norm.append(rs)
+
+    return {
+        "login_endpoint": _top_dedup(login_cands),
+        "register_endpoint": _top_dedup(reg_cands),
+        "auth_check_endpoint": _top_dedup(chk_cands),
+        "idor_base": _top_dedup(idor_cands),
+        "query_param_prefix": _top_dedup(q_cands),
+        "rota_403": tuple(r403_norm[:max_candidatos]),
+    }
+
+
 def _expandir_caminhos_sonda(
     template: str,
     contexto_alvo: Optional[Mapping[str, Any]],
@@ -1688,7 +2198,7 @@ def _expandir_caminhos_sonda(
     max_candidatos: int = 4,
     preservar_vars_sessao: bool = True,
 ) -> Tuple[str, ...]:
-    """Expande placeholders declarativos (`{api_endpoint}`, `{openapi_endpoint}`, `{endpoint}`, `{id}`, etc.) preservando `{{var}}` de sessão."""
+    """Expande placeholders declarativos (`{api_endpoint}`, `{login_endpoint}`, `{idor_base}`, `{rota_403}`, `{query_param_prefix}`, etc.) preservando `{{var}}`."""
     tpl = str(template or "").strip()
     if not tpl:
         return ()
@@ -1733,7 +2243,7 @@ def _expandir_caminhos_sonda(
     rotas_desc = _norm_lista_rotas("rotas_descobertas")
     todas_rotas = list(dict.fromkeys([*endpoints_js, *rotas_desc]))
 
-    # Substitui primeiro variáveis escalares explícitas (ex.: {id}, {session_init_endpoint})
+    # Substitui primeiro variáveis escalares explícitas (ex.: {id}, {session_init_endpoint}, {idor_base})
     tpl_sub = tpl_work
     for k_v, v_v in vars_map.items():
         ph = "{" + str(k_v).strip() + "}"
@@ -1744,7 +2254,21 @@ def _expandir_caminhos_sonda(
         return (res_u,) if res_u.startswith("/") else ()
 
     candidatos: List[str] = []
-    if "{api_endpoint}" in tpl_sub:
+    tokens_sem = _resolver_tokens_semanticos_alvo(ctx, max_candidatos=max_candidatos)
+    substituido_sem = False
+    for nome_sem, lista_sem in tokens_sem.items():
+        ph_sem = "{" + nome_sem + "}"
+        if ph_sem in tpl_sub:
+            substituido_sem = True
+            for val_sem in lista_sem[:max_candidatos]:
+                cand = tpl_sub.replace(ph_sem, val_sem)
+                if cand not in candidatos:
+                    candidatos.append(cand)
+            break
+
+    if substituido_sem:
+        pass
+    elif "{api_endpoint}" in tpl_sub:
         for r in todas_rotas:
             r_sem_q = r.split("?", 1)[0]
             r_low = r_sem_q.lower()
@@ -1799,6 +2323,94 @@ def _avaliar_cookie_sem_flags(
         if ausentes:
             return True, f"cookie '{nome_cookie}' sem flag(s) {', '.join(ausentes)}"
     return False, ""
+
+
+def _try_parse_json_dict_or_list(texto: str) -> Tuple[bool, Any]:
+    s = str(texto or "").strip()
+    if not s or s[0] not in ("{", "["):
+        return False, None
+    try:
+        return True, json.loads(s)
+    except ValueError:
+        return False, None
+
+
+def _coletar_chaves_json_planas(obj: Any, prefixo: str = "") -> set[str]:
+    out: set[str] = set()
+    if isinstance(obj, Mapping):
+        for k, v in list(obj.items())[:40]:
+            ks = f"{prefixo}.{k}" if prefixo else str(k)
+            out.add(str(k))
+            out.add(ks)
+            if isinstance(v, (Mapping, list)):
+                out.update(_coletar_chaves_json_planas(v, ks))
+    elif isinstance(obj, list):
+        for idx, it in enumerate(obj[:6]):
+            if isinstance(it, (Mapping, list)):
+                out.update(_coletar_chaves_json_planas(it, f"{prefixo}.{idx}" if prefixo else str(idx)))
+    return out
+
+
+def _avaliar_criterio_diferencial(
+    *,
+    st_atual: int,
+    corpo_txt: str,
+    st_ref: int,
+    txt_ref: str,
+    sha_ref: str,
+    diff_esperado: str,
+    criterio_diferencial: Optional[Mapping[str, Any]],
+) -> Tuple[bool, str, float, str, str]:
+    """Valida comparação diferencial entre etapas (ex.: BOLA/IDOR recurso próprio vs terceiro)."""
+    sha_atual = calcular_sha256_texto(corpo_txt)
+    sim_ab = difflib.SequenceMatcher(None, txt_ref[:4096], corpo_txt[:4096]).ratio()
+    eh_js_a, js_a = _try_parse_json_dict_or_list(corpo_txt)
+    eh_js_b, js_b = _try_parse_json_dict_or_list(txt_ref)
+    js_distinto = bool(eh_js_a and eh_js_b and js_a != js_b)
+
+    if diff_esperado == "DIFERENTE":
+        if sha_atual == sha_ref:
+            return False, "diff_nao_diferente", sim_ab, sha_atual, sha_ref
+        if criterio_diferencial is None and not js_distinto and sim_ab >= 0.98:
+            return False, "diff_nao_diferente", sim_ab, sha_atual, sha_ref
+    elif diff_esperado == "IGUAL":
+        if sha_atual != sha_ref and sim_ab < 0.98:
+            return False, "diff_nao_igual", sim_ab, sha_atual, sha_ref
+    elif diff_esperado == "STATUS_DIFERENTE":
+        if st_atual == st_ref:
+            return False, "diff_status_igual", sim_ab, sha_atual, sha_ref
+
+    if isinstance(criterio_diferencial, Mapping):
+        st_ig = criterio_diferencial.get("status_igual")
+        if isinstance(st_ig, (list, tuple)) and st_ig:
+            st_set = {int(s) for s in st_ig}
+            if st_atual not in st_set or st_ref not in st_set or st_atual != st_ref:
+                return False, "diff_criterio_status_igual_falhou", sim_ab, sha_atual, sha_ref
+        if bool(criterio_diferencial.get("status_diferente", False)) and st_atual == st_ref:
+            return False, "diff_criterio_status_igual", sim_ab, sha_atual, sha_ref
+        if bool(criterio_diferencial.get("sha_corpo_diferente", False)) and sha_atual == sha_ref:
+            return False, "diff_criterio_sha_igual", sim_ab, sha_atual, sha_ref
+        if bool(criterio_diferencial.get("chaves_diferentes", False)):
+            if eh_js_a and eh_js_b:
+                if js_a == js_b:
+                    return False, "diff_criterio_json_identico", sim_ab, sha_atual, sha_ref
+            elif sha_atual == sha_ref:
+                return False, "diff_criterio_sha_igual", sim_ab, sha_atual, sha_ref
+        pres = criterio_diferencial.get("chaves_presentes")
+        if isinstance(pres, (list, tuple)) and pres:
+            chaves_a = _coletar_chaves_json_planas(js_a) if eh_js_a else set()
+            if any(str(c) not in chaves_a for c in pres):
+                return False, "diff_criterio_chave_ausente", sim_ab, sha_atual, sha_ref
+        aus = criterio_diferencial.get("chaves_ausentes")
+        if isinstance(aus, (list, tuple)) and aus:
+            chaves_a = _coletar_chaves_json_planas(js_a) if eh_js_a else set()
+            if any(str(c) in chaves_a for c in aus):
+                return False, "diff_criterio_chave_indevida", sim_ab, sha_atual, sha_ref
+        if "similaridade_maxima" in criterio_diferencial:
+            if sim_ab > float(criterio_diferencial["similaridade_maxima"]):
+                return False, "diff_criterio_similaridade_alta", sim_ab, sha_atual, sha_ref
+
+    return True, "ok", sim_ab, sha_atual, sha_ref
 
 
 class ProbeRunner:
@@ -1873,6 +2485,13 @@ class ProbeRunner:
         etapas_anteriores: Sequence[str] = (),
         trace_execucoes: Optional[List[Dict[str, Any]]] = None,
         origem_sonda: str = "catalogo",
+        body_form_raw: Optional[Mapping[str, str]] = None,
+        body_raw_tpl: Optional[str] = None,
+        manter_cookies: bool = True,
+        comparar_com_etapa: str = "",
+        criterio_diferencial: Optional[Mapping[str, Any]] = None,
+        historico_etapas: Optional[Dict[str, Dict[str, Any]]] = None,
+        etapa_nome: str = "",
     ) -> Tuple[bool, Optional[ProvaValidacaoVerificada], int, str]:
         """Executa uma requisição HTTP interpolada com sessão, valida critérios e extrai variáveis."""
         def _reg_trace(
@@ -1886,12 +2505,13 @@ class ProbeRunner:
         ) -> None:
             if trace_execucoes is None or len(trace_execucoes) >= 60:
                 return
+            path_limpo = redigir_texto_com_segredos(path_tr, sess.segredos_em_memoria())
             trace_execucoes.append(
                 {
                     "sonda_id": str(spec_id),
                     "origem": str(origem_sonda or "catalogo"),
                     "metodo": str(metodo or "GET").upper(),
-                    "path": redigir_amostra_evidencia(path_tr, limite=120),
+                    "path": redigir_amostra_evidencia(path_limpo, limite=120),
                     "status_http": int(status_tr),
                     "etapa_ok": bool(etapa_ok_tr),
                     "confirmada": bool(confirmada_tr),
@@ -1921,6 +2541,22 @@ class ProbeRunner:
                 return False, None, 0, ""
             body_interp = dict(b_i)
 
+        body_form_interp: Optional[Dict[str, str]] = None
+        if body_form_raw is not None:
+            bf_i, falt_bf = _interpolar_variaveis_obj(dict(body_form_raw), sess.variaveis)
+            if falt_bf or not isinstance(bf_i, Mapping):
+                _reg_trace(path_tr=caminho_interp, status_tr=0, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="body_variavel_pendente")
+                return False, None, 0, ""
+            body_form_interp = {str(k): str(v) for k, v in bf_i.items()}
+
+        body_raw_interp: Optional[str] = None
+        if body_raw_tpl is not None:
+            br_i, falt_br = _interpolar_variaveis_texto(body_raw_tpl, sess.variaveis)
+            if falt_br:
+                _reg_trace(path_tr=caminho_interp, status_tr=0, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="body_variavel_pendente")
+                return False, None, 0, ""
+            body_raw_interp = br_i
+
         perm, mot_p, to_eff = self._avaliar_politica(alvo, int(porta))
         if not perm:
             erros.append(f"sonda {spec_id} bloqueada: {mot_p}")
@@ -1936,6 +2572,9 @@ class ProbeRunner:
             caminho_interp,
             headers=hdrs_interp,
             body_json=body_interp,
+            body_form=body_form_interp,
+            body_raw=body_raw_interp,
+            manter_cookies=manter_cookies,
             usar_tls=usar_tls,
             timeout_s=to_eff,
         )
@@ -1951,6 +2590,16 @@ class ProbeRunner:
                 erros.append(f"{spec_id}({caminho_interp}): {err_r[:100]}")
             _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="erro_rede", ct_tr=ct_resp)
             return False, None, reqs_et, ""
+
+        if historico_etapas is not None and etapa_nome:
+            historico_etapas[etapa_nome] = {
+                "status": int(st),
+                "corpo_txt": corpo_txt,
+                "corpo_bytes": len(corpo_b),
+                "sha256": calcular_sha256_texto(corpo_txt),
+                "content_type": ct_resp,
+                "path": caminho_interp,
+            }
 
         if status_esperado and st not in status_esperado:
             _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="status_inesperado", ct_tr=ct_resp)
@@ -2011,6 +2660,29 @@ class ProbeRunner:
 
         evidencia_composta = corpo_txt or "\n".join(f"{k}: {v}" for k, v in sorted(hdrs_r.items()))
         resumo_etapa = f"{metodo} {caminho_interp} [{st}]"
+        if comparar_com_etapa:
+            ref_et = (historico_etapas or {}).get(comparar_com_etapa)
+            if ref_et is None:
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_etapa_ausente", ct_tr=ct_resp)
+                return False, None, reqs_et, ""
+            ok_de, mot_de, sim_ab, sha_a, sha_b = _avaliar_criterio_diferencial(
+                st_atual=st,
+                corpo_txt=corpo_txt,
+                st_ref=int(ref_et["status"]),
+                txt_ref=str(ref_et["corpo_txt"]),
+                sha_ref=str(ref_et["sha256"]),
+                diff_esperado=diff_esperado,
+                criterio_diferencial=criterio_diferencial,
+            )
+            if not ok_de:
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr=mot_de, ct_tr=ct_resp)
+                return False, None, reqs_et, ""
+            detalhe_extra_partes.append(
+                f"diff_etapa({caminho_interp}[{st},{len(corpo_b)}B] vs {ref_et['path']}[{ref_et['status']},{ref_et['corpo_bytes']}B], sha={sha_a[:8]}!={sha_b[:8]}, sim={sim_ab:.2f})"
+            )
+            resumo_etapa += f" vs {ref_et['path']} [{ref_et['status']}]"
+            evidencia_composta = f"A:{sha_a[:16]}({st},{len(corpo_b)}B)|B:{sha_b[:16]}({ref_et['status']},{ref_et['corpo_bytes']}B)|{corpo_txt[:512]}"
+
         if comparar_com_path:
             caminhos_cmp = _expandir_caminhos_sonda(comparar_com_path, contexto_alvo, max_candidatos=1)
             caminho_b_raw = caminhos_cmp[0] if caminhos_cmp else ""
@@ -2031,6 +2703,9 @@ class ProbeRunner:
                 caminho_b,
                 headers=hdrs_interp,
                 body_json=body_interp,
+                body_form=body_form_interp,
+                body_raw=body_raw_interp,
+                manter_cookies=manter_cookies,
                 usar_tls=usar_tls,
                 timeout_s=to_b,
             )
@@ -2038,54 +2713,59 @@ class ProbeRunner:
             if err_b or st_b <= 0:
                 _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_erro_rede", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
-            sha_a = calcular_sha256_texto(corpo_txt)
-            sha_b = calcular_sha256_texto(corpo_txt2)
-            sim_ab = difflib.SequenceMatcher(None, corpo_txt[:4096], corpo_txt2[:4096]).ratio()
-            if diff_esperado == "DIFERENTE":
-                if sha_a == sha_b or sim_ab >= 0.98:
-                    _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_nao_diferente", ct_tr=ct_resp)
-                    return False, None, reqs_et, ""
-            elif diff_esperado == "IGUAL":
-                if sha_a != sha_b and sim_ab < 0.98:
-                    _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_nao_igual", ct_tr=ct_resp)
-                    return False, None, reqs_et, ""
-            elif diff_esperado == "STATUS_DIFERENTE":
-                if st == st_b:
-                    _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_status_igual", ct_tr=ct_resp)
-                    return False, None, reqs_et, ""
+            ok_dp, mot_dp, sim_ab, sha_a, sha_b = _avaliar_criterio_diferencial(
+                st_atual=st,
+                corpo_txt=corpo_txt,
+                st_ref=st_b,
+                txt_ref=corpo_txt2,
+                sha_ref=calcular_sha256_texto(corpo_txt2),
+                diff_esperado=diff_esperado,
+                criterio_diferencial=criterio_diferencial,
+            )
+            if not ok_dp:
+                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr=mot_dp, ct_tr=ct_resp)
+                return False, None, reqs_et, ""
             detalhe_extra_partes.append(
                 f"diff(A={caminho_interp}[{st},{len(corpo_b)}B] vs B={caminho_b}[{st_b},{len(corpo_b2)}B], sim={sim_ab:.2f})"
             )
             resumo_etapa += f" vs {caminho_b} [{st_b}]"
             evidencia_composta = f"A:{sha_a[:16]}({st},{len(corpo_b)}B)|B:{sha_b[:16]}({st_b},{len(corpo_b2)}B)|{corpo_txt[:512]}"
 
+        segs_mem = sess.segredos_em_memoria()
+        resumo_etapa_limpo = redigir_texto_com_segredos(resumo_etapa, segs_mem)
         if not gerar_prova:
             _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=True, confirmada_tr=False, motivo_tr="etapa_intermediaria_ok", ct_tr=ct_resp)
-            return True, None, reqs_et, resumo_etapa
+            return True, None, reqs_et, resumo_etapa_limpo
 
         amostra_bruta = trecho_match or (detalhe_extra_partes[0] if detalhe_extra_partes else corpo_txt[:96])
-        amostra_red = redigir_amostra_evidencia(amostra_bruta, limite=72) or f"{spec_id}:HTTP{st}"
+        amostra_sem_seg = redigir_texto_com_segredos(amostra_bruta, segs_mem)
+        amostra_red = redigir_amostra_evidencia(amostra_sem_seg, limite=72) or f"{spec_id}:HTTP{st}"
         ev_sha = calcular_sha256_texto(evidencia_composta)
         am_sha = calcular_sha256_texto(amostra_red)
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         detalhe_final = f"[{spec_id}] {spec_desc}"
         if detalhe_extra_partes:
             detalhe_final += " | " + "; ".join(detalhe_extra_partes)
-        hdrs_red = redigir_cabecalhos_opsec(hdrs_interp)
-        cadeia = tuple([*etapas_anteriores, resumo_etapa]) if etapas_anteriores else ()
+        detalhe_final_limpo = redigir_texto_com_segredos(detalhe_final, segs_mem)
+        hdrs_red = tuple(
+            (hk, redigir_texto_com_segredos(hv, segs_mem))
+            for hk, hv in redigir_cabecalhos_opsec(hdrs_interp)
+        )
+        ep_limpo = redigir_texto_com_segredos(caminho_interp, segs_mem)
+        cadeia = tuple([*(redigir_texto_com_segredos(x, segs_mem) for x in etapas_anteriores), resumo_etapa_limpo]) if etapas_anteriores else ()
         prova = ProvaValidacaoVerificada(
             prova_id=f"decl_{ev_sha[:12]}",
             categoria_no=categoria_evidencia,
             vetor=vetor or spec_id,
             alvo=str(alvo),
             porta=int(porta),
-            endpoint=caminho_interp,
+            endpoint=ep_limpo,
             canary_redigido=amostra_red,
             canary_sha256=am_sha,
             evidencia_sha256=ev_sha,
             status_http=int(st),
             verificada=True,
-            detalhe=detalhe_final[:240],
+            detalhe=detalhe_final_limpo[:240],
             coletado_em=agora,
             porta_interna_alvo=0,
             metodo_http=str(metodo or "GET").upper(),
@@ -2094,7 +2774,7 @@ class ProbeRunner:
             usar_tls=bool(usar_tls),
         )
         _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=True, confirmada_tr=True, motivo_tr="prova_confirmada", ct_tr=ct_resp)
-        return True, prova, reqs_et, resumo_etapa
+        return True, prova, reqs_et, resumo_etapa_limpo
 
     def _executar_sonda_multistep(
         self,
@@ -2110,7 +2790,7 @@ class ProbeRunner:
         trace_execucoes: Optional[List[Dict[str, Any]]] = None,
         origem_sonda: str = "catalogo",
     ) -> Tuple[Tuple[ProvaValidacaoVerificada, ...], int, Dict[str, Any], Tuple[str, ...]]:
-        """Executa fluxo declarativo multi-step mantendo variáveis e cookies na `SessaoHTTPVerificacao`."""
+        """Executa fluxo declarativo multi-step mantendo variáveis, cookies e diffs inter-etapa na sessão."""
         sinais_tot: Dict[str, Any] = {
             "http_429": 0,
             "http_403": 0,
@@ -2121,74 +2801,123 @@ class ProbeRunner:
         erros: List[str] = []
         reqs = 0
 
-        # Expande contexto compartilhado por candidato quando `{api_endpoint}` / `{endpoint}` aparece nas etapas
         templates_str = " ".join(
             f"{et.path_template} {et.comparar_com_path}" for et in spec.etapas
         )
         contextos_exec: List[Mapping[str, Any]] = []
+        base_ctx = dict(contexto_alvo or {})
+        base_vars = dict(base_ctx.get("variaveis") or {}) if isinstance(base_ctx.get("variaveis"), Mapping) else {}
         if "{api_endpoint}" in templates_str:
             cands_api = _expandir_caminhos_sonda("{api_endpoint}", contexto_alvo, max_candidatos=4)
-            base_ctx = dict(contexto_alvo or {})
-            base_vars = dict(base_ctx.get("variaveis") or {}) if isinstance(base_ctx.get("variaveis"), Mapping) else {}
             for cand_r in cands_api:
                 ctx_i = dict(base_ctx)
                 v_i = dict(base_vars)
                 v_i["api_endpoint"] = cand_r
                 ctx_i["variaveis"] = v_i
                 contextos_exec.append(ctx_i)
+        elif "{idor_base}" in templates_str:
+            cands_idor = _expandir_caminhos_sonda("{idor_base}", contexto_alvo, max_candidatos=3)
+            for cand_id in cands_idor:
+                ctx_i = dict(base_ctx)
+                v_i = dict(base_vars)
+                v_i["idor_base"] = cand_id
+                ctx_i["variaveis"] = v_i
+                contextos_exec.append(ctx_i)
         else:
-            contextos_exec.append(dict(contexto_alvo or {}))
+            contextos_exec.append(base_ctx)
 
         if not contextos_exec:
             return (), 0, sinais_tot, ()
 
         for ctx_run in contextos_exec:
             resumos_et: List[str] = []
+            historico_etapas: Dict[str, Dict[str, Any]] = {}
             for idx_et, et in enumerate(spec.etapas):
-                caminhos_et = _expandir_caminhos_sonda(et.path_template, ctx_run, max_candidatos=1)
-                if not caminhos_et:
-                    break
-                ok_et, pv_et, n_req_et, resumo_et = self._executar_etapa_unica(
-                    spec_id=spec.id,
-                    spec_desc=spec.descricao,
-                    categoria_evidencia=spec.categoria_evidencia,
-                    vetor=spec.vetor or spec.id,
-                    metodo=et.metodo,
-                    caminho_tpl=caminhos_et[0],
-                    headers_raw=et.headers,
-                    body_json_raw=et.body_json,
-                    status_esperado=et.status_esperado,
-                    content_type_esperado=et.content_type_esperado,
-                    regex_corpo=et.regex_corpo,
-                    headers_esperados_presentes=et.headers_esperados_presentes,
-                    headers_esperados_ausentes=et.headers_esperados_ausentes,
-                    cookie_sem_flags=et.cookie_sem_flags,
-                    exigir_diferenca_soft404=et.exigir_diferenca_soft404,
-                    comparar_com_path=et.comparar_com_path,
-                    diff_esperado=et.diff_esperado,
-                    regras_extracao=et.extrair_variaveis,
-                    alvo=alvo,
-                    porta=porta,
-                    usar_tls=usar_tls,
-                    pausa=pausa,
-                    contexto_alvo=ctx_run,
-                    sess=sess,
-                    baseline_soft404=baseline_soft404,
-                    sinais_tot=sinais_tot,
-                    erros=erros,
-                    reqs_previos=reqs,
-                    gerar_prova=bool(et.gerar_prova),
-                    etapas_anteriores=tuple(resumos_et),
-                    trace_execucoes=trace_execucoes,
-                    origem_sonda=origem_sonda,
+                multi_cand_et = any(
+                    ph in et.path_template
+                    for ph in ("{query_param_prefix}", "{rota_403}", "{endpoint}", "{rota}")
                 )
-                reqs += n_req_et
-                if not ok_et:
+                max_cands_et = 4 if multi_cand_et else 1
+                cands_et_ctx: List[Tuple[str, Mapping[str, Any]]] = []
+                if "{rota_403}" in et.path_template:
+                    r403_cands = _expandir_caminhos_sonda("{rota_403}", ctx_run, max_candidatos=max_cands_et)
+                    for r403_v in r403_cands:
+                        ctx_c = dict(ctx_run)
+                        vars_c = dict(ctx_c.get("variaveis") or {}) if isinstance(ctx_c.get("variaveis"), Mapping) else {}
+                        vars_c["rota_403"] = r403_v
+                        ctx_c["variaveis"] = vars_c
+                        for exp_p in _expandir_caminhos_sonda(et.path_template, ctx_c, max_candidatos=1):
+                            cands_et_ctx.append((exp_p, ctx_c))
+                else:
+                    for exp_p in _expandir_caminhos_sonda(et.path_template, ctx_run, max_candidatos=max_cands_et):
+                        cands_et_ctx.append((exp_p, ctx_run))
+
+                if not cands_et_ctx:
+                    if getattr(et, "opcional", False) or getattr(et, "continuar_ao_falhar", False):
+                        continue
                     break
-                resumos_et.append(f"{idx_et + 1}:{resumo_et}")
-                if pv_et is not None:
-                    provas.append(pv_et)
-            if len(provas) >= 2:
+
+                ok_et_algum = False
+                ultimo_resumo = ""
+                manter_ck_eff = bool(getattr(spec, "manter_cookies", True)) and bool(getattr(et, "manter_cookies", True))
+                for cand_p, ctx_cand_eff in cands_et_ctx:
+                    ok_et, pv_et, n_req_et, resumo_et = self._executar_etapa_unica(
+                        spec_id=spec.id,
+                        spec_desc=spec.descricao,
+                        categoria_evidencia=spec.categoria_evidencia,
+                        vetor=spec.vetor or spec.id,
+                        metodo=et.metodo,
+                        caminho_tpl=cand_p,
+                        headers_raw=et.headers,
+                        body_json_raw=et.body_json,
+                        status_esperado=et.status_esperado,
+                        content_type_esperado=et.content_type_esperado,
+                        regex_corpo=et.regex_corpo,
+                        headers_esperados_presentes=et.headers_esperados_presentes,
+                        headers_esperados_ausentes=et.headers_esperados_ausentes,
+                        cookie_sem_flags=et.cookie_sem_flags,
+                        exigir_diferenca_soft404=et.exigir_diferenca_soft404,
+                        comparar_com_path=et.comparar_com_path,
+                        diff_esperado=et.diff_esperado,
+                        regras_extracao=et.extrair_variaveis,
+                        alvo=alvo,
+                        porta=porta,
+                        usar_tls=usar_tls,
+                        pausa=pausa,
+                        contexto_alvo=ctx_cand_eff,
+                        sess=sess,
+                        baseline_soft404=baseline_soft404,
+                        sinais_tot=sinais_tot,
+                        erros=erros,
+                        reqs_previos=reqs,
+                        gerar_prova=bool(et.gerar_prova),
+                        etapas_anteriores=tuple(resumos_et),
+                        trace_execucoes=trace_execucoes,
+                        origem_sonda=origem_sonda,
+                        body_form_raw=getattr(et, "body_form", None),
+                        body_raw_tpl=getattr(et, "body_raw", None),
+                        manter_cookies=manter_ck_eff,
+                        comparar_com_etapa=getattr(et, "comparar_com_etapa", "") or "",
+                        criterio_diferencial=getattr(et, "criterio_diferencial", None),
+                        historico_etapas=historico_etapas,
+                        etapa_nome=et.nome,
+                    )
+                    reqs += n_req_et
+                    if ok_et:
+                        ok_et_algum = True
+                        ultimo_resumo = resumo_et
+                    if pv_et is not None:
+                        provas.append(pv_et)
+                        if not multi_cand_et or len(provas) >= 4:
+                            break
+
+                if not ok_et_algum:
+                    if getattr(et, "continuar_ao_falhar", False) or getattr(et, "opcional", False):
+                        continue
+                    break
+                if ultimo_resumo:
+                    resumos_et.append(f"{idx_et + 1}:{ultimo_resumo}")
+            if len(provas) >= 4:
                 break
 
         return tuple(provas), reqs, sinais_tot, tuple(erros)
@@ -2208,7 +2937,7 @@ class ProbeRunner:
         origem_sonda: str = "catalogo",
     ) -> Tuple[Tuple[ProvaValidacaoVerificada, ...], int, Dict[str, Any], Tuple[str, ...]]:
         """Executa uma sonda declarativa JSON validada (simples ou multi-step) contra o alvo autorizado."""
-        sess = sessao if sessao is not None else SessaoHTTPVerificacao()
+        sess = sessao if sessao is not None else SessaoHTTPVerificacao(manter_cookies=bool(getattr(spec, "manter_cookies", True)))
         pausa = max(0.0, min(1.0, float(delay_s or 0.0)))
         if spec.etapas:
             return self._executar_sonda_multistep(
@@ -2270,6 +2999,10 @@ class ProbeRunner:
                 gerar_prova=True,
                 trace_execucoes=trace_execucoes,
                 origem_sonda=origem_sonda,
+                body_form_raw=getattr(spec, "body_form", None),
+                body_raw_tpl=getattr(spec, "body_raw", None),
+                manter_cookies=bool(getattr(spec, "manter_cookies", True)),
+                criterio_diferencial=getattr(spec, "criterio_diferencial", None),
             )
             reqs += n_req
             if pv is not None:
@@ -2292,7 +3025,7 @@ class ProbeRunner:
         baseline_soft404: Optional[BaselineSoft404] = None,
         trace_execucoes: Optional[List[Dict[str, Any]]] = None,
     ) -> ResultadoValidacaoControlada:
-        """Carrega o catálogo declarativo JSON e executa cada receita sob `PolicyEngine`."""
+        """Carrega o catálogo declarativo JSON e executa cada receita em sessão isolada sob `PolicyEngine`."""
         t0 = time.perf_counter()
         perm, mot_p, to_eff = self._avaliar_politica(alvo, int(porta))
         if not perm:
@@ -2321,7 +3054,8 @@ class ProbeRunner:
         if base_s404 is None and any(s.exigir_diferenca_soft404 for s in specs_eff):
             base_s404 = calibrar_baseline_soft404(alvo, int(porta), usar_tls=usar_tls, timeout_s=min(2.0, to_eff))
 
-        sess = sessao if sessao is not None else SessaoHTTPVerificacao()
+        sess_base = sessao if sessao is not None else SessaoHTTPVerificacao()
+        segredos_tot: set[str] = set(sess_base.segredos_em_memoria())
         provas_tot: List[ProvaValidacaoVerificada] = []
         sondas_ok: List[str] = []
         reqs_tot = 0
@@ -2333,6 +3067,7 @@ class ProbeRunner:
 
         for spec in specs_eff:
             orig_s = "sintetizada" if str(getattr(spec, "origem", "") or "") == "sintese_ollama" else "catalogo"
+            sess_spec = sess_base.clonar_limpa(manter_cookies=bool(getattr(spec, "manter_cookies", True)))
             pvs, n_reqs, sin, errs_s = self.executar_sonda(
                 spec,
                 alvo,
@@ -2340,11 +3075,12 @@ class ProbeRunner:
                 usar_tls=usar_tls,
                 delay_s=delay_s,
                 contexto_alvo=contexto_alvo,
-                sessao=sess,
+                sessao=sess_spec,
                 baseline_soft404=base_s404,
                 trace_execucoes=trace_execucoes,
                 origem_sonda=orig_s,
             )
+            segredos_tot.update(sess_spec.segredos_em_memoria())
             if n_reqs > 0:
                 sondas_exec += 1
             reqs_tot += n_reqs
@@ -2358,6 +3094,13 @@ class ProbeRunner:
                 if spec.id not in sondas_ok:
                     sondas_ok.append(spec.id)
 
+        if trace_execucoes is not None and segredos_tot:
+            for idx_t in range(len(trace_execucoes)):
+                trace_execucoes[idx_t] = redigir_estrutura_com_segredos(
+                    trace_execucoes[idx_t], segredos_tot, limite_str=200
+                )
+        erros_limpos = tuple(redigir_texto_com_segredos(e, segredos_tot) for e in erros_tot[:10])
+
         return ResultadoValidacaoControlada(
             alvo=alvo,
             porta=int(porta),
@@ -2370,7 +3113,7 @@ class ProbeRunner:
             waf_detectado=waf,
             armadilha_detectada=armadilha,
             duracao_ms=(time.perf_counter() - t0) * 1000.0,
-            erros=tuple(erros_tot[:10]),
+            erros=erros_limpos,
             sondas_executadas=sondas_exec,
             sondas_aprovadas=tuple(sondas_ok),
         )
@@ -2685,6 +3428,13 @@ def selecionar_alvos_prioritarios_sintese(
         else:
             _registrar("GET", rs, 72, "rota_403")
 
+    # (a2) Formulários HTML detectados (login/sessão)
+    for fm in (contexto_alvo.get("formularios", ()) or ()):
+        if isinstance(fm, Mapping):
+            act = str(fm.get("action") or "").strip()
+            met_f = str(fm.get("metodo") or "POST").strip().upper()
+            _registrar(met_f, act, 95 if fm.get("tem_password") else 78, "formulario_web")
+
     # (b) + (c) + (d) Endpoints JS agrupados por método HTTP
     eps_por_met = contexto_alvo.get("endpoints_js_por_metodo")
     if isinstance(eps_por_met, Mapping):
@@ -2760,22 +3510,22 @@ class SintetizadorSondasOllama:
 
     _SYSTEM_PROMPT_SINTESE: str = (
         "Engenheiro de verificacao HTTP/API (Regra 5). Proponha 1 ou 2 receitas JSON nao destrutivas "
-        "(postura, JSON, headers ou Response Diff) usando APENAS rotas reais de alvos_prioritarios, "
-        "sem duplicar ids_ja_existentes nem copiar o exemplo. "
+        "(postura, JSON, headers, body_form, manter_cookies ou Response Diff) usando APENAS rotas reais de alvos_prioritarios, "
+        "sem duplicar ids_ja_existentes nem copiar o exemplo. Suporta {{rand_email}}/{{rand_pass}}, body_form, manter_cookies, comparar_com_etapa e regex:/header:/cookie:. "
         "Responda EXCLUSIVAMENTE JSON COMPACTO em 1 unica linha sem indentacao.\n"
         'Exemplo 1 (simples): {"sondas":[{"id":"api_alvo_json","descricao":"Valida JSON em rota real",'
         '"categoria_evidencia":"POC_VALIDADA","vetor":"api_json_verificado","metodo":"GET",'
         '"path_template":"/ROTA_REAL_A","headers":{"Accept":"application/json"},'
         '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json",'
         '"regex_corpo":"\\"[a-zA-Z0-9_]+\\"\\s*:","exigir_diferenca_soft404":true}}]}\n'
-        'Exemplo 2 (multi-step): {"sondas":[{"id":"diff_alvo_api","descricao":"Extrai ID e valida diff",'
-        '"categoria_evidencia":"POC_VALIDADA","vetor":"api_diff_verificado","etapas":['
+        'Exemplo 2 (multi-step): {"sondas":[{"id":"diff_alvo_api","descricao":"Extrai ID/CSRF/token, envia body_form/cookies e valida diff",'
+        '"categoria_evidencia":"POC_VALIDADA","vetor":"api_diff_verificado","manter_cookies":true,"etapas":['
         '{"nome":"s1","metodo":"GET","path_template":"/ROTA_REAL_B","headers":{"Accept":"application/json"},'
         '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json"},'
         '"extrair_variaveis":[{"nome":"rid","fonte":"json","expressao":"data.0.id","obrigatoria":true}],"gerar_prova":false},'
         '{"nome":"s2","metodo":"GET","path_template":"/ROTA_REAL_B/{{rid}}","headers":{"Accept":"application/json"},'
         '"criterios":{"status_esperado":[200],"content_type_esperado":"application/json",'
-        '"comparar_com_path":"/ROTA_REAL_B/999999","diff_esperado":"DIFERENTE","exigir_diferenca_soft404":true},"gerar_prova":true}]}]}'
+        '"comparar_com_path":"/ROTA_REAL_B/999999","comparar_com_etapa":"s1","diff_esperado":"DIFERENTE","exigir_diferenca_soft404":true},"gerar_prova":true}]}]}'
     )
 
     def __init__(
@@ -2922,7 +3672,7 @@ class SintetizadorSondasOllama:
             return ("{" in sem_duplas) or ("}" in sem_duplas)
 
         etapas_chk: Sequence[Any] = spec.etapas if spec.etapas else (spec,)
-        vars_definidas: set[str] = set()
+        vars_definidas: set[str] = set(_VARIAVEIS_EFEMERAS_INTERNAS)
         for et in etapas_chk:
             p_tpl = str(getattr(et, "path_template", "") or "")
             p_cmp = str(getattr(et, "comparar_com_path", "") or "")
@@ -2934,6 +3684,12 @@ class SintetizadorSondasOllama:
             b_js = getattr(et, "body_json", None)
             if b_js is not None:
                 textos_et.append(json.dumps(b_js, ensure_ascii=False))
+            b_fm = getattr(et, "body_form", None)
+            if b_fm is not None:
+                textos_et.append(json.dumps(b_fm, ensure_ascii=False))
+            b_rw = getattr(et, "body_raw", None)
+            if b_rw is not None:
+                textos_et.append(str(b_rw))
             for txt_e in textos_et:
                 for vn in _vars_usadas(txt_e):
                     if vn not in vars_definidas:
@@ -2942,7 +3698,10 @@ class SintetizadorSondasOllama:
                             "use rota literal iniciada por '/' de alvos_prioritarios"
                         )
             for reg in (getattr(et, "extrair_variaveis", ()) or ()):
-                vars_definidas.add(str(reg.nome))
+                nm_reg = str(reg.nome)
+                vars_definidas.add(nm_reg)
+                if nm_reg in ("own_id", "own_bid"):
+                    vars_definidas.add("alt_id")
         return None
 
     @staticmethod
@@ -3661,6 +4420,7 @@ class ValidadorControlado:
                                     "motivo": "retida_murphy_opsec",
                                     "content_type": "",
                                     "assinatura_estrutural": sig_est.chave,
+                                    "usa_autenticacao": bool(sig_est.usa_autenticacao),
                                     "b_nov": float(pont_ny["b_nov"]),
                                     "score_cand": float(pont_ny["score_cand"]),
                                     "decisao_murphy": dec_murphy,
@@ -3672,6 +4432,7 @@ class ValidadorControlado:
                                 "sonda_id": sp_sint.id,
                                 "assinatura_estrutural": sig_est.chave,
                                 "assinatura_campos": sig_est.to_dict(),
+                                "usa_autenticacao": bool(sig_est.usa_autenticacao),
                                 "r_beta": float(pont_ny["r_beta"]),
                                 "b_nov": float(pont_ny["b_nov"]),
                                 "prob_det_murphy": float(pont_ny["prob_det_murphy"]),
@@ -3687,6 +4448,7 @@ class ValidadorControlado:
                         continue
 
                     idx_tr_antes = len(trace_probes)
+                    sess_sint = sess_eff.clonar_limpa(manter_cookies=bool(getattr(sp_sint, "manter_cookies", True)))
                     pvs_s, n_reqs_s, sin_s, errs_sp = runner.executar_sonda(
                         sp_sint,
                         alvo,
@@ -3694,25 +4456,30 @@ class ValidadorControlado:
                         usar_tls=usar_tls,
                         delay_s=delay_cand,
                         contexto_alvo=contexto_dossie,
-                        sessao=sess_eff,
+                        sessao=sess_sint,
                         baseline_soft404=base_s404,
                         trace_execucoes=trace_probes,
                         origem_sonda="sintetizada",
                     )
+                    segs_sess_s = sess_sint.segredos_em_memoria()
                     novos_tr = trace_probes[idx_tr_antes:]
                     negada_politica_s = False
                     ultimo_st_s = 0
-                    for item_tr in novos_tr:
+                    for idx_nt, item_tr in enumerate(novos_tr):
                         item_tr["assinatura_estrutural"] = sig_est.chave
+                        item_tr["usa_autenticacao"] = bool(sig_est.usa_autenticacao)
                         item_tr["b_nov"] = float(pont_ny["b_nov"])
                         item_tr["score_cand"] = float(pont_ny["score_cand"])
                         item_tr["decisao_murphy"] = dec_murphy
                         item_tr["perfil_murphy"] = perf_murphy
+                        novos_tr[idx_nt] = redigir_estrutura_com_segredos(item_tr, segs_sess_s, limite_str=200)
                         if str(item_tr.get("motivo") or "") in ("politica_negada", "diff_politica_negada"):
                             negada_politica_s = True
                         st_tr_i = int(item_tr.get("status_http", 0) or 0)
                         if st_tr_i > 0:
                             ultimo_st_s = st_tr_i
+                    if segs_sess_s:
+                        trace_probes[idx_tr_antes:] = novos_tr
 
                     if n_reqs_s > 0:
                         sondas_exec += 1
@@ -3774,6 +4541,7 @@ class ValidadorControlado:
                             "sonda_id": sp_sint.id,
                             "assinatura_estrutural": sig_est.chave,
                             "assinatura_campos": sig_est.to_dict(),
+                            "usa_autenticacao": bool(sig_est.usa_autenticacao),
                             "r_beta": float(pont_ny["r_beta"]),
                             "b_nov": float(pont_ny["b_nov"]),
                             "prob_det_murphy": float(pont_ny["prob_det_murphy"]),
@@ -3794,7 +4562,9 @@ class ValidadorControlado:
             trace_base_sint["conselho_candidatas"] = conselho_trace[:10]
             trace_base_sint["memoria_negativa_sessao"] = list(mem_neg_final)
             trace_base_sint["resultado_probes"] = trace_probes[:40]
-            trace_sint_final = redigir_estrutura_opsec(trace_base_sint, limite_str=1000)
+            trace_sint_final = redigir_estrutura_com_segredos(
+                trace_base_sint, sess_eff.segredos_em_memoria(), limite_str=1000
+            )
 
         return ResultadoValidacaoControlada(
             alvo=alvo,
