@@ -40,6 +40,8 @@ PRIOR_RECOMPENSA_AUTO_NYTHRAL: float = 0.15
 TIMEOUT_TETO_AUTO_PADRAO_S: float = 35.0
 TIMEOUT_TETO_AUTO_FULLSCAN_S: float = 65.0
 ALPHA_LINUCB_PADRAO: float = 0.35
+BONUS_NOVIDADE_SONDA_NYTHRAL: float = 0.25
+LAMBDA_OPSEC_SONDA_PADRAO: float = 0.35
 _FLAGS_BASE_NAO_PENALIZAR_TIMEOUT = frozenset({"-sT", "-Pn", "-n", "-v", "-i", "-sS"})
 _FLAGS_BASE_NAO_PENALIZAR_COLATERAL = frozenset({"-sT", "-Pn", "-T4", "-T3", "-sS"})
 
@@ -160,6 +162,71 @@ class RecomendacaoFerramentaNythral:
     usos: int
     penalidade_flags: float
     motivo: str
+
+
+def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[str, Any]]:
+    """
+    Normaliza uma assinatura estrutural agnóstica de alvo (ADR-037 / Regra 5):
+    `(metodo, eh_multistep, usa_response_diff, usa_extracao_var, tipo_criterio, classe_rota)`.
+    Retorna `(assinatura_chave, campos_dict)`.
+    """
+    metodo = "GET"
+    eh_multistep = False
+    usa_response_diff = False
+    usa_extracao_var = False
+    tipo_criterio = "status_only"
+    classe_rota = "colecao_ou_raiz"
+
+    if hasattr(assinatura, "como_tupla") and callable(assinatura.como_tupla):
+        assinatura = assinatura.como_tupla()
+
+    if isinstance(assinatura, str):
+        partes = [p.strip() for p in assinatura.split("|") if p.strip()]
+        if partes:
+            metodo = partes[0].upper()
+        for tok in partes[1:]:
+            if tok.startswith("ms="):
+                eh_multistep = tok[3:] in ("1", "true", "True")
+            elif tok.startswith("diff="):
+                usa_response_diff = tok[5:] in ("1", "true", "True")
+            elif tok.startswith("ext="):
+                usa_extracao_var = tok[4:] in ("1", "true", "True")
+            elif tok.startswith("crit="):
+                tipo_criterio = tok[5:].strip().lower() or "status_only"
+            elif tok.startswith("rota="):
+                classe_rota = tok[5:].strip().lower() or "colecao_ou_raiz"
+    elif isinstance(assinatura, Mapping):
+        metodo = str(assinatura.get("metodo", "GET") or "GET").strip().upper()
+        eh_multistep = bool(assinatura.get("eh_multistep", False))
+        usa_response_diff = bool(assinatura.get("usa_response_diff", False))
+        usa_extracao_var = bool(assinatura.get("usa_extracao_var", False))
+        tipo_criterio = str(assinatura.get("tipo_criterio", "status_only") or "status_only").strip().lower()
+        classe_rota = str(assinatura.get("classe_rota", "colecao_ou_raiz") or "colecao_ou_raiz").strip().lower()
+    elif isinstance(assinatura, (tuple, list)) and len(assinatura) >= 6:
+        metodo = str(assinatura[0] or "GET").strip().upper()
+        eh_multistep = bool(assinatura[1])
+        usa_response_diff = bool(assinatura[2])
+        usa_extracao_var = bool(assinatura[3])
+        tipo_criterio = str(assinatura[4] or "status_only").strip().lower()
+        classe_rota = str(assinatura[5] or "colecao_ou_raiz").strip().lower()
+
+    if metodo not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"):
+        metodo = "GET"
+    tipo_criterio = re.sub(r"[^a-z0-9_+-]+", "_", tipo_criterio).strip("_")[:40] or "status_only"
+    classe_rota = re.sub(r"[^a-z0-9_+-]+", "_", classe_rota).strip("_")[:40] or "colecao_ou_raiz"
+    chave = (
+        f"{metodo}|ms={1 if eh_multistep else 0}|diff={1 if usa_response_diff else 0}"
+        f"|ext={1 if usa_extracao_var else 0}|crit={tipo_criterio}|rota={classe_rota}"
+    )
+    campos = {
+        "metodo": metodo,
+        "eh_multistep": eh_multistep,
+        "usa_response_diff": usa_response_diff,
+        "usa_extracao_var": usa_extracao_var,
+        "tipo_criterio": tipo_criterio,
+        "classe_rota": classe_rota,
+    }
+    return chave, campos
 
 
 def _identidade(d: int, escala: float = 1.0) -> List[List[float]]:
@@ -501,6 +568,7 @@ class MotorMLFerramentasNythral:
         self._lock = threading.RLock()
         self._receitas: Dict[str, ReceitaFerramentaML] = {}
         self._penalidades_flag: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._sondas_padroes: Dict[str, Dict[str, Any]] = {}
 
         if self.db_gateway is not None:
             self._garantir_tabelas()
@@ -551,12 +619,31 @@ class MotorMLFerramentasNythral:
                 "CREATE INDEX IF NOT EXISTS idx_ml_nythral_ferr_ativa "
                 "ON ml_nythral_receitas(ferramenta, ativa)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ml_nythral_sondas_padroes (
+                    assinatura_chave    TEXT PRIMARY KEY,
+                    metodo              TEXT NOT NULL,
+                    eh_multistep        INTEGER NOT NULL DEFAULT 0,
+                    usa_response_diff   INTEGER NOT NULL DEFAULT 0,
+                    usa_extracao_var    INTEGER NOT NULL DEFAULT 0,
+                    tipo_criterio       TEXT NOT NULL,
+                    classe_rota         TEXT NOT NULL,
+                    n_exec              INTEGER NOT NULL DEFAULT 0,
+                    k_provas            INTEGER NOT NULL DEFAULT 0,
+                    n_erros_esquema     INTEGER NOT NULL DEFAULT 0,
+                    n_negacoes_politica INTEGER NOT NULL DEFAULT 0,
+                    ultimo_status_http  INTEGER NOT NULL DEFAULT 0,
+                    atualizado_em       TEXT NOT NULL
+                )
+                """
+            )
 
     def _carregar_do_banco(self) -> None:
         if self.db_gateway is None:
             return
 
-        def _ler(conn: sqlite3.Connection) -> Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]]]:
+        def _ler(conn: sqlite3.Connection) -> Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]], List[Tuple[Any, ...]]]:
             r_rows = conn.execute(
                 """
                 SELECT receita_id, ferramenta, args_json, timeout_sugerido_s, prerequisitos_json,
@@ -571,9 +658,24 @@ class MotorMLFerramentasNythral:
                 FROM ml_nythral_flag_penalidades
                 """
             ).fetchall()
-            return r_rows, p_rows
+            tabs_exist = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "ml_nythral_sondas_padroes" in tabs_exist:
+                s_rows = conn.execute(
+                    """
+                    SELECT assinatura_chave, metodo, eh_multistep, usa_response_diff, usa_extracao_var,
+                           tipo_criterio, classe_rota, n_exec, k_provas, n_erros_esquema,
+                           n_negacoes_politica, ultimo_status_http, atualizado_em
+                    FROM ml_nythral_sondas_padroes
+                    """
+                ).fetchall()
+            else:
+                s_rows = []
+            return r_rows, p_rows, s_rows
 
-        r_rows, p_rows = self.db_gateway.executar_leitura(_ler)
+        r_rows, p_rows, s_rows = self.db_gateway.executar_leitura(_ler)
         with self._lock:
             self._receitas.clear()
             for r in r_rows:
@@ -613,6 +715,27 @@ class MotorMLFerramentasNythral:
                     "penalidade": float(p[5] or 0.0),
                     "ultima_causa": str(p[6] or ""),
                     "atualizado_em": str(p[7] or ""),
+                }
+
+            self._sondas_padroes.clear()
+            for sp in s_rows:
+                chave_s = str(sp[0] or "").strip()
+                if not chave_s:
+                    continue
+                self._sondas_padroes[chave_s] = {
+                    "assinatura_chave": chave_s,
+                    "metodo": str(sp[1] or "GET").upper(),
+                    "eh_multistep": bool(int(sp[2] or 0)),
+                    "usa_response_diff": bool(int(sp[3] or 0)),
+                    "usa_extracao_var": bool(int(sp[4] or 0)),
+                    "tipo_criterio": str(sp[5] or "status_only"),
+                    "classe_rota": str(sp[6] or "colecao_ou_raiz"),
+                    "n_exec": max(0, int(sp[7] or 0)),
+                    "k_provas": max(0, int(sp[8] or 0)),
+                    "n_erros_esquema": max(0, int(sp[9] or 0)),
+                    "n_negacoes_politica": max(0, int(sp[10] or 0)),
+                    "ultimo_status_http": int(sp[11] or 0),
+                    "atualizado_em": str(sp[12] or ""),
                 }
 
     def _garantir_seeds(self) -> None:
@@ -708,6 +831,143 @@ class MotorMLFerramentasNythral:
                     str(meta.get("atualizado_em", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))),
                 ),
             )
+
+    def _persistir_sonda_padrao(self, chave: str, meta: Mapping[str, Any]) -> None:
+        if self.db_gateway is None:
+            return
+        with self.db_gateway.transacao_escrita() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO ml_nythral_sondas_padroes (
+                    assinatura_chave, metodo, eh_multistep, usa_response_diff, usa_extracao_var,
+                    tipo_criterio, classe_rota, n_exec, k_provas, n_erros_esquema,
+                    n_negacoes_politica, ultimo_status_http, atualizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(chave),
+                    str(meta.get("metodo", "GET")).upper(),
+                    1 if meta.get("eh_multistep") else 0,
+                    1 if meta.get("usa_response_diff") else 0,
+                    1 if meta.get("usa_extracao_var") else 0,
+                    str(meta.get("tipo_criterio", "status_only")),
+                    str(meta.get("classe_rota", "colecao_ou_raiz")),
+                    max(0, int(meta.get("n_exec", 0) or 0)),
+                    max(0, int(meta.get("k_provas", 0) or 0)),
+                    max(0, int(meta.get("n_erros_esquema", 0) or 0)),
+                    max(0, int(meta.get("n_negacoes_politica", 0) or 0)),
+                    int(meta.get("ultimo_status_http", 0) or 0),
+                    str(meta.get("atualizado_em") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                ),
+            )
+
+    def pontuar_candidata_sonda(
+        self,
+        assinatura: Any,
+        prob_det_murphy: float = 0.0,
+        *,
+        lambda_opsec: float = LAMBDA_OPSEC_SONDA_PADRAO,
+    ) -> Dict[str, Any]:
+        """
+        Pontua uma sonda declarativa candidata por assinatura estrutural (ADR-037 / Regra 5):
+        - Taxa empírica Beta-Bernoulli: `R_beta = (k_provas + 1) / (n_exec + 2)`
+        - Bônus de curiosidade estrutural: `B_nov = 0.25` quando `n_exec == 0`, zerado para `0.0` após 1ª execução
+        - Modulação de furtividade da Murphy: `- lambda_opsec * prob_det_murphy`
+        """
+        chave, campos = normalizar_assinatura_estrutural_sonda(assinatura)
+        with self._lock:
+            meta = self._sondas_padroes.get(chave)
+            n_exec = int(meta.get("n_exec", 0) or 0) if meta is not None else 0
+            k_provas = int(meta.get("k_provas", 0) or 0) if meta is not None else 0
+            n_err_esq = int(meta.get("n_erros_esquema", 0) or 0) if meta is not None else 0
+            n_neg_pol = int(meta.get("n_negacoes_politica", 0) or 0) if meta is not None else 0
+
+        r_beta = (float(k_provas) + 1.0) / (float(n_exec) + 2.0)
+        b_nov = BONUS_NOVIDADE_SONDA_NYTHRAL if n_exec == 0 else 0.0
+        p_det = max(0.0, min(1.0, float(prob_det_murphy or 0.0)))
+        lam = max(0.0, float(lambda_opsec))
+        pen_opsec = lam * p_det
+        score_cand = round(r_beta + b_nov - pen_opsec, 4)
+        return {
+            "assinatura_chave": chave,
+            "assinatura": dict(campos),
+            "n_exec": n_exec,
+            "k_provas": k_provas,
+            "n_erros_esquema": n_err_esq,
+            "n_negacoes_politica": n_neg_pol,
+            "r_beta": round(r_beta, 4),
+            "b_nov": round(b_nov, 4),
+            "prob_det_murphy": round(p_det, 4),
+            "penalidade_opsec": round(pen_opsec, 4),
+            "score_cand": score_cand,
+        }
+
+    def registrar_resultado_sonda_padrao(
+        self,
+        assinatura: Any,
+        *,
+        prova_confirmada: bool = False,
+        erro_esquema: bool = False,
+        negacao_politica: bool = False,
+        status_http: int = 0,
+    ) -> Dict[str, Any]:
+        """
+        Atualiza estatísticas empíricas da assinatura estrutural em `ml_nythral_sondas_padroes`:
+        - Execução válida sem prova (`prova_confirmada=False`): incrementa `n_exec` sem punição extra,
+          zerando explicitamente `B_nov` para evitar insistência infinita no mesmo padrão.
+        - Prova confirmada SHA-256 (`prova_confirmada=True`): incrementa `n_exec` e `k_provas`.
+        - Erro de esquema / negação de política: contabiliza em colunas próprias sem inflar `k_provas`.
+        """
+        chave, campos = normalizar_assinatura_estrutural_sonda(assinatura)
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            meta = self._sondas_padroes.get(chave)
+            if meta is None:
+                meta = {
+                    "assinatura_chave": chave,
+                    **campos,
+                    "n_exec": 0,
+                    "k_provas": 0,
+                    "n_erros_esquema": 0,
+                    "n_negacoes_politica": 0,
+                    "ultimo_status_http": 0,
+                    "atualizado_em": agora,
+                }
+                self._sondas_padroes[chave] = meta
+            if erro_esquema:
+                meta["n_erros_esquema"] = int(meta.get("n_erros_esquema", 0)) + 1
+            elif negacao_politica:
+                meta["n_negacoes_politica"] = int(meta.get("n_negacoes_politica", 0)) + 1
+                meta["n_exec"] = int(meta.get("n_exec", 0)) + 1
+            else:
+                meta["n_exec"] = int(meta.get("n_exec", 0)) + 1
+                if prova_confirmada:
+                    meta["k_provas"] = int(meta.get("k_provas", 0)) + 1
+            if int(status_http or 0) > 0:
+                meta["ultimo_status_http"] = int(status_http)
+            meta["atualizado_em"] = agora
+            self._persistir_sonda_padrao(chave, meta)
+            n_exec = int(meta["n_exec"])
+            k_provas = int(meta["k_provas"])
+            return {
+                **dict(meta),
+                "r_beta": round((float(k_provas) + 1.0) / (float(n_exec) + 2.0), 4),
+                "b_nov": BONUS_NOVIDADE_SONDA_NYTHRAL if n_exec == 0 else 0.0,
+            }
+
+    def listar_padroes_sondas(self) -> List[Dict[str, Any]]:
+        """Lista assinaturas estruturais registradas em `ml_nythral_sondas_padroes`."""
+        with self._lock:
+            itens = [
+                {
+                    **dict(meta),
+                    "r_beta": round((float(meta.get("k_provas", 0)) + 1.0) / (float(meta.get("n_exec", 0)) + 2.0), 4),
+                    "b_nov": BONUS_NOVIDADE_SONDA_NYTHRAL if int(meta.get("n_exec", 0)) == 0 else 0.0,
+                }
+                for meta in self._sondas_padroes.values()
+            ]
+        itens.sort(key=lambda d: (-float(d["r_beta"]), -int(d["k_provas"]), str(d["assinatura_chave"])))
+        return itens
 
     def _calcular_penalidade_flags(
         self,
@@ -1033,6 +1293,7 @@ class MotorMLFerramentasNythral:
         esquemas_invalidos: int = 0,
         provas_declarativas_verificadas: int = 0,
         provas_sintetizadas_ineditas: int = 0,
+        hipotese_exploratoria_valida: bool = False,
     ) -> float:
         """Calcula recompensa empírica R_nythral em [-1.0, +1.0]."""
         causa_u = str(causa or "").upper()
@@ -1048,7 +1309,9 @@ class MotorMLFerramentasNythral:
         if validacao_sem_provas:
             if n_esq_inv > 0:
                 return -0.25
-            return -0.20 if redundante else -0.10
+            if redundante:
+                return -0.20
+            return 0.0 if hipotese_exploratoria_valida else -0.10
         if redundante and int(evidencias_novas) <= 0:
             return -0.15
         base = 0.35
@@ -1234,6 +1497,7 @@ class MotorMLFerramentasNythral:
         esquemas_invalidos: int = 0,
         provas_declarativas_verificadas: int = 0,
         provas_sintetizadas_ineditas: int = 0,
+        hipotese_exploratoria_valida: bool = False,
     ) -> Dict[str, Any]:
         """
         Atualiza LinUCB via Sherman-Morrison + penalidades de flag e promove receitas
@@ -1256,6 +1520,7 @@ class MotorMLFerramentasNythral:
             esquemas_invalidos=esquemas_invalidos,
             provas_declarativas_verificadas=provas_declarativas_verificadas,
             provas_sintetizadas_ineditas=provas_sintetizadas_ineditas,
+            hipotese_exploratoria_valida=hipotese_exploratoria_valida,
         )
         sucesso = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
         x = ctx.como_vetor()
@@ -1448,6 +1713,7 @@ class MotorMLFerramentasNythral:
             "total_execucoes_aprendidas": total_usos,
             "taxa_sucesso_global": round(total_suc / total_usos, 4) if total_usos > 0 else 0.0,
             "penalidades_flags_ativas": pen_ativas,
+            "padroes_sondas_aprendidos": len(self._sondas_padroes),
             "top_receitas": [r.to_summary_dict() for r in top],
         }
 
@@ -1529,10 +1795,14 @@ class MotorMLFerramentasNythral:
                     }
                     for (f_k, fl, tag), meta in sorted(self._penalidades_flag.items())
                 ],
+                "sondas_padroes": [
+                    dict(meta)
+                    for _, meta in sorted(self._sondas_padroes.items())
+                ],
             }
 
     def restaurar_estado_snapshot(self, snap: Mapping[str, Any]) -> None:
-        """Restaura atomicamente receitas LinUCB e penalidades a partir de um snapshot WAL."""
+        """Restaura atomicamente receitas LinUCB, penalidades e padrões de sondas a partir de um snapshot WAL."""
         with self._lock:
             self._receitas.clear()
             for item in snap.get("receitas") or ():
@@ -1564,23 +1834,43 @@ class MotorMLFerramentasNythral:
                     "ultima_causa": str(p_it.get("ultima_causa", "")),
                     "atualizado_em": str(p_it.get("atualizado_em", "")),
                 }
+            self._sondas_padroes.clear()
+            for s_it in snap.get("sondas_padroes") or ():
+                chave_s, campos_s = normalizar_assinatura_estrutural_sonda(
+                    s_it.get("assinatura_chave") or s_it
+                )
+                self._sondas_padroes[chave_s] = {
+                    "assinatura_chave": chave_s,
+                    **campos_s,
+                    "n_exec": max(0, int(s_it.get("n_exec", 0) or 0)),
+                    "k_provas": max(0, int(s_it.get("k_provas", 0) or 0)),
+                    "n_erros_esquema": max(0, int(s_it.get("n_erros_esquema", 0) or 0)),
+                    "n_negacoes_politica": max(0, int(s_it.get("n_negacoes_politica", 0) or 0)),
+                    "ultimo_status_http": int(s_it.get("ultimo_status_http", 0) or 0),
+                    "atualizado_em": str(s_it.get("atualizado_em", "")),
+                }
             if self.db_gateway is not None:
                 with self.db_gateway.transacao_escrita() as conn:
                     conn.execute("DELETE FROM ml_nythral_receitas")
                     conn.execute("DELETE FROM ml_nythral_flag_penalidades")
+                    conn.execute("DELETE FROM ml_nythral_sondas_padroes")
                 for rec in self._receitas.values():
                     self._persistir_receita(rec)
                 for (f_k, fl, tag), meta in self._penalidades_flag.items():
                     self._persistir_penalidade(f_k, fl, tag, meta)
+                for chave_s, meta_s in self._sondas_padroes.items():
+                    self._persistir_sonda_padrao(chave_s, meta_s)
 
     def resetar(self) -> None:
         with self._lock:
             self._receitas.clear()
             self._penalidades_flag.clear()
+            self._sondas_padroes.clear()
             if self.db_gateway is not None:
                 with self.db_gateway.transacao_escrita() as conn:
                     conn.execute("DELETE FROM ml_nythral_receitas")
                     conn.execute("DELETE FROM ml_nythral_flag_penalidades")
+                    conn.execute("DELETE FROM ml_nythral_sondas_padroes")
         self._garantir_seeds()
 
 

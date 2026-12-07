@@ -1044,42 +1044,74 @@ class DespachanteCirurgico:
         }
         specs_cat, _ = carregar_catalogo_sondas(self.diretorio_sondas)
         base_s404 = calibrar_baseline_soft404(host, int(porta_eff), usar_tls=usar_tls, timeout_s=min(2.0, to_eff))
+        from Core.validacao_controlada import avaliar_conselho_sondas_declarativas, extrair_memoria_negativa_probes
+
+        ja_falhou_ini = [f"GET {rota}:{st_obs}"] if st_obs in (401, 403, 404, 405) else []
         sint = SintetizadorSondasOllama(
             ollama_host=self.ollama_host,
             ollama_porta=self.ollama_porta,
             modelo=self.resolver_modelo_leve(),
             keep_alive=self.keep_alive,
             auto_selecionar_modelo=False,
+            modo_divergente=True,
         )
         specs_prop, n_inv, errs_sint = sint.propor_sondas(
             contexto_pontual,
             ids_existentes=[s.id for s in specs_cat],
-            max_sondas=1,
-            timeout_s=self.timeout_sintese_s,
+            memoria_negativa=ja_falhou_ini,
+            max_sondas=2,
+            timeout_s=max(40.0, float(self.timeout_sintese_s)),
+            modo_divergente=True,
         )
 
         trace_probes: List[Dict[str, Any]] = []
         provas_conf: List[Dict[str, Any]] = []
-        for sp in specs_prop:
+        conselho_pontual: List[Dict[str, Any]] = []
+        cands_p = avaliar_conselho_sondas_declarativas(specs_prop, host)
+        for cand_p in cands_p:
+            sp = cand_p["spec"]
+            sig_p = cand_p["sig"]
+            pont_p = cand_p["pontuacao"]
+            idx_tp = len(trace_probes)
             pvs, _, _, _ = runner.executar_sonda(
                 sp,
                 host,
                 int(porta_eff),
                 usar_tls=usar_tls,
+                delay_s=float(cand_p["delay_s_murphy"]),
                 contexto_alvo=contexto_pontual,
                 sessao=sess,
                 baseline_soft404=base_s404,
                 trace_execucoes=trace_probes,
                 origem_sonda="sintetizada",
             )
+            for item_tp in trace_probes[idx_tp:]:
+                item_tp["assinatura_estrutural"] = sig_p.chave
+                item_tp["b_nov"] = float(pont_p["b_nov"])
+                item_tp["decisao_murphy"] = str(cand_p["decisao_murphy"])
             for pv in pvs:
                 pv_d = pv.to_dict()
                 pv_d["curl_redigido"] = _montar_comando_curl_reproducao(pv_d, host)
                 provas_conf.append(pv_d)
+            persist_ok = False
             if pvs and persistir_sintetizadas:
                 from Core.validacao_controlada import persistir_sonda_sintetizada
 
                 persistir_sonda_sintetizada(sp, diretorio=self.diretorio_sondas)
+                persist_ok = True
+            conselho_pontual.append(
+                {
+                    "sonda_id": sp.id,
+                    "assinatura_estrutural": sig_p.chave,
+                    "r_beta": float(pont_p["r_beta"]),
+                    "b_nov": float(pont_p["b_nov"]),
+                    "score_cand": float(pont_p["score_cand"]),
+                    "decisao_murphy": str(cand_p["decisao_murphy"]),
+                    "confirmada": bool(pvs),
+                    "persistida": persist_ok,
+                }
+            )
+        mem_neg_p = list(extrair_memoria_negativa_probes(trace_probes, limite=6))
 
         curl_obs = _montar_comando_curl_reproducao(
             {
@@ -1135,7 +1167,13 @@ class DespachanteCirurgico:
                 "curl_redigido": curl_final,
                 "provas_verificadas": provas_conf,
                 "resultado_probes": trace_probes[:10],
-                "trace_sintetizador": dict(sint.ultimo_trace_sintese),
+                "conselho_candidatas": conselho_pontual,
+                "memoria_negativa_sessao": mem_neg_p,
+                "trace_sintetizador": {
+                    **dict(sint.ultimo_trace_sintese),
+                    "conselho_candidatas": conselho_pontual,
+                    "memoria_negativa_sessao": mem_neg_p,
+                },
                 "erros_sintese": list(errs_sint)[:5],
             },
             limite_str=360,

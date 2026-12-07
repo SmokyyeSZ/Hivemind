@@ -4604,8 +4604,11 @@ class ProcessadorSoberanoMotherMind:
                     modelo_fallback=modelo_ativo,
                     keep_alive="10m",
                     auto_selecionar_modelo=True,
+                    modo_divergente=True,
                 )
 
+        nyth_ml_v = coord_triade._obter_nythral_ml() if coord_triade is not None else None
+        murphy_ml_v = coord_triade._obter_murphy_ml() if coord_triade is not None else None
         portas_verificadas = 0
         for (proto_e, porta_e), ep in sorted(mapa_endpoints_ext.items()):
             if portas_verificadas >= 3 or proto_e != "tcp":
@@ -4629,6 +4632,10 @@ class ProcessadorSoberanoMotherMind:
                 executar_sondas_declarativas=True,
                 sintetizador_llm=sint_llm,
                 persistir_sintetizadas=True,
+                nythral_ml=nyth_ml_v,
+                murphy_ml=murphy_ml_v,
+                modo_divergente_sintese=True,
+                postura_missao=postura_missao,
             )
             if not res_v.permitido_politica:
                 continue
@@ -4657,7 +4664,13 @@ class ProcessadorSoberanoMotherMind:
             if log_op is not None and hasattr(log_op, "registrar_validacao_declarativa") and res_v.trace_sintetizador:
                 log_op.registrar_validacao_declarativa(alvo=alvo_missao, porta=int(porta_e), resumo=self._obter_telemetria_declarativa_alvo(alvo_missao) or {}, trace_sintetizador=res_v.trace_sintetizador)
             # Não penaliza a sessão na Yuki/Nythral quando o sintetizador local está indisponível sem erros de esquema
-            tem_sinal_ml = bool(res_v.sondas_aprovadas) or (
+            eh_expl_limpa = bool(
+                res_v.sondas_sintetizadas_geradas > 0
+                and res_v.total_provas_verificadas == 0
+                and res_v.esquemas_invalidos == 0
+                and not res_v.sintetizador_indisponivel
+            )
+            tem_sinal_ml = bool(res_v.sondas_aprovadas) or eh_expl_limpa or (
                 res_v.esquemas_invalidos > 0 and not res_v.sintetizador_indisponivel
             )
             if coord_triade is not None and tem_sinal_ml:
@@ -4684,6 +4697,7 @@ class ProcessadorSoberanoMotherMind:
                             provas_sintetizadas_ineditas=n_sint_ined,
                             esquemas_invalidos=res_v.esquemas_invalidos,
                             logger_operacional=log_op,
+                            hipotese_exploratoria_valida=eh_expl_limpa,
                         )
                 except (ValueError, RuntimeError, AttributeError) as exc_mlv:
                     logger.debug("[CONSOLE-SOBERANO] Feedback ML ProbeRunner ignorado: %s", exc_mlv)

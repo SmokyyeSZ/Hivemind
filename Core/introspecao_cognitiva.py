@@ -635,9 +635,47 @@ def _reconstruir_narrativa_eventos(
             "status_http": int(p.get("status_http", 0) or 0),
             "confirmada": bool(p.get("confirmada", False)),
             "motivo": str(p.get("motivo") or ""),
+            **(
+                {"assinatura_estrutural": str(p["assinatura_estrutural"])}
+                if p.get("assinatura_estrutural")
+                else {}
+            ),
+            **(
+                {"b_nov": round(float(p["b_nov"]), 4)}
+                if isinstance(p.get("b_nov"), (int, float))
+                else {}
+            ),
+            **(
+                {"decisao_murphy": str(p["decisao_murphy"])}
+                if p.get("decisao_murphy")
+                else {}
+            ),
         }
         for p in probes_brutos[:16]
         if isinstance(p, Mapping)
+    ]
+    conselho_bruto = (
+        trace_decl.get("conselho_candidatas")
+        if isinstance(trace_decl.get("conselho_candidatas"), list)
+        else []
+    )
+    conselho_compacto = [
+        {
+            "sonda_id": str(c.get("sonda_id") or ""),
+            "assinatura_estrutural": str(c.get("assinatura_estrutural") or ""),
+            "r_beta": round(float(c.get("r_beta", 0.5) or 0.5), 4),
+            "b_nov": round(float(c.get("b_nov", 0.0) or 0.0), 4),
+            "prob_det_murphy": round(float(c.get("prob_det_murphy", 0.0) or 0.0), 4),
+            "score_cand": round(float(c.get("score_cand", 0.0) or 0.0), 4),
+            "perfil_murphy": str(c.get("perfil_murphy") or "NORMAL"),
+            "delay_s_murphy": round(float(c.get("delay_s_murphy", 0.0) or 0.0), 3),
+            "decisao_murphy": str(c.get("decisao_murphy") or "PERMITIDA"),
+            "retida": bool(c.get("retida", False)),
+            "confirmada": bool(c.get("confirmada", False)),
+            "persistida": bool(c.get("persistida", False)),
+        }
+        for c in conselho_bruto[:10]
+        if isinstance(c, Mapping)
     ]
     top_k_compactos = [
         f"{a.get('metodo', 'GET')} {a.get('rota', '')} ({a.get('categoria', '')})"
@@ -648,7 +686,14 @@ def _reconstruir_narrativa_eventos(
         {
             "modelo_escolhido": str(trace_decl.get("modelo_escolhido") or tel_decl.get("modelo_sintetizador") or ""),
             "origem_modelo": str(trace_decl.get("origem_modelo") or ""),
+            "modo_divergente": bool(trace_decl.get("modo_divergente", False)),
+            "temperatura_usada": round(float(trace_decl.get("temperatura_usada", 0.1) or 0.1), 2),
+            "num_predict_usado": int(trace_decl.get("num_predict_usado", 450) or 450),
             "top_k_alvos": top_k_compactos,
+            "ja_falhou_entrada": [str(x) for x in (trace_decl.get("ja_falhou_entrada") or [])[:6]],
+            "memoria_negativa_sessao": [str(x) for x in (trace_decl.get("memoria_negativa_sessao") or [])[:6]],
+            "duplicatas_estruturais_removidas": int(trace_decl.get("duplicatas_estruturais_removidas", 0) or 0),
+            "conselho_candidatas": conselho_compacto,
             "proposta_raw_redigida": str(trace_decl.get("proposta_raw_redigida") or "")[:600],
             "erros_schema": list(trace_decl.get("erros_schema") or [])[:6],
             "retry_usado": bool(trace_decl.get("retry_usado", int(tel_decl.get("tentativas_autocorrecao_schema", 0) or 0) > 0)),
@@ -975,6 +1020,7 @@ def obter_status_vivo(
             "total_execucoes": 0,
             "taxa_sucesso_global": 0.0,
             "penalidades_ativas": 0,
+            "padroes_sondas": 0,
             "por_ferramenta": {},
         }
         if "ml_nythral_receitas" in existentes:
@@ -1001,12 +1047,18 @@ def obter_status_vivo(
                         "SELECT COUNT(*) FROM ml_nythral_flag_penalidades WHERE penalidade > 0.01"
                     ).fetchone()[0]
                 )
+            pad_sondas_n = 0
+            if "ml_nythral_sondas_padroes" in existentes:
+                pad_sondas_n = int(
+                    conn.execute("SELECT COUNT(*) FROM ml_nythral_sondas_padroes").fetchone()[0]
+                )
             nyth_info = {
                 "receitas_ativas": ativas_n,
                 "receitas_arquivadas": arq_n,
                 "total_execucoes": tot_usos,
                 "taxa_sucesso_global": round(tot_suc / tot_usos, 4) if tot_usos > 0 else 0.0,
                 "penalidades_ativas": pen_n,
+                "padroes_sondas": pad_sondas_n,
                 "por_ferramenta": dict(sorted(por_ferr.items())),
             }
 
@@ -1208,6 +1260,19 @@ def formatar_explicacao_terminal(relatorio: Mapping[str, Any]) -> str:
             f"persistidas={diag.get('receitas_persistidas', [])} | esq_inv={diag.get('esquemas_invalidos', 0)} | "
             f"probes_trace={len(probes)}"
         )
+        conselho = diag.get("conselho_candidatas") if isinstance(diag.get("conselho_candidatas"), list) else []
+        if conselho:
+            res_c = ", ".join(
+                f"{c.get('sonda_id')}[B_nov={float(c.get('b_nov', 0.0)):.2f}, "
+                f"score={float(c.get('score_cand', 0.0)):.2f}, Murphy={c.get('decisao_murphy', '-')}, "
+                f"ok={c.get('confirmada', False)}]"
+                for c in conselho[:4]
+                if isinstance(c, Mapping)
+            )
+            linhas.append(f"  Conselho (Nythral+Murphy): {res_c}")
+        mem_neg = diag.get("memoria_negativa_sessao") if isinstance(diag.get("memoria_negativa_sessao"), list) else []
+        if mem_neg:
+            linhas.append(f"  Memória Negativa (ja_falhou): {len(mem_neg)} ({'; '.join(str(x) for x in mem_neg[:4])})")
 
     garg = relatorio.get("gargalos_e_alertas") if isinstance(relatorio.get("gargalos_e_alertas"), Mapping) else {}
     linhas.append(
