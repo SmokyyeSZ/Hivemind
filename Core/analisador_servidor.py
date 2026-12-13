@@ -1248,7 +1248,18 @@ CERTEZA_IMPACTO_VERIFICADO: str = "IMPACTO_VERIFICADO"
 _TOKENS_IMPACTO_VERIFICADO: Tuple[str, ...] = (
     "[VALIDACAO-VERIFICADA]",
     "validacao_ofensiva",
+    "[HOST-LPE-VERIFICADO]",
+    "host_lpe_verificado",
 )
+_PESOS_SEVERIDADE_HOST_DECLARATIVO: Dict[str, float] = {
+    "CRITICA": 0.32,
+    "ALTA": 0.22,
+    "MEDIA": 0.12,
+    "BAIXA": 0.05,
+    "INFO": 0.0,
+}
+_TETO_PESO_HOST_DECLARATIVO: float = 0.55
+_RE_SHA256_64HEX = re.compile(r"^[0-9a-fA-F]{64}$")
 _TOKENS_EXPOSICAO_CRITICA_COMPROVADA: Tuple[str, ...] = (
     "[WEB-VCS-OU-ENV-EXPOSTO]",
     "[WEB-TOKEN-EXPOSTO]",
@@ -1310,6 +1321,8 @@ _TOKENS_EVIDENCIA_PASSIVA: Tuple[str, ...] = (
     "sshd_root_login",
     "sshd_password_auth",
     "ssh_perms_fracas",
+    "[HOST-POSTURA-VERIFICADA]",
+    "host_postura_verificada",
 )
 
 
@@ -5488,6 +5501,62 @@ class CorrelatorExternoInterno:
                 alertas.append(item_cfg)
                 fatores.append((f"web_config_legivel:{idx_cfg}", 0.18, item_cfg))
 
+        # 3f. Provas declarativas de host verificadas SHA-256 (ADR-041/ADR-042 — 100% retrocompatível)
+        provas_host_brutas = getattr(postura, "provas_host_declarativas", ()) or ()
+        if provas_host_brutas:
+            try:
+                from Core.motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_opsec
+            except ImportError:
+                from motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_opsec  # type: ignore
+
+            peso_host_acum = 0.0
+            provas_host_vistas: Set[Tuple[str, str]] = set()
+            # inv: peso_host_acum == soma dos pesos adicionados para provas únicas válidas em provas_host_brutas[0..i),
+            #      0.0 <= peso_host_acum <= _TETO_PESO_HOST_DECLARATIVO.
+            # term: iteração linear sobre sequência finita provas_host_brutas.
+            for idx_ph, ph in enumerate(provas_host_brutas):
+                if not isinstance(ph, Mapping):
+                    continue
+                if ph.get("verificada") is not True:
+                    continue
+                sha_ph = str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or "").strip().lower()
+                if not _RE_SHA256_64HEX.fullmatch(sha_ph):
+                    continue
+                sonda_ph = str(ph.get("sonda_id") or ph.get("vetor") or f"sonda_{idx_ph}").strip()[:64]
+                chave_ph = (sonda_ph, sha_ph)
+                if chave_ph in provas_host_vistas:
+                    continue
+                provas_host_vistas.add(chave_ph)
+
+                sev_ph = str(ph.get("severidade") or "MEDIA").strip().upper()
+                if sev_ph not in _PESOS_SEVERIDADE_HOST_DECLARATIVO:
+                    sev_ph = "MEDIA"
+                cat_lpe_ph = str(ph.get("categoria_lpe") or "POSTURA_SISTEMA").strip().upper()
+                cat_ev_ph = str(ph.get("categoria_evidencia") or "POSTURA_VERIFICADA").strip().upper()
+                mitre_ph = str(ph.get("tecnica_mitre") or "").strip().upper()
+                amostra_ph = _redigir_host_opsec(
+                    str(ph.get("amostra_evidencia") or ""),
+                    limite=120,
+                    colapsar_linhas=True,
+                )
+
+                eh_impacto_host = sev_ph in ("CRITICA", "ALTA") or cat_ev_ph == "IMPACTO_CONFIRMADO"
+                tag_ph = "[HOST-LPE-VERIFICADO]" if eh_impacto_host else "[HOST-POSTURA-VERIFICADA]"
+                prefixo_cod = "host_lpe_verificado" if eh_impacto_host else "host_postura_verificada"
+                mitre_suf = f"/{mitre_ph}" if mitre_ph else ""
+                al_ph = (
+                    f"{tag_ph} {sonda_ph} ({cat_lpe_ph}{mitre_suf} | sev={sev_ph} | "
+                    f"sha256={sha_ph[:16]}): {amostra_ph or 'evidencia verificada'}."
+                )
+                if al_ph not in alertas:
+                    alertas.append(al_ph)
+
+                peso_base_ph = _PESOS_SEVERIDADE_HOST_DECLARATIVO[sev_ph]
+                peso_ph = round(min(peso_base_ph, max(0.0, _TETO_PESO_HOST_DECLARATIVO - peso_host_acum)), 4)
+                if peso_ph > 0.0:
+                    peso_host_acum = round(peso_host_acum + peso_ph, 4)
+                    fatores.append((f"{prefixo_cod}:{sonda_ph}", peso_ph, al_ph))
+
         if postura.status_coleta in ("PERMISSION_DENIED", "INDISPONIVEL", "SEM_CREDENCIAL_SSH"):
             alertas.append(
                 f"[POSTURA-INTERNA-{postura.status_coleta}] Análise interna indisponível/negada; "
@@ -6014,6 +6083,11 @@ def formatar_dossie_obsidian_md(
             f"`{int(r_hd.get('sondas_bloqueadas_politica', 0))}` bloqueio(s) de política",
         ])
         if post.provas_host_declarativas:
+            try:
+                from Core.motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_md
+            except ImportError:
+                from motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_md  # type: ignore
+
             linhas.extend([
                 "",
                 "### Provas Declarativas de Host (Regra 4 — SHA-256 & OPSEC)",
@@ -6022,13 +6096,18 @@ def formatar_dossie_obsidian_md(
             ])
             for ph in post.provas_host_declarativas[:16]:
                 if isinstance(ph, Mapping):
+                    amostra_seg = _redigir_host_md(
+                        str(ph.get("amostra_evidencia", "") or ""),
+                        limite=120,
+                        colapsar_linhas=True,
+                    )
                     linhas.append(
                         f"| `{_sanitizar_celula_md(ph.get('sonda_id', ''), 48)}` | "
                         f"`{_sanitizar_celula_md(ph.get('categoria_lpe', ''), 32)}` | "
                         f"**{_sanitizar_celula_md(ph.get('severidade', 'MEDIA'), 16)}** | "
                         f"`{_sanitizar_celula_md(ph.get('tecnica_mitre', '-'), 16)}` | "
                         f"`{_sanitizar_celula_md(str(ph.get('sha256_evidencia', ''))[:16], 20)}` | "
-                        f"`{_sanitizar_celula_md(ph.get('amostra_evidencia', ''), 120)}` |"
+                        f"`{_sanitizar_celula_md(amostra_seg, 120)}` |"
                     )
     linhas.extend([
         "",

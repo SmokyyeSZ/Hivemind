@@ -218,7 +218,7 @@ def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[s
         classe_rota = str(assinatura[5] or "colecao_ou_raiz").strip().lower()
         usa_autenticacao = bool(assinatura[6]) if len(assinatura) >= 7 else False
 
-    if metodo not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"):
+    if metodo not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "HOST"):
         metodo = "GET"
     tipo_criterio = re.sub(r"[^a-z0-9_+-]+", "_", tipo_criterio).strip("_")[:40] or "status_only"
     classe_rota = re.sub(r"[^a-z0-9_+-]+", "_", classe_rota).strip("_")[:40] or "colecao_ou_raiz"

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+from datetime import datetime
 from enum import IntEnum
 import json
 import logging
@@ -36,7 +37,7 @@ import signal
 import sqlite3
 import sys
 import uuid
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 RAIZ_REPOSITORIO = os.path.dirname(os.path.abspath(__file__))
 if RAIZ_REPOSITORIO not in sys.path:
@@ -2069,12 +2070,20 @@ def _executar_dossie_acao(
                     mother_run.logger_operacional = log_op_dos
                 except OSError as exc_log_d:
                     logger.debug("[DOSSIE] Logger operacional desativado por erro de I/O: %s", exc_log_d)
+            sondas_host_cli: Optional[Tuple[str, ...]] = None
+            raw_sondas_h = getattr(args, "sondas_host", None)
+            if raw_sondas_h:
+                itens_sh = tuple(s.strip() for s in str(raw_sondas_h).split(",") if s.strip())
+                if itens_sh:
+                    sondas_host_cli = itens_sh
             resp = mother_run.executar_analise_completa_servidor(
                 alvo=alvo,
                 ssh_config=ssh_cfg,
                 k_max=int(getattr(args, "passos", 10)),
                 modo_web=modo_web_cli,
                 rotas_web_extras=rotas_extras,
+                executar_host_declarativo=bool(getattr(args, "host_declarativo", False)),
+                sondas_host_ids=sondas_host_cli,
             )
             if resp.modo_motor in ("SCOPE_VETO", "PEP_SSH_VETO"):
                 return _emitir_erro_estruturado(
@@ -2124,6 +2133,233 @@ def _executar_dossie_acao(
 
 def _cmd_dossie(args: argparse.Namespace) -> int:
     return _executar_dossie_acao(str(args.db), args, mother_aberto=None)
+
+
+def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) -> int:
+    """
+    Executa o Motor Declarativo de Host (`HostProbeRunner`) estritamente via `mother.policy_engine`
+    (fail-closed, auditando negações em `policy_audit_log`) e acoplando `nythral_ml=mother.nythral`.
+    """
+    from Core.analisador_servidor import (
+        ConectorInternoServidor,
+        CorrelatorExternoInterno,
+        DossieServidorAlvo,
+        PosturaInternaSnapshot,
+    )
+    from Core.motor_host_declarativo import (
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+        redigir_evidencia_host_opsec,
+    )
+
+    usar_json = bool(getattr(args, "json", False))
+    db_path = str(getattr(args, "db", "hivemind.db"))
+    modo_raw = str(getattr(args, "modo_host", None) or "local").strip().lower()
+    ssh_flag = getattr(args, "ssh", None)
+    alvo_flag = getattr(args, "alvo", None)
+    if ssh_flag:
+        modo_raw = "ssh"
+    if modo_raw not in ("local", "ssh"):
+        return _emitir_erro_estruturado(
+            "host-lpe",
+            f"Modo inválido: {modo_raw!r} (use 'local' ou 'ssh').",
+            usar_json,
+            CodigoSaidaCLI.ERRO_USO,
+        )
+
+    porta_raw = getattr(args, "porta_ssh", 22)
+    if isinstance(porta_raw, bool):
+        return _emitir_erro_estruturado(
+            "host-lpe",
+            f"Porta SSH inválida (bool não aceito): {porta_raw!r}.",
+            usar_json,
+            CodigoSaidaCLI.ERRO_USO,
+        )
+    try:
+        porta_ssh = int(porta_raw)
+        if not (1 <= porta_ssh <= 65535):
+            raise ValueError(f"--porta-ssh fora da faixa 1..65535: {porta_ssh}")
+    except (TypeError, ValueError) as exc_p:
+        return _emitir_erro_estruturado(
+            "host-lpe", str(exc_p), usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+
+    ssh_cfg = None
+    if modo_raw == "ssh":
+        ssh_alvo = str(ssh_flag or alvo_flag or "").strip()
+        if not ssh_alvo:
+            return _emitir_erro_estruturado(
+                "host-lpe",
+                "Modo 'ssh' exige --ssh [usuario@]host ou --alvo [usuario@]host.",
+                usar_json,
+                CodigoSaidaCLI.ERRO_USO,
+            )
+        try:
+            ssh_cfg = _parsear_ssh_cli(
+                ssh_alvo,
+                porta_ssh,
+                getattr(args, "chave", None),
+                senha_ssh=getattr(args, "senha", None),
+                senha_arquivo=getattr(args, "senha_arquivo", None),
+            )
+        except ValueError as exc_ssh:
+            return _emitir_erro_estruturado(
+                "host-lpe", str(exc_ssh), usar_json, CodigoSaidaCLI.ERRO_USO
+            )
+        assert ssh_cfg is not None
+        alvo_eff = str(alvo_flag or ssh_cfg.host).strip() or ssh_cfg.host
+    else:
+        alvo_eff = str(alvo_flag or "local").strip() or "local"
+
+    sondas_raw = getattr(args, "sondas", None)
+    sondas_filtro: Optional[Tuple[str, ...]] = None
+    if sondas_raw:
+        itens_s = tuple(s.strip() for s in str(sondas_raw).split(",") if s.strip())
+        if itens_s:
+            sondas_filtro = itens_s
+
+    cat_dir: Optional[Path] = None
+    cat_raw = getattr(args, "catalogo_dir", None)
+    if cat_raw:
+        cat_cand = Path(os.path.abspath(os.path.expanduser(str(cat_raw).strip())))
+        if not cat_cand.is_dir():
+            return _emitir_erro_estruturado(
+                "host-lpe",
+                f"Diretório de catálogo de sondas host inexistente: '{cat_cand}'.",
+                usar_json,
+                CodigoSaidaCLI.ERRO_USO,
+            )
+        cat_dir = cat_cand
+
+    pe = getattr(mother, "policy_engine", None)
+    harness = getattr(mother, "terminal_harness", None)
+    if harness is None:
+        harness = TerminalToolHarness(policy_engine=pe)
+    conector = ConectorInternoServidor(harness=harness, policy_engine=pe)
+    res = conector.executar_sondas_host_declarativas(
+        alvo_canonico=alvo_eff,
+        ssh_config=ssh_cfg,
+        diretorio_sondas=cat_dir,
+        sonda_ids=sondas_filtro,
+        nythral_ml=getattr(getattr(mother, "nythral", None), "ml_ferramentas", None),
+    )
+
+    bloqueado_total = (not res.permitido_politica) or (
+        res.sondas_carregadas > 0
+        and res.processos_executados == 0
+        and res.sondas_bloqueadas_politica > 0
+        and res.sondas_binario_ausente == 0
+    )
+    if bloqueado_total:
+        motivo_bloq = res.motivo_politica
+        if res.permitido_politica:
+            for rs in res.resultados_sondas:
+                if rs.status == "BLOQUEADA_POLITICA" and rs.motivo_politica:
+                    motivo_bloq = rs.motivo_politica
+                    break
+        if not motivo_bloq:
+            motivo_bloq = MOTIVO_POLICY_ENGINE_AUSENTE
+        return _emitir_erro_estruturado(
+            "host-lpe",
+            f"Execução host-lpe vetada pelo PolicyEngine: {motivo_bloq}",
+            usar_json,
+            CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
+            bloqueado_por_politica=True,
+            motivo_politica=motivo_bloq,
+            processos_executados=int(res.processos_executados),
+            resultado=res.to_dict(),
+        )
+
+    dossie_id_salvo: Optional[int] = None
+    risco_score_salvo: Optional[float] = None
+    correlacao_dict: Optional[Dict[str, Any]] = None
+    if bool(getattr(args, "salvar_dossie", False)):
+        snap_h = PosturaInternaSnapshot(
+            modo_coleta=res.modo_execucao,
+            status_coleta="OK" if res.sondas_executadas > 0 else "PARCIAL",
+            sistema_operacional="Linux" if sys.platform != "win32" else "Windows",
+            kernel="",
+            usuario_atual="",
+            uid_ou_priv="",
+            sudo_nopasswd=None,
+            regras_sudo_resumo=(),
+            sockets=(),
+            processos_resumo=(),
+            interfaces_resumo=(),
+            rotas_resumo=(),
+            erros_nao_fatais=tuple(res.erros[:16]),
+            latencia_total_ms=res.duracao_ms,
+            provas_host_declarativas=tuple(p.to_dict() for p in res.provas),
+            resumo_host_declarativo=res.resumo_compacto(),
+        )
+        corr_h = CorrelatorExternoInterno.correlacionar(
+            externos=(),
+            postura=snap_h,
+        )
+        dossie_h = DossieServidorAlvo(
+            id=None,
+            alvo_canonico=alvo_eff,
+            modo_interno=res.modo_execucao,
+            host_ssh=ssh_cfg.host if ssh_cfg is not None else "",
+            status_externo="NAO_EXECUTADA",
+            status_interno=snap_h.status_coleta,
+            superficie_externa=(),
+            postura_interna=snap_h,
+            correlacao=corr_h,
+            sintese_llm=f"Auditoria declarativa de host via CLI ({res.total_provas_verificadas} prova(s) SHA-256).",
+            modelo_llm="motor_host_declarativo",
+            risco_score=corr_h.risco_score,
+            paranoia_media=0.0,
+            passos_executados=res.sondas_executadas,
+            criado_em=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        dossie_id_salvo = mother.salvar_dossie_servidor(dossie_h)
+        risco_score_salvo = corr_h.risco_score
+        correlacao_dict = corr_h.to_dict()
+
+    payload_ok: Dict[str, Any] = {
+        "ok": True,
+        "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
+        "bloqueado_por_politica": False,
+        "resultado": res.to_dict(),
+        "dossie_id": dossie_id_salvo,
+        "risco_score": risco_score_salvo,
+    }
+    if correlacao_dict is not None:
+        payload_ok["correlacao"] = correlacao_dict
+
+    if usar_json:
+        _emitir_saida(payload_ok, usar_json=True)
+    else:
+        linhas_txt: List[str] = [
+            f"[HOST-LPE] alvo={res.alvo} modo={res.modo_execucao} "
+            f"carregadas={res.sondas_carregadas} executadas={res.sondas_executadas} "
+            f"provas_sha256={res.total_provas_verificadas} "
+            f"bloqueadas={res.sondas_bloqueadas_politica} bin_ausente={res.sondas_binario_ausente}"
+        ]
+        if dossie_id_salvo is not None and risco_score_salvo is not None:
+            linhas_txt.append(f"  dossie_id=#{dossie_id_salvo} risco_score={risco_score_salvo:.4f}")
+        for pv in res.provas:
+            amostra_seg = redigir_evidencia_host_opsec(
+                pv.amostra_evidencia, limite=140, colapsar_linhas=True
+            )
+            linhas_txt.append(
+                f"  - [{pv.severidade}] {pv.sonda_id} ({pv.categoria_lpe}/{pv.tecnica_mitre or '-'}) "
+                f"sha256={pv.sha256_evidencia[:16]} | {amostra_seg}"
+            )
+        if not res.provas:
+            linhas_txt.append("  (nenhum vetor LPE fora da baseline confirmado)")
+        _emitir_saida("\n".join(linhas_txt), usar_json=False)
+    return int(CodigoSaidaCLI.SUCESSO)
+
+
+def _cmd_host_lpe(args: argparse.Namespace) -> int:
+    mother, cod_boot = _instanciar_mothermind_cli(args, "host-lpe", silencioso=True)
+    if mother is None:
+        return cod_boot
+    try:
+        return _executar_host_lpe_com_mother(mother, args)
+    finally:
+        mother.fechar()
 
 
 def _cmd_db(args: argparse.Namespace) -> int:
@@ -2840,6 +3076,19 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     p_drun.add_argument("--web-rapido", action="store_true", help="Executa apenas rotas críticas prioritárias na superfície web.")
     p_drun.add_argument("--sem-web", action="store_true", help="Desativa mapeamento de superfície web WAHH 2e.")
     p_drun.add_argument("--web-wordlist", default=None, help="Caminho de wordlist extra de rotas web (1 por linha).")
+    p_drun.add_argument(
+        "--host-declarativo",
+        dest="host_declarativo",
+        action="store_true",
+        default=False,
+        help="Ativa o Motor Declarativo de Host (LPE Linux somente leitura, padrão: desativado).",
+    )
+    p_drun.add_argument(
+        "--sondas-host",
+        dest="sondas_host",
+        default=None,
+        help="Filtro CSV opcional de IDs de sondas declarativas de host (ex.: id1,id2).",
+    )
     _adicionar_flags_comuns_subparser(p_drun, False)
     _adicionar_flags_llm(p_drun, False, modo_padrao="ollama")
 
@@ -3893,6 +4142,39 @@ def construir_parser() -> argparse.ArgumentParser:
     )
     _registrar_subparsers_dossie(p_dossie, usar_default_global=True)
 
+    p_host = sub.add_parser(
+        "host-lpe",
+        help="Executa o Motor Declarativo de Host (LPE Linux somente leitura, fail-closed via PolicyEngine).",
+    )
+    p_host.add_argument(
+        "modo_host",
+        nargs="?",
+        default="local",
+        choices=("local", "ssh"),
+        help="Modo de execução do motor de host ('local' ou 'ssh'; padrão: local).",
+    )
+    p_host.add_argument("--alvo", default=None, help="Alvo canônico (padrão: 'local' no modo local).")
+    p_host.add_argument("--ssh", default=None, help="[usuario@]host para execução remota via SSH BatchMode/Askpass.")
+    p_host.add_argument("--porta-ssh", dest="porta_ssh", default="22", help="Porta SSH (1..65535; padrão: 22).")
+    p_host.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
+    p_host.add_argument("--senha", default=None, help="Senha SSH para SSH_ASKPASS (temporária, não persistida).")
+    p_host.add_argument("--senha-arquivo", dest="senha_arquivo", default=None, help="Arquivo com senha SSH (0600).")
+    p_host.add_argument("--sondas", default=None, help="Filtro CSV opcional de IDs de receitas (ex.: id1,id2).")
+    p_host.add_argument(
+        "--catalogo-dir",
+        dest="catalogo_dir",
+        default=None,
+        help="Diretório alternativo de receitas JSON de host (opcional).",
+    )
+    p_host.add_argument(
+        "--salvar-dossie",
+        dest="salvar_dossie",
+        action="store_true",
+        default=False,
+        help="Correlaciona e persiste o resultado em dossie_servidores_alvo no SQLite WAL.",
+    )
+    _adicionar_flags_comuns_subparser(p_host, True)
+
     p_ml = sub.add_parser(
         "ml",
         help="Inspeção, saúde e checkpoints dos motores ML da Tríade (`status`, `inspect`, `saude`, `checkpoints`, `rollback`, `reset`).",
@@ -4075,6 +4357,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "swarm": _cmd_swarm,
         "db": _cmd_db,
         "dossie": _cmd_dossie,
+        "host-lpe": _cmd_host_lpe,
         "ml": _cmd_ml,
         "cve": _cmd_cve,
         "logs": _cmd_logs,

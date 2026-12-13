@@ -5831,6 +5831,19 @@ class ProcessadorSoberanoMotherMind:
                         f"stack={','.join(ep.stack_web[:3]) or '-'}"
                     )
 
+        if post.provas_host_declarativas:
+            linhas.append(
+                f"[HOST_DECLARATIVO_LPE] ({len(post.provas_host_declarativas)} prova(s) SHA-256 verificada(s)):"
+            )
+            for ph in post.provas_host_declarativas[:12]:
+                if isinstance(ph, Mapping):
+                    linhas.append(
+                        f"  - [{ph.get('severidade', 'MEDIA')}] {ph.get('sonda_id', '')} "
+                        f"({ph.get('categoria_lpe', '')}/{ph.get('tecnica_mitre', '-')}) "
+                        f"sha256={str(ph.get('sha256_evidencia', ''))[:16]} | "
+                        f"{str(ph.get('amostra_evidencia', ''))[:120]}"
+                    )
+
         linhas.append(f"[ALERTAS_HARDENING] ({len(corr.alertas_hardening)}):")
         for al in corr.alertas_hardening:
             linhas.append(f"  * {al}")
@@ -6413,6 +6426,8 @@ class ProcessadorSoberanoMotherMind:
         callback_progresso: Optional[Callable[[RespostaSoberana], None]],
         postura_missao: str = "RED",
         permitir_coleta_local_explicita: bool = False,
+        executar_host_declarativo: bool = False,
+        sondas_host_ids: Optional[Sequence[str]] = None,
     ) -> Tuple[PosturaInternaSnapshot, Tuple[str, ...]]:
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
         if harness is not None and not harness.listar_ferramentas():
@@ -6475,6 +6490,9 @@ class ProcessadorSoberanoMotherMind:
                     ssh_config=ssh_config,
                     probe_ids=probes_norm,
                     permitir_coleta_local_explicita=permitir_coleta_local_explicita,
+                    executar_host_declarativo=bool(executar_host_declarativo),
+                    sondas_host_ids=sondas_host_ids,
+                    nythral_ml=getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None),
                 )
             except PermissionError as exc:
                 dica = diagnosticar_erro_ssh_amigavel(str(exc), alvo=alvo_canonico)
@@ -7240,6 +7258,8 @@ class ProcessadorSoberanoMotherMind:
         ignorar_memoria_previa: bool = False,
         permitir_coleta_interna_lab: bool = False,
         porta_alvo_explicita: Optional[int] = None,
+        executar_host_declarativo: bool = False,
+        sondas_host_ids: Optional[Sequence[str]] = None,
     ) -> RespostaSoberana:
         """
         Motor cognitivo multi-passo ReAct dirigido pelo adaptador LLM ativo:
@@ -8508,6 +8528,8 @@ class ProcessadorSoberanoMotherMind:
                     callback_progresso=callback_progresso,
                     postura_missao=postura_eff,
                     permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
+                    executar_host_declarativo=bool(executar_host_declarativo),
+                    sondas_host_ids=sondas_host_ids,
                 )
                 passos_executados += 1
                 if postura_interna_coletada.status_coleta in ("OK", "PARCIAL"):
@@ -9781,6 +9803,8 @@ class ProcessadorSoberanoMotherMind:
                         callback_progresso=callback_progresso,
                         postura_missao=postura_eff,
                         permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
+                        executar_host_declarativo=bool(executar_host_declarativo),
+                        sondas_host_ids=sondas_host_ids,
                     )
                     evidencias_linhas.extend(linhas_int_pos)
             if self._aborto_turno.is_set():
@@ -10315,6 +10339,8 @@ class ProcessadorSoberanoMotherMind:
         modo_web: str = MODO_WEB_COMPLETA,
         rotas_web_extras: Sequence[str] = (),
         postura_missao: str = "RED",
+        executar_host_declarativo: bool = False,
+        sondas_host_ids: Optional[Sequence[str]] = None,
     ) -> RespostaSoberana:
         """Executa análise completa Externa + Interna + Superfície Web WAHH 2e sobre o alvo especificado."""
         alvo_limpo = str(alvo or "").strip()
@@ -10398,6 +10424,8 @@ class ProcessadorSoberanoMotherMind:
             rotas_web_extras=rotas_web_extras,
             postura_missao=postura_missao,
             porta_alvo_explicita=porta_alvo_explicita,
+            executar_host_declarativo=bool(executar_host_declarativo),
+            sondas_host_ids=sondas_host_ids,
         )
 
     def _extrair_parametros_recon_natural(
@@ -10629,6 +10657,8 @@ class ProcessadorSoberanoMotherMind:
         parser.add_argument("--web-rapido", action="store_true")
         parser.add_argument("--sem-web", action="store_true")
         parser.add_argument("--web-wordlist", default=None)
+        parser.add_argument("--host-declarativo", action="store_true")
+        parser.add_argument("--sondas-host", default=None)
 
         # Normaliza forma mista natural `... senha <valor>` antes de `parse_args`
         args_norm: List[str] = []
@@ -10717,6 +10747,12 @@ class ProcessadorSoberanoMotherMind:
                     linhas_detalhe=(),
                 )
 
+        sondas_host_norm: Optional[Tuple[str, ...]] = None
+        if getattr(ns, "sondas_host", None):
+            itens_sh = tuple(s.strip() for s in str(ns.sondas_host).split(",") if s.strip())
+            if itens_sh:
+                sondas_host_norm = itens_sh
+
         return self.executar_analise_completa_servidor(
             alvo=str(ns.alvo).strip(),
             ssh_config=ssh_cfg,
@@ -10725,6 +10761,259 @@ class ProcessadorSoberanoMotherMind:
             modo_web=modo_web_arg,
             rotas_web_extras=rotas_extras,
             postura_missao=postura_missao,
+            executar_host_declarativo=bool(getattr(ns, "host_declarativo", False)),
+            sondas_host_ids=sondas_host_norm,
+        )
+
+    def _executar_comando_host_lpe(self, args: Sequence[str]) -> RespostaSoberana:
+        """
+        Executa o Motor Declarativo de Host (`HostProbeRunner`) sob governança estritamente
+        fail-closed do `PolicyEngine` via `/host-lpe [local|ssh <alvo>] [sondas=...] [--catalogo-dir <dir>] [--salvar-dossie]`.
+        """
+        try:
+            from Core.motor_host_declarativo import (
+                MOTIVO_POLICY_ENGINE_AUSENTE,
+                redigir_evidencia_host_opsec,
+            )
+        except ImportError:
+            from motor_host_declarativo import (  # type: ignore
+                MOTIVO_POLICY_ENGINE_AUSENTE,
+                redigir_evidencia_host_opsec,
+            )
+
+        class _ParserHostLpeLocal(argparse.ArgumentParser):
+            def error(self, message: str) -> None:  # type: ignore[override]
+                raise ValueError(message)
+
+        # Normaliza forma amigável `sondas=id1,id2`, `catalogo=<dir>` e `porta=<n>`
+        tokens_norm: List[str] = []
+        # inv: tokens_norm contém argumentos equivalentes aos tokens args[0..i) no formato argparse.
+        # term: i avança estritamente sobre a sequência finita args.
+        for tok in args:
+            t_s = str(tok).strip()
+            if not t_s:
+                continue
+            low_t = t_s.lower()
+            if low_t.startswith("sondas="):
+                tokens_norm.extend(["--sondas", t_s.split("=", 1)[1]])
+            elif low_t.startswith("catalogo="):
+                tokens_norm.extend(["--catalogo-dir", t_s.split("=", 1)[1]])
+            elif low_t.startswith("porta="):
+                tokens_norm.extend(["--porta-ssh", t_s.split("=", 1)[1]])
+            else:
+                tokens_norm.append(t_s)
+
+        parser = _ParserHostLpeLocal(prog="/host-lpe", add_help=False)
+        parser.add_argument("posicional", nargs="*")
+        parser.add_argument("--alvo", default=None)
+        parser.add_argument("--ssh", default=None)
+        parser.add_argument("--porta-ssh", dest="porta_ssh", default="22")
+        parser.add_argument("--chave", default=None)
+        parser.add_argument("--senha", default=None)
+        parser.add_argument("--senha-arquivo", dest="senha_arquivo", default=None)
+        parser.add_argument("--sondas", default=None)
+        parser.add_argument("--catalogo-dir", dest="catalogo_dir", default=None)
+        parser.add_argument("--salvar-dossie", dest="salvar_dossie", action="store_true")
+
+        try:
+            ns = parser.parse_args(tokens_norm)
+            if ns.senha is not None:
+                self._registrar_segredo_transiente(ns.senha)
+            if ns.chave and (ns.senha is not None or ns.senha_arquivo is not None):
+                raise ValueError("informe --chave OU --senha/--senha-arquivo, nao ambos")
+            if ns.senha is not None and ns.senha_arquivo is not None:
+                raise ValueError("--senha e --senha-arquivo sao mutuamente exclusivos")
+
+            pos = list(ns.posicional or ())
+            modo = "local"
+            alvo_pos = ""
+            if pos:
+                p0_l = pos[0].lower()
+                if p0_l in ("local", "ssh"):
+                    modo = p0_l
+                    if len(pos) >= 2:
+                        alvo_pos = pos[1]
+                    if len(pos) > 2:
+                        raise ValueError(f"argumentos posicionais excedentes: {pos[2:]!r}")
+                else:
+                    alvo_pos = pos[0]
+                    if len(pos) > 1:
+                        raise ValueError(f"argumentos posicionais excedentes: {pos[1:]!r}")
+            if ns.ssh:
+                modo = "ssh"
+
+            porta_raw = str(ns.porta_ssh).strip()
+            if not porta_raw.isdigit() or not (1 <= int(porta_raw) <= 65535):
+                raise ValueError(f"--porta-ssh invalida (1..65535): {ns.porta_ssh!r}")
+            porta_ssh = int(porta_raw)
+
+            ssh_cfg: Optional[ConfigConexaoSSH] = None
+            if modo == "ssh":
+                ssh_bruto = str(ns.ssh or ns.alvo or alvo_pos or "").strip()
+                if not ssh_bruto:
+                    raise ValueError("modo ssh exige [usuario@]host")
+                if "@" in ssh_bruto:
+                    usr_s, host_s = ssh_bruto.split("@", 1)
+                else:
+                    usr_s, host_s = "", ssh_bruto
+                if not host_s.startswith("[") and host_s.count(":") == 1 and host_s.split(":", 1)[1].isdigit():
+                    host_s, p_inline = host_s.split(":", 1)
+                    porta_ssh = int(p_inline)
+                ssh_cfg = validar_spec_conexao_ssh(
+                    ConfigConexaoSSH(
+                        host=host_s,
+                        usuario=usr_s,
+                        porta=porta_ssh,
+                        chave_privada=ns.chave,
+                        senha_ssh=ns.senha,
+                        senha_arquivo=ns.senha_arquivo,
+                    )
+                )
+                alvo_eff = str(ns.alvo or ssh_cfg.host).strip() or ssh_cfg.host
+            else:
+                alvo_eff = str(ns.alvo or alvo_pos or "local").strip() or "local"
+
+            sondas_ids: Optional[Tuple[str, ...]] = None
+            if ns.sondas:
+                itens_s = tuple(s.strip() for s in str(ns.sondas).split(",") if s.strip())
+                if itens_s:
+                    sondas_ids = itens_s
+
+            cat_dir: Optional[Path] = None
+            if ns.catalogo_dir:
+                cat_cand = Path(os.path.abspath(os.path.expanduser(str(ns.catalogo_dir).strip())))
+                if not cat_cand.is_dir():
+                    raise ValueError(f"diretorio de catalogo inexistente: {cat_cand}")
+                cat_dir = cat_cand
+        except ValueError as exc_sint:
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="HOST_LPE_SINTAXE",
+                resumo_texto=(
+                    f"[HOST-LPE-SINTAXE] {exc_sint}. Uso: /host-lpe [local|ssh [usuario@]host] "
+                    "[sondas=id1,id2] [--porta-ssh 22] [--chave p|--senha s|--senha-arquivo f] "
+                    "[--catalogo-dir <dir>] [--salvar-dossie]"
+                ),
+                linhas_detalhe=(),
+            )
+
+        pe = getattr(self.mother, "policy_engine", None)
+        harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
+        if harness is None:
+            harness = TerminalToolHarness(policy_engine=pe)
+        conector = ConectorInternoServidor(harness=harness, policy_engine=pe)
+        res = conector.executar_sondas_host_declarativas(
+            alvo_canonico=alvo_eff,
+            ssh_config=ssh_cfg,
+            diretorio_sondas=cat_dir,
+            sonda_ids=sondas_ids,
+            nythral_ml=getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None),
+        )
+
+        bloqueado_total = (not res.permitido_politica) or (
+            res.sondas_carregadas > 0
+            and res.processos_executados == 0
+            and res.sondas_bloqueadas_politica > 0
+            and res.sondas_binario_ausente == 0
+        )
+        if bloqueado_total:
+            motivo_bloq = res.motivo_politica
+            if res.permitido_politica:
+                for rs in res.resultados_sondas:
+                    if rs.status == "BLOQUEADA_POLITICA" and rs.motivo_politica:
+                        motivo_bloq = rs.motivo_politica
+                        break
+            if not motivo_bloq:
+                motivo_bloq = MOTIVO_POLICY_ENGINE_AUSENTE
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="POLICY_VETO",
+                resumo_texto=f"[HOST-LPE-BLOQUEADO] Vetado pelo PolicyEngine ({motivo_bloq}).",
+                linhas_detalhe=(
+                    f"alvo={res.alvo} modo={res.modo_execucao} processos_executados={res.processos_executados} "
+                    f"bloqueadas={res.sondas_bloqueadas_politica}",
+                    *[redigir_evidencia_host_opsec(e, limite=200, colapsar_linhas=True) for e in res.erros[:6]],
+                ),
+            )
+
+        dossie_id_salvo: Optional[int] = None
+        risco_salvo: Optional[float] = None
+        if ns.salvar_dossie and hasattr(self.mother, "salvar_dossie_servidor"):
+            snap_h = PosturaInternaSnapshot(
+                modo_coleta=res.modo_execucao,
+                status_coleta="OK" if res.sondas_executadas > 0 else "PARCIAL",
+                sistema_operacional="Linux" if sys.platform != "win32" else "Windows",
+                kernel="",
+                usuario_atual="",
+                uid_ou_priv="",
+                sudo_nopasswd=None,
+                regras_sudo_resumo=(),
+                sockets=(),
+                processos_resumo=(),
+                interfaces_resumo=(),
+                rotas_resumo=(),
+                erros_nao_fatais=tuple(res.erros[:16]),
+                latencia_total_ms=res.duracao_ms,
+                provas_host_declarativas=tuple(p.to_dict() for p in res.provas),
+                resumo_host_declarativo=res.resumo_compacto(),
+            )
+            corr_h = CorrelatorExternoInterno.correlacionar(
+                externos=(),
+                postura=snap_h,
+            )
+            dossie_h = DossieServidorAlvo(
+                id=None,
+                alvo_canonico=alvo_eff,
+                modo_interno=res.modo_execucao,
+                host_ssh=ssh_cfg.host if ssh_cfg is not None else "",
+                status_externo="NAO_EXECUTADA",
+                status_interno=snap_h.status_coleta,
+                superficie_externa=(),
+                postura_interna=snap_h,
+                correlacao=corr_h,
+                sintese_llm=f"Auditoria declarativa de host ({res.total_provas_verificadas} prova(s) SHA-256).",
+                modelo_llm="motor_host_declarativo",
+                risco_score=corr_h.risco_score,
+                paranoia_media=0.0,
+                passos_executados=res.sondas_executadas,
+                criado_em=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            dossie_id_salvo = self.mother.salvar_dossie_servidor(dossie_h)
+            risco_salvo = corr_h.risco_score
+
+        linhas_out: List[str] = [
+            f"alvo={res.alvo} modo={res.modo_execucao} carregadas={res.sondas_carregadas} "
+            f"executadas={res.sondas_executadas} provas_sha256={res.total_provas_verificadas} "
+            f"bloqueadas={res.sondas_bloqueadas_politica} bin_ausente={res.sondas_binario_ausente} "
+            f"latencia={res.duracao_ms:.1f}ms"
+        ]
+        if dossie_id_salvo is not None and risco_salvo is not None:
+            linhas_out.append(f"dossie_id=#{dossie_id_salvo} risco_score={risco_salvo:.4f}")
+        for pv in res.provas[:16]:
+            amostra_seg = redigir_evidencia_host_opsec(
+                pv.amostra_evidencia, limite=140, colapsar_linhas=True
+            )
+            linhas_out.append(
+                f"  - [{pv.severidade}] {pv.sonda_id} ({pv.categoria_lpe}/{pv.tecnica_mitre or '-'}) "
+                f"sha256={pv.sha256_evidencia[:16]} | {amostra_seg}"
+            )
+        if not res.provas:
+            linhas_out.append("  (nenhum vetor LPE fora da baseline confirmado)")
+
+        return RespostaSoberana(
+            rota=TipoRotaInteracao.ACAO_ATIVA,
+            executado_autonomamente=True,
+            requer_escolha_operador=False,
+            modo_motor="HOST_DECLARATIVO",
+            resumo_texto=(
+                f"[HOST-LPE] alvo={res.alvo} ({res.modo_execucao}) | "
+                f"{res.total_provas_verificadas} prova(s) SHA-256 confirmada(s) em {res.sondas_executadas} sonda(s)."
+            ),
+            linhas_detalhe=tuple(linhas_out),
         )
 
     def _processar_dossie(self, args: Sequence[str]) -> RespostaSoberana:
@@ -11440,7 +11729,7 @@ class ProcessadorSoberanoMotherMind:
                     "Swarm/DB: /swarm <start|pause|resume|stop|scale N|status|run> | /db <checkpoint|snapshot|integrity>",
                     "Governanca: /policy <list|create|get|update|enable|disable|delete|clear-all|config-get|config-set>",
                     "Ferramentas: /tools | /tool <list|info|forget|learn|add|run> | /exec ... | Linguagem natural (LLM ReAct)",
-                    "Analise Servidor: /analisar <alvo> [--ssh [u@]h] [--chave p | --senha s | --senha-arquivo f] [--web-rapido|--sem-web] | /defesa [<alvo>] | /ataque [<alvo>] | /dossie [list|<id>]",
+                    "Analise Servidor: /analisar <alvo> [--ssh [u@]h] [--chave p | --senha s | --senha-arquivo f] [--web-rapido|--sem-web] [--host-declarativo] | /host-lpe [local|ssh <alvo>] [sondas=...] | /defesa [<alvo>] | /ataque [<alvo>] | /dossie [list|<id>]",
                     "Obs. --ssh: alvos externos exigem apenas IP/dominio; coleta interna remota usa --ssh/--senha via SSH_ASKPASS efêmero.",
                 ),
             )
@@ -11634,6 +11923,9 @@ class ProcessadorSoberanoMotherMind:
                     linhas_detalhe=(),
                 )
             return self._processar_analisar(rest, callback_progresso=callback_progresso, postura_missao="RED")
+
+        if head in ("host-lpe", "host_lpe") and (tem_barra or not rest or rest[0].lower() in ("local", "ssh") or rest[0].startswith("--") or "=" in rest[0]):
+            return self._executar_comando_host_lpe(rest)
 
         if head in ("dossie", "dossies") and (
             tem_barra or self._eh_comando_cli_sem_barra(head, rest)

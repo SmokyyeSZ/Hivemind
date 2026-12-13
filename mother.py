@@ -3466,6 +3466,8 @@ class MotherMind:
         modo_web: str = "COMPLETA",
         rotas_web_extras: Sequence[str] = (),
         postura_missao: str = "RED",
+        executar_host_declarativo: bool = False,
+        sondas_host_ids: Optional[Sequence[str]] = None,
     ) -> Any:
         """Fachada soberana para orquestração da análise completa Externa + Interna + Web de servidor."""
         proc = self._obter_processador_soberano(colonia=colonia)
@@ -3477,6 +3479,8 @@ class MotherMind:
             modo_web=modo_web,
             rotas_web_extras=rotas_web_extras,
             postura_missao=postura_missao,
+            executar_host_declarativo=executar_host_declarativo,
+            sondas_host_ids=sondas_host_ids,
         )
 
     def fechar(self) -> None:

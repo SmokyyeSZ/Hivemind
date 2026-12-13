@@ -865,6 +865,31 @@ def carregar_catalogo_sondas_host(
     return tuple(specs), tuple(erros)
 
 
+def construir_assinatura_nythral_host(sonda_id: str, categoria_lpe: str) -> Dict[str, Any]:
+    """
+    Constrói assinatura estrutural inequívoca (`metodo="HOST"`, prefixo `host_`) para
+    registrar sondas declarativas de host na `MotorMLFerramentasNythral` sem qualquer
+    colisão com sondas Web HTTP (`GET`/`POST`/etc.).
+    """
+    cat_slug = (
+        re.sub(r"[^a-z0-9_]+", "_", str(categoria_lpe or "postura").strip().lower()).strip("_")[:32]
+        or "postura"
+    )
+    sid_slug = (
+        re.sub(r"[^a-z0-9_]+", "_", str(sonda_id or "sonda").strip().lower()).strip("_")[:34]
+        or "sonda"
+    )
+    return {
+        "metodo": "HOST",
+        "eh_multistep": False,
+        "usa_response_diff": False,
+        "usa_extracao_var": False,
+        "tipo_criterio": f"host_{cat_slug}",
+        "classe_rota": f"host_{sid_slug}",
+        "usa_autenticacao": False,
+    }
+
+
 def _notificar_nythral_sonda_host(
     nythral_ml: Optional[Any],
     *,
@@ -877,15 +902,11 @@ def _notificar_nythral_sonda_host(
     """Gancho opcional e seguro para registrar telemetria de sonda host na Nythral (nunca quebra se None)."""
     if nythral_ml is None:
         return
-    reg_fn = getattr(nythral_ml, "registrar_resultado_sonda_padrao", None)
+    motor_ny = getattr(nythral_ml, "ml_ferramentas", nythral_ml)
+    reg_fn = getattr(motor_ny, "registrar_resultado_sonda_padrao", None)
     if not callable(reg_fn):
         return
-    assinatura = {
-        "metodo": "HOST",
-        "path_template": f"/host/{str(categoria_lpe or 'postura').strip().lower()}/{str(sonda_id or 'sonda').strip()}",
-        "vetor": str(sonda_id or "host_sonda").strip()[:64],
-        "origem": "motor_host_declarativo",
-    }
+    assinatura = construir_assinatura_nythral_host(sonda_id=sonda_id, categoria_lpe=categoria_lpe)
     try:
         reg_fn(
             assinatura,
@@ -1821,6 +1842,7 @@ __all__ = [
     "TIMEOUT_HOST_MIN_S",
     "calcular_sha256_evidencia_host",
     "carregar_catalogo_sondas_host",
+    "construir_assinatura_nythral_host",
     "redigir_evidencia_host_opsec",
     "validar_argv_sonda_host",
     "validar_esquema_sonda_host",
