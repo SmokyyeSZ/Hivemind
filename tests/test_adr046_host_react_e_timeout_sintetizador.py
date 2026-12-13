@@ -48,9 +48,15 @@ from Core.motor_host_declarativo import (
     HostReactInvestigator,
     MOTIVO_POLICY_ENGINE_AUSENTE,
     PassoInvestigacaoHost,
+    ProvaHostVerificada,
+    ResultadoExecucaoSondaHost,
+    ResultadoMotorHostDeclarativo,
     SondaHostSpec,
+    calcular_sha256_evidencia_host,
+    detectar_contradicao_conclusao_host,
     extrair_pistas_evidencias_host,
     normalizar_assinatura_argv_host,
+    reconciliar_conclusao_com_evidencias_host,
 )
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
@@ -978,6 +984,277 @@ class TestADR046HostReActInvestigativo(unittest.TestCase):
                     conn_aud.close()
             finally:
                 os.environ["PATH"] = path_orig
+                gw.fechar()
+                srv_ol.shutdown()
+                srv_ol.server_close()
+                th_ol.join(timeout=2.0)
+
+    def test_07_contexto_factual_binarios_ausentes_e_guarda_conclusao_contraditoria(self) -> None:
+        """
+        Regressão Hotfix ADR-046b:
+        1. O contexto entregue ao LLM lista explicitamente `sondas_confirmadas` e
+           `binarios_ausentes_no_host` (removendo binários ausentes de `binarios_permitidos`);
+        2. Tentativa do LLM de chamar binário já marcado como `BINARIO_AUSENTE` (`getcap`)
+           é bloqueada sem desperdiçar processo/SSH;
+        3. Tentativa de encerrar com `conclusao_final` negando achados já `CONFIRMADA`
+           (ex.: negar SUID/SGID ou sudo com provas confirmadas) é interceptada e reconciliada
+           fielmente às evidências reais, preservando frases positivas não-contraditórias.
+        """
+        prova_suid = ProvaHostVerificada(
+            prova_id="host-suid-001",
+            sonda_id="host_binarios_suid_sgid_anomalos",
+            categoria_lpe="SUID_SGID",
+            categoria_evidencia="POSTURA_VERIFICADA",
+            severidade="ALTA",
+            vetor="suid_anomalo",
+            tecnica_mitre="T1548.001",
+            alvo="labuser@127.0.0.1:2222",
+            modo_execucao="SSH_BATCHMODE",
+            comando_sanitizado="find /usr/bin -perm -4000",
+            returncode=0,
+            amostra_evidencia="/usr/bin/bsd-write",
+            linhas_evidencia=("/usr/bin/bsd-write",),
+            total_matches=1,
+            sha256_evidencia=calcular_sha256_evidencia_host("suid:/usr/bin/bsd-write"),
+            verificada=True,
+            coletado_em="2026-12-13 22:25:00",
+        )
+        prova_sudo = ProvaHostVerificada(
+            prova_id="host-sudo-002",
+            sonda_id="host_regras_sudo_nao_interativo",
+            categoria_lpe="SUDOERS",
+            categoria_evidencia="IMPACTO_CONFIRMADO",
+            severidade="CRITICA",
+            vetor="sudo_nopasswd",
+            tecnica_mitre="T1548.003",
+            alvo="labuser@127.0.0.1:2222",
+            modo_execucao="SSH_BATCHMODE",
+            comando_sanitizado="sudo -l",
+            returncode=0,
+            amostra_evidencia="env_keep+=LD_PRELOAD | (root) NOPASSWD: /usr/bin/id",
+            linhas_evidencia=("env_keep+=LD_PRELOAD", "(root) NOPASSWD: /usr/bin/id"),
+            total_matches=2,
+            sha256_evidencia=calcular_sha256_evidencia_host("sudo:nopasswd:ld_preload"),
+            verificada=True,
+            coletado_em="2026-12-13 22:25:01",
+        )
+        prova_passwd = ProvaHostVerificada(
+            prova_id="host-perm-003",
+            sonda_id="host_sockets_privilegiados_e_permissoes_criticas",
+            categoria_lpe="SOCKETS_E_PERMISSOES",
+            categoria_evidencia="IMPACTO_CONFIRMADO",
+            severidade="CRITICA",
+            vetor="passwd_gravavel",
+            tecnica_mitre="T1222.002",
+            alvo="labuser@127.0.0.1:2222",
+            modo_execucao="SSH_BATCHMODE",
+            comando_sanitizado="stat -c %a %U:%G %n /etc/passwd",
+            returncode=0,
+            amostra_evidencia="666 root:root /etc/passwd",
+            linhas_evidencia=("666 root:root /etc/passwd",),
+            total_matches=1,
+            sha256_evidencia=calcular_sha256_evidencia_host("perm:/etc/passwd:666"),
+            verificada=True,
+            coletado_em="2026-12-13 22:25:02",
+        )
+        provas_base = (prova_suid, prova_sudo, prova_passwd)
+
+        # 1) Verificação direta do detector e reconciliador de contradições
+        c_suid, m_suid = detectar_contradicao_conclusao_host(
+            "O sistema não possui binários SUID ou SGID que possam ser usados para obter privilégios elevados.",
+            provas_base,
+        )
+        self.assertTrue(c_suid)
+        self.assertIn("SUID_SGID", m_suid)
+
+        c_sudo, m_sudo = detectar_contradicao_conclusao_host(
+            "Não foram encontradas regras sudo vulneráveis no servidor.",
+            provas_base,
+        )
+        self.assertTrue(c_sudo)
+        self.assertIn("SUDOERS", m_sudo)
+
+        c_glob, _ = detectar_contradicao_conclusao_host(
+            "Nenhum achado relevante; sistema está limpo.",
+            provas_base,
+        )
+        self.assertTrue(c_glob)
+
+        # Expressões positivas legítimas ("sem senha", "nao-interativo", "nao ha mais pistas") não disparam falso positivo
+        c_ok, _ = detectar_contradicao_conclusao_host(
+            "Confirmado sudo sem senha (NOPASSWD) via sudo nao-interativo e /etc/passwd gravavel; nao ha mais pistas a investigar.",
+            provas_base,
+        )
+        self.assertFalse(c_ok)
+        txt_ok, foi_rec_ok, _ = reconciliar_conclusao_com_evidencias_host(
+            "Confirmado sudo sem senha (NOPASSWD) via sudo nao-interativo e /etc/passwd gravavel.",
+            provas_base,
+        )
+        self.assertFalse(foi_rec_ok)
+        self.assertIn("NOPASSWD", txt_ok)
+
+        # 2) Fluxo completo do HostReactInvestigator: contexto factual + bloqueio de `getcap` ausente + reconciliação
+        res_base = ResultadoMotorHostDeclarativo(
+            alvo="labuser@127.0.0.1:2222",
+            modo_execucao="SSH_BATCHMODE",
+            permitido_politica=True,
+            motivo_politica="PERMITIDO_POR_REGRA:allow_ssh_estrito",
+            provas=provas_base,
+            resultados_sondas=(
+                ResultadoExecucaoSondaHost(
+                    sonda_id="host_binarios_suid_sgid_anomalos",
+                    alvo="labuser@127.0.0.1:2222",
+                    modo_execucao="SSH_BATCHMODE",
+                    permitido_politica=True,
+                    motivo_politica="PERMITIDO",
+                    executada=True,
+                    confirmada=True,
+                    status="CONFIRMADA",
+                    returncode=0,
+                    duracao_ms=10.0,
+                    prova=prova_suid,
+                    detalhe="Confirmado SUID",
+                ),
+                ResultadoExecucaoSondaHost(
+                    sonda_id="host_capabilities_linux_sensiveis",
+                    alvo="labuser@127.0.0.1:2222",
+                    modo_execucao="SSH_BATCHMODE",
+                    permitido_politica=True,
+                    motivo_politica="PERMITIDO",
+                    executada=False,
+                    confirmada=False,
+                    status="BINARIO_AUSENTE",
+                    returncode=127,
+                    duracao_ms=5.0,
+                    prova=None,
+                    detalhe="Binario opcional ausente no host: 'getcap'",
+                ),
+                ResultadoExecucaoSondaHost(
+                    sonda_id="host_regras_sudo_nao_interativo",
+                    alvo="labuser@127.0.0.1:2222",
+                    modo_execucao="SSH_BATCHMODE",
+                    permitido_politica=True,
+                    motivo_politica="PERMITIDO",
+                    executada=True,
+                    confirmada=True,
+                    status="CONFIRMADA",
+                    returncode=0,
+                    duracao_ms=12.0,
+                    prova=prova_sudo,
+                    detalhe="Confirmado sudo",
+                ),
+                ResultadoExecucaoSondaHost(
+                    sonda_id="host_sockets_privilegiados_e_permissoes_criticas",
+                    alvo="labuser@127.0.0.1:2222",
+                    modo_execucao="SSH_BATCHMODE",
+                    permitido_politica=True,
+                    motivo_politica="PERMITIDO",
+                    executada=True,
+                    confirmada=True,
+                    status="CONFIRMADA",
+                    returncode=0,
+                    duracao_ms=8.0,
+                    prova=prova_passwd,
+                    detalhe="Confirmado /etc/passwd gravavel",
+                ),
+            ),
+            sondas_carregadas=4,
+            sondas_executadas=3,
+            processos_executados=3,
+            sondas_bloqueadas_politica=0,
+            sondas_binario_ausente=1,
+            esquemas_invalidos=0,
+            erros=(),
+            duracao_ms=35.0,
+        )
+
+        srv_ol, th_ol, st_ol = _iniciar_servidor_ollama_local(
+            [
+                # Tentativa 1: LLM tenta rodar getcap (já marcado BINARIO_AUSENTE) -> bloqueado com 0 spawn
+                {
+                    "acao": "INVESTIGAR",
+                    "raciocinio": "Verificar capabilities em /usr/bin/bsd-write",
+                    "argv": ["getcap", "/usr/bin/bsd-write"],
+                    "alvo_pista": "/usr/bin/bsd-write",
+                },
+                # Tentativa 2: LLM tenta concluir contradizendo as provas confirmadas
+                {
+                    "acao": "CONCLUIR",
+                    "raciocinio": "Encerrar investigacao.",
+                    "conclusao_final": (
+                        "O sistema não possui binários SUID ou SGID que possam ser usados "
+                        "para obter privilégios elevados."
+                    ),
+                },
+            ]
+        )
+        porta_ol = int(srv_ol.server_address[1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "adr046b_fidelidade.db")
+            gw = GerenciadorSQLiteWAL(db_path)
+            try:
+                pe = PolicyEngine(gw)
+                pe.criar_regra(
+                    nome="allow_ssh_adr046b",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=["127.0.0.1"],
+                    portas=[2222],
+                    ferramentas=["host_declarativo", "ssh"],
+                    prioridade=10,
+                )
+                harness = TerminalToolHarness(policy_engine=pe)
+                conector = ConectorInternoServidor(harness=harness, policy_engine=pe)
+                runner = HostProbeRunner(policy_engine=pe, harness=harness, conector_ssh=conector)
+                inv_eng = HostReactInvestigator(runner, ollama_porta=porta_ol)
+                ssh_cfg = ConfigConexaoSSH(
+                    host="127.0.0.1",
+                    usuario="labuser",
+                    porta=2222,
+                    ssh_legado=True,
+                )
+                res_react = inv_eng.investigar(
+                    res_base,
+                    alvo_recurso="127.0.0.1",
+                    ssh_config=ssh_cfg,
+                    max_passos=4,
+                )
+
+                # Verifica contexto factual entregue ao LLM na 1a chamada
+                self.assertGreaterEqual(len(st_ol["mensagens_recebidas"]), 2)
+                msg_u0 = st_ol["mensagens_recebidas"][0][1]["content"]
+                self.assertIn("sondas_confirmadas", msg_u0)
+                self.assertIn("host_binarios_suid_sgid_anomalos", msg_u0)
+                self.assertIn("host_regras_sudo_nao_interativo", msg_u0)
+                self.assertIn("host_sockets_privilegiados_e_permissoes_criticas", msg_u0)
+                self.assertIn("binarios_ausentes_no_host", msg_u0)
+                self.assertIn("host_capabilities_linux_sensiveis", msg_u0)
+                self.assertIn("BINARIO_AUSENTE", msg_u0)
+
+                # Extrai JSON do bloco <EVIDENCIA_HOST_NAO_CONFIAVEL> e confirma `getcap` fora de `binarios_permitidos`
+                ini_j = msg_u0.index("{")
+                fim_j = msg_u0.rindex("}") + 1
+                ctx_env = json.loads(msg_u0[ini_j:fim_j])
+                self.assertIn("getcap", ctx_env["binarios_ausentes_no_host"])
+                self.assertNotIn("getcap", ctx_env["binarios_permitidos"])
+                self.assertEqual(len(ctx_env["sondas_confirmadas"]), 3)
+
+                # Passo com `getcap` ausente foi evitado com 0 processos executados
+                self.assertEqual(res_react.binarios_ausentes_evitados, 1)
+                self.assertEqual(res_react.processos_executados, 0)
+                self.assertEqual(res_react.passos_executados, 0)
+                self.assertEqual(res_react.passos[0].status, "BINARIO_AUSENTE")
+                self.assertFalse(res_react.passos[0].executado)
+
+                # Conclusão contraditória foi interceptada e reconciliada com os 3 achados reais
+                self.assertEqual(res_react.motivo_parada, "CONCLUIDO_LLM")
+                self.assertTrue(res_react.conclusao_reconciliada)
+                self.assertNotIn("não possui binários SUID", res_react.conclusao_final)
+                self.assertNotIn("nao possui binarios SUID", res_react.conclusao_final)
+                self.assertIn("host_regras_sudo_nao_interativo", res_react.conclusao_final)
+                self.assertIn("host_sockets_privilegiados_e_permissoes_criticas", res_react.conclusao_final)
+                self.assertIn("host_binarios_suid_sgid_anomalos", res_react.conclusao_final)
+            finally:
                 gw.fechar()
                 srv_ol.shutdown()
                 srv_ol.server_close()

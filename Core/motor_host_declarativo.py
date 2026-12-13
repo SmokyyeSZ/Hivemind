@@ -38,6 +38,7 @@ import re
 import socket
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+import unicodedata
 import urllib.parse
 
 try:
@@ -1406,6 +1407,8 @@ class ResultadoInvestigacaoHostReAct:
     erros: Tuple[str, ...]
     duracao_ms: float
     timeout_llm_efetivo_s: float = 0.0
+    binarios_ausentes_evitados: int = 0
+    conclusao_reconciliada: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1423,6 +1426,8 @@ class ResultadoInvestigacaoHostReAct:
             "duplicatas_bloqueadas": int(self.duplicatas_bloqueadas),
             "pistas_nao_ancoradas": int(self.pistas_nao_ancoradas),
             "esquemas_invalidos": int(self.esquemas_invalidos),
+            "binarios_ausentes_evitados": int(self.binarios_ausentes_evitados),
+            "conclusao_reconciliada": bool(self.conclusao_reconciliada),
             "motivo_parada": self.motivo_parada,
             "conclusao_final": self.conclusao_final,
             "pistas_iniciais": list(self.pistas_iniciais),
@@ -1448,6 +1453,8 @@ class ResultadoInvestigacaoHostReAct:
             "duplicatas_bloqueadas": int(self.duplicatas_bloqueadas),
             "pistas_nao_ancoradas": int(self.pistas_nao_ancoradas),
             "esquemas_invalidos": int(self.esquemas_invalidos),
+            "binarios_ausentes_evitados": int(self.binarios_ausentes_evitados),
+            "conclusao_reconciliada": bool(self.conclusao_reconciliada),
             "motivo_parada": self.motivo_parada,
             "conclusao_final": self.conclusao_final,
             "total_provas_investigativas": len(self.provas),
@@ -1614,6 +1621,196 @@ def resolver_config_ollama_de_adapter(llm_adapter: Optional[Any]) -> Tuple[str, 
             host = "127.0.0.1"
             porta = int(parsed.port or 11434)
     return host, porta, modelo
+
+
+_ORDEM_SEV_RECONCILIACAO: Dict[str, int] = {
+    "CRITICA": 0,
+    "ALTA": 1,
+    "MEDIA": 2,
+    "BAIXA": 3,
+    "INFO": 4,
+}
+
+_TERMOS_POR_CATEGORIA_LPE: Dict[str, Tuple[str, ...]] = {
+    "SUID_SGID": ("suid", "sgid", "setuid", "setgid"),
+    "SUDOERS": ("sudo", "sudoers", "nopasswd", "ld_preload", "ld_library_path", "setenv"),
+    "CAPABILITIES": ("capabilit", "getcap", "cap_setuid", "cap_dac", "cap_sys"),
+    "PERSISTENCIA_AGENDADA": ("cron", "crontab", "timer", "systemd", "agendad"),
+    "SOCKETS_E_PERMISSOES": ("docker.sock", "socket", "/etc/passwd", "passwd", "permissoes", "gravavel"),
+    "PATH_GRAVAVEL": ("path gravavel", "diretorio gravavel", "writable path"),
+    "EXPOSICAO_CREDENCIAIS": ("credencia", "segredo", "token", "chave", "variaveis de ambiente"),
+    "PRIVILEGIOS_SESSAO": ("grupo privilegiado", "grupos privilegiados", "docker", "lxd", "adm", "wheel"),
+}
+
+_RE_BINARIO_EM_DETALHE = re.compile(r"['\"]([a-z0-9._-]{1,32})['\"]")
+_RE_EXPRESOES_POSITIVAS_OPSEC = re.compile(
+    r"\b(?:"
+    r"nao[- ]interativ[oa]s?"
+    r"|sem[- ]senha"
+    r"|sem\s+(?:pedir|exigir|necessidade\s+de)\s+senha"
+    r"|nao\s+(?:requer|exige|pede)\s+senha"
+    r"|nao\s+(?:ha|existem?)\s+mais\s+(?:pistas|passos|acoes)"
+    r"|sem\s+mais\s+(?:pistas|passos|acoes)"
+    r"|nao\s+(?:esta|e)\s+(?:segur[oa]|protegid[oa])"
+    r")\b"
+)
+_RE_NEGACAO_GLOBAL_CONCLUSAO = re.compile(
+    r"\b(?:"
+    r"nenhum[ao]?\s+(?:achado|vetor|vulnerabilidade|falha|risco|evidencia|prova|escalonamento|escalacao|privilegio)"
+    r"|nao\s+(?:ha|existe|existem|possui|apresenta|contem|foram\s+encontrad[oa]s|foi\s+encontrad[oa]|foram\s+identificad[oa]s|foi\s+identificad[oa]|foram\s+detectad[oa]s|foi\s+detectad[oa])\s+(?:nenhum[ao]?\s+)?(?:achado|vetor|vulnerabilidade|falha|risco|evidencia|prova|problema)"
+    r"|(?:sem|ausencia\s+de)\s+(?:achados?|vetores?|vulnerabilidades?|evidencias?|provas?|riscos?)"
+    r"|(?:host|sistema|servidor)\s+(?:esta\s+)?(?:seguro|limpo|sem\s+vulnerabilidades|sem\s+riscos|sem\s+achados)"
+    r"|no\s+(?:findings?|vulnerabilities|lpe|privilege\s+escalation|vectors?|issues?)\s+(?:found|detected|identified|present)"
+    r"|(?:system|host|server)\s+(?:is\s+)?(?:secure|clean)"
+    r")\b"
+)
+_RE_NEGACAO_CLAUSULA_CATEGORIA = re.compile(
+    r"\b(?:"
+    r"nao\s+(?:possui|ha|existe|existem|tem|contem|apresenta|foram|foi|encontrou|encontramos|identificou|identificamos|detectou|detectamos|permite|oferece)"
+    r"|nenhum[ao]?"
+    r"|ausencia\s+de"
+    r"|inexistentes?"
+    r"|sem\s+(?:evidencias?|sinais|presenca|regras|binarios|permissoes|vetores|achados|falhas|exposicao|riscos|vulnerabilidades)"
+    r"|no\s+(?:suid|sgid|sudo|capabilities|cron|writable|credentials|vulnerab)"
+    r"|not\s+(?:found|present|vulnerable)"
+    r"|without\s+(?:any|suid|sgid|sudo|writable)"
+    r")\b"
+)
+
+
+def _normalizar_ascii_lower(texto: str) -> str:
+    return (
+        unicodedata.normalize("NFKD", str(texto or ""))
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+
+
+def _extrair_binario_de_sonda_ausente(rs: ResultadoExecucaoSondaHost) -> str:
+    """Extrai o nome canônico de binário ausente a partir de um `ResultadoExecucaoSondaHost`."""
+    m = _RE_BINARIO_EM_DETALHE.search(str(rs.detalhe or ""))
+    if m and m.group(1) in BINARIOS_HOST_ALLOWLIST:
+        return m.group(1)
+    comb = f"{rs.sonda_id} {rs.detalhe}".lower()
+    if "getcap" in comb or "capabilit" in comb:
+        return "getcap"
+    for b in sorted(BINARIOS_HOST_ALLOWLIST):
+        if re.search(rf"\b{re.escape(b)}\b", comb):
+            return b
+    return ""
+
+
+def _resumir_provas_confirmadas_factual(
+    provas_confirmadas: Sequence[ProvaHostVerificada],
+    *,
+    limite_chars: int = 380,
+) -> str:
+    """Monta síntese factual determinística (Regra 4 OPSEC) a partir das provas confirmadas."""
+    unicas: List[ProvaHostVerificada] = []
+    vistas: Set[Tuple[str, str]] = set()
+    for pv in provas_confirmadas:
+        if not getattr(pv, "verificada", False):
+            continue
+        ch = (pv.sonda_id, pv.sha256_evidencia)
+        if ch in vistas:
+            continue
+        vistas.add(ch)
+        unicas.append(pv)
+    if not unicas:
+        return ""
+    unicas.sort(
+        key=lambda p: (
+            _ORDEM_SEV_RECONCILIACAO.get(str(p.severidade).upper(), 9),
+            str(p.sonda_id),
+        )
+    )
+    partes: List[str] = []
+    for pv in unicas[:6]:
+        am = redigir_evidencia_host_opsec(pv.amostra_evidencia, limite=70, colapsar_linhas=True)
+        partes.append(f"[{pv.severidade}] {pv.sonda_id} ({pv.categoria_lpe}): {am or 'confirmado'}")
+    resumo = f"Achados confirmados ({len(unicas)} prova(s) SHA-256): " + "; ".join(partes) + "."
+    return redigir_evidencia_host_opsec(resumo, limite=limite_chars, colapsar_linhas=True)
+
+
+def detectar_contradicao_conclusao_host(
+    conclusao_llm: str,
+    provas_confirmadas: Sequence[ProvaHostVerificada],
+) -> Tuple[bool, str]:
+    """
+    Detecta se a `conclusao_final` proposta pelo LLM nega ou contradiz achados já confirmados
+    (`CONFIRMADA`) nas sondas iniciais ou nos passos investigativos (ADR-046b).
+    """
+    provas_ok = [p for p in (provas_confirmadas or ()) if getattr(p, "verificada", False)]
+    if not provas_ok:
+        return False, ""
+    txt_norm = _normalizar_ascii_lower(conclusao_llm)
+    if not txt_norm.strip():
+        return False, ""
+
+    # Remove expressões positivas com "não"/"sem" que não negam achados (ex.: "sem senha", "nao-interativo")
+    txt_limpo = _RE_EXPRESOES_POSITIVAS_OPSEC.sub(" ", txt_norm)
+    clausulas = re.split(
+        r"[.;!\n]+|,\s*(?:mas|porem|contudo|entretanto|todavia|however|but)\b",
+        txt_limpo,
+    )
+
+    for cl in clausulas:
+        cl_s = cl.strip()
+        if not cl_s:
+            continue
+        if _RE_NEGACAO_GLOBAL_CONCLUSAO.search(cl_s):
+            return True, "negacao_global_com_provas_confirmadas"
+
+    termos_confirmados: List[Tuple[str, str]] = []
+    for pv in provas_ok:
+        cat = str(pv.categoria_lpe or "").strip().upper()
+        for termo in _TERMOS_POR_CATEGORIA_LPE.get(cat, ()):
+            termos_confirmados.append((cat, termo))
+        am_norm = _normalizar_ascii_lower(pv.amostra_evidencia)
+        for pista_chave in ("/etc/passwd", "nopasswd", "ld_preload", "docker.sock", "suid", "sgid"):
+            if pista_chave in am_norm:
+                termos_confirmados.append((cat or pv.sonda_id, pista_chave))
+
+    for cl in clausulas:
+        cl_s = cl.strip()
+        if not cl_s or not _RE_NEGACAO_CLAUSULA_CATEGORIA.search(cl_s):
+            continue
+        for cat_ref, termo in termos_confirmados:
+            if termo in cl_s:
+                return True, f"negacao_categoria_confirmada:{cat_ref}:{termo}"
+
+    return False, ""
+
+
+def reconciliar_conclusao_com_evidencias_host(
+    conclusao_llm: str,
+    provas_confirmadas: Sequence[ProvaHostVerificada],
+) -> Tuple[str, bool, str]:
+    """
+    Garante fidelidade factual da conclusão final do `HostReactInvestigator`:
+    se o texto do LLM contradisser qualquer prova confirmada (ou estiver vazio havendo provas),
+    reconcilia deterministicamente a conclusão com os achados verificados (OPSEC Regra 4).
+    Retorna `(conclusao_final, foi_reconciliada, motivo)`.
+    """
+    concl_red = redigir_evidencia_host_opsec(conclusao_llm, limite=320, colapsar_linhas=True)
+    provas_ok = [p for p in (provas_confirmadas or ()) if getattr(p, "verificada", False)]
+    if not provas_ok:
+        return concl_red, False, ""
+
+    contradiz, motivo_c = detectar_contradicao_conclusao_host(concl_red, provas_ok)
+    if contradiz:
+        sintese_real = _resumir_provas_confirmadas_factual(provas_ok, limite_chars=380)
+        return (
+            f"Conclusao reconciliada com evidencias reais (descartada negacao contraditoria): {sintese_real}",
+            True,
+            motivo_c,
+        )
+
+    if not concl_red or _normalizar_ascii_lower(concl_red) in ("investigacao concluida.", "investigacao concluida"):
+        return _resumir_provas_confirmadas_factual(provas_ok, limite_chars=380), True, "conclusao_vazia_enriquecida"
+
+    return concl_red, False, ""
 
 
 def _linha_excluida_por_baseline(linha: str, spec: SondaHostSpec, rx_base: Optional[re.Pattern[str]]) -> bool:
@@ -2483,6 +2680,7 @@ class HostProbeRunner:
         sondas_erro_conexao = 0
         total_itens = len(itens_exec)
         argvs_catalogo_exec: List[Tuple[str, ...]] = []
+        binarios_ausentes_catalogo: Set[str] = set()
 
         def _emitir_prog(payload_p: Dict[str, Any]) -> None:
             if callback_progresso is None:
@@ -2547,6 +2745,14 @@ class HostProbeRunner:
                     break
             elif res_s.status == "BINARIO_AUSENTE":
                 sondas_bin_ausente += 1
+                if isinstance(item, SondaHostSpec) and item.argv:
+                    binarios_ausentes_catalogo.add(str(item.argv[0]))
+                elif isinstance(item, Mapping) and isinstance(item.get("argv"), (list, tuple)) and item["argv"]:
+                    binarios_ausentes_catalogo.add(str(item["argv"][0]))
+                else:
+                    b_ext = _extrair_binario_de_sonda_ausente(res_s)
+                    if b_ext:
+                        binarios_ausentes_catalogo.add(b_ext)
             elif res_s.executada:
                 sondas_executadas += 1
                 processos_executados += 1
@@ -2615,6 +2821,7 @@ class HostProbeRunner:
                 nythral_ml=ny_eff,
                 argvs_ja_executados=argvs_catalogo_exec,
                 evidencias_extras=evidencias_extras_react,
+                binarios_ausentes_iniciais=tuple(sorted(binarios_ausentes_catalogo)),
             )
             provas_finais = list(provas)
             vistos_pr: Set[Tuple[str, str]] = {
@@ -2669,11 +2876,16 @@ class HostReactInvestigator:
     _SYSTEM_PROMPT_REACT_HOST: str = (
         "Auditor de configuracao e postura Linux somente leitura (HIVEMIND Host ReAct). "
         "Analise exclusivamente as evidencias reais em <EVIDENCIA_HOST_NAO_CONFIAVEL> e decida "
-        "o proximo passo de inspecao somente leitura usando APENAS comandos em lista argv da "
-        "allowlist (cat, stat, ls, find, systemctl, ps, ss, getcap, id, uname, crontab, env, sudo -n -l) "
-        "sobre caminhos ou unidades ja observados nas evidencias, sem repetir comandos ja executados. "
+        "o proximo passo de inspecao somente leitura usando APENAS comandos em lista argv de "
+        "binarios_permitidos (excluindo binarios_ausentes_no_host) sobre caminhos ou unidades ja "
+        "observados nas evidencias, sem repetir comandos ja executados. "
+        "NAO desperdice passos em binarios listados em binarios_ausentes_no_host nem em sondas "
+        "marcadas como BINARIO_AUSENTE; priorize aprofundar os achados ja CONFIRMADA em "
+        "sondas_confirmadas (sudo, permissoes criticas, SUID/SGID, cron, servicos, scripts). "
         "Nunca sugira escrita, alteracao de arquivos, shell ou caminhos inventados. "
-        "Quando nao houver mais pistas uteis a verificar, responda com acao='CONCLUIR'. "
+        "Quando nao houver mais pistas uteis a verificar, responda com acao='CONCLUIR' e uma "
+        "conclusao_final fiel que preserve e reflita TODOS os achados CONFIRMADA (jamais negue "
+        "ou contradiga achados ja confirmados). "
         "Responda EXCLUSIVAMENTE um objeto JSON compacto em 1 linha com as chaves: "
         '{"acao":"INVESTIGAR"|"CONCLUIR","raciocinio":"...","objetivo":"...",'
         '"argv":["cat","/caminho/observado"],"alvo_pista":"/caminho/observado",'
@@ -2996,6 +3208,7 @@ class HostReactInvestigator:
         nythral_ml: Optional[Any] = None,
         argvs_ja_executados: Sequence[Sequence[str]] = (),
         evidencias_extras: Sequence[str] = (),
+        binarios_ausentes_iniciais: Sequence[str] = (),
     ) -> ResultadoInvestigacaoHostReAct:
         """
         Executa o ciclo investigativo ReAct controlado sobre as evidências coletadas pelas sondas
@@ -3102,9 +3315,16 @@ class HostReactInvestigator:
                 timeout_llm_efetivo_s=timeout_llm_eff,
             )
 
-        # Coleta evidências iniciais reais e pré-popula deduplicação com comandos do catálogo
+        # Coleta evidências iniciais reais, achados CONFIRMADA, binários ausentes e deduplicação
         textos_evidencia: List[str] = []
         resumos_provas_iniciais: List[str] = []
+        sondas_confirmadas_ctx: List[Dict[str, str]] = []
+        sondas_indisponiveis_ctx: List[Dict[str, str]] = []
+        binarios_ausentes_set: Set[str] = {
+            str(b).strip()
+            for b in (binarios_ausentes_iniciais or ())
+            if str(b).strip() in BINARIOS_HOST_ALLOWLIST
+        }
         assinaturas_executadas: Set[Tuple[str, ...]] = set()
         for argv_cat in argvs_ja_executados or ():
             if argv_cat:
@@ -3113,9 +3333,20 @@ class HostReactInvestigator:
         for pv in resultado_base.provas:
             textos_evidencia.append(pv.amostra_evidencia)
             textos_evidencia.extend(pv.linhas_evidencia)
+            am_pv_red = redigir_evidencia_host_opsec(pv.amostra_evidencia, limite=180, colapsar_linhas=True)
             resumos_provas_iniciais.append(
-                f"[{pv.severidade}] {pv.sonda_id} ({pv.categoria_lpe}): "
-                f"{redigir_evidencia_host_opsec(pv.amostra_evidencia, limite=180, colapsar_linhas=True)}"
+                f"[{pv.severidade}] {pv.sonda_id} ({pv.categoria_lpe}): {am_pv_red}"
+            )
+            sondas_confirmadas_ctx.append(
+                {
+                    "sonda_id": pv.sonda_id,
+                    "status": "CONFIRMADA",
+                    "categoria_lpe": pv.categoria_lpe,
+                    "severidade": pv.severidade,
+                    "tecnica_mitre": pv.tecnica_mitre,
+                    "sha256": pv.sha256_evidencia[:16],
+                    "evidencia": am_pv_red,
+                }
             )
             toks_cmd = [t for t in str(pv.comando_sanitizado or "").split() if t]
             if toks_cmd:
@@ -3124,6 +3355,26 @@ class HostReactInvestigator:
         for rs in resultado_base.resultados_sondas:
             if rs.executada and rs.detalhe:
                 textos_evidencia.append(rs.detalhe)
+            if rs.status == "BINARIO_AUSENTE":
+                bin_aus = _extrair_binario_de_sonda_ausente(rs)
+                if bin_aus:
+                    binarios_ausentes_set.add(bin_aus)
+                sondas_indisponiveis_ctx.append(
+                    {
+                        "sonda_id": rs.sonda_id,
+                        "status": "BINARIO_AUSENTE",
+                        "binario": bin_aus,
+                        "detalhe": redigir_evidencia_host_opsec(rs.detalhe, limite=120, colapsar_linhas=True),
+                    }
+                )
+            elif rs.status in ("ERRO_EXECUCAO", "BLOQUEADA_POLITICA", "ERRO_CONEXAO_SSH", "ESQUEMA_INVALIDO"):
+                sondas_indisponiveis_ctx.append(
+                    {
+                        "sonda_id": rs.sonda_id,
+                        "status": rs.status,
+                        "detalhe": redigir_evidencia_host_opsec(rs.detalhe, limite=120, colapsar_linhas=True),
+                    }
+                )
 
         for ex_txt in evidencias_extras or ():
             if ex_txt:
@@ -3171,18 +3422,33 @@ class HostReactInvestigator:
             "pistas_iniciais": len(pistas_iniciais),
         })
 
+        binarios_disp_ini = sorted(BINARIOS_HOST_ALLOWLIST - binarios_ausentes_set)
         contexto_inicial_json = json.dumps(
             {
                 "alvo": alvo_eff,
                 "modo": modo_exec,
                 "max_passos": max_passos_eff,
+                "sondas_confirmadas": sondas_confirmadas_ctx[:12],
                 "provas_declarativas": resumos_provas_iniciais[:12],
+                "binarios_ausentes_no_host": sorted(binarios_ausentes_set),
+                "sondas_indisponiveis_ou_falhas": sondas_indisponiveis_ctx[:10],
                 "caminhos_observados": sorted(caminhos_set)[:24],
                 "unidades_observadas": sorted(unidades_set)[:12],
-                "binarios_permitidos": sorted(BINARIOS_HOST_ALLOWLIST),
+                "binarios_permitidos": binarios_disp_ini,
             },
             ensure_ascii=False,
             separators=(",", ":"),
+        )
+        aviso_ausentes_txt = (
+            f" NAO utilize binarios ja ausentes no host ({sorted(binarios_ausentes_set)})."
+            if binarios_ausentes_set
+            else ""
+        )
+        aviso_confirmadas_txt = (
+            f" Ja existem {len(sondas_confirmadas_ctx)} sonda(s) CONFIRMADA; priorize aprofunda-las "
+            "e jamais negue esses achados na conclusao_final."
+            if sondas_confirmadas_ctx
+            else ""
         )
         mensagens: List[Dict[str, str]] = [
             {
@@ -3193,6 +3459,7 @@ class HostReactInvestigator:
                     f"{contexto_inicial_json}\n"
                     "</EVIDENCIA_HOST_NAO_CONFIAVEL>\n"
                     "Decida o passo 1 (INVESTIGAR uma pista relevante ainda nao verificada ou CONCLUIR)."
+                    f"{aviso_ausentes_txt}{aviso_confirmadas_txt}"
                 ),
             }
         ]
@@ -3207,6 +3474,8 @@ class HostReactInvestigator:
         duplicatas_bloqueadas = 0
         pistas_nao_ancoradas = 0
         esquemas_invalidos = 0
+        binarios_ausentes_evitados = 0
+        conclusao_reconciliada = False
         rejeicoes_consecutivas = 0
         motivo_parada = "ORCAMENTO_PASSOS"
         conclusao_final = ""
@@ -3265,11 +3534,17 @@ class HostReactInvestigator:
             )
 
             if acao_raw in ("CONCLUIR", "FINALIZAR", "DONE", "STOP"):
-                conclusao_final = redigir_evidencia_host_opsec(
-                    str(obj_llm.get("conclusao_final") or raciocinio or "Investigacao concluida."),
-                    limite=320,
-                    colapsar_linhas=True,
+                concl_bruta_llm = str(obj_llm.get("conclusao_final") or raciocinio or "Investigacao concluida.")
+                provas_totais_conf = list(resultado_base.provas) + list(provas_novas)
+                conclusao_final, foi_reconc, mot_reconc = reconciliar_conclusao_com_evidencias_host(
+                    concl_bruta_llm,
+                    provas_totais_conf,
                 )
+                if foi_reconc:
+                    conclusao_reconciliada = True
+                    det_concl = f"{conclusao_final} [reconciliacao={mot_reconc}]"
+                else:
+                    det_concl = conclusao_final
                 passos_reg.append(
                     PassoInvestigacaoHost(
                         passo=iteracoes_llm,
@@ -3285,7 +3560,7 @@ class HostReactInvestigator:
                         returncode=None,
                         duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
                         amostra_saida="",
-                        detalhe=conclusao_final,
+                        detalhe=det_concl,
                     )
                 )
                 _emitir_prog({
@@ -3369,6 +3644,49 @@ class HostReactInvestigator:
                 continue
 
             cmd_san = redigir_evidencia_host_opsec(" ".join(argv_ok), limite=220, colapsar_linhas=True)
+
+            # Evita desperdiçar passos/processos em binários já marcados como BINARIO_AUSENTE (ADR-046b)
+            if argv_ok[0] in binarios_ausentes_set:
+                binarios_ausentes_evitados += 1
+                rejeicoes_consecutivas += 1
+                det_aus = (
+                    f"Binario '{argv_ok[0]}' ja marcado como BINARIO_AUSENTE no host; "
+                    "passo nao desperdicado."
+                )
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="INVESTIGAR",
+                        status="BINARIO_AUSENTE",
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado=cmd_san,
+                        permitido_politica=True,
+                        motivo_politica="BINARIO_AUSENTE_CONHECIDO",
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
+                        amostra_saida="",
+                        detalhe=det_aus,
+                    )
+                )
+                if rejeicoes_consecutivas >= MAX_REJEICOES_CONSECUTIVAS_REACT_HOST:
+                    motivo_parada = "LIMITE_REJEICOES_CONSECUTIVAS"
+                    break
+                mensagens.append({"role": "assistant", "content": json.dumps(obj_llm, ensure_ascii=False)[:400]})
+                mensagens.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[BINARIO-AUSENTE] '{argv_ok[0]}' nao existe neste host (ja constatado). "
+                            f"Use apenas binarios disponiveis ({sorted(BINARIOS_HOST_ALLOWLIST - binarios_ausentes_set)}) "
+                            "para aprofundar os achados CONFIRMADA ou responda acao='CONCLUIR' preservando-os."
+                        ),
+                    }
+                )
+                continue
+
             ok_anc, mot_anc = _validar_ancoragem_evidencia_react_host(
                 argv_ok,
                 caminhos_ancorados=frozenset(caminhos_set),
@@ -3628,8 +3946,9 @@ class HostReactInvestigator:
 
             status_passo = "EXECUTADO"
             prova_id_passo = ""
-            if res_term.causa == CausaErroTerminal.BINARY_NOT_FOUND:
+            if res_term.causa == CausaErroTerminal.BINARY_NOT_FOUND or res_term.returncode == 127:
                 status_passo = "BINARIO_AUSENTE"
+                binarios_ausentes_set.add(argv_ok[0])
             elif res_term.causa == CausaErroTerminal.TIMEOUT_OR_STALL:
                 status_passo = "ERRO_EXECUCAO"
             elif res_term.returncode == 0 and saida_red.strip():
@@ -3726,6 +4045,16 @@ class HostReactInvestigator:
                 }
             )
 
+        provas_totais_final = list(resultado_base.provas) + list(provas_novas)
+        if provas_totais_final:
+            concl_rec_f, foi_rec_f, _ = reconciliar_conclusao_com_evidencias_host(
+                conclusao_final,
+                provas_totais_final,
+            )
+            if foi_rec_f:
+                conclusao_final = concl_rec_f
+                conclusao_reconciliada = True
+
         res_final_react = ResultadoInvestigacaoHostReAct(
             habilitado=True,
             executado=(passos_executados > 0),
@@ -3750,6 +4079,8 @@ class HostReactInvestigator:
             erros=tuple(erros_react),
             duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             timeout_llm_efetivo_s=timeout_llm_eff,
+            binarios_ausentes_evitados=binarios_ausentes_evitados,
+            conclusao_reconciliada=conclusao_reconciliada,
         )
         _emitir_prog({
             "evento": "react_fim",
@@ -3790,8 +4121,10 @@ __all__ = [
     "calcular_sha256_evidencia_host",
     "carregar_catalogo_sondas_host",
     "construir_assinatura_nythral_host",
+    "detectar_contradicao_conclusao_host",
     "extrair_pistas_evidencias_host",
     "normalizar_assinatura_argv_host",
+    "reconciliar_conclusao_com_evidencias_host",
     "redigir_evidencia_host_opsec",
     "resolver_argv_fallback_sudo_legado",
     "resolver_caminho_fallback_sbin_ssh",
