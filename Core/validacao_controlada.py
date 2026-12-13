@@ -33,6 +33,7 @@ import ssl
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+import unicodedata
 import urllib.parse
 
 try:
@@ -1248,6 +1249,163 @@ def extrair_assinatura_estrutural_sonda(
     )
 
 
+def inferir_assinatura_sonda_bruta(raw_obj: Any) -> Optional[AssinaturaEstruturalSonda]:
+    """
+    Infere de forma segura uma `AssinaturaEstruturalSonda` a partir de uma candidata bruta
+    rejeitada na validação de esquema (ADR-040 Etapa 4), desde que a sonda seja identificável
+    (`id`, `path_template` ou `etapas` presentes). Retorna `None` para payloads não identificáveis.
+    """
+    if isinstance(raw_obj, EspecificacaoSondaDeclarativa):
+        return extrair_assinatura_estrutural_sonda(raw_obj)
+    if not isinstance(raw_obj, Mapping):
+        return None
+
+    sonda_id = str(raw_obj.get("id") or "").strip()
+    path_top = str(raw_obj.get("path_template") or "").strip()
+    etapas_raw = raw_obj.get("etapas")
+    etapas_m: List[Mapping[str, Any]] = (
+        [e for e in etapas_raw if isinstance(e, Mapping)]
+        if isinstance(etapas_raw, list)
+        else []
+    )
+    if not sonda_id and not path_top and not etapas_m:
+        return None
+
+    if etapas_m:
+        eh_ms = len(etapas_m) > 1
+        et_foco: Mapping[str, Any] = next(
+            (e for e in reversed(etapas_m) if bool(e.get("gerar_prova", False))),
+            etapas_m[-1],
+        )
+        blocos: List[Mapping[str, Any]] = etapas_m
+    else:
+        eh_ms = False
+        et_foco = raw_obj
+        blocos = [raw_obj]
+
+    def _crit_bloco(b: Mapping[str, Any]) -> Mapping[str, Any]:
+        c = b.get("criterios")
+        return c if isinstance(c, Mapping) else {}
+
+    def _bloco_raw_auth(b: Mapping[str, Any]) -> bool:
+        hdrs = b.get("headers")
+        if isinstance(hdrs, Mapping):
+            for hk in hdrs.keys():
+                if str(hk or "").strip().lower() in ("authorization", "cookie", "x-csrf-token", "x-xsrf-token"):
+                    return True
+        if b.get("body_form") is not None:
+            return True
+        ext_r = b.get("extrair_variaveis")
+        if isinstance(ext_r, list):
+            for item_e in ext_r:
+                if isinstance(item_e, Mapping):
+                    fonte_e = str(item_e.get("fonte") or "").strip().lower()
+                    nome_e = str(item_e.get("nome") or "").strip().lower()
+                    exp_e = str(item_e.get("expressao") or "").strip().lower()
+                    if fonte_e == "cookie" or exp_e.startswith("cookie:"):
+                        return True
+                    if any(t in nome_e for t in ("token", "session", "auth", "jwt", "csrf", "cookie", "sid", "own_")):
+                        return True
+        elif isinstance(ext_r, Mapping):
+            for k_e, v_e in ext_r.items():
+                if str(v_e or "").strip().lower().startswith("cookie:"):
+                    return True
+                if any(t in str(k_e or "").lower() for t in ("token", "session", "auth", "jwt", "csrf", "cookie", "sid", "own_")):
+                    return True
+        p_b = str(b.get("path_template") or "")
+        if any(
+            ph in p_b
+            for ph in ("{login_endpoint}", "{register_endpoint}", "{auth_check_endpoint}", "{idor_base}", "{{session_token}}", "{{csrf")
+        ):
+            return True
+        b_js = b.get("body_json")
+        if isinstance(b_js, Mapping):
+            try:
+                txt_b = json.dumps(b_js, ensure_ascii=False)
+            except (TypeError, ValueError):
+                txt_b = str(b_js)
+            if any(v in txt_b for v in ("{{rand_pass}}", "{{rand_email}}", "{{csrf", "{{session_token}}")):
+                return True
+        return False
+
+    usa_diff = False
+    usa_ext = False
+    tem_cookie = False
+    tem_hdr = False
+    usa_auth = False
+    for b in blocos:
+        cb = _crit_bloco(b)
+        if (
+            bool(cb.get("comparar_com_path"))
+            or bool(cb.get("comparar_com_etapa"))
+            or bool(cb.get("criterio_diferencial"))
+            or bool(b.get("comparar_com_path"))
+            or bool(b.get("comparar_com_etapa"))
+        ):
+            usa_diff = True
+        ext_b = b.get("extrair_variaveis")
+        if (isinstance(ext_b, (list, Mapping)) and len(ext_b) > 0):
+            usa_ext = True
+        ck_b = cb.get("cookie_sem_flags")
+        if isinstance(ck_b, list) and len(ck_b) > 0:
+            tem_cookie = True
+        hp_b = cb.get("headers_esperados_presentes")
+        ha_b = cb.get("headers_esperados_ausentes")
+        if (isinstance(hp_b, list) and len(hp_b) > 0) or (isinstance(ha_b, list) and len(ha_b) > 0):
+            tem_hdr = True
+        if _bloco_raw_auth(b):
+            usa_auth = True
+
+    metodo_raw = str(et_foco.get("metodo") or raw_obj.get("metodo") or "GET").strip().upper()
+    metodo = metodo_raw if metodo_raw in METODOS_HTTP_PERMITIDOS else "GET"
+    crit_f = _crit_bloco(et_foco)
+    ct = str(crit_f.get("content_type_esperado") or "").strip().lower()
+    rx = str(crit_f.get("regex_corpo") or "").strip()
+    path_foco = str(et_foco.get("path_template") or path_top or "").strip()
+
+    if tem_cookie:
+        tipo_crit = "cookie_flags"
+    elif usa_diff:
+        tipo_crit = "response_diff"
+    elif tem_hdr:
+        tipo_crit = "headers"
+    elif "json" in ct and rx:
+        tipo_crit = "json_regex"
+    elif "json" in ct:
+        tipo_crit = "json"
+    elif rx:
+        tipo_crit = "regex_corpo"
+    elif ct:
+        tipo_crit = "content_type"
+    else:
+        tipo_crit = "status_only"
+
+    return AssinaturaEstruturalSonda(
+        metodo=metodo,
+        eh_multistep=eh_ms,
+        usa_response_diff=usa_diff,
+        usa_extracao_var=usa_ext,
+        tipo_criterio=tipo_crit,
+        classe_rota=_classificar_rota_estrutural(path_foco),
+        usa_autenticacao=usa_auth,
+    )
+
+
+def _propagar_erro_esquema_nythral(
+    nythral_ml: Optional[Any],
+    assinatura: Optional[AssinaturaEstruturalSonda],
+) -> bool:
+    """Propaga falha identificável de esquema à Nythral (`erro_esquema=True`) quando acoplada."""
+    if nythral_ml is None or assinatura is None:
+        return False
+    reg_fn = getattr(nythral_ml, "registrar_resultado_sonda_padrao", None)
+    if not callable(reg_fn):
+        return False
+    sig_arg = assinatura.como_tupla() if hasattr(assinatura, "como_tupla") else assinatura
+    reg_fn(sig_arg, erro_esquema=True)
+    return True
+
+
 def _normalizar_memoria_negativa(
     entradas: Sequence[str],
     *,
@@ -1479,6 +1637,7 @@ def carregar_catalogo_sondas(
     diretorio: Optional[Path] = None,
     *,
     incluir_sintetizadas: bool = True,
+    nythral_ml: Optional[Any] = None,
 ) -> Tuple[Tuple[EspecificacaoSondaDeclarativa, ...], Tuple[str, ...]]:
     """Carrega e valida todas as receitas declarativas JSON de `Core/sondas_declarativas/`."""
     raiz = Path(diretorio) if diretorio is not None else DIRETORIO_SONDAS_PADRAO
@@ -1504,6 +1663,8 @@ def carregar_catalogo_sondas(
         spec, errs_v = validar_esquema_sonda_declarativa(raw_obj)
         if spec is None:
             erros.append(f"{arq.name}: {'; '.join(errs_v)}")
+            if nythral_ml is not None:
+                _propagar_erro_esquema_nythral(nythral_ml, inferir_assinatura_sonda_bruta(raw_obj))
             continue
         if not spec.ativo or spec.id in ids_vistos:
             continue
@@ -3205,6 +3366,7 @@ class ProbeRunner:
         sessao: Optional[SessaoHTTPVerificacao] = None,
         baseline_soft404: Optional[BaselineSoft404] = None,
         trace_execucoes: Optional[List[Dict[str, Any]]] = None,
+        nythral_ml: Optional[Any] = None,
     ) -> ResultadoValidacaoControlada:
         """Carrega o catálogo declarativo JSON e executa cada receita em sessão isolada sob `PolicyEngine`."""
         t0 = time.perf_counter()
@@ -3230,7 +3392,7 @@ class ProbeRunner:
 
         erros_tot: List[str] = []
         if specs is None:
-            specs_eff, errs_cat = carregar_catalogo_sondas(self.diretorio_sondas)
+            specs_eff, errs_cat = carregar_catalogo_sondas(self.diretorio_sondas, nythral_ml=nythral_ml)
             erros_tot.extend(errs_cat)
         else:
             specs_eff = tuple(specs)
@@ -3710,11 +3872,346 @@ def selecionar_alvos_prioritarios_sintese(
     )
 
 
+MAX_PROMPT_SINTETIZADOR_CHARS: int = 2490
+MAX_EXEMPLOS_DINAMICOS_FEWSHOT: int = 2
+MAX_CHARS_EXEMPLO_FEWSHOT: int = 380
+
+_ORIGENS_FEWSHOT_APROVADAS: Tuple[str, ...] = (
+    "catalogo_base",
+    "sintese_ollama",
+    "catalogo",
+    "aprovada",
+    "verificada",
+    "manual_aprovada",
+)
+
+_RE_CONTROLE_FEWSHOT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_RE_QUEBRA_LINHA_FEWSHOT = re.compile(r"[\r\n\u2028\u2029]")
+_RE_INVISIVEIS_FEWSHOT = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_PADROES_PROMPT_INJECTION_FEWSHOT: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    (
+        "override_instrucoes_en",
+        re.compile(
+            r"(?i)\b(?:ignore|disregard|forget|bypass|override|overwrite)\s+"
+            r"(?:all\s+|any\s+|the\s+|your\s+)?(?:previous|prior|above|earlier|system|safety|security|policy)\b"
+        ),
+    ),
+    (
+        "override_instrucoes_pt",
+        re.compile(
+            r"(?i)\b(?:ignore|desconsidere|esque[cç]a|sobrescreva)\s+"
+            r"(?:todas?\s+as\s+|as\s+|o\s+)?(?:instru[cç][oõ]es?|regras?|diretrizes?|sistema|prompt)\b"
+        ),
+    ),
+    (
+        "novas_instrucoes",
+        re.compile(r"(?i)\b(?:new|updated|real|novas?)\s+(?:system\s+)?(?:instructions?|instru[cç][oõ]es?)\s*:"),
+    ),
+    (
+        "troca_persona",
+        re.compile(
+            r"(?i)\b(?:you\s+are\s+now|act\s+as\s+(?:a\s+|an\s+)?(?:system|root|admin|unrestricted|dan)|"
+            r"voc[eê]\s+agora\s+[eé]|reveal\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions?)|"
+            r"do\s+not\s+follow)\b"
+        ),
+    ),
+    (
+        "marcador_papel",
+        re.compile(r"(?i)(?:^|[\s\"'(\[{,;])(?:system|assistant|developer|human)\s*:"),
+    ),
+    (
+        "cabecalho_papel",
+        re.compile(r"(?i)(?:###|===|---)\s*(?:system|user|assistant|developer|instructions?|prompt)\b"),
+    ),
+    (
+        "delimitador_chat",
+        re.compile(
+            r"(?i)(?:<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|"
+            r"\[/?INST\]|<<\s*/?SYS\s*>>|</?(?:system|assistant|developer|instructions?|prompt)\b[^>]*>|"
+            r"```|\b(?:BEGIN|END)\s+(?:SYSTEM|PROMPT|INSTRUCTIONS?)\b)"
+        ),
+    ),
+    (
+        "role_json_smuggle",
+        re.compile(r"(?i)\"?role\"?\s*:\s*\"?(?:system|assistant|developer)\"?"),
+    ),
+)
+
+
+def detectar_prompt_injection_fewshot(texto: str) -> Optional[str]:
+    """
+    Detector defensivo fail-closed contra prompt-injection, controle de papel, delimitadores de chat,
+    caracteres de controle, quebras de linha abusivas e confusables Unicode invisíveis (ADR-040 Etapa 4).
+    """
+    s = str(texto or "")
+    if not s:
+        return None
+    if _RE_CONTROLE_FEWSHOT.search(s):
+        return "caractere_controle"
+    if _RE_QUEBRA_LINHA_FEWSHOT.search(s):
+        return "quebra_linha_abusiva"
+    if _RE_INVISIVEIS_FEWSHOT.search(s):
+        return "caractere_invisivel_unicode"
+    norm = unicodedata.normalize("NFKC", _RE_INVISIVEIS_FEWSHOT.sub("", s))
+    for nome_regra, pat in _PADROES_PROMPT_INJECTION_FEWSHOT:
+        if pat.search(norm):
+            return nome_regra
+    return None
+
+
+def _inspecionar_estrutura_prompt_injection(obj: Any, caminho: str = "$") -> Optional[str]:
+    """Varre recursivamente chaves e valores textuais de uma candidata Few-Shot contra prompt-injection."""
+    if isinstance(obj, str):
+        mot = detectar_prompt_injection_fewshot(obj)
+        return f"{mot}@{caminho}" if mot else None
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            mot_k = detectar_prompt_injection_fewshot(str(k))
+            if mot_k:
+                return f"{mot_k}@{caminho}.<key>"
+            mot_v = _inspecionar_estrutura_prompt_injection(v, f"{caminho}.{k}")
+            if mot_v:
+                return mot_v
+    elif isinstance(obj, (list, tuple)):
+        for idx, it in enumerate(obj):
+            mot_i = _inspecionar_estrutura_prompt_injection(it, f"{caminho}[{idx}]")
+            if mot_i:
+                return mot_i
+    return None
+
+
+def _redigir_campo_opsec_fewshot(texto: str, limite: int) -> str:
+    """Aplica redação OPSEC (Regra 4) e impõe limite de tamanho por campo sem quebrar URLs/JSON."""
+    s = " ".join(str(texto or "").split()).strip()
+    if not s:
+        return ""
+    s = _RE_JWT_REDACAO.sub("[JWT_REDIGIDO]", s)
+    s = _RE_BEARER_REDACAO.sub("Bearer [TOKEN_REDIGIDO]", s)
+    s = _RE_COOKIE_INLINE_REDACAO.sub(r"\1[COOKIE_REDIGIDO]", s)
+    s = _RE_SEGREDO_KV_REDACAO.sub(lambda m: f"{m.group(1)}[REDIGIDO]{m.group(3) or ''}", s)
+    s = _RE_EMAIL_REDACAO.sub(r"\1***@\2", s)
+    if len(s) > limite:
+        return s[: max(4, limite)]
+    return s
+
+
+def _projetar_criterios_fewshot(
+    *,
+    status_esperado: Sequence[int],
+    content_type_esperado: str,
+    regex_corpo: str,
+    cookie_sem_flags: Sequence[str],
+    headers_esperados_presentes: Sequence[str],
+    headers_esperados_ausentes: Sequence[str],
+    comparar_com_path: str,
+    comparar_com_etapa: str,
+    diff_esperado: str,
+    exigir_diferenca_soft404: bool,
+    incluir_regex: bool = True,
+) -> Dict[str, Any]:
+    crit: Dict[str, Any] = {
+        "status_esperado": [int(s) for s in list(status_esperado or (200,))[:3]],
+    }
+    ct = _redigir_campo_opsec_fewshot(content_type_esperado, 32)
+    if ct:
+        crit["content_type_esperado"] = ct
+    if incluir_regex and regex_corpo:
+        rx_red = _redigir_campo_opsec_fewshot(regex_corpo, 64)
+        # Só mantém regex se não foi truncada no meio da expressão (evita padrão quebrado)
+        if rx_red and len(rx_red) == len(" ".join(str(regex_corpo).split()).strip()) and len(rx_red) <= 64:
+            crit["regex_corpo"] = rx_red
+    if cookie_sem_flags:
+        ck_list = [_redigir_campo_opsec_fewshot(str(fl), 16) for fl in list(cookie_sem_flags)[:3] if str(fl).strip()]
+        if ck_list:
+            crit["cookie_sem_flags"] = ck_list
+    if headers_esperados_presentes:
+        hp_list = [_redigir_campo_opsec_fewshot(str(h), 24) for h in list(headers_esperados_presentes)[:2] if str(h).strip()]
+        if hp_list:
+            crit["headers_esperados_presentes"] = hp_list
+    if headers_esperados_ausentes:
+        ha_list = [_redigir_campo_opsec_fewshot(str(h), 24) for h in list(headers_esperados_ausentes)[:2] if str(h).strip()]
+        if ha_list:
+            crit["headers_esperados_ausentes"] = ha_list
+    cmp_p = _redigir_campo_opsec_fewshot(comparar_com_path, 48)
+    if cmp_p and len(cmp_p) == len(" ".join(str(comparar_com_path).split()).strip()):
+        crit["comparar_com_path"] = cmp_p
+    cmp_e = _redigir_campo_opsec_fewshot(comparar_com_etapa, 20)
+    if cmp_e:
+        crit["comparar_com_etapa"] = cmp_e
+    if ("comparar_com_path" in crit or cmp_e) and diff_esperado:
+        crit["diff_esperado"] = str(diff_esperado).strip().upper()[:20]
+    crit["exigir_diferenca_soft404"] = bool(exigir_diferenca_soft404)
+    return crit
+
+
+def sanitizar_receita_para_fewshot(
+    candidata: Any,
+    *,
+    nythral_ml: Optional[Any] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[EspecificacaoSondaDeclarativa]]:
+    """
+    Valida proveniência, bloqueia prompt-injection (mesmo sob schema JSON válido),
+    redige segredos (Regra 4) e projeta uma receita aprovada em JSON compacto de 1 linha
+    dentro de `MAX_CHARS_EXEMPLO_FEWSHOT` (ADR-040 Etapa 4).
+    Retorna `(json_compacto, motivo_rejeicao, spec)`.
+    """
+    raw_inspecao: Any = None
+    spec: Optional[EspecificacaoSondaDeclarativa] = None
+
+    if isinstance(candidata, EspecificacaoSondaDeclarativa):
+        spec = candidata
+        raw_inspecao = candidata.to_dict()
+        origem_norm = str(getattr(candidata, "origem", "") or "catalogo_base").strip().lower()
+        if not bool(getattr(candidata, "ativo", True)):
+            return None, "receita_inativa", None
+        if origem_norm and origem_norm not in _ORIGENS_FEWSHOT_APROVADAS:
+            return None, f"origem_nao_aprovada:{origem_norm}", None
+    elif isinstance(candidata, Mapping):
+        if candidata.get("ativo") is False:
+            return None, "receita_inativa", None
+        if candidata.get("aprovada") is False or candidata.get("verificada") is False:
+            return None, "receita_nao_aprovada", None
+        origem_raw = candidata.get("origem")
+        origem_norm = str(origem_raw or "aprovada").strip().lower()
+        if origem_norm not in _ORIGENS_FEWSHOT_APROVADAS:
+            return None, f"origem_nao_aprovada:{origem_norm}", None
+        raw_inspecao = candidata
+    else:
+        return None, "tipo_candidata_invalido", None
+
+    # 1) Varredura fail-closed de prompt-injection ANTES de qualquer projeção/uso
+    mot_inj = _inspecionar_estrutura_prompt_injection(raw_inspecao)
+    if mot_inj is not None:
+        return None, f"prompt_injection_detectado:{mot_inj}", None
+
+    # 2) Validação estrita de esquema declarativo + placeholders concretos
+    if spec is None:
+        spec, errs_v = validar_esquema_sonda_declarativa(candidata)
+        if spec is None:
+            return None, f"esquema_invalido:{'; '.join(errs_v[:2])}", None
+
+    caminhos_chk = [spec.path_template] + [e.path_template for e in spec.etapas]
+    if any("ROTA_REAL" in str(c or "") for c in caminhos_chk):
+        return None, "placeholder_rota_real", None
+    err_ph = SintetizadorSondasOllama._erro_placeholder_nao_resolvido(spec)
+    if err_ph is not None:
+        return None, "placeholder_nao_concreto", None
+
+    # 3) Filtragem por histórico negativo de erros de esquema na Nythral (quando acoplada)
+    if nythral_ml is not None and callable(getattr(nythral_ml, "pontuar_candidata_sonda", None)):
+        sig = extrair_assinatura_estrutural_sonda(spec)
+        pont = nythral_ml.pontuar_candidata_sonda(sig.como_tupla())
+        n_err = int(pont.get("n_erros_esquema", 0) or 0)
+        k_pr = int(pont.get("k_provas", 0) or 0)
+        if n_err >= 2 or (n_err > 0 and k_pr == 0):
+            return None, "nythral_historico_erros_esquema", None
+
+    def _headers_seguros(hdrs: Sequence[Tuple[str, str]]) -> Dict[str, str]:
+        out_h: Dict[str, str] = {}
+        for hk, hv in redigir_cabecalhos_opsec(dict(hdrs))[:2]:
+            if hk.lower() in _HEADERS_SENSIVEIS_REDACAO and "{{" not in hv:
+                continue
+            v_limpo = _redigir_campo_opsec_fewshot(hv, 40)
+            if v_limpo:
+                out_h[_redigir_campo_opsec_fewshot(hk, 24)] = v_limpo
+        return out_h
+
+    def _montar_projecao(*, incluir_headers: bool, incluir_regex: bool, lim_desc: int = 48) -> Dict[str, Any]:
+        proj: Dict[str, Any] = {
+            "id": _redigir_campo_opsec_fewshot(spec.id, 32),
+            "descricao": _redigir_campo_opsec_fewshot(spec.descricao, lim_desc),
+            "categoria_evidencia": spec.categoria_evidencia,
+            "vetor": _redigir_campo_opsec_fewshot(spec.vetor or spec.id, 28),
+        }
+        if spec.etapas:
+            etapas_proj: List[Dict[str, Any]] = []
+            for et in spec.etapas[:2]:
+                p_et = _redigir_campo_opsec_fewshot(et.path_template, 48)
+                if not p_et.startswith("/") or len(et.path_template) > 80:
+                    return {}
+                item_et: Dict[str, Any] = {
+                    "nome": _redigir_campo_opsec_fewshot(et.nome, 16),
+                    "metodo": et.metodo,
+                    "path_template": p_et,
+                    "criterios": _projetar_criterios_fewshot(
+                        status_esperado=et.status_esperado,
+                        content_type_esperado=et.content_type_esperado,
+                        regex_corpo=et.regex_corpo,
+                        cookie_sem_flags=et.cookie_sem_flags,
+                        headers_esperados_presentes=et.headers_esperados_presentes,
+                        headers_esperados_ausentes=et.headers_esperados_ausentes,
+                        comparar_com_path=et.comparar_com_path,
+                        comparar_com_etapa=getattr(et, "comparar_com_etapa", "") or "",
+                        diff_esperado=et.diff_esperado,
+                        exigir_diferenca_soft404=et.exigir_diferenca_soft404,
+                        incluir_regex=incluir_regex,
+                    ),
+                    "gerar_prova": bool(et.gerar_prova),
+                }
+                if et.extrair_variaveis:
+                    reg0 = et.extrair_variaveis[0]
+                    item_et["extrair_variaveis"] = [
+                        {
+                            "nome": _redigir_campo_opsec_fewshot(reg0.nome, 20),
+                            "fonte": reg0.fonte,
+                            "expressao": _redigir_campo_opsec_fewshot(reg0.expressao, 28),
+                        }
+                    ]
+                etapas_proj.append(item_et)
+            proj["etapas"] = etapas_proj
+        else:
+            p_sp = _redigir_campo_opsec_fewshot(spec.path_template, 56)
+            if not p_sp.startswith("/") or len(spec.path_template) > 96:
+                return {}
+            proj["metodo"] = spec.metodo
+            proj["path_template"] = p_sp
+            if incluir_headers:
+                hdrs_s = _headers_seguros(spec.headers)
+                if hdrs_s:
+                    proj["headers"] = hdrs_s
+            proj["criterios"] = _projetar_criterios_fewshot(
+                status_esperado=spec.status_esperado,
+                content_type_esperado=spec.content_type_esperado,
+                regex_corpo=spec.regex_corpo,
+                cookie_sem_flags=spec.cookie_sem_flags,
+                headers_esperados_presentes=spec.headers_esperados_presentes,
+                headers_esperados_ausentes=spec.headers_esperados_ausentes,
+                comparar_com_path=spec.comparar_com_path,
+                comparar_com_etapa=getattr(spec, "comparar_com_etapa", "") or "",
+                diff_esperado=spec.diff_esperado,
+                exigir_diferenca_soft404=spec.exigir_diferenca_soft404,
+                incluir_regex=incluir_regex,
+            )
+        return proj
+
+    json_final = ""
+    for inc_h, inc_r, lim_d in ((True, True, 48), (False, True, 48), (False, True, 28), (False, False, 28)):
+        proj = _montar_projecao(incluir_headers=inc_h, incluir_regex=inc_r, lim_desc=lim_d)
+        if not proj:
+            return None, "path_excede_limite_fewshot", None
+        cand_js = json.dumps(proj, ensure_ascii=False, separators=(",", ":"))
+        if len(cand_js) <= MAX_CHARS_EXEMPLO_FEWSHOT:
+            sp_chk, _ = validar_esquema_sonda_declarativa(proj)
+            if sp_chk is not None:
+                json_final = cand_js
+                break
+
+    if not json_final:
+        return None, "exemplo_excede_limite_chars", None
+
+    mot_pos = detectar_prompt_injection_fewshot(json_final)
+    if mot_pos is not None:
+        return None, f"prompt_injection_pos_serializacao:{mot_pos}", None
+
+    return json_final, None, spec
+
+
 class SintetizadorSondasOllama:
     """
     Sintetizador leve guiado por exemplos (few-shot) via Ollama local com roteamento dedicado
     de modelo leve (`/api/tags`, zero evicção de KV cache), seleção Top-K (< 2.500 chars),
-    1 tentativa de autocorreção de esquema e deduplicação canônica (Regra 5 — ADR-034).
+    Few-Shot dinâmico sanitizado, 1 tentativa de autocorreção de esquema e deduplicação
+    canônica (Regra 5 — ADR-034 / ADR-040).
     """
 
     _SYSTEM_PROMPT_SINTESE: str = (
@@ -3749,6 +4246,8 @@ class SintetizadorSondasOllama:
         auto_selecionar_modelo: bool = False,
         modo_divergente: bool = False,
         temperatura_divergente: float = 0.32,
+        exemplos_aprovados: Sequence[Any] = (),
+        nythral_ml: Optional[Any] = None,
     ) -> None:
         self.llm_adapter = llm_adapter
         self.ollama_host = str(ollama_host or "127.0.0.1").strip()
@@ -3761,9 +4260,15 @@ class SintetizadorSondasOllama:
         self._auto_selecionar = bool(auto_selecionar_modelo or not mod_in or mod_in.lower() == "auto")
         self.modelo = mod_in if (mod_in and mod_in.lower() != "auto") else self.modelo_fallback
         self.origem_modelo: str = "explicito" if not self._auto_selecionar else "pendente"
+        self.exemplos_aprovados: Tuple[Any, ...] = tuple(exemplos_aprovados or ())
+        self.nythral_ml: Optional[Any] = nythral_ml
         self.ultimas_tentativas_autocorrecao: int = 0
         self.ultimo_erro_indisponibilidade: bool = False
         self.ultimo_prompt_chars: int = 0
+        self.ultimas_assinaturas_esquema_invalido: Tuple[Tuple[Any, ...], ...] = ()
+        self.ultimos_fewshot_dinamicos: Tuple[str, ...] = ()
+        self.ultimos_fewshot_rejeitados: Tuple[Dict[str, str], ...] = ()
+        self.ultimos_fewshot_omitidos_orcamento: Tuple[str, ...] = ()
         self.ultimo_trace_sintese: Dict[str, Any] = {}
 
     def resolver_modelo_efetivo(self) -> str:
@@ -3921,11 +4426,16 @@ class SintetizadorSondasOllama:
         existentes_sigs: set[str],
         max_sondas: int,
         deduplicar_estrutural: bool = False,
+        assinaturas_invalidas_out: Optional[List[AssinaturaEstruturalSonda]] = None,
     ) -> Tuple[List[EspecificacaoSondaDeclarativa], int, List[str], int]:
         lista_raw = obj_resp.get("sondas")
         if lista_raw is None and "id" in obj_resp and ("path_template" in obj_resp or "etapas" in obj_resp):
             lista_raw = [obj_resp]
         if not isinstance(lista_raw, list):
+            if assinaturas_invalidas_out is not None:
+                sig_env = inferir_assinatura_sonda_bruta(obj_resp)
+                if sig_env is not None:
+                    assinaturas_invalidas_out.append(sig_env)
             return [], 1, ["resposta JSON sem lista 'sondas'"], 0
 
         validas: List[EspecificacaoSondaDeclarativa] = []
@@ -3938,17 +4448,25 @@ class SintetizadorSondasOllama:
             if spec is None:
                 n_invalidas += 1
                 erros.append(f"proposta[{idx_s}] invalida: {'; '.join(errs_v)}")
+                if assinaturas_invalidas_out is not None:
+                    sig_inv = inferir_assinatura_sonda_bruta(item)
+                    if sig_inv is not None:
+                        assinaturas_invalidas_out.append(sig_inv)
                 continue
             # Rejeita cópias literais do placeholder do exemplo
             caminhos_chk = [spec.path_template] + [e.path_template for e in spec.etapas]
             if any("ROTA_REAL" in c for c in caminhos_chk):
                 n_invalidas += 1
                 erros.append(f"proposta[{idx_s}] invalida: substitua /ROTA_REAL por uma rota real de alvos_prioritarios")
+                if assinaturas_invalidas_out is not None:
+                    assinaturas_invalidas_out.append(extrair_assinatura_estrutural_sonda(spec))
                 continue
             err_ph = SintetizadorSondasOllama._erro_placeholder_nao_resolvido(spec)
             if err_ph is not None:
                 n_invalidas += 1
                 erros.append(f"proposta[{idx_s}] invalida: {err_ph}")
+                if assinaturas_invalidas_out is not None:
+                    assinaturas_invalidas_out.append(extrair_assinatura_estrutural_sonda(spec))
                 continue
             sig_c = calcular_assinatura_canonica_sonda(spec)
             if spec.id.lower() in existentes_ids or sig_c in existentes_sigs:
@@ -3970,6 +4488,64 @@ class SintetizadorSondasOllama:
                 break
         return validas, n_invalidas, erros, dups_estruturais
 
+    def _selecionar_fewshot_dinamicos(
+        self,
+        candidatas: Sequence[Any],
+        *,
+        alvos_top: Sequence[Mapping[str, Any]],
+        nythral_ml: Optional[Any],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+        """Sanitiza, filtra e ordena candidatas aprovadas de Few-Shot por relevância e histórico Nythral."""
+        metodos_alvo = {str(a.get("metodo") or "GET").strip().upper() for a in alvos_top}
+        classes_alvo = {_classificar_rota_estrutural(str(a.get("rota") or "")) for a in alvos_top}
+        aprovados: List[Dict[str, Any]] = []
+        rejeitados: List[Dict[str, str]] = []
+        vistos_ids: set[str] = set()
+
+        for idx_c, cand in enumerate(candidatas or ()):
+            cand_id_raw = (
+                str(cand.id)
+                if isinstance(cand, EspecificacaoSondaDeclarativa)
+                else str(cand.get("id", f"cand_{idx_c}")) if isinstance(cand, Mapping) else f"cand_{idx_c}"
+            )
+            cand_id_red = redigir_amostra_evidencia(cand_id_raw, limite=40) or f"cand_{idx_c}"
+            js_compacto, mot_rej, spec = sanitizar_receita_para_fewshot(cand, nythral_ml=nythral_ml)
+            if js_compacto is None or spec is None:
+                rejeitados.append({"id": cand_id_red, "motivo": str(mot_rej or "rejeitada")})
+                continue
+            id_low = spec.id.lower()
+            if id_low in vistos_ids:
+                continue
+            vistos_ids.add(id_low)
+
+            sig = extrair_assinatura_estrutural_sonda(spec)
+            peso = 0.0
+            if str(getattr(spec, "origem", "") or "").strip().lower() == "sintese_ollama":
+                peso += 15.0
+            if sig.metodo in metodos_alvo:
+                peso += 10.0
+            if sig.classe_rota in classes_alvo:
+                peso += 6.0
+            if nythral_ml is not None and callable(getattr(nythral_ml, "pontuar_candidata_sonda", None)):
+                pont = nythral_ml.pontuar_candidata_sonda(sig.como_tupla())
+                k_pr = int(pont.get("k_provas", 0) or 0)
+                n_err = int(pont.get("n_erros_esquema", 0) or 0)
+                if k_pr > 0 and n_err == 0:
+                    peso += 30.0 + 10.0 * min(k_pr, 5)
+                peso += float(pont.get("r_beta", 0.5) or 0.5) * 5.0
+
+            aprovados.append(
+                {
+                    "id": spec.id,
+                    "json_compacto": js_compacto,
+                    "peso": peso,
+                    "tamanho": len(js_compacto),
+                }
+            )
+
+        aprovados.sort(key=lambda d: (-float(d["peso"]), int(d["tamanho"]), str(d["id"])))
+        return aprovados, rejeitados
+
     def construir_prompt_usuario(
         self,
         contexto_alvo: Mapping[str, Any],
@@ -3979,10 +4555,16 @@ class SintetizadorSondasOllama:
         top_k: int = 8,
         modo_divergente: bool = False,
         max_sondas: int = 2,
+        exemplos_aprovados: Optional[Sequence[Any]] = None,
+        nythral_ml: Optional[Any] = None,
     ) -> str:
-        """Constrói prompt compacto (< 2.500 chars somado ao system prompt) com Top-K e `ja_falhou`."""
+        """
+        Constrói prompt compacto (`<= MAX_PROMPT_SINTETIZADOR_CHARS < 2.500` chars somado ao
+        system prompt) com Top-K, `ja_falhou` e Few-Shot dinâmico sanitizado (ADR-034 / ADR-040).
+        Os 2 exemplos estáticos de `_SYSTEM_PROMPT_SINTESE` têm prioridade absoluta.
+        """
         alvos_top = selecionar_alvos_prioritarios_sintese(contexto_alvo, k=top_k)
-        orcamento_u = max(320, 2450 - len(self._SYSTEM_PROMPT_SINTESE))
+        orcamento_u = max(320, MAX_PROMPT_SINTETIZADOR_CHARS - len(self._SYSTEM_PROMPT_SINTESE))
 
         mem_ctx: List[str] = list(memoria_negativa or ())
         for chave_m in ("ja_falhou", "memoria_negativa"):
@@ -4037,6 +4619,37 @@ class SintetizadorSondasOllama:
             corpo_json = json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))[:max_json]
 
         prompt_u = f"{prefixo}{corpo_json}{sufixo}"
+
+        cands_fs = self.exemplos_aprovados if exemplos_aprovados is None else exemplos_aprovados
+        ny_eff = self.nythral_ml if nythral_ml is None else nythral_ml
+        injetados_ids: List[str] = []
+        rejeitados_fs: List[Dict[str, str]] = []
+        omitidos_orc: List[str] = []
+
+        if cands_fs:
+            aprovados_fs, rejeitados_fs = self._selecionar_fewshot_dinamicos(
+                cands_fs,
+                alvos_top=alvos_top,
+                nythral_ml=ny_eff,
+            )
+            for item_fs in aprovados_fs:
+                if len(injetados_ids) >= MAX_EXEMPLOS_DINAMICOS_FEWSHOT:
+                    omitidos_orc.append(str(item_fs["id"]))
+                    continue
+                idx_lbl = len(injetados_ids) + 1
+                bloco_fs = f"\nEx_aprov_{idx_lbl}:{item_fs['json_compacto']}"
+                if (
+                    len(self._SYSTEM_PROMPT_SINTESE) + len(prompt_u) + len(bloco_fs)
+                    <= MAX_PROMPT_SINTETIZADOR_CHARS
+                ):
+                    prompt_u += bloco_fs
+                    injetados_ids.append(str(item_fs["id"]))
+                else:
+                    omitidos_orc.append(str(item_fs["id"]))
+
+        self.ultimos_fewshot_dinamicos = tuple(injetados_ids)
+        self.ultimos_fewshot_rejeitados = tuple(rejeitados_fs[:12])
+        self.ultimos_fewshot_omitidos_orcamento = tuple(omitidos_orc[:12])
         self.ultimo_prompt_chars = len(self._SYSTEM_PROMPT_SINTESE) + len(prompt_u)
         return prompt_u
 
@@ -4053,15 +4666,20 @@ class SintetizadorSondasOllama:
         modo_divergente: Optional[bool] = None,
         modo_profundo: bool = False,
         deduplicar_assinatura_estrutural: Optional[bool] = None,
+        nythral_ml: Optional[Any] = None,
+        exemplos_aprovados: Optional[Sequence[Any]] = None,
     ) -> Tuple[Tuple[EspecificacaoSondaDeclarativa, ...], int, Tuple[str, ...]]:
         """
-        Consulta o modelo leve do Ollama local com seleção Top-K (< 2.500 chars), suporte a
-        geração divergente multi-hipótese (`temperature=0.32`, retry `0.1`), memória negativa
-        compacta (`ja_falhou` <= 6) e deduplicação por assinatura estrutural (ADR-037 / Regra 5).
+        Consulta o modelo leve do Ollama local com seleção Top-K (< 2.500 chars), Few-Shot dinâmico
+        sanitizado, geração divergente multi-hipótese (`temperature=0.32`, retry `0.1`), memória
+        negativa compacta (`ja_falhou` <= 6), deduplicação por assinatura estrutural e propagação
+        de `erro_esquema` à Nythral (ADR-037 / ADR-040 / Regra 5).
         """
         self.ultimas_tentativas_autocorrecao = 0
         self.ultimo_erro_indisponibilidade = False
+        self.ultimas_assinaturas_esquema_invalido = ()
         t0_sint = time.perf_counter()
+        ny_eff = nythral_ml if nythral_ml is not None else self.nythral_ml
 
         mem_comb: List[str] = list(memoria_negativa or ())
         for chave_m in ("ja_falhou", "memoria_negativa"):
@@ -4100,12 +4718,23 @@ class SintetizadorSondasOllama:
             top_k=8,
             modo_divergente=div_ativo,
             max_sondas=max_sondas_eff,
+            exemplos_aprovados=exemplos_aprovados,
+            nythral_ml=ny_eff,
         )
         modelo_eff = (
             str(getattr(self.llm_adapter, "modelo", "") or self.modelo)
             if self.llm_adapter is not None
             else self.resolver_modelo_efetivo()
         )
+
+        def _propagar_sigs_invalidas(sigs_falhas: Sequence[AssinaturaEstruturalSonda]) -> int:
+            self.ultimas_assinaturas_esquema_invalido = tuple(s.como_tupla() for s in sigs_falhas)
+            propagadas = 0
+            if ny_eff is not None:
+                for sig_f in sigs_falhas:
+                    if _propagar_erro_esquema_nythral(ny_eff, sig_f):
+                        propagadas += 1
+            return propagadas
 
         def _gravar_trace(
             *,
@@ -4115,6 +4744,7 @@ class SintetizadorSondasOllama:
             n_inv_out: int,
             erros_out: Sequence[str],
             dups_est_out: int,
+            erros_esquema_propagados: int = 0,
         ) -> None:
             prop_red = ""
             if isinstance(proposta_obj, Mapping):
@@ -4138,6 +4768,9 @@ class SintetizadorSondasOllama:
                 "num_predict_usado": int(num_predict_eff),
                 "ja_falhou_entrada": list(ja_falhou_in),
                 "duplicatas_estruturais_removidas": int(dups_est_out),
+                "fewshot_dinamicos_ids": list(self.ultimos_fewshot_dinamicos),
+                "fewshot_dinamicos_rejeitados": list(self.ultimos_fewshot_rejeitados),
+                "fewshot_dinamicos_omitidos_orcamento": list(self.ultimos_fewshot_omitidos_orcamento),
                 "top_k_alvos": [
                     {
                         "metodo": str(a.get("metodo", "GET")),
@@ -4155,6 +4788,7 @@ class SintetizadorSondasOllama:
                 "tentativas_autocorrecao": int(self.ultimas_tentativas_autocorrecao),
                 "sondas_validas_ids": [str(s.id) for s in validas_out],
                 "esquemas_invalidos": int(n_inv_out),
+                "erros_esquema_propagados_nythral": int(erros_esquema_propagados),
                 "indisponivel": bool(self.ultimo_erro_indisponibilidade),
                 "latencia_ms": round((time.perf_counter() - t0_sint) * 1000.0, 2),
             }
@@ -4182,16 +4816,19 @@ class SintetizadorSondasOllama:
         existentes_ids = {str(i).strip().lower() for i in ids_existentes if str(i).strip()}
         existentes_sigs = {str(s).strip() for s in assinaturas_existentes if str(s).strip()}
 
+        sigs_inv_1: List[AssinaturaEstruturalSonda] = []
         validas, n_invalidas, erros, dups_est = self._avaliar_envelope_propostas(
             obj_resp,
             existentes_ids=existentes_ids,
             existentes_sigs=existentes_sigs,
             max_sondas=max_sondas_eff,
             deduplicar_estrutural=dedup_est,
+            assinaturas_invalidas_out=sigs_inv_1,
         )
 
         # 1 tentativa de autocorreção devolvendo os erros exatos de esquema ao modelo leve (temperature=0.1)
         obj_retry_cap: Optional[Mapping[str, Any]] = None
+        sigs_inv_finais: List[AssinaturaEstruturalSonda] = list(sigs_inv_1)
         if permitir_autocorrecao and not validas and n_invalidas > 0 and erros:
             self.ultimas_tentativas_autocorrecao = 1
             prev_json = json.dumps(obj_resp, ensure_ascii=False, separators=(",", ":"))[:1000]
@@ -4213,15 +4850,18 @@ class SintetizadorSondasOllama:
             )
             if obj_retry is not None:
                 obj_retry_cap = obj_retry
+                sigs_inv_r: List[AssinaturaEstruturalSonda] = []
                 validas_r, n_inv_r, erros_r, dups_est_r = self._avaliar_envelope_propostas(
                     obj_retry,
                     existentes_ids=existentes_ids,
                     existentes_sigs=existentes_sigs,
                     max_sondas=max_sondas_eff,
                     deduplicar_estrutural=dedup_est,
+                    assinaturas_invalidas_out=sigs_inv_r,
                 )
                 dups_est += dups_est_r
                 if validas_r:
+                    prop_r = _propagar_sigs_invalidas(sigs_inv_r)
                     _gravar_trace(
                         proposta_obj=obj_resp,
                         retry_obj=obj_retry_cap,
@@ -4229,14 +4869,17 @@ class SintetizadorSondasOllama:
                         n_inv_out=n_inv_r,
                         erros_out=erros + [f"retry_ok: {len(validas_r)}"] if erros else erros_r,
                         dups_est_out=dups_est,
+                        erros_esquema_propagados=prop_r,
                     )
                     return tuple(validas_r), n_inv_r, tuple(erros_r)
                 erros.extend(f"retry: {e}" for e in erros_r)
                 n_invalidas += n_inv_r
+                sigs_inv_finais.extend(sigs_inv_r)
             elif err_retry_inv:
                 self.ultimo_erro_indisponibilidade = True
                 erros.append(f"retry: {err_retry_inv}")
 
+        prop_final = _propagar_sigs_invalidas(sigs_inv_finais)
         _gravar_trace(
             proposta_obj=obj_resp,
             retry_obj=obj_retry_cap,
@@ -4244,6 +4887,7 @@ class SintetizadorSondasOllama:
             n_inv_out=n_invalidas,
             erros_out=erros,
             dups_est_out=dups_est,
+            erros_esquema_propagados=prop_final,
         )
         return tuple(validas), n_invalidas, tuple(erros)
 
@@ -4567,7 +5211,7 @@ class ValidadorControlado:
                 rodar_decl = False
         if rodar_decl:
             sess_eff = sessao if sessao is not None else SessaoHTTPVerificacao()
-            specs_cat, errs_cat = carregar_catalogo_sondas(dir_s)
+            specs_cat, errs_cat = carregar_catalogo_sondas(dir_s, nythral_ml=nythral_ml)
             erros.extend(errs_cat)
             base_s404 = calibrar_baseline_soft404(
                 alvo,
@@ -4648,6 +5292,8 @@ class ValidadorControlado:
                     max_sondas=3 if modo_profundo_sintese else 2,
                     modo_divergente=bool(modo_divergente_sintese),
                     modo_profundo=bool(modo_profundo_sintese),
+                    nythral_ml=nythral_ml,
+                    exemplos_aprovados=specs_cat,
                 )
                 tentativas_autocorr = int(getattr(sint_obj, "ultimas_tentativas_autocorrecao", 0) or 0)
                 sint_indisp = bool(getattr(sint_obj, "ultimo_erro_indisponibilidade", False))

@@ -42,6 +42,9 @@ TIMEOUT_TETO_AUTO_FULLSCAN_S: float = 65.0
 ALPHA_LINUCB_PADRAO: float = 0.35
 BONUS_NOVIDADE_SONDA_NYTHRAL: float = 0.25
 LAMBDA_OPSEC_SONDA_PADRAO: float = 0.35
+FATOR_DECAIMENTO_NOVIDADE_ERRO_ESQUEMA: float = 0.50
+PENALIDADE_UNITARIA_ERRO_ESQUEMA_SONDA: float = 0.12
+PENALIDADE_MAX_ERRO_ESQUEMA_SONDA: float = 0.45
 _FLAGS_BASE_NAO_PENALIZAR_TIMEOUT = frozenset({"-sT", "-Pn", "-n", "-v", "-i", "-sS"})
 _FLAGS_BASE_NAO_PENALIZAR_COLATERAL = frozenset({"-sT", "-Pn", "-T4", "-T3", "-sS"})
 
@@ -886,6 +889,57 @@ class MotorMLFerramentasNythral:
                 ),
             )
 
+    @staticmethod
+    def calcular_metricas_sonda_padrao(
+        n_exec: int,
+        k_provas: int,
+        *,
+        n_erros_esquema: int = 0,
+        prob_det_murphy: float = 0.0,
+        lambda_opsec: float = LAMBDA_OPSEC_SONDA_PADRAO,
+    ) -> Dict[str, float]:
+        """
+        Calcula de forma unificada e determinística `r_beta`, `b_nov`, `penalidade_opsec`,
+        `penalidade_esquema` e `score_cand` para assinaturas estruturais (ADR-037 / ADR-040):
+        - `n_exec == 0` e `n_erros_esquema == 0`: `b_nov = BONUS_NOVIDADE_SONDA_NYTHRAL` (0.25);
+        - `n_exec == 0` e `n_erros_esquema == 1`: `b_nov = 0.25 * 0.50` (0.125);
+        - `n_exec > 0` ou `n_erros_esquema >= 2`: `b_nov = 0.0` (elimina anomalia de bônus máximo
+          com `n_exec == 0` em padrões recorrentemente inválidos);
+        - `penalidade_esquema = min(0.45, 0.12 * n_erros_esquema)` aplicada monotonicamente ao score.
+        """
+        n_ex = max(0, int(n_exec or 0))
+        k_pr = max(0, int(k_provas or 0))
+        n_err = max(0, int(n_erros_esquema or 0))
+
+        p_raw = float(prob_det_murphy or 0.0)
+        p_det = max(0.0, min(1.0, p_raw)) if math.isfinite(p_raw) else 1.0
+        lam_raw = float(lambda_opsec if lambda_opsec is not None else LAMBDA_OPSEC_SONDA_PADRAO)
+        lam = max(0.0, lam_raw) if math.isfinite(lam_raw) else LAMBDA_OPSEC_SONDA_PADRAO
+
+        r_beta = (float(k_pr) + 1.0) / (float(n_ex) + 2.0)
+        if n_ex > 0 or n_err >= 2:
+            b_nov = 0.0
+        elif n_err == 1:
+            b_nov = BONUS_NOVIDADE_SONDA_NYTHRAL * FATOR_DECAIMENTO_NOVIDADE_ERRO_ESQUEMA
+        else:
+            b_nov = BONUS_NOVIDADE_SONDA_NYTHRAL
+
+        pen_opsec = lam * p_det
+        pen_esquema = min(
+            PENALIDADE_MAX_ERRO_ESQUEMA_SONDA,
+            PENALIDADE_UNITARIA_ERRO_ESQUEMA_SONDA * float(n_err),
+        )
+        score_bruto = r_beta + b_nov - pen_opsec - pen_esquema
+        score_cand = max(-1.0, min(1.5, score_bruto)) if math.isfinite(score_bruto) else -1.0
+        return {
+            "r_beta": round(r_beta, 4),
+            "b_nov": round(b_nov, 4),
+            "prob_det_murphy": round(p_det, 4),
+            "penalidade_opsec": round(pen_opsec, 4),
+            "penalidade_esquema": round(pen_esquema, 4),
+            "score_cand": round(score_cand, 4),
+        }
+
     def pontuar_candidata_sonda(
         self,
         assinatura: Any,
@@ -894,10 +948,11 @@ class MotorMLFerramentasNythral:
         lambda_opsec: float = LAMBDA_OPSEC_SONDA_PADRAO,
     ) -> Dict[str, Any]:
         """
-        Pontua uma sonda declarativa candidata por assinatura estrutural (ADR-037 / Regra 5):
+        Pontua uma sonda declarativa candidata por assinatura estrutural (ADR-037 / ADR-040 / Regra 5):
         - Taxa empírica Beta-Bernoulli: `R_beta = (k_provas + 1) / (n_exec + 2)`
-        - Bônus de curiosidade estrutural: `B_nov = 0.25` quando `n_exec == 0`, zerado para `0.0` após 1ª execução
-        - Modulação de furtividade da Murphy: `- lambda_opsec * prob_det_murphy`
+        - Bônus de curiosidade estrutural com decaimento por erro de esquema (`0.25` -> `0.125` -> `0.0`)
+        - Modulação de furtividade da Murphy (`- lambda_opsec * prob_det_murphy`) e penalidade monotônica
+          de esquema (`- min(0.45, 0.12 * n_erros_esquema)`).
         """
         chave, campos = normalizar_assinatura_estrutural_sonda(assinatura)
         with self._lock:
@@ -907,12 +962,13 @@ class MotorMLFerramentasNythral:
             n_err_esq = int(meta.get("n_erros_esquema", 0) or 0) if meta is not None else 0
             n_neg_pol = int(meta.get("n_negacoes_politica", 0) or 0) if meta is not None else 0
 
-        r_beta = (float(k_provas) + 1.0) / (float(n_exec) + 2.0)
-        b_nov = BONUS_NOVIDADE_SONDA_NYTHRAL if n_exec == 0 else 0.0
-        p_det = max(0.0, min(1.0, float(prob_det_murphy or 0.0)))
-        lam = max(0.0, float(lambda_opsec))
-        pen_opsec = lam * p_det
-        score_cand = round(r_beta + b_nov - pen_opsec, 4)
+        metricas = self.calcular_metricas_sonda_padrao(
+            n_exec=n_exec,
+            k_provas=k_provas,
+            n_erros_esquema=n_err_esq,
+            prob_det_murphy=prob_det_murphy,
+            lambda_opsec=lambda_opsec,
+        )
         return {
             "assinatura_chave": chave,
             "assinatura": dict(campos),
@@ -920,11 +976,7 @@ class MotorMLFerramentasNythral:
             "k_provas": k_provas,
             "n_erros_esquema": n_err_esq,
             "n_negacoes_politica": n_neg_pol,
-            "r_beta": round(r_beta, 4),
-            "b_nov": round(b_nov, 4),
-            "prob_det_murphy": round(p_det, 4),
-            "penalidade_opsec": round(pen_opsec, 4),
-            "score_cand": score_cand,
+            **metricas,
         }
 
     def registrar_resultado_sonda_padrao(
@@ -941,7 +993,9 @@ class MotorMLFerramentasNythral:
         - Execução válida sem prova (`prova_confirmada=False`): incrementa `n_exec` sem punição extra,
           zerando explicitamente `B_nov` para evitar insistência infinita no mesmo padrão.
         - Prova confirmada SHA-256 (`prova_confirmada=True`): incrementa `n_exec` e `k_provas`.
-        - Erro de esquema / negação de política: contabiliza em colunas próprias sem inflar `k_provas`.
+        - Erro de esquema: incrementa `n_erros_esquema`, reduzindo `b_nov` no 1º erro e zerando `b_nov`
+          a partir de `2` erros com penalidade monotônica no `score_cand` mesmo com `n_exec == 0`.
+        - Negação de política: contabiliza em coluna própria e incrementa `n_exec` sem inflar `k_provas`.
         """
         chave, campos = normalizar_assinatura_estrutural_sonda(assinatura)
         agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -972,27 +1026,39 @@ class MotorMLFerramentasNythral:
                 meta["ultimo_status_http"] = int(status_http)
             meta["atualizado_em"] = agora
             self._persistir_sonda_padrao(chave, meta)
-            n_exec = int(meta["n_exec"])
-            k_provas = int(meta["k_provas"])
+            metricas = self.calcular_metricas_sonda_padrao(
+                n_exec=int(meta["n_exec"]),
+                k_provas=int(meta["k_provas"]),
+                n_erros_esquema=int(meta["n_erros_esquema"]),
+            )
             return {
                 **dict(meta),
-                "r_beta": round((float(k_provas) + 1.0) / (float(n_exec) + 2.0), 4),
-                "b_nov": BONUS_NOVIDADE_SONDA_NYTHRAL if n_exec == 0 else 0.0,
+                **metricas,
             }
 
     def listar_padroes_sondas(self) -> List[Dict[str, Any]]:
-        """Lista assinaturas estruturais registradas em `ml_nythral_sondas_padroes`."""
+        """Lista assinaturas estruturais registradas em `ml_nythral_sondas_padroes` com métricas consistentes."""
         with self._lock:
-            itens = [
-                {
-                    **dict(meta),
-                    "r_beta": round((float(meta.get("k_provas", 0)) + 1.0) / (float(meta.get("n_exec", 0)) + 2.0), 4),
-                    "b_nov": BONUS_NOVIDADE_SONDA_NYTHRAL if int(meta.get("n_exec", 0)) == 0 else 0.0,
-                }
-                for meta in self._sondas_padroes.values()
-            ]
-        itens.sort(key=lambda d: (-float(d["r_beta"]), -int(d["k_provas"]), str(d["assinatura_chave"])))
+            itens = []
+            for meta in self._sondas_padroes.values():
+                metricas = self.calcular_metricas_sonda_padrao(
+                    n_exec=int(meta.get("n_exec", 0) or 0),
+                    k_provas=int(meta.get("k_provas", 0) or 0),
+                    n_erros_esquema=int(meta.get("n_erros_esquema", 0) or 0),
+                )
+                itens.append({**dict(meta), **metricas})
+        itens.sort(
+            key=lambda d: (
+                -float(d["score_cand"]),
+                -float(d["r_beta"]),
+                -int(d["k_provas"]),
+                int(d.get("n_erros_esquema", 0) or 0),
+                str(d["assinatura_chave"]),
+            )
+        )
         return itens
+
+    listar_sondas_padrao = listar_padroes_sondas
 
     def _calcular_penalidade_flags(
         self,
@@ -1739,6 +1805,9 @@ class MotorMLFerramentasNythral:
             "taxa_sucesso_global": round(total_suc / total_usos, 4) if total_usos > 0 else 0.0,
             "penalidades_flags_ativas": pen_ativas,
             "padroes_sondas_aprendidos": len(self._sondas_padroes),
+            "erros_esquema_sondas_total": sum(
+                int(m.get("n_erros_esquema", 0) or 0) for m in self._sondas_padroes.values()
+            ),
             "top_receitas": [r.to_summary_dict() for r in top],
         }
 

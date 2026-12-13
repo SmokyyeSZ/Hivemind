@@ -37,6 +37,10 @@ TAXA_APRENDIZADO_PADRAO: float = 0.008
 TAXA_APRENDIZADO_TETO: float = 0.01
 CLIP_GRADIENTE_NORMA: float = 1.0
 COEF_ENTROPIA_PADRAO: float = 0.06
+COEF_ENTROPIA_MIN: float = 0.015
+COEF_ENTROPIA_MAX: float = 0.18
+ENTROPIA_ALVO_MIN_FRAC: float = 0.45
+ENTROPIA_ALVO_MAX_FRAC: float = 0.85
 WEIGHT_DECAY_L2: float = 1e-4
 ADAM_BETA1: float = 0.9
 ADAM_BETA2: float = 0.999
@@ -299,6 +303,7 @@ class MotorMLTaticasYuki:
         self.db_gateway = db_gateway
         self.taxa_aprendizado = max(1e-4, min(TAXA_APRENDIZADO_TETO, float(taxa_aprendizado)))
         self.coef_entropia = max(0.0, float(coef_entropia))
+        self._coef_entropia_efetivo_ultimo: float = self.coef_entropia
         self.clip_norma = max(0.1, float(clip_norma))
         self.episodios_warmup = max(1, int(episodios_warmup))
         self._lock = threading.RLock()
@@ -845,6 +850,42 @@ class MotorMLTaticasYuki:
             )
         return saida, evitar
 
+    def calcular_coef_entropia_efetivo(
+        self,
+        entropia_atual: Optional[float] = None,
+    ) -> float:
+        """
+        Calcula o coeficiente efetivo de regularização de entropia `beta_H` adaptativo (ADR-040),
+        estritamente finito e limitado a `[COEF_ENTROPIA_MIN, COEF_ENTROPIA_MAX]`:
+        - Se `self.coef_entropia <= 0.0`, preserva explicitamente `0.0`;
+        - Em risco de colapso (`H / ln(K) < ENTROPIA_ALVO_MIN_FRAC`), reforça exploração até `COEF_ENTROPIA_MAX`;
+        - Em estagnação uniforme (`H / ln(K) > ENTROPIA_ALVO_MAX_FRAC`), suaviza até `COEF_ENTROPIA_MIN`;
+        - Na faixa saudável intermediária, preserva o coeficiente base clamped.
+        """
+        base_raw = float(self.coef_entropia)
+        if (not math.isfinite(base_raw)) or base_raw <= 0.0:
+            return 0.0
+        base = max(COEF_ENTROPIA_MIN, min(COEF_ENTROPIA_MAX, base_raw))
+        h_max = math.log(max(2, int(self.num_acoes)))
+        if entropia_atual is None:
+            ent_obs, _ = self._calcular_entropia_contextual()
+        else:
+            ent_obs = float(entropia_atual)
+        if not math.isfinite(ent_obs):
+            h_norm = 0.0
+        else:
+            h_norm = max(0.0, min(1.0, ent_obs / h_max))
+
+        if h_norm < ENTROPIA_ALVO_MIN_FRAC:
+            deficit = (ENTROPIA_ALVO_MIN_FRAC - h_norm) / ENTROPIA_ALVO_MIN_FRAC
+            coef_eff = base + deficit * (COEF_ENTROPIA_MAX - base)
+        elif h_norm > ENTROPIA_ALVO_MAX_FRAC:
+            excesso = (h_norm - ENTROPIA_ALVO_MAX_FRAC) / (1.0 - ENTROPIA_ALVO_MAX_FRAC)
+            coef_eff = base - excesso * (base - COEF_ENTROPIA_MIN)
+        else:
+            coef_eff = base
+        return round(max(COEF_ENTROPIA_MIN, min(COEF_ENTROPIA_MAX, coef_eff)), 6)
+
     def _aplicar_passo_policy_gradient(
         self,
         x: Sequence[float],
@@ -853,20 +894,22 @@ class MotorMLTaticasYuki:
         lr_efetivo: float,
     ) -> float:
         """
-        REINFORCE com baseline móvel + regularização de entropia H(pi) + L2 + gradient clipping.
+        REINFORCE com baseline móvel + regularização de entropia adaptativa H(pi) + L2 + gradient clipping.
         Retorna entropia pós-passo H(pi).
         """
         probs, h, _ = self._forward_mlp(x)
         vantagem = max(-2.0, min(2.0, float(recompensa) - self.baseline_recompensa))
         entropia = -sum(p * math.log(max(1e-12, p)) for p in probs if p > 0.0)
+        coef_ent_eff = self.calcular_coef_entropia_efetivo(entropia)
+        self._coef_entropia_efetivo_ultimo = coef_ent_eff
 
-        # d(J_total)/d(z_k) = A * (I[k=a] - pi_k) + beta_H * pi_k * (-log(pi_k) - H(pi))
+        # d(J_total)/d(z_k) = A * (I[k=a] - pi_k) + beta_H(H) * pi_k * (-log(pi_k) - H(pi))
         dz2: List[float] = []
         for k in range(self.num_acoes):
             pk = max(1e-12, probs[k])
             ind = 1.0 if k == idx_acao else 0.0
             grad_pg = vantagem * (ind - pk)
-            grad_ent = self.coef_entropia * pk * (-math.log(pk) - entropia)
+            grad_ent = coef_ent_eff * pk * (-math.log(pk) - entropia)
             dz2.append(grad_pg + grad_ent)
 
         # Gradientes W2, b2 e retropropagação para h -> z1 -> W1, b1
@@ -1069,6 +1112,7 @@ class MotorMLTaticasYuki:
             "episodios_reais": self.episodios_reais,
             "peso_mlp": peso_mlp,
             "entropia_mlp": entropia_pos,
+            "coef_entropia_efetivo": round(float(self._coef_entropia_efetivo_ultimo), 6),
             "sha256": self.sha256_ultimo[:16],
         }
 
@@ -1256,9 +1300,14 @@ class MotorMLTaticasYuki:
                 key=lambda item: (item["usos"], item["p_bayes"]),
                 reverse=True,
             )[:6]
+            coef_ent_efetivo = self.calcular_coef_entropia_efetivo(ent_ctx)
             return {
                 "taxa_aprendizado": self.taxa_aprendizado,
                 "coef_entropia": self.coef_entropia,
+                "coef_entropia_base": self.coef_entropia,
+                "coef_entropia_efetivo": coef_ent_efetivo,
+                "coef_entropia_ultimo_passo": round(float(self._coef_entropia_efetivo_ultimo), 6),
+                "coef_entropia_limites": [COEF_ENTROPIA_MIN, COEF_ENTROPIA_MAX],
                 "clip_norma": self.clip_norma,
                 "episodios_warmup": self.episodios_warmup,
                 "episodios_reais": self.episodios_reais,

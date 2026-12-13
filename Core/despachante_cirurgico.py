@@ -1083,6 +1083,7 @@ class DespachanteCirurgico:
             max_sondas=2,
             timeout_s=max(40.0, float(self.timeout_sintese_s)),
             modo_divergente=True,
+            exemplos_aprovados=specs_cat,
         )
 
         trace_probes: List[Dict[str, Any]] = []
