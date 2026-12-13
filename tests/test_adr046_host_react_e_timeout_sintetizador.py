@@ -35,6 +35,8 @@ if str(RAIZ_PROJETO) not in sys.path:
     sys.path.insert(0, str(RAIZ_PROJETO))
 
 from Core.analisador_servidor import (
+    ConectorInternoServidor,
+    ConfigConexaoSSH,
     CorrelatorExternoInterno,
     DossieServidorAlvo,
     PosturaInternaSnapshot,
@@ -799,6 +801,187 @@ class TestADR046HostReActInvestigativo(unittest.TestCase):
                 self.assertEqual(len(cols), 15)
             finally:
                 conn.close()
+
+    def test_06_ssh_modo_user_ip_porta_ps_sem_typeerror_e_deny_remoto_auditado(self) -> None:
+        """
+        Regressão Hotfix ADR-046: garante que `HostReactInvestigator._verificar_politica_acao`
+        em modo SSH (`user@ip:porta`) invoca `PolicyEngine.avaliar(alvo_recurso=...)` sem gerar
+        `ERRO_AVALIACAO_POLITICA_FAIL_CLOSED:TypeError`, executa `ps -e -o pid,ppid,cmd` sob
+        `ALLOW` estrito (`host_declarativo,ssh`) e bloqueia/audita `DENY` explícito remoto.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bin_dir = base / "bin_ssh_lab"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            ssh_exec = bin_dir / "ssh"
+            ssh_exec.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "cmd = sys.argv[-1] if len(sys.argv) > 1 else ''\n"
+                "if cmd.startswith('id'):\n"
+                "    print('uid=1000(labuser) gid=1000(labuser) groups=1000(labuser),4(adm)')\n"
+                "    sys.exit(0)\n"
+                "if cmd.startswith('ps -e -o pid,ppid,cmd'):\n"
+                "    print('  PID  PPID CMD')\n"
+                "    print('    1     0 /sbin/init')\n"
+                "    print('  412     1 /usr/sbin/cron -f')\n"
+                "    sys.exit(0)\n"
+                "print('cmd_desconhecido=' + cmd)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            ssh_exec.chmod(0o700)
+
+            spec_id = SondaHostSpec(
+                id="host_identidade_ssh_lab",
+                descricao="Identidade e grupos em sessao SSH",
+                categoria_lpe="PRIVILEGIOS_SESSAO",
+                severidade="MEDIA",
+                vetor="grupo_adm_ssh",
+                tecnica_mitre="T1033",
+                argv=("id",),
+                regex_evidencia=r"\badm\b",
+            )
+            ssh_cfg = ConfigConexaoSSH(
+                host="127.0.0.1",
+                usuario="labuser",
+                porta=2222,
+                ssh_legado=True,
+            )
+
+            srv_ol, th_ol, _ = _iniciar_servidor_ollama_local(
+                [
+                    {
+                        "acao": "INVESTIGAR",
+                        "raciocinio": "Listar processos em execucao no alvo SSH apos evidencia inicial.",
+                        "objetivo": "Inspecionar processos ativos via ps -e -o pid,ppid,cmd",
+                        "argv": ["ps", "-e", "-o", "pid,ppid,cmd"],
+                        "alvo_pista": "processos_ativos",
+                        "categoria_lpe": "POSTURA_SISTEMA",
+                        "severidade": "INFO",
+                        "confirmar_prova": True,
+                    },
+                    {
+                        "acao": "CONCLUIR",
+                        "conclusao_final": "Processos ativos inspecionados com sucesso via SSH.",
+                    },
+                ]
+            )
+            porta_ol = int(srv_ol.server_address[1])
+            db_path = str(base / "adr046_hotfix_ssh.db")
+            gw = GerenciadorSQLiteWAL(db_path)
+            path_orig = os.environ.get("PATH", "")
+            try:
+                pe = PolicyEngine(gw)
+                pe.criar_regra(
+                    nome="allow_ssh_host_estrito",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=["127.0.0.1"],
+                    portas=[2222],
+                    ferramentas=["host_declarativo", "ssh"],
+                    prioridade=10,
+                )
+                harness = TerminalToolHarness(policy_engine=pe)
+                conector = ConectorInternoServidor(harness=harness, policy_engine=pe)
+                runner = HostProbeRunner(
+                    policy_engine=pe,
+                    harness=harness,
+                    conector_ssh=conector,
+                )
+
+                # 1) Verificação direta do passo sob ALLOW estrito (zero TypeError)
+                inv_dir = HostReactInvestigator(runner, ollama_porta=porta_ol)
+                ok_pol, mot_pol, _, _ = inv_dir._verificar_politica_acao(
+                    alvo_eff="labuser@127.0.0.1:2222",
+                    porta_eff=2222,
+                    argv_ok=("ps", "-e", "-o", "pid,ppid,cmd"),
+                    ssh_config=ssh_cfg,
+                    passo_num=1,
+                )
+                self.assertTrue(ok_pol, f"Avaliação SSH não deveria falhar: {mot_pol}")
+                self.assertNotIn("TypeError", mot_pol)
+
+                # 2) Execução ponta a ponta em modo SSH (`user@ip:porta`) com `ps -e -o pid,ppid,cmd`
+                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path_orig}"
+                try:
+                    res = runner.executar_catalogo(
+                        alvo_recurso="127.0.0.1",
+                        ssh_config=ssh_cfg,
+                        specs_explicitas=[spec_id],
+                        max_passos_react_host=4,
+                        ollama_porta_react=porta_ol,
+                    )
+                finally:
+                    os.environ["PATH"] = path_orig
+
+                self.assertTrue(res.permitido_politica)
+                self.assertIsNotNone(res.investigacao_react)
+                inv = res.investigacao_react
+                assert inv is not None
+                self.assertEqual(inv.bloqueios_politica, 0, f"Erros inesperados: {inv.erros}")
+                self.assertEqual(inv.passos_executados, 1)
+                self.assertEqual(inv.motivo_parada, "CONCLUIDO_LLM")
+                self.assertEqual(inv.passos[0].status, "PROVA_CONFIRMADA")
+                self.assertEqual(inv.passos[0].comando_sanitizado, "ps -e -o pid,ppid,cmd")
+                self.assertIn("/usr/sbin/cron", inv.passos[0].amostra_saida)
+
+                # 3) DENY explícito sobre o binário remoto `ps` continua fail-closed e audita no SQLite
+                pe.criar_regra(
+                    nome="deny_ps_remoto_ssh",
+                    efeito=EfeitoPolitica.DENY,
+                    escopo_alvos=["127.0.0.1"],
+                    portas=[2222],
+                    ferramentas=["ps"],
+                    prioridade=1,
+                )
+                srv_deny, th_deny, _ = _iniciar_servidor_ollama_local(
+                    [
+                        {
+                            "acao": "INVESTIGAR",
+                            "raciocinio": "Tentar ps vetado por DENY explicito remoto.",
+                            "argv": ["ps", "-e", "-o", "pid,ppid,cmd"],
+                        }
+                    ]
+                )
+                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path_orig}"
+                try:
+                    res_deny = runner.executar_catalogo(
+                        alvo_recurso="127.0.0.1",
+                        ssh_config=ssh_cfg,
+                        specs_explicitas=[spec_id],
+                        max_passos_react_host=2,
+                        ollama_porta_react=int(srv_deny.server_address[1]),
+                    )
+                finally:
+                    os.environ["PATH"] = path_orig
+                    srv_deny.shutdown()
+                    srv_deny.server_close()
+                    th_deny.join(timeout=2.0)
+
+                assert res_deny.investigacao_react is not None
+                self.assertEqual(res_deny.investigacao_react.motivo_parada, "BLOQUEADO_POLITICA")
+                self.assertEqual(res_deny.investigacao_react.bloqueios_politica, 1)
+                self.assertEqual(res_deny.investigacao_react.passos_executados, 0)
+                self.assertEqual(
+                    res_deny.investigacao_react.passos[0].motivo_politica,
+                    "NEGADO_POR_REGRA:deny_ps_remoto_ssh",
+                )
+                conn_aud = sqlite3.connect(db_path)
+                try:
+                    n_aud_rem = conn_aud.execute(
+                        "SELECT COUNT(*) FROM policy_audit_log "
+                        "WHERE acao = 'INVESTIGACAO_HOST_REACT_BLOQUEADA' "
+                        "AND detalhe_json LIKE '%deny_ps_remoto_ssh%'"
+                    ).fetchone()[0]
+                    self.assertGreaterEqual(int(n_aud_rem), 1)
+                finally:
+                    conn_aud.close()
+            finally:
+                os.environ["PATH"] = path_orig
+                gw.fechar()
+                srv_ol.shutdown()
+                srv_ol.server_close()
+                th_ol.join(timeout=2.0)
 
 
 if __name__ == "__main__":

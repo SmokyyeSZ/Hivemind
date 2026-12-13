@@ -2851,35 +2851,57 @@ class HostReactInvestigator:
             return False, mot_b, dec_r, dec_b
 
         # Em modo SSH, respeita também regras DENY explícitas sobre o binário remoto solicitado
-        if ssh_config is not None and self.runner.policy_engine is not None:
-            av_fn = getattr(self.runner.policy_engine, "avaliar", None)
-            if callable(av_fn):
-                try:
-                    dec_rem = av_fn(
-                        alvo=alvo_eff,
-                        ferramenta=argv_ok[0],
-                        porta=porta_eff,
-                        modo="cli",
-                        consumir_cota=False,
+        if ssh_config is not None:
+            ok_rem, mot_rem, dec_rem = avaliar_politica_fail_closed(
+                self.runner.policy_engine,
+                alvo_recurso=alvo_eff,
+                ferramenta=argv_ok[0],
+                porta=porta_eff,
+                modo="cli",
+                consumir_cota=False,
+                auditar_negacao=False,
+                acao_auditoria="INVESTIGACAO_HOST_REACT_BLOQUEADA",
+                origem=f"HostReactInvestigator.passo_{passo_num}:binario_remoto",
+            )
+            if not ok_rem:
+                ef_rem = str(
+                    getattr(
+                        getattr(dec_rem, "efeito_aplicado", ""),
+                        "value",
+                        getattr(dec_rem, "efeito_aplicado", ""),
                     )
-                    ef_rem = str(getattr(getattr(dec_rem, "efeito_aplicado", ""), "value", getattr(dec_rem, "efeito_aplicado", ""))).upper()
-                    mot_rem = str(getattr(dec_rem, "motivo", "") or "")
-                    if ef_rem == "DENY" and not mot_rem.startswith("FORA_DO_ESCOPO_ALLOW_ATIVO"):
-                        reg_aud = getattr(self.runner.policy_engine, "registrar_auditoria", None)
-                        if callable(reg_aud):
+                    or ""
+                ).upper()
+                eh_erro_pdp = mot_rem.startswith(
+                    (MOTIVO_POLICY_ENGINE_AUSENTE, MOTIVO_ERRO_AVALIACAO_POLITICA)
+                )
+                eh_deny_explicito = ef_rem == "DENY" or mot_rem.startswith("NEGADO_POR_REGRA")
+                if eh_erro_pdp or eh_deny_explicito:
+                    reg_aud = getattr(self.runner.policy_engine, "registrar_evento_auditoria", None)
+                    if callable(reg_aud):
+                        try:
                             reg_aud(
                                 "INVESTIGACAO_HOST_REACT_BLOQUEADA",
                                 {
                                     "alvo": alvo_eff,
+                                    "porta": (
+                                        int(porta_eff)
+                                        if (porta_eff is not None and not isinstance(porta_eff, bool))
+                                        else None
+                                    ),
                                     "ferramenta": argv_ok[0],
+                                    "modo": "cli",
                                     "motivo": mot_rem or "NEGADO_POR_REGRA",
+                                    "regra": getattr(dec_rem, "regra_aplicada", None),
                                     "origem": f"HostReactInvestigator.passo_{passo_num}:binario_remoto",
                                 },
                             )
-                        return False, mot_rem or "NEGADO_POR_REGRA", dec_r, dec_rem
-                except Exception as exc_rem:
-                    mot_ex = f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc_rem).__name__}"
-                    return False, mot_ex, dec_r, None
+                        except Exception as exc_aud:
+                            logger.debug(
+                                "[HOST-REACT] Falha ao gravar auditoria de bloqueio remoto: %s",
+                                exc_aud,
+                            )
+                    return False, mot_rem or "NEGADO_POR_REGRA", dec_r, dec_rem
 
         return True, mot_b, dec_r, dec_b
 
