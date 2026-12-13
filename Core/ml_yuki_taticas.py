@@ -183,6 +183,8 @@ class EstadoSituacionalAlvo:
     taticas_ja_executadas: Tuple[str, ...] = ()
     tem_web_nao_auditada: bool = False
     tem_porta_sem_banner: bool = True
+    tem_superficie_web_mapeada: Optional[bool] = None
+    escopo_porta_isolada: bool = False
 
     def como_vetor(self) -> List[float]:
         def _c(v: float) -> float:
@@ -631,6 +633,18 @@ class MotorMLTaticasYuki:
         """Combina priors situacionais de Red Team com a Matriz de Transição Bayesiana."""
         t_ant = str(estado.tatica_anterior or "INICIO").strip() or "INICIO"
         ja_exec = set(estado.taticas_ja_executadas)
+        web_sem_superficie = bool(
+            (estado.tem_http > 0.0 or estado.tem_https > 0.0)
+            and (
+                estado.tem_superficie_web_mapeada is False
+                or (
+                    estado.tem_superficie_web_mapeada is None
+                    and estado.tem_web_nao_auditada
+                    and "mapeamento_web_wahh2e" not in ja_exec
+                    and "fuzzing_web_wordlist" not in ja_exec
+                )
+            )
+        )
         scores_raw: List[float] = []
         motivos: List[str] = []
 
@@ -656,7 +670,10 @@ class MotorMLTaticasYuki:
                 elif estado.fase_ext_feita > 0.0:
                     sc -= 0.8
             elif tid == "recon_portas_ocultas_full":
-                if estado.portas_filtered_norm > 0.1:
+                if estado.escopo_porta_isolada:
+                    sc -= 4.0
+                    m_tags.append("porta_isolada")
+                elif estado.portas_filtered_norm > 0.1:
                     sc += 2.1 * estado.portas_filtered_norm + (0.6 if estado.fase_ext_feita > 0.0 else 0.0)
                     m_tags.append("fw_filtered")
                 elif estado.fase_ext_feita > 0.0 and estado.portas_abertas_norm < 0.25:
@@ -668,13 +685,13 @@ class MotorMLTaticasYuki:
                     m_tags.append("portas_open")
             elif tid == "mapeamento_web_wahh2e":
                 if estado.tem_http > 0.0 or estado.tem_https > 0.0:
-                    sc += 2.0
-                    m_tags.append("http_ativo")
+                    sc += 2.65 if web_sem_superficie else 2.0
+                    m_tags.append("mapear_superficie_web" if web_sem_superficie else "http_ativo")
                 else:
                     sc -= 1.5
             elif tid == "fuzzing_web_wordlist":
                 if (estado.tem_http > 0.0 or estado.tem_https > 0.0) and estado.tem_wordlist and estado.waf_ou_403 < 0.7:
-                    sc += 1.35
+                    sc += 1.65 if web_sem_superficie else 1.35
                     m_tags.append("web+wl")
                 else:
                     sc -= 2.5
@@ -713,7 +730,10 @@ class MotorMLTaticasYuki:
                     sc += 1.3
                     m_tags.append("servicos_altos_ou_filt")
             elif tid == "validacao_ofensiva_controlada":
-                if (
+                if web_sem_superficie:
+                    sc -= 2.8
+                    m_tags.append("sem_rotas_web_mapeadas")
+                elif (
                     estado.postura_red > 0.0
                     and (estado.tem_http > 0.0 or estado.tem_https > 0.0)
                     and estado.fase_ext_feita > 0.0
@@ -770,6 +790,18 @@ class MotorMLTaticasYuki:
         evitar: List[str] = []
         combinadas: List[float] = []
         ja_exec_set = set(estado.taticas_ja_executadas)
+        web_sem_superficie = bool(
+            (estado.tem_http > 0.0 or estado.tem_https > 0.0)
+            and (
+                estado.tem_superficie_web_mapeada is False
+                or (
+                    estado.tem_superficie_web_mapeada is None
+                    and estado.tem_web_nao_auditada
+                    and "mapeamento_web_wahh2e" not in ja_exec_set
+                    and "fuzzing_web_wordlist" not in ja_exec_set
+                )
+            )
+        )
         for idx, tat in enumerate(CATALOGO_TATICAS_REDTEAM):
             tid = tat.tatica_id
             bloqueada = False
@@ -785,6 +817,9 @@ class MotorMLTaticasYuki:
             elif tid == "correlacao_externo_interno" and estado.fase_int_feita >= 0.5 and estado.fase_ext_feita >= 0.5:
                 evitar.append(f"{tid}:correlacao_automatica_pronta")
                 bloqueada = True
+            elif tid == "recon_portas_ocultas_full" and estado.escopo_porta_isolada:
+                evitar.append(f"{tid}:porta_isolada")
+                bloqueada = True
             elif tid in ("mapeamento_web_wahh2e", "fuzzing_web_wordlist") and estado.tem_http <= 0.0 and estado.tem_https <= 0.0:
                 bloqueada = True
             elif tid == "auditoria_tls_certificado" and estado.tem_https <= 0.0:
@@ -794,6 +829,9 @@ class MotorMLTaticasYuki:
             elif tid == "descoberta_rede_cidr" and estado.tem_ip_alvo > 0.0:
                 bloqueada = True
             elif tid == "auditoria_defensiva_blue" and estado.postura_red > 0.0:
+                bloqueada = True
+            elif tid == "validacao_ofensiva_controlada" and web_sem_superficie:
+                evitar.append(f"{tid}:sem_superficie_web_mapeada")
                 bloqueada = True
             elif tid == "validacao_ofensiva_controlada" and (
                 estado.postura_red <= 0.0
@@ -816,6 +854,8 @@ class MotorMLTaticasYuki:
                 # Amortecimento pós-fusão para auto-loops improdutivos e táticas já executadas
                 if eh_auto_loop_neg:
                     p_comb *= 0.15
+                elif tid == "mapeamento_web_wahh2e" and web_sem_superficie:
+                    p_comb *= 1.65
                 elif tid in ("mapeamento_web_wahh2e", "fuzzing_web_wordlist") and estado.tem_web_nao_auditada:
                     p_comb *= 1.15
                 elif tid == "enumeracao_servicos_versao" and (not estado.tem_porta_sem_banner) and estado.portas_abertas_norm > 0.0:
@@ -990,6 +1030,7 @@ class MotorMLTaticasYuki:
         provas_ineditas_declarativas: int = 0,
         provas_sintetizadas_ineditas: int = 0,
         hipotese_exploratoria_valida: bool = False,
+        http_erro_404: bool = False,
     ) -> float:
         """Calcula recompensa tática R_yuki in [-1.0, +1.0] premiando informação nova e provas verificadas."""
         if armadilha_acionada:
@@ -1016,6 +1057,8 @@ class MotorMLTaticasYuki:
             + (0.15 if int(provas_sintetizadas_ineditas) > 0 else 0.0)
         )
         pen_esq = 0.05 * min(2, n_esq_inv)
+        if http_erro_404 and ganho <= 0.0:
+            return round(max(-1.0, min(0.0, (-0.35 if redundante else -0.12) - pen_esq)), 4)
         if ganho > 0.0:
             r = 0.20 + ganho - pen_esq
         elif redundante:

@@ -1345,6 +1345,7 @@ def tentar_despacho_cirurgico_console(
         mod_leve, origem_sel = selecionar_modelo_leve_ollama(
             host_ol,
             porta_ol,
+            consultar_api_ps=False,
             timeout_s=1.5,
         )
         if origem_sel != "api_tags_leve":

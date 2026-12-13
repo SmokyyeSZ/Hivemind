@@ -1288,6 +1288,11 @@ class MotorMLFerramentasNythral:
                         ferr_low == "validador_ofensivo" or rec.receita_id == "curl:validacao_endpoint_js"
                     ):
                         bonus_tatica = 0.70 if ferr_low == "validador_ofensivo" else 0.45
+                    elif tatica_norm == "mapeamento_web_wahh2e" and rec.receita_id in (
+                        "curl:cabecalhos_http",
+                        "curl:robots_e_corpo",
+                    ):
+                        bonus_tatica = 0.45
                 to_cap = min(rec.timeout_sugerido_s, _teto_timeout_receita(rec.origem, rec.args_template))
                 to_res = self._ajustar_timeout_por_politica(to_cap, ctx)
                 if rec.origem != "seed":
@@ -1387,6 +1392,7 @@ class MotorMLFerramentasNythral:
         provas_declarativas_verificadas: int = 0,
         provas_sintetizadas_ineditas: int = 0,
         hipotese_exploratoria_valida: bool = False,
+        http_erro_404: bool = False,
     ) -> float:
         """Calcula recompensa empírica R_nythral em [-1.0, +1.0]."""
         causa_u = str(causa or "").upper()
@@ -1405,6 +1411,8 @@ class MotorMLFerramentasNythral:
             if redundante:
                 return -0.20
             return 0.0 if hipotese_exploratoria_valida else -0.10
+        if http_erro_404 and int(evidencias_novas) <= 0:
+            return -0.20 if redundante else -0.15
         if redundante and int(evidencias_novas) <= 0:
             return -0.15
         base = 0.35
@@ -1591,6 +1599,7 @@ class MotorMLFerramentasNythral:
         provas_declarativas_verificadas: int = 0,
         provas_sintetizadas_ineditas: int = 0,
         hipotese_exploratoria_valida: bool = False,
+        http_erro_404: bool = False,
     ) -> Dict[str, Any]:
         """
         Atualiza LinUCB via Sherman-Morrison + penalidades de flag e promove receitas
@@ -1614,6 +1623,7 @@ class MotorMLFerramentasNythral:
             provas_declarativas_verificadas=provas_declarativas_verificadas,
             provas_sintetizadas_ineditas=provas_sintetizadas_ineditas,
             hipotese_exploratoria_valida=hipotese_exploratoria_valida,
+            http_erro_404=http_erro_404,
         )
         sucesso = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
         x = ctx.como_vetor()

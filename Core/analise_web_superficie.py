@@ -1446,7 +1446,7 @@ def analisar_superficie_web_alvo(
         from Core.analisador_fluxo_web import AnalisadorFluxoWebPassivo
     except ImportError:
         from analisador_fluxo_web import AnalisadorFluxoWebPassivo  # type: ignore
-    analisador_fluxo = AnalisadorFluxoWebPassivo()
+    analisador_fluxo = AnalisadorFluxoWebPassivo(alvo_host=host, porta_alvo=int(porta))
 
     robots_ok = False
     sitemap_ok = False
@@ -1621,14 +1621,16 @@ def analisar_superficie_web_alvo(
         if 200 <= status_http < 300:
             http_2xx_total += 1
 
-        # Análise Profunda Passiva em RAM (HTML/CSS/JS — 0 requisições extras ao alvo)
-        analisador_fluxo.alimentar_resposta(
-            caminho=caminho,
-            status_http=status_http,
-            content_type=content_type,
-            headers=headers,
-            corpo_texto=corpo_texto,
-        )
+        # Análise Profunda Passiva em RAM (HTML/CSS/JS — 0 requisições extras ao alvo).
+        # Páginas de erro 404/410 não entram em `paginas_analisadas` nem contaminam referências/parâmetros (ADR-045).
+        if status_http not in (404, 410):
+            analisador_fluxo.alimentar_resposta(
+                caminho=caminho,
+                status_http=status_http,
+                content_type=content_type,
+                headers=headers,
+                corpo_texto=corpo_texto,
+            )
 
         if location and status_http in (301, 302, 303, 307, 308):
             c_red, ext_red = _avaliar_link_same_origin(

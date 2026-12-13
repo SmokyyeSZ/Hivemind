@@ -3516,17 +3516,88 @@ _PALAVRAS_ALTO_VALOR_ENDPOINT: Tuple[str, ...] = (
 )
 
 
+def consultar_modelos_carregados_ollama(
+    ollama_host: str = "127.0.0.1",
+    ollama_porta: int = 11434,
+    *,
+    timeout_s: float = 2.0,
+) -> Tuple[str, ...]:
+    """
+    Consulta `GET /api/ps` no Ollama local e retorna os nomes dos modelos atualmente
+    residentes em memória (RAM/VRAM), em ordem de listagem, sem lançar exceção se indisponível.
+    """
+    conn: Optional[http.client.HTTPConnection] = None
+    try:
+        conn = http.client.HTTPConnection(
+            str(ollama_host or "127.0.0.1").strip() or "127.0.0.1",
+            int(ollama_porta or 11434),
+            timeout=max(0.2, float(timeout_s)),
+        )
+        conn.request("GET", "/api/ps", headers={"Accept": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        raw = resp.read(65536).decode("utf-8", errors="replace")
+        if resp.status != 200 or not raw:
+            return ()
+        dados = json.loads(raw)
+        modelos = dados.get("models") if isinstance(dados, Mapping) else None
+        if not isinstance(modelos, list):
+            return ()
+        carregados: List[str] = []
+        for item in modelos:
+            if not isinstance(item, Mapping):
+                continue
+            nome = str(item.get("name") or item.get("model") or "").strip()
+            if nome and nome not in carregados:
+                carregados.append(nome)
+        return tuple(carregados)
+    except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_ps:
+        logger.debug("[SINTESE-SONDAS] Falha ao consultar /api/ps no Ollama: %s", exc_ps)
+        return ()
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError as exc_c:
+                logger.debug("[SINTESE-SONDAS] Fechamento /api/ps ignorado: %s", exc_c)
+
+
+def _pontuar_tier_modelo_ollama(nome: str, tam_bytes: int = 0) -> Tuple[int, int, str]:
+    nome_low = str(nome or "").strip().lower()
+    tam_eff = tam_bytes if tam_bytes > 0 else 10**12
+    if nome_low in _MODELOS_LEVES_PREFERENCIAIS:
+        tier = _MODELOS_LEVES_PREFERENCIAIS.index(nome_low)
+    elif any(tok in nome_low for tok in (":1b", ":1.5b", ":2b", ":3b", "mini", "tiny")):
+        tier = 20
+    elif "coder" in nome_low and tam_eff < 3_500_000_000:
+        tier = 25
+    elif "mothermind" in nome_low:
+        tier = 90
+    else:
+        tier = 50
+    return (tier, tam_eff, str(nome or "").strip())
+
+
 def selecionar_modelo_leve_ollama(
     ollama_host: str = "127.0.0.1",
     ollama_porta: int = 11434,
     *,
     modelo_env: Optional[str] = None,
+    modelo_sessao_ativo: str = "",
+    consultar_api_ps: bool = True,
     modelo_fallback: str = "qwen2.5-coder:3b",
     timeout_s: float = 3.0,
 ) -> Tuple[str, str]:
     """
-    Seleciona o modelo leve local mais rápido do Ollama (`127.0.0.1:11434/api/tags`)
-    para o `SintetizadorSondasOllama`, evitando evicção do KV cache do modelo principal (ADR-034).
+    Resolve o modelo local do Ollama para o `SintetizadorSondasOllama` evitando troca de
+    modelo e thrashing de RAM no meio da missão (ADR-034 / ADR-045).
+
+    Ordem de prioridade:
+    1. Override explícito do operador (`modelo_env` / `HIVEMIND_MODELO_SINTETIZADOR`);
+    2. Modelo ativo da sessão já carregado pela `MotherMind` (`modelo_sessao_ativo`) ou
+       modelo atualmente residente em memória segundo `GET /api/ps` (`api_ps_carregado`);
+    3. Fallback para escolha de modelo leve via `GET /api/tags` (`api_tags_leve`) e, por fim,
+       `modelo_fallback` (`fallback`).
+
     Retorna `(nome_modelo, origem)`.
     """
     env_val = str(
@@ -3534,6 +3605,22 @@ def selecionar_modelo_leve_ollama(
     ).strip()
     if env_val and env_val.lower() != "auto":
         return env_val, "env"
+
+    sess_val = str(modelo_sessao_ativo or "").strip()
+    if sess_val and sess_val.lower() != "auto":
+        return sess_val, "modelo_sessao_ativo"
+
+    if consultar_api_ps:
+        carregados_ps = consultar_modelos_carregados_ollama(
+            ollama_host,
+            ollama_porta,
+            timeout_s=min(float(timeout_s), 2.0),
+        )
+        if carregados_ps:
+            if len(carregados_ps) == 1:
+                return carregados_ps[0], "api_ps_carregado"
+            ranq_ps = sorted((_pontuar_tier_modelo_ollama(m) for m in carregados_ps), key=lambda t: (t[0], t[1], t[2]))
+            return ranq_ps[0][2], "api_ps_carregado"
 
     conn: Optional[http.client.HTTPConnection] = None
     try:
@@ -3555,24 +3642,11 @@ def selecionar_modelo_leve_ollama(
             nome = str(item.get("name") or item.get("model") or "").strip()
             if not nome:
                 continue
-            nome_low = nome.lower()
             try:
                 tam_bytes = int(item.get("size", 0) or 0)
             except (TypeError, ValueError):
                 tam_bytes = 0
-            if tam_bytes <= 0:
-                tam_bytes = 10**12
-            if nome_low in _MODELOS_LEVES_PREFERENCIAIS:
-                tier = _MODELOS_LEVES_PREFERENCIAIS.index(nome_low)
-            elif any(tok in nome_low for tok in (":1b", ":1.5b", ":2b", ":3b", "mini", "tiny")):
-                tier = 20
-            elif "coder" in nome_low and tam_bytes < 3_500_000_000:
-                tier = 25
-            elif "mothermind" in nome_low:
-                tier = 90
-            else:
-                tier = 50
-            ranqueados.append((tier, tam_bytes, nome))
+            ranqueados.append(_pontuar_tier_modelo_ollama(nome, tam_bytes))
 
         if ranqueados:
             ranqueados.sort(key=lambda t: (t[0], t[1], t[2]))
@@ -3661,7 +3735,7 @@ def preaquecer_modelos_ollama(
                 logger.debug("[PREWARM-OLLAMA] Fechamento /api/ps ignorado: %s", exc_c)
 
     if modelos is None:
-        mod_leve, _ = selecionar_modelo_leve_ollama(host, porta, timeout_s=2.0)
+        mod_leve, _ = selecionar_modelo_leve_ollama(host, porta, consultar_api_ps=False, timeout_s=2.0)
         alvos_raw = [mod_leve] if mod_leve else []
     else:
         alvos_raw = [str(m).strip() for m in modelos if str(m).strip()]
@@ -4242,6 +4316,7 @@ class SintetizadorSondasOllama:
         ollama_porta: int = 11434,
         modelo: str = "qwen2.5-coder:3b",
         modelo_fallback: str = "qwen2.5-coder:3b",
+        modelo_sessao_ativo: str = "",
         keep_alive: str = "10m",
         auto_selecionar_modelo: bool = False,
         modo_divergente: bool = False,
@@ -4253,6 +4328,7 @@ class SintetizadorSondasOllama:
         self.ollama_host = str(ollama_host or "127.0.0.1").strip()
         self.ollama_porta = int(ollama_porta or 11434)
         self.modelo_fallback = str(modelo_fallback or "qwen2.5-coder:3b").strip()
+        self.modelo_sessao_ativo = str(modelo_sessao_ativo or "").strip()
         self.keep_alive = str(keep_alive or "10m").strip()
         self.modo_divergente = bool(modo_divergente)
         self.temperatura_divergente = round(max(0.1, min(0.8, float(temperatura_divergente))), 2)
@@ -4272,7 +4348,10 @@ class SintetizadorSondasOllama:
         self.ultimo_trace_sintese: Dict[str, Any] = {}
 
     def resolver_modelo_efetivo(self) -> str:
-        """Resolve e memoriza o modelo leve local via `HIVEMIND_MODELO_SINTETIZADOR` / `/api/tags`."""
+        """
+        Resolve e memoriza o modelo local priorizando override explícito, modelo ativo da sessão
+        ou residente em `/api/ps`, com fallback em `/api/tags` (ADR-034 / ADR-045).
+        """
         if not self._auto_selecionar and self.origem_modelo != "pendente":
             env_override = os.environ.get("HIVEMIND_MODELO_SINTETIZADOR", "").strip()
             if env_override and env_override.lower() != "auto":
@@ -4282,6 +4361,8 @@ class SintetizadorSondasOllama:
         escolhido, origem = selecionar_modelo_leve_ollama(
             self.ollama_host,
             self.ollama_porta,
+            modelo_sessao_ativo=self.modelo_sessao_ativo,
+            consultar_api_ps=True,
             modelo_fallback=self.modelo_fallback,
         )
         self.modelo = escolhido
@@ -4788,11 +4869,13 @@ class SintetizadorSondasOllama:
             exemplos_aprovados=exemplos_aprovados,
             nythral_ml=ny_eff,
         )
-        modelo_eff = (
-            str(getattr(self.llm_adapter, "modelo", "") or self.modelo)
-            if self.llm_adapter is not None
-            else self.resolver_modelo_efetivo()
-        )
+        if self.llm_adapter is not None:
+            mod_adp = str(getattr(self.llm_adapter, "modelo", "") or "").strip()
+            modelo_eff = mod_adp or self.modelo
+            if mod_adp and self.origem_modelo in ("", "pendente"):
+                self.origem_modelo = "modelo_sessao_ativo"
+        else:
+            modelo_eff = self.resolver_modelo_efetivo()
 
         def _propagar_sigs_invalidas(sigs_falhas: Sequence[AssinaturaEstruturalSonda]) -> int:
             self.ultimas_assinaturas_esquema_invalido = tuple(s.como_tupla() for s in sigs_falhas)
@@ -5348,6 +5431,7 @@ class ValidadorControlado:
                     if isinstance(sintetizador_llm, SintetizadorSondasOllama)
                     else SintetizadorSondasOllama(
                         llm_adapter=sintetizador_llm,
+                        modelo_sessao_ativo=str(getattr(sintetizador_llm, "modelo", "") or "").strip(),
                         modo_divergente=bool(modo_divergente_sintese),
                     )
                 )

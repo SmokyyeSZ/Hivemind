@@ -22,6 +22,7 @@ import binascii
 from dataclasses import dataclass
 import hashlib
 import html.parser
+import ipaddress
 import json
 import logging
 import re
@@ -105,11 +106,64 @@ _RE_COMENTARIO_DEV = re.compile(
 _RE_REF_INTERNA = re.compile(
     r"(?:\b127\.0\.0\.\d{1,3}(?::\d{1,5})?\b|"
     r"\blocalhost(?::\d{1,5})?\b|"
+    r"\[::1\](?::\d{1,5})?|"
+    r"(?<![0-9a-fA-F:])::1(?![0-9a-fA-F:\w])|"
     r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d{1,5})?\b|"
     r"\b192\.168\.\d{1,3}\.\d{1,3}(?::\d{1,5})?\b|"
     r"\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?::\d{1,5})?\b)",
     re.IGNORECASE,
 )
+
+_LOOPBACK_HOSTS: FrozenSet[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalizar_host_alvo_fluxo(alvo_raw: str) -> Tuple[str, bool]:
+    """Extrai o host/IP canônico (minúsculo, sem esquema/porta/colchetes) e se é loopback."""
+    s = str(alvo_raw or "").strip()
+    if not s:
+        return "", False
+    if "://" in s:
+        p = urllib.parse.urlparse(s)
+        s = (p.hostname or "").strip()
+    else:
+        if "@" in s and "/" not in s:
+            s = s.rsplit("@", 1)[1].strip()
+        if "/" in s:
+            s = s.split("/", 1)[0].strip()
+        if s.startswith("[") and "]" in s:
+            s = s[1 : s.index("]")].strip()
+        elif s.count(":") == 1 and s.split(":", 1)[1].isdigit():
+            s = s.split(":", 1)[0].strip()
+    s = s.strip().lower().rstrip(".")
+    if not s:
+        return "", False
+    if s in _LOOPBACK_HOSTS:
+        return s, True
+    try:
+        return s, bool(ipaddress.ip_address(s).is_loopback)
+    except ValueError:
+        return s, False
+
+
+def _separar_host_porta_ref_interna(match_str: str) -> Tuple[str, Optional[int]]:
+    """Extrai `(host_canonico, porta_opcional)` de uma ocorrência capturada por `_RE_REF_INTERNA`."""
+    tok = str(match_str or "").strip()
+    if not tok:
+        return "", None
+    if tok.startswith("[") and "]" in tok:
+        fim = tok.index("]")
+        host = tok[1:fim].strip().lower()
+        resto = tok[fim + 1 :].strip()
+        if resto.startswith(":") and resto[1:].isdigit():
+            return host, int(resto[1:])
+        return host, None
+    if tok == "::1":
+        return "::1", None
+    if ":" in tok:
+        h, p = tok.rsplit(":", 1)
+        if p.isdigit():
+            return h.strip().lower(), int(p)
+    return tok.lower(), None
 
 # Padrões de endpoints em JavaScript
 _RE_JS_FETCH = re.compile(
@@ -874,7 +928,18 @@ class AnalisadorFluxoWebPassivo:
     Alimentado durante a varredura web existente sem enviar um único pacote extra ao alvo.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        alvo_host: str = "",
+        porta_alvo: Optional[int] = None,
+    ) -> None:
+        self._alvo_host_canon, self._alvo_eh_loopback = _normalizar_host_alvo_fluxo(alvo_host)
+        self._porta_alvo: Optional[int] = (
+            int(porta_alvo)
+            if (porta_alvo is not None and not isinstance(porta_alvo, bool) and 1 <= int(porta_alvo) <= 65535)
+            else None
+        )
         self._paginas_analisadas: int = 0
         self._endpoints_js: List[EndpointJSExtraido] = []
         self._chaves_ep_js: Set[Tuple[str, str, str]] = set()
@@ -941,9 +1006,64 @@ class AnalisadorFluxoWebPassivo:
             if any(vl.lower().startswith(p) for p in ("/api", "/rest", "/admin", "/graphql", "/ftp", "/metrics", "/swagger", "/openapi")):
                 self._registrar_endpoint_js(vl, "GET", origem, f"header:{nm}")
 
+    def _eh_ref_interna_proprio_alvo(self, match_str: str) -> bool:
+        """
+        Retorna True quando a referência interna/loopback capturada corresponde ao próprio
+        servidor alvo (ex.: IP próprio no `<address>` do Apache ou URL absoluta do mesmo host),
+        evitando falso positivo em `[WEB-REF-INTERNA]`. Mantém detecção para IPs RFC1918
+        distintos, portas internas diferentes e loopback quando o alvo não for loopback.
+        """
+        if not self._alvo_host_canon:
+            return False
+        ref_host, ref_port = _separar_host_porta_ref_interna(match_str)
+        if not ref_host:
+            return False
+        eh_mesmo_host = (ref_host == self._alvo_host_canon) or (
+            self._alvo_eh_loopback and ref_host in _LOOPBACK_HOSTS
+        )
+        if not eh_mesmo_host:
+            return False
+        if self._porta_alvo is None:
+            return (not self._alvo_eh_loopback) or (ref_port is None)
+        return (ref_port is None) or (ref_port == self._porta_alvo)
+
+    def _url_pertence_ao_alvo(self, url_raw: str) -> bool:
+        """
+        Retorna True somente se a URL for relativa ou pertencer ao mesmo host/origin do alvo,
+        impedindo que links para domínios externos (ex.: `manpages.debian.org`) contaminem
+        `[WEB-PARAM-SENSIVEL]`.
+        """
+        bruto = str(url_raw or "").strip()
+        if not bruto:
+            return False
+        parsed = urllib.parse.urlparse(bruto)
+        scheme = str(parsed.scheme or "").strip().lower()
+        if scheme and scheme not in ("http", "https", "ws", "wss"):
+            return False
+        if not parsed.netloc:
+            return True
+        link_host = str(parsed.hostname or "").strip().lower().rstrip(".")
+        if not link_host or not self._alvo_host_canon:
+            return False
+        mesmo_host = (link_host == self._alvo_host_canon) or (
+            self._alvo_eh_loopback and link_host in _LOOPBACK_HOSTS
+        )
+        if not mesmo_host:
+            return False
+        try:
+            link_port = parsed.port
+        except ValueError:
+            return False
+        if self._porta_alvo is not None and link_port is not None and int(link_port) != int(self._porta_alvo):
+            return False
+        return True
+
     def _registrar_ref_interna(self, texto: str, origem: str) -> None:
         for m in _RE_REF_INTERNA.finditer(texto):
-            ref = f"{origem}: {m.group(0)}"
+            tok = m.group(0)
+            if self._eh_ref_interna_proprio_alvo(tok):
+                continue
+            ref = f"{origem}: {tok}"
             if ref not in self._refs_internas and len(self._refs_internas) < _MAX_REFS_INTERNAS:
                 self._refs_internas.append(ref)
 
@@ -1000,8 +1120,9 @@ class AnalisadorFluxoWebPassivo:
                     parametros_query=params_q,
                 )
             )
-        for qp in params_q:
-            self._registrar_parametro(qp, "query_js", "query", rota)
+        if self._url_pertence_ao_alvo(raw_url):
+            for qp in params_q:
+                self._registrar_parametro(qp, "query_js", "query", rota)
 
     def _registrar_comentario(self, trecho_raw: str, origem_pagina: str, linguagem: str) -> None:
         cat = _classificar_comentario(trecho_raw)
@@ -1224,7 +1345,8 @@ class AnalisadorFluxoWebPassivo:
         corpo_texto: str = "",
     ) -> None:
         """Consome em RAM uma resposta já baixada pelo crawler (zero requisições extras)."""
-        if int(status_http or 0) <= 0:
+        status_int = int(status_http or 0)
+        if status_int <= 0 or status_int in (404, 410):
             return
         self._paginas_analisadas += 1
         origem = str(caminho or "/").strip() or "/"
@@ -1241,7 +1363,7 @@ class AnalisadorFluxoWebPassivo:
         for hk, hv in headers:
             hkl = str(hk or "").strip().lower()
             hvs = str(hv or "").strip()
-            if hkl == "location" and "?" in hvs:
+            if hkl == "location" and "?" in hvs and self._url_pertence_ao_alvo(hvs):
                 p_loc = urllib.parse.urlparse(hvs)
                 for k, _ in urllib.parse.parse_qsl(p_loc.query, keep_blank_values=True):
                     self._registrar_parametro(k, "query_redirect", "query", hvs)
@@ -1279,7 +1401,7 @@ class AnalisadorFluxoWebPassivo:
                 self._varrer_segredos_texto(com, origem)
 
             for href in parser.links:
-                if "?" in href:
+                if "?" in href and self._url_pertence_ao_alvo(href):
                     p_lnk = urllib.parse.urlparse(href)
                     for k, _ in urllib.parse.parse_qsl(p_lnk.query, keep_blank_values=True):
                         self._registrar_parametro(k, "query_link", "query", href)
@@ -1306,18 +1428,20 @@ class AnalisadorFluxoWebPassivo:
                             "campos": list(frm.get("campos") or ()),
                         }
                     )
-                if "?" in act:
+                act_mesmo_alvo = self._url_pertence_ao_alvo(act)
+                if "?" in act and act_mesmo_alvo:
                     p_act = urllib.parse.urlparse(act)
                     for k, _ in urllib.parse.parse_qsl(p_act.query, keep_blank_values=True):
                         self._registrar_parametro(k, "query_link", "query", act)
-                for cmp_f in frm.get("campos") or ():
-                    if isinstance(cmp_f, Mapping):
-                        self._registrar_parametro(
-                            str(cmp_f.get("nome", "")),
-                            "form_input",
-                            str(cmp_f.get("tipo", "text")),
-                            act,
-                        )
+                if act_mesmo_alvo:
+                    for cmp_f in frm.get("campos") or ():
+                        if isinstance(cmp_f, Mapping):
+                            self._registrar_parametro(
+                                str(cmp_f.get("nome", "")),
+                                "form_input",
+                                str(cmp_f.get("tipo", "text")),
+                                act,
+                            )
 
             for sc_inline in parser.scripts_inline:
                 self._analisar_js(sc_inline, origem)

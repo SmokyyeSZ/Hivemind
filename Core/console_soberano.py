@@ -3205,6 +3205,288 @@ class ProcessadorSoberanoMotherMind:
         return (argv_cmd[0], *novos[:pos_alvo], *inserir, *novos[pos_alvo:])
 
     @staticmethod
+    def _assinatura_semantica_nmap(
+        args_efetivos: Sequence[str],
+        alvo_recurso: str,
+        porta: Optional[int] = None,
+    ) -> Tuple[str, Tuple[str, ...], str, Optional[int]]:
+        """
+        Produz chave canônica pós-reescrita para varreduras `nmap`, detectando equivalência
+        semântica mesmo quando o planejador varia flags de timing/transporte (`-sT`, `-Pn`,
+        `--max-retries`, `--min-rate`) sobre o mesmo alvo e mesma especificação de portas/sondas.
+        """
+        args_l = [str(a).strip() for a in args_efetivos if str(a).strip()]
+        alvo_norm = str(alvo_recurso or "").strip().lower()
+        porta_norm = int(porta) if (porta is not None and not isinstance(porta, bool)) else None
+        port_spec = "default"
+        tem_sv = False
+        tem_sc = False
+        tem_su = False
+        tem_o = False
+        tem_sn = False
+        scripts: List[str] = []
+        i = 0
+        while i < len(args_l):
+            tok = args_l[i]
+            if tok == "-p-":
+                port_spec = "p=1-65535"
+            elif tok == "-F":
+                port_spec = "fast"
+            elif tok == "-p":
+                if i + 1 < len(args_l) and not args_l[i + 1].startswith("-"):
+                    raw_p = args_l[i + 1].strip()
+                    port_spec = "p=1-65535" if raw_p in ("-", "1-65535", "0-65535") else f"p={raw_p}"
+                    i += 1
+            elif tok.startswith("-p") and len(tok) > 2:
+                raw_p = tok[2:].strip()
+                port_spec = "p=1-65535" if raw_p in ("-", "1-65535", "0-65535") else f"p={raw_p}"
+            elif tok == "--top-ports":
+                if i + 1 < len(args_l):
+                    port_spec = f"top={args_l[i + 1].strip()}"
+                    i += 1
+            elif tok.startswith("--top-ports="):
+                port_spec = f"top={tok.split('=', 1)[1].strip()}"
+            elif tok == "-A":
+                tem_sv = True
+                tem_sc = True
+                tem_o = True
+            elif tok == "-sV" or tok.startswith("-sV"):
+                tem_sv = True
+            elif tok == "-sC":
+                tem_sc = True
+            elif tok == "--script" and i + 1 < len(args_l):
+                scripts.append(args_l[i + 1].strip().lower())
+                i += 1
+            elif tok.startswith("--script="):
+                scripts.append(tok.split("=", 1)[1].strip().lower())
+            elif tok == "-sU":
+                tem_su = True
+            elif tok == "-O":
+                tem_o = True
+            elif tok == "-sn":
+                tem_sn = True
+            i += 1
+        if port_spec == "default" and porta_norm is not None:
+            port_spec = f"p={porta_norm}"
+        chave_flags = (
+            port_spec,
+            f"sv={int(tem_sv)}",
+            f"sc={int(tem_sc)}",
+            f"su={int(tem_su)}",
+            f"o={int(tem_o)}",
+            f"sn={int(tem_sn)}",
+            "scr=" + ",".join(sorted(set(scripts))),
+        )
+        return ("nmap_sem", chave_flags, alvo_norm, porta_norm)
+
+    @staticmethod
+    def _analisar_resposta_http_cli(
+        ferramenta: str,
+        stdout: str,
+        args_exec: Sequence[str] = (),
+    ) -> Dict[str, Any]:
+        """
+        Analisa resposta HTTP bruta de ferramentas CLI (`curl`/`http_sonda`) para:
+        - Detectar `HTTP 404`/`410` sem evidência útil (evitando falsa recompensa ML — ADR-045);
+        - Extrair `<title>` e entradas reais de `/robots.txt` (`Disallow:`/`Allow:`/`Sitemap:`)
+          para manter superfície útil visível ao planejador ReAct.
+        """
+        nome_low = Path(str(ferramenta or "")).stem.lower()
+        bruto = str(stdout or "")
+        eh_http_cli = ("curl" in nome_low) or (nome_low in ("http_sonda", "web_sonda"))
+        status_matches = re.findall(r"(?im)^HTTP/[0-9.]+\s+(\d{3})\b", bruto[:8192])
+        status_http = int(status_matches[-1]) if status_matches else 0
+
+        url_alvo = ""
+        rota_sol = ""
+        host_url = ""
+        for a_c in args_exec:
+            s_ac = str(a_c or "").strip()
+            if "://" in s_ac:
+                p_ac = urllib.parse.urlparse(s_ac)
+                if p_ac.scheme.lower() in ("http", "https"):
+                    url_alvo = s_ac
+                    host_url = str(p_ac.hostname or "").strip().lower()
+                    rota_sol = p_ac.path or "/"
+                    break
+
+        location = ""
+        m_loc = re.findall(r"(?im)^location\s*:\s*([^\r\n]+)", bruto[:8192])
+        if m_loc:
+            location = m_loc[-1].strip()
+
+        # Separa corpo da última resposta HTTP (quando `-i` / `-I` foi usado)
+        corpo = bruto
+        if "\r\n\r\n" in bruto:
+            partes_http = bruto.split("\r\n\r\n")
+            corpo = partes_http[-1]
+        elif "\n\n" in bruto:
+            partes_http = bruto.split("\n\n")
+            corpo = partes_http[-1]
+
+        titulo_html = ""
+        if status_http == 0 or (200 <= status_http < 400):
+            m_tit = re.search(r"(?is)<title[^>]*>(.*?)</title>", corpo[:32768])
+            if m_tit:
+                titulo_html = " ".join(re.sub(r"<[^>]+>", " ", m_tit.group(1)).split()).strip()[:120]
+
+        rotas_robots: List[str] = []
+        eh_robots = (
+            rota_sol.lower().split("?", 1)[0] == "/robots.txt"
+            or ("user-agent:" in corpo[:4096].lower() and ("disallow:" in corpo[:4096].lower() or "allow:" in corpo[:4096].lower()))
+        )
+        if eh_robots and (status_http in (0, 200)):
+            for ln_rb in corpo.splitlines()[:120]:
+                ln_limpa = ln_rb.split("#", 1)[0].strip()
+                if not ln_limpa or ":" not in ln_limpa:
+                    continue
+                dir_k, dir_v = ln_limpa.split(":", 1)
+                dk = dir_k.strip().lower()
+                dv = dir_v.strip()
+                if dk in ("disallow", "allow") and dv and dv != "/":
+                    dv_clean = dv.split("*", 1)[0].split("$", 1)[0].strip()
+                    if dv_clean.startswith("/") and len(dv_clean) >= 2 and dv_clean not in rotas_robots:
+                        rotas_robots.append(dv_clean[:120])
+                elif dk == "sitemap" and "://" in dv:
+                    p_sm = urllib.parse.urlparse(dv)
+                    if (not host_url or str(p_sm.hostname or "").strip().lower() == host_url) and p_sm.path:
+                        if p_sm.path not in rotas_robots:
+                            rotas_robots.append(p_sm.path[:120])
+
+        rota_redirect = ""
+        if location and status_http in (301, 302, 303, 307, 308):
+            p_red = urllib.parse.urlparse(location)
+            if not p_red.netloc or (host_url and str(p_red.hostname or "").strip().lower() == host_url):
+                r_red = p_red.path or "/"
+                if r_red.startswith("/"):
+                    rota_redirect = r_red[:120]
+
+        tem_vazamento_404 = bool(
+            re.search(
+                r"(?:Traceback \(most recent call last\)|SQLSTATE\[|Fatal error:|HM-N5-CANARY-|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.)",
+                corpo[:16384],
+            )
+        )
+        eh_404_sem_ev = bool(
+            eh_http_cli
+            and status_http in (404, 410)
+            and not rota_redirect
+            and not rotas_robots
+            and not tem_vazamento_404
+        )
+        return {
+            "eh_http_cli": eh_http_cli,
+            "status_http": status_http,
+            "url_alvo": url_alvo,
+            "rota_solicitada": rota_sol,
+            "location": location,
+            "rota_redirect": rota_redirect,
+            "titulo_html": titulo_html,
+            "rotas_robots": tuple(rotas_robots[:20]),
+            "eh_http_404_sem_evidencia": eh_404_sem_ev,
+        }
+
+    @staticmethod
+    def _tokens_evidencia_banner(texto: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9]+", str(texto or "").lower()))
+
+    @classmethod
+    def _contabilizar_evidencias_ineditas_passo(
+        cls,
+        eps_antes: Mapping[Tuple[str, int], EndpointExterno],
+        eps_passo: Mapping[Tuple[str, int], EndpointExterno],
+        *,
+        http_404_sem_evidencia: bool = False,
+    ) -> Tuple[int, int, int]:
+        """
+        Calcula `(novas_open, novas_filtered, novos_banners_ou_rotas)` contabilizando
+        EXCLUSIVAMENTE evidências efetivamente inéditas em relação ao estado anterior
+        da sessão (`eps_antes`), zerando evidências em respostas HTTP 404/410 sem achado (ADR-045).
+        """
+        if http_404_sem_evidencia or not eps_passo:
+            return 0, 0, 0
+        novas_open = 0
+        novas_filt = 0
+        novos_ban_rotas = 0
+        for chave, ep_novo in eps_passo.items():
+            ep_ant = eps_antes.get(chave)
+            est_novo = str(ep_novo.estado_porta or "open").lower()
+            if ep_ant is None:
+                if est_novo == "filtered":
+                    novas_filt += 1
+                else:
+                    novas_open += 1
+            elif str(ep_ant.estado_porta or "open").lower() == "filtered" and est_novo != "filtered":
+                novas_open += 1
+
+            toks_ant = cls._tokens_evidencia_banner(
+                f"{getattr(ep_ant, 'servico', '')} {getattr(ep_ant, 'versao', '')} {getattr(ep_ant, 'banner', '')}"
+            ) if ep_ant is not None else set()
+
+            teve_versao_ou_banner_novo = False
+            versao_n = str(ep_novo.versao or "").strip()
+            if versao_n:
+                toks_v = cls._tokens_evidencia_banner(versao_n)
+                if toks_v and not toks_v.issubset(toks_ant):
+                    teve_versao_ou_banner_novo = True
+                    toks_ant = toks_ant | toks_v
+
+            banner_n = str(ep_novo.banner or "").strip()
+            if banner_n and not re.match(r"(?i)^HTTP/[0-9.]+\s+(?:404|410)\b", banner_n):
+                toks_b = cls._tokens_evidencia_banner(banner_n)
+                toks_b_uteis = toks_b - {"http", "1", "0", "2", "200", "ok", "301", "302", "moved", "found"}
+                if toks_b_uteis and not toks_b_uteis.issubset(toks_ant):
+                    teve_versao_ou_banner_novo = True
+
+            rotas_ant = set(getattr(ep_ant, "rotas_web_descobertas", ()) or ()) if ep_ant is not None else set()
+            rotas_novas = [r for r in (ep_novo.rotas_web_descobertas or ()) if r not in rotas_ant]
+
+            achados_ant = set(getattr(ep_ant, "achados_seguranca", ()) or ()) if ep_ant is not None else set()
+            achados_novos = [a for a in (ep_novo.achados_seguranca or ()) if a not in achados_ant]
+
+            if teve_versao_ou_banner_novo:
+                novos_ban_rotas += 1
+            if rotas_novas:
+                novos_ban_rotas += min(3, len(rotas_novas))
+            elif achados_novos and not teve_versao_ou_banner_novo:
+                novos_ban_rotas += 1
+
+        return novas_open, novas_filt, novos_ban_rotas
+
+    @staticmethod
+    def _formatar_resumo_superficie_http_passo(
+        http_info: Mapping[str, Any],
+        rotas_novas: Sequence[str] = (),
+    ) -> str:
+        """Gera linha compacta `[SUPERFICIE_HTTP_OBSERVADA]` com título e rotas de `robots.txt`/redirect."""
+        if not http_info or not http_info.get("eh_http_cli"):
+            return ""
+        status_h = int(http_info.get("status_http", 0) or 0)
+        if status_h in (404, 410) and http_info.get("eh_http_404_sem_evidencia"):
+            return ""
+        titulo = str(http_info.get("titulo_html") or "").strip()
+        rotas_rb = tuple(http_info.get("rotas_robots") or ())
+        rota_red = str(http_info.get("rota_redirect") or "").strip()
+        rota_sol = str(http_info.get("rota_solicitada") or "").strip()
+        partes: List[str] = []
+        if rota_sol:
+            partes.append(f"rota={rota_sol}")
+        if status_h > 0:
+            partes.append(f"status={status_h}")
+        if titulo:
+            titulo_limpo = titulo.replace("\n", " ").replace("\r", " ").replace('"', "'")[:100]
+            partes.append(f'titulo="{titulo_limpo}"')
+        if rotas_rb:
+            partes.append(f"robots_disallow={list(rotas_rb[:10])}")
+        if rota_red:
+            partes.append(f"redirect={rota_red}")
+        if rotas_novas:
+            partes.append(f"rotas_mapeadas={list(dict.fromkeys(rotas_novas))[:10]}")
+        if not (titulo or rotas_rb or rota_red or (rota_sol in ("/", "/robots.txt") and status_h == 200)):
+            return ""
+        return "\n[SUPERFICIE_HTTP_OBSERVADA] " + " | ".join(partes)
+
+    @staticmethod
     def _calibrar_ffuf_soft404_pre_exec(
         argv_cmd: Tuple[str, ...],
         *,
@@ -4822,23 +5104,23 @@ class ProcessadorSoberanoMotherMind:
         val = ValidadorControlado(policy_engine=policy)
         linhas_val: List[str] = []
 
-        # Roteamento dedicado de modelo leve local via /api/tags (zero evicção de KV cache do modelo principal — ADR-034)
+        # Reuso do modelo ativo da sessão / `/api/ps` antes de fallback `/api/tags` (ADR-034 / ADR-045)
         sint_llm: Optional[Any] = None
         if isinstance(adapter_llm, SintetizadorSondasOllama):
             sint_llm = adapter_llm
         elif adapter_llm is not None and hasattr(adapter_llm, "planejar_passo_cognitivo"):
             ep_url = str(getattr(adapter_llm, "endpoint_url", "") or "").strip()
-            ep_low = ep_url.lower()
-            if "127.0.0.1:11434" in ep_low or "localhost:11434" in ep_low:
-                parsed_ol = urllib.parse.urlparse(ep_url if "://" in ep_url else f"http://{ep_url}")
-                host_ol = parsed_ol.hostname or "127.0.0.1"
+            parsed_ol = urllib.parse.urlparse(ep_url if "://" in ep_url else f"http://{ep_url}") if ep_url else None
+            host_ol = (parsed_ol.hostname or "").strip().lower() if parsed_ol is not None else ""
+            if host_ol in ("127.0.0.1", "localhost"):
                 porta_ol = int(parsed_ol.port or 11434)
-                modelo_ativo = str(getattr(adapter_llm, "modelo", "") or "qwen2.5-coder:3b").strip()
+                modelo_ativo = str(getattr(adapter_llm, "modelo", "") or "").strip()
                 sint_llm = SintetizadorSondasOllama(
-                    ollama_host=host_ol,
+                    ollama_host="127.0.0.1" if host_ol == "localhost" else host_ol,
                     ollama_porta=porta_ol,
                     modelo="auto",
-                    modelo_fallback=modelo_ativo,
+                    modelo_sessao_ativo=modelo_ativo,
+                    modelo_fallback=modelo_ativo or "qwen2.5-coder:3b",
                     keep_alive="10m",
                     auto_selecionar_modelo=True,
                     modo_divergente=True,
@@ -5638,6 +5920,9 @@ class ProcessadorSoberanoMotherMind:
         if "nmap" in nome_low:
             coletados.extend(parsear_saida_nmap(stdout))
         elif "curl" in nome_low:
+            http_info_c = cls._analisar_resposta_http_cli(ferramenta, stdout, args_exec)
+            if http_info_c["eh_http_404_sem_evidencia"]:
+                return
             tls_url = any("https://" in str(a).lower() for a in args_exec)
             ep_curl_list = list(
                 parsear_saida_http_cabecalhos(
@@ -5655,15 +5940,25 @@ class ProcessadorSoberanoMotherMind:
             )
             _ext_est_nao_html = (".js", ".mjs", ".cjs", ".json", ".map", ".yml", ".yaml")
             rotas_curl: List[str] = []
-            for a_c in args_exec:
-                s_ac = str(a_c or "")
-                if "://" in s_ac:
-                    p_ac = urllib.parse.urlparse(s_ac)
-                    if p_ac.path and p_ac.path != "/" and p_ac.path not in rotas_curl:
-                        if eh_html_curl and p_ac.path.lower().endswith(_ext_est_nao_html):
-                            continue
-                        rotas_curl.append(p_ac.path)
-            if rotas_curl and ep_curl_list and "200 " in stdout[:80]:
+            status_c = int(http_info_c.get("status_http", 0) or 0)
+            status_rota_valida = (200 <= status_c < 400) or (status_c in (401, 403)) or (status_c == 0 and "200 " in stdout[:80])
+            if status_rota_valida:
+                for a_c in args_exec:
+                    s_ac = str(a_c or "")
+                    if "://" in s_ac:
+                        p_ac = urllib.parse.urlparse(s_ac)
+                        rota_ac = p_ac.path or "/"
+                        if rota_ac not in rotas_curl:
+                            if rota_ac != "/" and eh_html_curl and rota_ac.lower().endswith(_ext_est_nao_html):
+                                continue
+                            rotas_curl.append(rota_ac)
+                for r_rb in http_info_c.get("rotas_robots") or ():
+                    if r_rb not in rotas_curl:
+                        rotas_curl.append(str(r_rb))
+                r_red = str(http_info_c.get("rota_redirect") or "").strip()
+                if r_red and r_red not in rotas_curl:
+                    rotas_curl.append(r_red)
+            if rotas_curl and ep_curl_list:
                 ep0 = ep_curl_list[0]
                 ep_curl_list[0] = EndpointExterno(
                     proto=ep0.proto,
@@ -6134,8 +6429,15 @@ class ProcessadorSoberanoMotherMind:
             if escopo_pinado
             else "(nenhum host externo especificado; apenas local)"
         )
+        trava_porta_str = ""
         if porta_alvo_explicita is not None and 1 <= int(porta_alvo_explicita) <= 65535:
-            escopo_str = f"{escopo_str} (porta alvo isolada: {int(porta_alvo_explicita)}/tcp)"
+            p_iso = int(porta_alvo_explicita)
+            escopo_str = f"{escopo_str} (porta alvo isolada: {p_iso}/tcp)"
+            trava_porta_str = (
+                f"\n- TRAVA DE PORTA ISOLADA: Escopo restrito exclusivamente a porta {p_iso}/tcp. "
+                "NAO sugira nmap -p-, --top-ports nem varredura de outras portas; apos identificar "
+                f"o servico na porta {p_iso}/tcp, avance para descoberta web (curl em / e /robots.txt, ffuf ou web_sonda)."
+            )
         escopo_remoto = any(not ConectorInternoServidor._eh_alvo_local(a) for a in escopo_pinado if a)
         if ssh_disponivel:
             modo_int = "SSH_CONTROLADO (POSIX/Linux)"
@@ -6177,7 +6479,7 @@ class ProcessadorSoberanoMotherMind:
             f"- Postura da Missao: {postura_str}\n"
             f"- Auditoria completa: {aud_str}\n"
             f"- Modo interno: {modo_int}\n"
-            f"- ESCOPO PINADO AUTORIZADO: {escopo_str}\n"
+            f"- ESCOPO PINADO AUTORIZADO: {escopo_str}{trava_porta_str}\n"
             "ESTADO REAL DA COLONIA:\n"
             f"{estado_str}{sinergia_str}{dicas_str}{mem_str}\n\n"
             f"SOLICITACAO DO OPERADOR:\n{texto_operador}"
@@ -8845,6 +9147,8 @@ class ProcessadorSoberanoMotherMind:
 
             if passo.modo == "EXECUTAR_ONDA" or len(passo.tarefas_paralelas) > 1:
                 assinaturas_onda_prop: List[Tuple[str, Tuple[str, ...], str, Optional[int]]] = []
+                assinaturas_onda_eff: List[Tuple[str, Tuple[str, ...], str, Optional[int]]] = []
+                assinaturas_onda_sem: List[Optional[Tuple[str, Tuple[str, ...], str, Optional[int]]]] = []
                 for t_prop in passo.tarefas_paralelas:
                     if not isinstance(t_prop, Mapping):
                         continue
@@ -8852,14 +9156,50 @@ class ProcessadorSoberanoMotherMind:
                     a_tp = tuple(str(x) for x in (t_prop.get("args") or ()) if str(x) != "")
                     al_tp = str(t_prop.get("alvo") or t_prop.get("alvo_recurso") or alvo_missao or "").strip().lower()
                     p_raw = t_prop.get("porta")
-                    p_tp = int(p_raw) if (p_raw is not None and str(p_raw).isdigit()) else None
+                    p_tp = int(p_raw) if (p_raw is not None and not isinstance(p_raw, bool) and str(p_raw).isdigit()) else None
+                    p_tp = self._propagar_porta_alvo_explicita(
+                        porta_atual=p_tp,
+                        alvo_recurso=al_tp,
+                        args_comando=a_tp,
+                        porta_alvo_explicita=porta_alvo_eff,
+                        escopo_pinado=escopo_pinado,
+                    )
                     if f_tp:
                         assinaturas_onda_prop.append((f_tp, a_tp, al_tp, p_tp))
-                if assinaturas_onda_prop and all(
-                    (sig in comandos_executados_turno or sig in comandos_falhos_turno)
-                    for sig in assinaturas_onda_prop
-                ):
-                    onda_teve_falha_previa = any(sig in comandos_falhos_turno for sig in assinaturas_onda_prop)
+                        ficha_tp = harness.obter_ferramenta(f_tp) if harness is not None else None
+                        bin_tp = (ficha_tp.caminho_resolvido or ficha_tp.binario) if ficha_tp is not None else f_tp
+                        rate_tp = self._obter_rate_limit_politica(al_tp or alvo_missao or "local", f_tp, porta=p_tp)
+                        argv_tp = self._montar_argv_ferramenta(
+                            ficha=ficha_tp,
+                            binario=str(bin_tp or f_tp),
+                            args_in=a_tp,
+                            alvo_recurso=al_tp or alvo_missao,
+                            rate_limit_policy=rate_tp,
+                        )
+                        if porta_alvo_eff is not None and "nmap" in f_tp:
+                            argv_tp = self._restringir_nmap_porta_explicita(argv_tp, int(porta_alvo_eff))
+                        a_eff_tp = tuple(argv_tp[1:]) if len(argv_tp) > 1 else a_tp
+                        assinaturas_onda_eff.append((f_tp, a_eff_tp, al_tp, p_tp))
+                        assinaturas_onda_sem.append(
+                            self._assinatura_semantica_nmap(a_eff_tp, al_tp, p_tp)
+                            if "nmap" in f_tp
+                            else None
+                        )
+                onda_duplicada = bool(assinaturas_onda_prop) and all(
+                    (
+                        sig_p in comandos_executados_turno
+                        or sig_p in comandos_falhos_turno
+                        or sig_e in comandos_executados_turno
+                        or sig_e in comandos_falhos_turno
+                        or (sig_s is not None and sig_s in comandos_executados_turno)
+                    )
+                    for sig_p, sig_e, sig_s in zip(assinaturas_onda_prop, assinaturas_onda_eff, assinaturas_onda_sem)
+                )
+                if onda_duplicada:
+                    onda_teve_falha_previa = any(
+                        (sig_p in comandos_falhos_turno or sig_e in comandos_falhos_turno)
+                        for sig_p, sig_e in zip(assinaturas_onda_prop, assinaturas_onda_eff)
+                    )
                     brief_dup_o = ""
                     if coord_triade is not None:
                         try:
@@ -8873,12 +9213,13 @@ class ProcessadorSoberanoMotherMind:
                                 tatica_anterior=tatica_anterior_ml,
                                 taticas_executadas=taticas_executadas_ml,
                                 acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                                porta_alvo_explicita=porta_alvo_eff,
                             )
                             brief_dup_o, _ = coord_triade.gerar_briefing_compacto(
                                 est_do, ctx_do, alvo_missao=alvo_missao, top_k=2
                             )
                             if not onda_teve_falha_previa:
-                                for f_d, a_d, _, _ in assinaturas_onda_prop:
+                                for f_d, a_d, _, _ in assinaturas_onda_eff:
                                     coord_triade.registrar_feedback_execucao(
                                         estado=est_do,
                                         ctx=ctx_do,
@@ -8898,13 +9239,23 @@ class ProcessadorSoberanoMotherMind:
                             logger.debug("[CONSOLE-SOBERANO] Briefing duplicata onda ignorado: %s", exc_do)
                     if onda_teve_falha_previa:
                         mot_f_o = next(
-                            (comandos_falhos_turno[s] for s in assinaturas_onda_prop if s in comandos_falhos_turno),
+                            (
+                                comandos_falhos_turno.get(s_p) or comandos_falhos_turno.get(s_e)
+                                for s_p, s_e in zip(assinaturas_onda_prop, assinaturas_onda_eff)
+                                if (s_p in comandos_falhos_turno or s_e in comandos_falhos_turno)
+                            ),
                             "erro anterior",
                         )
                         msg_dup_onda = (
                             f"[ANTI-DUPLICATA] Onda idêntica já FALHOU neste turno ({mot_f_o}). "
                             "NÃO repita os mesmos argumentos com erro. Corrija flags/alvo, troque de "
                             "ferramenta ou conclua com modo='CONCLUIDO'."
+                        )
+                    elif porta_alvo_eff is not None:
+                        msg_dup_onda = (
+                            f"[ANTI-DUPLICATA] Onda equivalente já executada com sucesso na porta isolada {int(porta_alvo_eff)}/tcp. "
+                            "NÃO repita nmap nessa porta nem tente -p-. Avance imediatamente para descoberta web "
+                            "(ex.: curl em / e /robots.txt, ffuf com wordlist ou web_sonda) ou conclua com modo='CONCLUIDO'."
                         )
                     else:
                         msg_dup_onda = (
@@ -8932,7 +9283,7 @@ class ProcessadorSoberanoMotherMind:
 
                 retencoes_onda: List[Dict[str, Any]] = []
                 opsec_meta_onda: List[Dict[str, Any]] = []
-                eps_antes_onda = set(mapa_endpoints_ext.keys())
+                eps_antes_onda_snap = dict(mapa_endpoints_ext)
                 res_onda, lin_onda, ep_onda, veto_onda = self._executar_onda_paralela_spores(
                     passo=passo,
                     escopo_pinado=escopo_pinado,
@@ -9116,22 +9467,38 @@ class ProcessadorSoberanoMotherMind:
                     if all(r.causa == CausaErroTerminal.SUCESSO for r in res_onda):
                         for sig_o in assinaturas_onda_prop:
                             comandos_executados_turno.add(sig_o)
-                        for r_ok_o in res_onda:
+                        for sig_oe in assinaturas_onda_eff:
+                            comandos_executados_turno.add(sig_oe)
+                        teve_open_onda = any(
+                            str(e_o.estado_porta or "open").lower() != "filtered" for e_o in ep_onda.values()
+                        )
+                        for idx_ok_o, r_ok_o in enumerate(res_onda):
                             f_ok_o = Path(str(r_ok_o.binario or "")).stem.lower()
                             a_ok_o = tuple(str(x) for x in (r_ok_o.comando[1:] if len(r_ok_o.comando) > 1 else ()))
+                            p_ok_o = (
+                                assinaturas_onda_eff[idx_ok_o][3]
+                                if idx_ok_o < len(assinaturas_onda_eff)
+                                else porta_alvo_eff
+                            )
                             if f_ok_o:
                                 comandos_executados_turno.add((f_ok_o, a_ok_o, alvo_missao.lower(), None))
+                                comandos_executados_turno.add((f_ok_o, a_ok_o, alvo_missao.lower(), p_ok_o))
+                                if "nmap" in f_ok_o and (teve_open_onda or porta_alvo_eff is not None):
+                                    comandos_executados_turno.add(
+                                        self._assinatura_semantica_nmap(a_ok_o, alvo_missao.lower(), p_ok_o)
+                                    )
                     else:
                         for idx_ro, r_ro in enumerate(res_onda):
                             if r_ro.causa != CausaErroTerminal.SUCESSO:
                                 motivo_f_ro = f"causa={r_ro.causa.value}, rc={r_ro.returncode}"
                                 if idx_ro < len(assinaturas_onda_prop):
                                     comandos_falhos_turno[assinaturas_onda_prop[idx_ro]] = motivo_f_ro
+                                if idx_ro < len(assinaturas_onda_eff):
+                                    comandos_falhos_turno[assinaturas_onda_eff[idx_ro]] = motivo_f_ro
                                 f_fl_o = Path(str(r_ro.binario or "")).stem.lower()
                                 a_fl_o = tuple(str(x) for x in (r_ro.comando[1:] if len(r_ro.comando) > 1 else ()))
                                 if f_fl_o:
                                     comandos_falhos_turno[(f_fl_o, a_fl_o, alvo_missao.lower(), None)] = motivo_f_ro
-                novas_chaves_onda = set(ep_onda.keys()) - eps_antes_onda
                 for k_ep, v_ep in ep_onda.items():
                     mapa_endpoints_ext[k_ep] = self._mesclar_endpoint_externo(
                         mapa_endpoints_ext.get(k_ep), v_ep
@@ -9162,10 +9529,39 @@ class ProcessadorSoberanoMotherMind:
                     "</OBSERVACAO_STDOUT_NAO_CONFIAVEL>"
                 )
                 observacoes_reais.append(obs_onda_bloco)
+                nota_superficie_onda = ""
                 if coord_triade is not None:
+                    eps_acc_onda = dict(eps_antes_onda_snap)
                     for idx_ro, r_ml_o in enumerate(res_onda):
                         try:
                             meta_op_o = opsec_meta_onda[idx_ro] if idx_ro < len(opsec_meta_onda) else {}
+                            ferr_ml_o = Path(str(r_ml_o.binario or "nmap")).stem.lower()
+                            args_ef_o = tuple(r_ml_o.comando[1:]) if len(r_ml_o.comando) > 1 else ()
+                            http_info_o = self._analisar_resposta_http_cli(ferr_ml_o, r_ml_o.stdout, args_ef_o)
+                            p_hint_o = self._inferir_porta_url_ou_args(args_ef_o, porta_alvo_eff)
+                            ep_sub_ml: Dict[Tuple[str, int], EndpointExterno] = {}
+                            self._acumular_endpoints_externos(
+                                ep_sub_ml,
+                                ferr_ml_o,
+                                r_ml_o.stdout,
+                                p_hint_o,
+                                args_exec=args_ef_o,
+                            )
+                            n_open_o, n_filt_o, novos_ban_o = self._contabilizar_evidencias_ineditas_passo(
+                                eps_acc_onda,
+                                ep_sub_ml,
+                                http_404_sem_evidencia=bool(http_info_o["eh_http_404_sem_evidencia"]),
+                            )
+                            rotas_novas_o: List[str] = []
+                            for k_so, v_so in ep_sub_ml.items():
+                                ant_r_o = set(getattr(eps_acc_onda.get(k_so), "rotas_web_descobertas", ()) or ())
+                                for r_no in v_so.rotas_web_descobertas:
+                                    if r_no not in ant_r_o and r_no not in rotas_novas_o:
+                                        rotas_novas_o.append(r_no)
+                                eps_acc_onda[k_so] = self._mesclar_endpoint_externo(eps_acc_onda.get(k_so), v_so)
+                            nota_sup_item = self._formatar_resumo_superficie_http_passo(http_info_o, rotas_novas_o)
+                            if nota_sup_item:
+                                nota_superficie_onda += nota_sup_item
                             est_o_ml, ctx_o_ml = coord_triade.construir_estado_e_contexto(
                                 alvo_missao=alvo_missao,
                                 mapa_endpoints_ext=mapa_endpoints_ext,
@@ -9178,27 +9574,15 @@ class ProcessadorSoberanoMotherMind:
                                 acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
                                 porta_alvo_explicita=porta_alvo_eff,
                             )
-                            n_open_o = sum(
-                                1 for k_no in novas_chaves_onda
-                                if str(ep_onda[k_no].estado_porta or "open").lower() != "filtered"
-                            )
-                            n_filt_o = sum(
-                                1 for k_no in novas_chaves_onda
-                                if str(ep_onda[k_no].estado_porta or "open").lower() == "filtered"
-                            )
-                            novos_ban_o = sum(
-                                1 for e_o in ep_onda.values()
-                                if e_o.versao or e_o.banner or e_o.rotas_web_descobertas
-                            )
                             args_fb_o = (
-                                (r_ml_o.comando[1:] if len(r_ml_o.comando) > 1 else ())
+                                args_ef_o
                                 if r_ml_o.causa == CausaErroTerminal.CLI_SYNTAX_ERROR
-                                else (meta_op_o.get("args_pre_murphy") or (r_ml_o.comando[1:] if len(r_ml_o.comando) > 1 else ()))
+                                else (meta_op_o.get("args_pre_murphy") or args_ef_o)
                             )
                             fb_o = coord_triade.registrar_feedback_execucao(
                                 estado=est_o_ml,
                                 ctx=ctx_o_ml,
-                                ferramenta=Path(str(r_ml_o.binario or "nmap")).stem.lower(),
+                                ferramenta=ferr_ml_o,
                                 args_usados=args_fb_o,
                                 rc=r_ml_o.returncode,
                                 causa=r_ml_o.causa.value,
@@ -9212,14 +9596,16 @@ class ProcessadorSoberanoMotherMind:
                                 erro_infra_texto=(r_ml_o.stderr or r_ml_o.stdout or "")[:300],
                                 flags_culpadas=r_ml_o.flags_invalidas_detectadas,
                                 opsec_cadencia_reduzida=bool(meta_op_o.get("cadencia_reduzida", False)),
+                                http_erro_404=bool(http_info_o["eh_http_404_sem_evidencia"]),
                             )
                             tatica_anterior_ml = str(fb_o.get("tatica_id") or tatica_anterior_ml)
                             taticas_executadas_ml.append(tatica_anterior_ml)
                         except (ValueError, RuntimeError, AttributeError) as exc_fb_o:
                             logger.debug("[CONSOLE-SOBERANO] Feedback ML onda ignorado: %s", exc_fb_o)
-                nota_onda_extra = ""
+                nota_onda_extra = nota_superficie_onda
                 if (
-                    int(resumo_firewall_ext.get("filtered_ocultas", 0) or 0) >= 50
+                    porta_alvo_eff is None
+                    and int(resumo_firewall_ext.get("filtered_ocultas", 0) or 0) >= 50
                     and avisos_filtered_emitidos < 1
                     and not any(
                         self._eh_scan_completo_nmap(str(r_fw.binario or ""), r_fw.comando[1:])
@@ -9273,13 +9659,17 @@ class ProcessadorSoberanoMotherMind:
                         if resumo_firewall_ext.get("firewall_detectado")
                         else ""
                     )
+                    dica_2o_est_o = (
+                        f"execute sondagem direta na porta isolada {int(porta_alvo_eff)}/tcp (ex.: curl em / e /robots.txt ou tcp_sonda na porta {int(porta_alvo_eff)})."
+                        if porta_alvo_eff is not None
+                        else "execute o 2o estagio (ex.: nmap -sT -Pn -p 22,80,443,5656,8080,8443 --max-retries 1 ou -p- --max-retries 1 --min-rate 500, ou tcp_sonda)."
+                    )
                     mensagens.append(
                         {
                             "role": "user",
                             "content": (
                                 f"DIRETRIZ ANTI-CORTE PASSO 1: A varredura inicial Nmap em '{alvo_missao}' retornou "
-                                f"0 portas open ou erro/timeout.{fw_nota_o} Nao encerre no Passo 1: execute o 2o estagio "
-                                f"(ex.: nmap -sT -Pn -p 22,80,443,5656,8080,8443 --max-retries 1 ou -p- --max-retries 1 --min-rate 500, ou tcp_sonda)."
+                                f"0 portas open ou erro/timeout.{fw_nota_o} Nao encerre no Passo 1: {dica_2o_est_o}"
                             ),
                         }
                     )
@@ -9410,13 +9800,30 @@ class ProcessadorSoberanoMotherMind:
                 alvo_eff.lower(),
                 int(porta_passo_eff) if porta_passo_eff is not None else None,
             )
-            if assinatura_cmd_passo in comandos_executados_turno:
-                msg_dup = (
-                    f"[ANTI-DUPLICATA] Comando idêntico ({passo.ferramenta} {' '.join(argv_cmd[1:])}) "
-                    "já foi executado com sucesso neste turno. Avance para outra tática/ferramenta "
-                    "(ex.: nmap -sT -Pn -p- para portas ocultas, nmap -sV, curl, ffuf ou conector_interno) "
-                    "ou encerre com modo='CONCLUIDO' resumindo as evidências."
-                )
+            assinatura_sem_passo = (
+                self._assinatura_semantica_nmap(argv_cmd[1:], alvo_eff.lower(), porta_passo_eff)
+                if "nmap" in ferr_passo_low
+                else None
+            )
+            if assinatura_cmd_passo in comandos_executados_turno or (
+                assinatura_sem_passo is not None and assinatura_sem_passo in comandos_executados_turno
+            ):
+                brief_dup_p = ""
+                if porta_alvo_eff is not None:
+                    msg_dup = (
+                        f"[ANTI-DUPLICATA] Comando efetivo equivalente ({passo.ferramenta} {' '.join(argv_cmd[1:])}) "
+                        f"já foi executado com sucesso na porta isolada {int(porta_alvo_eff)}/tcp. "
+                        "NÃO repita nmap nem tente -p-. Avance para descoberta web "
+                        "(ex.: curl em / e /robots.txt, ffuf com wordlist ou web_sonda) "
+                        "ou encerre com modo='CONCLUIDO' resumindo as evidências."
+                    )
+                else:
+                    msg_dup = (
+                        f"[ANTI-DUPLICATA] Comando idêntico ({passo.ferramenta} {' '.join(argv_cmd[1:])}) "
+                        "já foi executado com sucesso neste turno. Avance para outra tática/ferramenta "
+                        "(ex.: nmap -sT -Pn -p- para portas ocultas, nmap -sV, curl, ffuf ou conector_interno) "
+                        "ou encerre com modo='CONCLUIDO' resumindo as evidências."
+                    )
                 if log_op is not None:
                     log_op.registrar_veto_ou_erro(
                         "DUPLICATA_EVITADA",
@@ -9438,6 +9845,10 @@ class ProcessadorSoberanoMotherMind:
                             taticas_executadas=taticas_executadas_ml,
                             rate_limit_policy=rate_lim_passo,
                             acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                            porta_alvo_explicita=porta_alvo_eff,
+                        )
+                        brief_dup_p, _ = coord_triade.gerar_briefing_compacto(
+                            est_dup, ctx_dup, alvo_missao=alvo_missao or alvo_eff, top_k=2
                         )
                         coord_triade.registrar_feedback_execucao(
                             estado=est_dup,
@@ -9456,6 +9867,8 @@ class ProcessadorSoberanoMotherMind:
                         )
                     except (ValueError, RuntimeError, AttributeError) as exc_dup_ml:
                         logger.debug("[CONSOLE-SOBERANO] Feedback duplicata ML ignorado: %s", exc_dup_ml)
+                if brief_dup_p:
+                    msg_dup += f"\n[ATUALIZACAO_TRIADE_ML] {brief_dup_p}"
                 evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {msg_dup}")
                 mensagens.append(
                     {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
@@ -9481,17 +9894,22 @@ class ProcessadorSoberanoMotherMind:
                             taticas_executadas=taticas_executadas_ml,
                             rate_limit_policy=rate_lim_passo,
                             acesso_interno_opt_in=bool(permitir_coleta_interna_lab),
+                            porta_alvo_explicita=porta_alvo_eff,
                         )
                         brief_dup_f, _ = coord_triade.gerar_briefing_compacto(
                             est_df, ctx_df, alvo_missao=alvo_missao or alvo_eff, top_k=2
                         )
                     except (ValueError, RuntimeError, AttributeError) as exc_df_ml:
                         logger.debug("[CONSOLE-SOBERANO] Briefing duplicata falha ignorado: %s", exc_df_ml)
+                dica_troca_f = (
+                    "corrija as flags/alvo, troque de ferramenta (ex.: curl em / e /robots.txt, ffuf ou web_sonda) "
+                    if porta_alvo_eff is not None
+                    else "corrija as flags/alvo, troque de ferramenta (ex.: nmap -sT -Pn -p- --max-retries 1, curl ou ffuf) "
+                )
                 msg_dup_f = (
                     f"[ANTI-DUPLICATA] Comando idêntico ({passo.ferramenta} {' '.join(argv_cmd[1:])}) "
                     f"já FALHOU neste turno ({motivo_falha_dup}). NÃO repita os mesmos argumentos; "
-                    "corrija as flags/alvo, troque de ferramenta (ex.: nmap -sT -Pn -p- --max-retries 1, "
-                    "curl ou ffuf) ou encerre com modo='CONCLUIDO'."
+                    f"{dica_troca_f}ou encerre com modo='CONCLUIDO'."
                 )
                 if brief_dup_f:
                     msg_dup_f += f"\n[ATUALIZACAO_TRIADE_ML] {brief_dup_f}"
@@ -9795,6 +10213,11 @@ class ProcessadorSoberanoMotherMind:
 
             args_efetivos_passo = argv_cmd[1:] if len(argv_cmd) > 1 else passo.args
             porta_hint = self._inferir_porta_url_ou_args(args_efetivos_passo, porta_passo_eff)
+            http_info_passo = self._analisar_resposta_http_cli(
+                passo.ferramenta,
+                res.stdout,
+                args_efetivos_passo,
+            )
             eps_passo_map: Dict[Tuple[str, int], EndpointExterno] = {}
             self._acumular_endpoints_externos(
                 eps_passo_map,
@@ -9803,24 +10226,30 @@ class ProcessadorSoberanoMotherMind:
                 porta_hint,
                 args_exec=args_efetivos_passo,
             )
-            eps_antes_chaves = set(mapa_endpoints_ext.keys())
+            eps_antes_snap = dict(mapa_endpoints_ext)
+            novas_open_p, novas_filt_p, novos_ban_p = self._contabilizar_evidencias_ineditas_passo(
+                eps_antes_snap,
+                eps_passo_map,
+                http_404_sem_evidencia=bool(http_info_passo["eh_http_404_sem_evidencia"]),
+            )
+            rotas_novas_passo: List[str] = []
             for k_ep_p, v_ep_p in eps_passo_map.items():
+                ant_rotas_p = set(getattr(eps_antes_snap.get(k_ep_p), "rotas_web_descobertas", ()) or ())
+                for r_np in v_ep_p.rotas_web_descobertas:
+                    if r_np not in ant_rotas_p and r_np not in rotas_novas_passo:
+                        rotas_novas_passo.append(r_np)
                 mapa_endpoints_ext[k_ep_p] = self._mesclar_endpoint_externo(
                     mapa_endpoints_ext.get(k_ep_p), v_ep_p
                 )
-            novas_chaves_p = set(eps_passo_map.keys()) - eps_antes_chaves
-            novas_open_p = sum(
-                1 for k_np in novas_chaves_p
-                if str(eps_passo_map[k_np].estado_porta or "open").lower() != "filtered"
-            )
-            novas_filt_p = sum(
-                1 for k_np in novas_chaves_p
-                if str(eps_passo_map[k_np].estado_porta or "open").lower() == "filtered"
-            )
-            novos_ban_p = sum(
-                1 for ep_b in eps_passo_map.values()
-                if ep_b.versao or ep_b.banner or ep_b.rotas_web_descobertas
-            )
+            if (
+                res.causa == CausaErroTerminal.SUCESSO
+                and assinatura_sem_passo is not None
+                and (
+                    any(str(ep_x.estado_porta or "open").lower() != "filtered" for ep_x in eps_passo_map.values())
+                    or porta_alvo_eff is not None
+                )
+            ):
+                comandos_executados_turno.add(assinatura_sem_passo)
             eh_nmap_passo = "nmap" in Path(str(passo.ferramenta or "")).stem.lower()
             if eh_nmap_passo:
                 fw_p = extrair_resumo_firewall_nmap(res.stdout)
@@ -9937,6 +10366,7 @@ class ProcessadorSoberanoMotherMind:
                         armadilha_acionada=armadilha_passo,
                         esquemas_invalidos=esq_inv_passo,
                         provas_declarativas_verificadas=provas_decl_passo,
+                        http_erro_404=bool(http_info_passo["eh_http_404_sem_evidencia"]),
                     )
                     if not fb_p.get("quarentenado"):
                         tatica_anterior_ml = str(fb_p.get("tatica_id") or tatica_anterior_ml)
@@ -10001,9 +10431,13 @@ class ProcessadorSoberanoMotherMind:
                         "\n[DESCOBERTA_REDE_LOCAL] Sub-rede(s) privada(s) reais adicionada(s) "
                         f"ao escopo deste turno: {', '.join(novas_redes)}"
                     )
-            nota_extra_passo = nota_rede_local
+            nota_extra_passo = nota_rede_local + self._formatar_resumo_superficie_http_passo(
+                http_info_passo,
+                rotas_novas_passo,
+            )
             if (
-                eh_nmap_passo
+                porta_alvo_eff is None
+                and eh_nmap_passo
                 and int(resumo_firewall_ext.get("filtered_ocultas", 0) or 0) >= 50
                 and not self._eh_scan_completo_nmap(str(binario or passo.ferramenta), argv_cmd[1:])
                 and avisos_filtered_emitidos < 1
@@ -10067,14 +10501,21 @@ class ProcessadorSoberanoMotherMind:
                     if resumo_firewall_ext.get("firewall_detectado")
                     else ""
                 )
+                dica_2o_est_p = (
+                    f"execute sondagem direta na porta isolada {int(porta_alvo_eff)}/tcp (ex.: curl em / e /robots.txt ou tcp_sonda na porta {int(porta_alvo_eff)})."
+                    if porta_alvo_eff is not None
+                    else (
+                        "execute o 2o estagio adaptativo (ex.: nmap -sT -Pn -p 22,80,443,5656,8080,8443 --max-retries 1 "
+                        "ou nmap -sT -Pn -p- --max-retries 1 --min-rate 500, ou tcp_sonda)."
+                    )
+                )
                 mensagens.append(
                     {
                         "role": "user",
                         "content": (
                             f"DIRETRIZ ANTI-CORTE PASSO 1: O Nmap inicial em '{alvo_missao}' retornou "
                             f"0 portas open ou causa={res.causa.value}.{fw_nota_p} Nao encerre no Passo 1: "
-                            "execute o 2o estagio adaptativo (ex.: nmap -sT -Pn -p 22,80,443,5656,8080,8443 --max-retries 1 "
-                            "ou nmap -sT -Pn -p- --max-retries 1 --min-rate 500, ou tcp_sonda)."
+                            f"{dica_2o_est_p}"
                         ),
                     }
                 )
@@ -10105,7 +10546,20 @@ class ProcessadorSoberanoMotherMind:
                     from Core.validacao_controlada import preaquecer_modelos_ollama
                     from urllib.parse import urlsplit as _us_pw
                     _p_pw = _us_pw(str(adapter.endpoint_url))
-                    preaquecer_modelos_ollama(_p_pw.hostname or "127.0.0.1", int(_p_pw.port or 11434), assincrono=True)
+                    _mod_env_pw = os.environ.get("HIVEMIND_MODELO_SINTETIZADOR", "").strip()
+                    _mod_sess_pw = str(getattr(adapter_planejador or adapter, "modelo", "") or "").strip()
+                    _mod_pw = (
+                        _mod_env_pw
+                        if (_mod_env_pw and _mod_env_pw.lower() != "auto")
+                        else _mod_sess_pw
+                    )
+                    if _mod_pw:
+                        preaquecer_modelos_ollama(
+                            _p_pw.hostname or "127.0.0.1",
+                            int(_p_pw.port or 11434),
+                            modelos=[_mod_pw],
+                            assincrono=True,
+                        )
                 except (ValueError, OSError, RuntimeError) as exc_pw:
                     logger.debug("[CONSOLE-SOBERANO] Pre-aquecimento leve ignorado: %s", exc_pw)
             linhas_comp_ext = self._enriquecer_superficie_externa_tls_http(

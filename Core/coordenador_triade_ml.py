@@ -181,6 +181,7 @@ class CoordenadorTriadeML:
         portas_http_cands: List[Tuple[int, str, bool]] = []
         portas_abertas_lista: List[int] = []
         portas_pendentes_enum: List[int] = []
+        rotas_web_mapeadas_total = 0
         _portas_http_conhecidas = (
             80, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8088, 8888, 9000, 15656, 18085, 25656
         )
@@ -193,6 +194,16 @@ class CoordenadorTriadeML:
             versao_ep = str(getattr(ep, "versao", "") or "").strip()
             banner_ep = str(getattr(ep, "banner", "") or "").strip()
             rotas_ep = tuple(getattr(ep, "rotas_web_descobertas", ()) or ())
+            sw = getattr(ep, "superficie_web_resumo", None)
+            rotas_sw = 0
+            if isinstance(sw, Mapping):
+                rotas_sw += len(sw.get("rotas_descobertas") or ())
+                rotas_sw += len(sw.get("endpoints_api_ou_docs") or ())
+                fp_sw = sw.get("fluxo_profundo")
+                if isinstance(fp_sw, Mapping):
+                    rotas_sw += len(fp_sw.get("endpoints_js") or ())
+                    rotas_sw += len(fp_sw.get("rotas_spa") or ())
+            rotas_web_mapeadas_total += len(rotas_ep) + rotas_sw
             if est == "filtered":
                 n_filt_exp += 1
             else:
@@ -201,7 +212,7 @@ class CoordenadorTriadeML:
                     portas_abertas_lista.append(porta)
                 if (not versao_ep and not banner_ep) and 1 <= porta <= 65535 and porta not in portas_pendentes_enum:
                     portas_pendentes_enum.append(porta)
-            ja_audit_web = bool((versao_ep or banner_ep) and rotas_ep)
+            ja_audit_web = bool((versao_ep or banner_ep) and (rotas_ep or rotas_sw > 0))
             if (
                 porta in _portas_http_conhecidas
                 or ("http" in srv and "https" not in srv)
@@ -218,7 +229,6 @@ class CoordenadorTriadeML:
                 tem_ssh = True
             if porta > 1024:
                 tem_altos = True
-            sw = getattr(ep, "superficie_web_resumo", None)
             if isinstance(sw, Mapping) and (sw.get("waf_detectado") or int(sw.get("http_403_count", 0) or 0) >= 3):
                 waf_sinal = 1.0
 
@@ -298,6 +308,8 @@ class CoordenadorTriadeML:
             taticas_ja_executadas=tuple(str(t) for t in taticas_executadas),
             tem_web_nao_auditada=tem_web_pendente,
             tem_porta_sem_banner=bool(portas_pendentes_enum),
+            tem_superficie_web_mapeada=bool(rotas_web_mapeadas_total > 0),
+            escopo_porta_isolada=bool(porta_exp is not None),
         )
         ctx = ContextoFerramentaML(
             alvo_local=1.0 if eh_local_eff else 0.0,
@@ -565,6 +577,7 @@ class CoordenadorTriadeML:
         provas_declarativas_verificadas: int = 0,
         provas_sintetizadas_ineditas: int = 0,
         hipotese_exploratoria_valida: bool = False,
+        http_erro_404: bool = False,
     ) -> Dict[str, Any]:
         """Alimenta simultaneamente Yuki ML e Nythral ML após cada execução real (com Admission Gate)."""
         t_id = tatica_id or self.inferir_tatica_de_ferramenta(
@@ -621,7 +634,8 @@ class CoordenadorTriadeML:
             (t_id == "validacao_ofensiva_controlada" or Path(str(ferramenta or "")).stem.lower() == "validador_ofensivo")
             and int(provas_validacao_verificadas) <= 0
         )
-        if eh_validacao_vazia:
+        eh_http_404_sem_prova = bool(http_erro_404 and int(provas_validacao_verificadas) <= 0)
+        if eh_validacao_vazia or eh_http_404_sem_prova:
             novas_portas_open = 0
             novas_portas_filtered = 0
             novos_banners_ou_rotas = 0
@@ -636,7 +650,19 @@ class CoordenadorTriadeML:
             )
         sucesso_exec = (str(causa or "").upper() == "SUCESSO") and (rc is None or int(rc) == 0)
 
-        eh_redundante = bool(t_id in estado.taticas_ja_executadas and evidencias_tot == 0)
+        ferr_stem_low = Path(str(ferramenta or "")).stem.lower()
+        eh_nmap_repetido_sem_ganho = bool(
+            ferr_stem_low == "nmap"
+            and evidencias_tot == 0
+            and any(
+                t_prev in ("recon_portas_inicial", "recon_portas_ocultas_full", "enumeracao_servicos_versao")
+                for t_prev in estado.taticas_ja_executadas
+            )
+        )
+        eh_redundante = bool(
+            (t_id in estado.taticas_ja_executadas and evidencias_tot == 0)
+            or eh_nmap_repetido_sem_ganho
+        )
 
         res_nyth: Dict[str, Any] = {}
         r_nyth: Optional[float] = None
@@ -659,6 +685,7 @@ class CoordenadorTriadeML:
                 provas_declarativas_verificadas=provas_declarativas_verificadas,
                 provas_sintetizadas_ineditas=provas_sintetizadas_ineditas,
                 hipotese_exploratoria_valida=hipotese_exploratoria_valida,
+                http_erro_404=eh_http_404_sem_prova,
             )
             r_nyth = float(res_nyth.get("recompensa", 0.0))
 
@@ -681,6 +708,7 @@ class CoordenadorTriadeML:
                 provas_ineditas_declarativas=provas_declarativas_verificadas,
                 provas_sintetizadas_ineditas=provas_sintetizadas_ineditas,
                 hipotese_exploratoria_valida=hipotese_exploratoria_valida,
+                http_erro_404=eh_http_404_sem_prova,
             )
             res_yuki = yuki_ml.registrar_episodio(
                 estado=estado,
