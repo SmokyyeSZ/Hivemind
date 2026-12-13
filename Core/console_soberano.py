@@ -2319,7 +2319,12 @@ class ProcessadorSoberanoMotherMind:
                 return True
         return False
 
-    def _obter_rate_limit_politica(self, alvo_recurso: str, ferramenta: str) -> int:
+    def _obter_rate_limit_politica(
+        self,
+        alvo_recurso: str,
+        ferramenta: str,
+        porta: Optional[int] = None,
+    ) -> int:
         pe: Optional[PolicyEngine] = getattr(self.mother, "policy_engine", None)
         if pe is None:
             return 0
@@ -2327,6 +2332,7 @@ class ProcessadorSoberanoMotherMind:
             dec = pe.avaliar(
                 alvo_recurso=str(alvo_recurso or "local").strip() or "local",
                 ferramenta=str(ferramenta or "*").strip() or "*",
+                porta=porta,
                 modo="cli",
                 consumir_cota=False,
             )
@@ -2337,6 +2343,196 @@ class ProcessadorSoberanoMotherMind:
             return min(candidatos) if candidatos else 0
         except (sqlite3.Error, ValueError, RuntimeError, AttributeError):
             return 0
+
+    @staticmethod
+    def _propagar_porta_alvo_explicita(
+        porta_atual: Optional[int],
+        alvo_recurso: str,
+        args_comando: Sequence[str],
+        porta_alvo_explicita: Optional[int],
+        escopo_pinado: frozenset[str],
+    ) -> Optional[int]:
+        """
+        Resolve porta efetiva para avaliação de `PolicyEngine` em passos/ondas:
+        1) Preserva `porta_atual` explícita se já informada;
+        2) Extrai porta explícita de `alvo_recurso` (`http://host:porta/...` ou `host:porta`);
+        3) Extrai porta de URL explícita presente em `args_comando` (sem inferir números soltos);
+        4) Se ainda `None` e `porta_alvo_explicita` estiver ativa para o mesmo host pinado, propaga-a.
+        """
+        if porta_atual is not None and not isinstance(porta_atual, bool):
+            p_cur = int(porta_atual)
+            if 1 <= p_cur <= 65535:
+                return p_cur
+        host_norm, porta_alvo_str = PolicyEngine._extrair_host_e_porta_alvo(alvo_recurso)
+        if porta_alvo_str is not None:
+            return int(porta_alvo_str)
+        for arg in args_comando or ():
+            s_arg = str(arg or "").strip()
+            if "://" not in s_arg:
+                continue
+            try:
+                parsed = urllib.parse.urlparse(s_arg)
+                if parsed.port is not None and 1 <= int(parsed.port) <= 65535:
+                    return int(parsed.port)
+                esq = str(parsed.scheme or "").lower()
+                if esq == "https":
+                    return 443
+                if esq == "http":
+                    return 80
+            except ValueError:
+                continue
+        if porta_alvo_explicita is None or isinstance(porta_alvo_explicita, bool):
+            return None
+        if not host_norm or host_norm in ("local", "alvo_indefinido"):
+            return None
+        if not escopo_pinado:
+            return int(porta_alvo_explicita)
+        for tok in escopo_pinado:
+            h_tok, _ = PolicyEngine._extrair_host_e_porta_alvo(tok)
+            if h_tok and h_tok == host_norm:
+                return int(porta_alvo_explicita)
+        return None
+
+    @staticmethod
+    def _normalizar_wordlist_argv(
+        harness: Optional[TerminalToolHarness],
+        ferramenta: str,
+        argv_cmd: Tuple[str, ...],
+    ) -> Tuple[str, ...]:
+        """Resolve caminhos de wordlist (`-w`/`--wordlist`) para `ffuf`/`gobuster` independente de `--db`/CWD."""
+        if harness is None or not hasattr(harness, "resolver_caminho_wordlist"):
+            return argv_cmd
+        stem = Path(str(ferramenta or (argv_cmd[0] if argv_cmd else ""))).stem.lower()
+        if stem not in ("ffuf", "gobuster") or len(argv_cmd) <= 1:
+            return argv_cmd
+        lista = list(argv_cmd)
+        alterado = False
+        i = 1
+        while i < len(lista):
+            tok = str(lista[i])
+            if tok in ("-w", "--wordlist") and i + 1 < len(lista):
+                val = str(lista[i + 1])
+                wl_parte, suf = (val.split(":", 1)[0], ":" + val.split(":", 1)[1]) if (stem == "ffuf" and ":" in val) else (val, "")
+                resolv = harness.resolver_caminho_wordlist(wl_parte)
+                if resolv is not None and str(resolv) != wl_parte:
+                    lista[i + 1] = f"{resolv}{suf}"
+                    alterado = True
+                i += 2
+                continue
+            for pref_fl in ("--wordlist=", "-w="):
+                if tok.startswith(pref_fl):
+                    val = tok[len(pref_fl):]
+                    wl_parte, suf = (val.split(":", 1)[0], ":" + val.split(":", 1)[1]) if (stem == "ffuf" and ":" in val) else (val, "")
+                    resolv = harness.resolver_caminho_wordlist(wl_parte)
+                    if resolv is not None and str(resolv) != wl_parte:
+                        lista[i] = f"{pref_fl}{resolv}{suf}"
+                        alterado = True
+                    break
+            i += 1
+        return tuple(lista) if alterado else argv_cmd
+
+    def _listar_ferramentas_alternativas_permitidas(
+        self,
+        alvo_recurso: str,
+        porta: Optional[int],
+        ferramenta_excluir: str = "",
+    ) -> Tuple[str, ...]:
+        """Consulta read-only (`consumir_cota=False`) ferramentas alternativas autorizadas no mesmo alvo/porta."""
+        pe: Optional[PolicyEngine] = getattr(self.mother, "policy_engine", None)
+        if pe is None or not callable(getattr(pe, "avaliar", None)):
+            return ()
+        excl = Path(str(ferramenta_excluir or "")).stem.lower()
+        candidatas: List[str] = [
+            "nmap",
+            "curl",
+            "ffuf",
+            "gobuster",
+            "nikto",
+            "whatweb",
+            "http_sonda",
+            "web_sonda",
+            "validador_ofensivo",
+            "tcp_sonda",
+        ]
+        try:
+            for r in pe.listar_regras(apenas_ativas=True):
+                if getattr(r, "efeito", None) == EfeitoPolitica.ALLOW:
+                    for f_r in getattr(r, "ferramentas", ()) or ():
+                        fn = str(f_r or "").strip().lower()
+                        if fn and fn not in ("*", "escritor_lab") and fn not in candidatas:
+                            candidatas.append(fn)
+        except (sqlite3.Error, ValueError, RuntimeError, AttributeError) as exc_alt:
+            logger.debug("[CONSOLE-SOBERANO] Leitura de regras ALLOW para alternativas ignorada: %s", exc_alt)
+        permitidas: List[str] = []
+        for cand in candidatas:
+            if cand == excl:
+                continue
+            try:
+                dec_c = pe.avaliar(
+                    alvo_recurso=alvo_recurso,
+                    ferramenta=cand,
+                    porta=porta,
+                    modo="cli",
+                    consumir_cota=False,
+                )
+                if (
+                    bool(getattr(dec_c, "permitido", False)) is True
+                    and getattr(dec_c, "efeito_aplicado", None) != EfeitoPolitica.DENY
+                ):
+                    permitidas.append(cand)
+            except (sqlite3.Error, ValueError, RuntimeError, AttributeError):
+                continue
+        return tuple(permitidas)
+
+    def _eh_veto_politica_recuperavel(
+        self,
+        pre: ResultadoPreTestes,
+        ferramenta: str,
+        alvo_recurso: str,
+        porta: Optional[int],
+        ambig: bool,
+        passos_executados: int,
+        houve_sonda_externa: bool,
+        mapa_endpoints_ext: Mapping[Any, Any],
+    ) -> Tuple[bool, Tuple[str, ...]]:
+        """
+        Distingue veto fatal de escopo/PDP de veto recuperável de ferramenta secundária no loop ReAct.
+        - Alvo/porta fora de escopo sem coleta prévia nem ferramentas alternativas permitidas -> False (fatal).
+        - Ferramenta secundária não-allowlisted durante missão já ativa (ou com outras ferramentas autorizadas
+          no mesmo alvo/porta), sem risco de injeção/T3/T4 -> True + lista de alternativas permitidas.
+        """
+        ferr_low = Path(str(ferramenta or "")).stem.lower()
+        if pre.t1_policy_ok or ferr_low == "escritor_lab" or ambig:
+            return False, ()
+        if (not pre.t2_anti_injection_ok) or (not pre.t3_colonia_saudavel) or pre.t3_cb_aberto:
+            return False, ()
+        t4_sem_ameaca = (
+            (not pre.t4_hac_ativo)
+            and (pre.t4_paranoia < self.limiar_paranoia)
+            and (pre.t4_divergencia_js <= self.limiar_djs)
+        )
+        if not t4_sem_ameaca:
+            return False, ()
+        mot_up = str(pre.t1_motivo or "").upper()
+        for nao_rec in (
+            "POLICY_ENGINE_AUSENTE",
+            "ERRO_AVALIACAO_POLITICA",
+            "CONFLITO_PORTA_ALVO",
+            "INDISPONIVEL",
+            "INDISPONÍVEL",
+            "RATE_LIMIT_",
+        ):
+            if nao_rec in mot_up:
+                return False, ()
+        alts = self._listar_ferramentas_alternativas_permitidas(
+            alvo_recurso=alvo_recurso,
+            porta=porta,
+            ferramenta_excluir=ferr_low,
+        )
+        tem_contexto_previo = bool(passos_executados > 0 or houve_sonda_externa or mapa_endpoints_ext)
+        if tem_contexto_previo or bool(alts):
+            return True, alts
+        return False, ()
 
     def _calcular_timeout_tarefa(
         self,
@@ -6853,7 +7049,14 @@ class ProcessadorSoberanoMotherMind:
                 )
                 alvo_sub_eff = "local" if not aceita_pos else "alvo_indefinido"
 
-            rate_lim_sub = self._obter_rate_limit_politica(alvo_sub_eff, ferr_sub)
+            porta_sub = self._propagar_porta_alvo_explicita(
+                porta_atual=porta_sub,
+                alvo_recurso=alvo_sub_eff,
+                args_comando=args_sub,
+                porta_alvo_explicita=porta_alvo_explicita,
+                escopo_pinado=escopo_pinado,
+            )
+            rate_lim_sub = self._obter_rate_limit_politica(alvo_sub_eff, ferr_sub, porta=porta_sub)
             argv_sub = self._montar_argv_ferramenta(
                 ficha=ficha_sub,
                 binario=str(bin_sub or ""),
@@ -6865,6 +7068,8 @@ class ProcessadorSoberanoMotherMind:
             ferr_sub_low = Path(str(ferr_sub or "")).stem.lower()
             if porta_alvo_explicita is not None and "nmap" in ferr_sub_low:
                 argv_sub = self._restringir_nmap_porta_explicita(argv_sub, int(porta_alvo_explicita))
+            if ferr_sub_low in ("ffuf", "gobuster"):
+                argv_sub = self._normalizar_wordlist_argv(harness, ferr_sub, argv_sub)
             if ferr_sub_low == "ffuf":
                 argv_sub, _, nota_s404_sub = self._calibrar_ffuf_soft404_pre_exec(
                     argv_sub,
@@ -6948,6 +7153,18 @@ class ProcessadorSoberanoMotherMind:
             )
             motivos = self._avaliar_motivos_retencao(pre_sub, ferr_sub)
             if motivos:
+                if not pre_sub.t1_policy_ok:
+                    self._auditar_soberania(
+                        "MOTHER_POLICY_VETO_ONDA",
+                        {
+                            "passo": passo.passo_idx,
+                            "sub_idx": idx,
+                            "ferramenta": ferr_sub,
+                            "alvo": alvo_sub_eff,
+                            "porta": porta_sub,
+                            "motivo": pre_sub.t1_motivo,
+                        },
+                    )
                 msg_ret = f"[ONDA-ABSTENCAO] Tarefa {idx} ({ferr_sub}->{alvo_sub_eff}): {'; '.join(motivos)}"
                 linhas_onda.append(msg_ret)
                 retencoes.append(
@@ -7594,6 +7811,7 @@ class ProcessadorSoberanoMotherMind:
         nudges_regra4 = 0
         nudges_nmap_vazio = 0
         vetos_escopo_realimentados = 0
+        vetos_politica_consecutivos = 0
         recuperacoes_sintaxe = 0
         avisos_filtered_emitidos = 0
         self._ultimo_dossie_id_turno = None
@@ -8801,6 +9019,73 @@ class ProcessadorSoberanoMotherMind:
                             resultado_execucao=ultimo_res,
                         )
                     ref_ret = retencoes_onda[0]
+                    alts_onda_rec: List[str] = []
+                    todas_rec_onda = True
+                    for item_r in retencoes_onda:
+                        ok_r_pol, alts_r_pol = self._eh_veto_politica_recuperavel(
+                            pre=item_r["pre"],
+                            ferramenta=str(item_r.get("ferramenta") or ""),
+                            alvo_recurso=str(item_r.get("alvo") or ""),
+                            porta=item_r.get("porta"),
+                            ambig=bool(getattr(item_r["pre"], "ambiguidade_alvo", False)),
+                            passos_executados=passos_executados,
+                            houve_sonda_externa=houve_sonda_externa,
+                            mapa_endpoints_ext=mapa_endpoints_ext,
+                        )
+                        if not ok_r_pol:
+                            todas_rec_onda = False
+                            break
+                        for a_r in alts_r_pol:
+                            if a_r not in alts_onda_rec:
+                                alts_onda_rec.append(a_r)
+                    if todas_rec_onda:
+                        ferrs_onda_vet = ",".join(str(r.get("ferramenta") or "?") for r in retencoes_onda)
+                        mot_onda_vet = str(getattr(ref_ret["pre"], "t1_motivo", "") or "POLICY_VETO")
+                        self._auditar_soberania(
+                            "MOTHER_POLICY_VETO_RECUPERAVEL",
+                            {
+                                "passo": passo_idx,
+                                "modo": "EXECUTAR_ONDA",
+                                "ferramenta": ferrs_onda_vet,
+                                "alvo": str(ref_ret.get("alvo") or alvo_missao),
+                                "porta": ref_ret.get("porta"),
+                                "motivo": mot_onda_vet,
+                                "vetos_consecutivos": vetos_politica_consecutivos + 1,
+                                "passos_executados": passos_executados,
+                            },
+                        )
+                        if log_op is not None:
+                            log_op.registrar_veto_ou_erro(
+                                "POLICY_VETO",
+                                f"passo_{passo_idx}:onda:{ferrs_onda_vet}",
+                                mot_onda_vet,
+                                {"alvo": str(ref_ret.get("alvo") or alvo_missao), "porta": ref_ret.get("porta")},
+                            )
+                        if vetos_politica_consecutivos < 2 and passo_idx < k_lim:
+                            vetos_politica_consecutivos += 1
+                            dica_alts_o = (
+                                f" Ferramentas permitidas: {', '.join(alts_onda_rec[:6])}."
+                                if alts_onda_rec
+                                else ""
+                            )
+                            msg_pol_onda = (
+                                f"[POLICY-VETO: ferramenta={ferrs_onda_vet} motivo={mot_onda_vet}] "
+                                f"Onda vetada pelo PolicyEngine.{dica_alts_o} "
+                                "Escolha uma ferramenta permitida ou encerre com modo='CONCLUIDO'."
+                            )
+                            evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {msg_pol_onda}")
+                            mensagens.append(
+                                {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
+                            )
+                            mensagens.append({"role": "user", "content": msg_pol_onda})
+                            passo_idx += 1
+                            continue
+                        if passos_executados > 0:
+                            evidencias_linhas.append(
+                                f"[PASSO {passo_idx}/{k_lim}] [POLICY-VETO: ferramenta={ferrs_onda_vet} motivo={mot_onda_vet}] "
+                                "Limite de vetos consecutivos de política atingido; preservando evidências coletadas."
+                            )
+                            break
                     motivos_unicos: List[str] = []
                     for item_r in retencoes_onda:
                         for mot_r in item_r["motivos"]:
@@ -8819,6 +9104,7 @@ class ProcessadorSoberanoMotherMind:
                         registrar_historico=(not ignorar_memoria_previa),
                     )
                 passos_executados += 1
+                vetos_politica_consecutivos = 0
                 houve_sonda_externa = True
                 if any(r.causa != CausaErroTerminal.SUCESSO for r in res_onda):
                     houve_erro_externo = True
@@ -9058,7 +9344,14 @@ class ProcessadorSoberanoMotherMind:
                 )
                 alvo_eff = "local" if not aceita_pos_eff else "alvo_indefinido"
 
-            rate_lim_passo = self._obter_rate_limit_politica(alvo_eff, passo.ferramenta)
+            porta_passo_eff = self._propagar_porta_alvo_explicita(
+                porta_atual=porta_passo_eff,
+                alvo_recurso=alvo_eff,
+                args_comando=passo.args,
+                porta_alvo_explicita=porta_alvo_eff,
+                escopo_pinado=escopo_pinado,
+            )
+            rate_lim_passo = self._obter_rate_limit_politica(alvo_eff, passo.ferramenta, porta=porta_passo_eff)
             argv_cmd = self._montar_argv_ferramenta(
                 ficha=ficha,
                 binario=str(binario or ""),
@@ -9068,6 +9361,8 @@ class ProcessadorSoberanoMotherMind:
             )
             if porta_alvo_eff is not None and "nmap" in ferr_passo_low:
                 argv_cmd = self._restringir_nmap_porta_explicita(argv_cmd, int(porta_alvo_eff))
+            if ferr_passo_low in ("ffuf", "gobuster"):
+                argv_cmd = self._normalizar_wordlist_argv(harness, passo.ferramenta, argv_cmd)
             if ferr_passo_low == "ffuf":
                 argv_cmd, _, nota_s404_p = self._calibrar_ffuf_soft404_pre_exec(
                     argv_cmd,
@@ -9327,6 +9622,62 @@ class ProcessadorSoberanoMotherMind:
                         )
                     evidencias_linhas.append(msg_skip_ult)
                     break
+                eh_veto_pol_rec, alts_pol_rec = self._eh_veto_politica_recuperavel(
+                    pre=pre,
+                    ferramenta=passo.ferramenta,
+                    alvo_recurso=alvo_eff,
+                    porta=porta_passo_eff,
+                    ambig=ambig,
+                    passos_executados=passos_executados,
+                    houve_sonda_externa=houve_sonda_externa,
+                    mapa_endpoints_ext=mapa_endpoints_ext,
+                )
+                if eh_veto_pol_rec:
+                    self._auditar_soberania(
+                        "MOTHER_POLICY_VETO_RECUPERAVEL",
+                        {
+                            "passo": passo_idx,
+                            "modo": "EXECUTAR_PASSO",
+                            "ferramenta": passo.ferramenta,
+                            "alvo": alvo_eff,
+                            "porta": porta_passo_eff,
+                            "motivo": pre.t1_motivo,
+                            "vetos_consecutivos": vetos_politica_consecutivos + 1,
+                            "passos_executados": passos_executados,
+                        },
+                    )
+                    if log_op is not None:
+                        log_op.registrar_veto_ou_erro(
+                            "POLICY_VETO",
+                            f"passo_{passo_idx}:{passo.ferramenta}",
+                            pre.t1_motivo,
+                            {"alvo": alvo_eff, "porta": porta_passo_eff, "argv": list(argv_cmd)},
+                        )
+                    if vetos_politica_consecutivos < 2 and passo_idx < k_lim:
+                        vetos_politica_consecutivos += 1
+                        dica_alts_p = (
+                            f" Ferramentas permitidas disponíveis: {', '.join(alts_pol_rec[:6])}."
+                            if alts_pol_rec
+                            else ""
+                        )
+                        msg_pol_rec = (
+                            f"[POLICY-VETO: ferramenta={passo.ferramenta} motivo={pre.t1_motivo}] "
+                            f"Ferramenta '{passo.ferramenta}' não autorizada pelo PolicyEngine neste escopo.{dica_alts_p} "
+                            "Escolha uma ferramenta permitida ou encerre com modo='CONCLUIDO' preservando as evidências já coletadas."
+                        )
+                        evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {msg_pol_rec}")
+                        mensagens.append(
+                            {"role": "assistant", "content": self._compactar_resposta_assistente_historico(obj)}
+                        )
+                        mensagens.append({"role": "user", "content": msg_pol_rec})
+                        passo_idx += 1
+                        continue
+                    if passos_executados > 0:
+                        evidencias_linhas.append(
+                            f"[PASSO {passo_idx}/{k_lim}] [POLICY-VETO: ferramenta={passo.ferramenta} motivo={pre.t1_motivo}] "
+                            "Limite de vetos consecutivos de política atingido; preservando evidências coletadas."
+                        )
+                        break
                 return self._construir_abstencao_soberana(
                     texto=texto_operador,
                     ferramenta=passo.ferramenta,
@@ -9426,6 +9777,7 @@ class ProcessadorSoberanoMotherMind:
                 contexto_validacao=ctx_val_passo,
             )
             passos_executados += 1
+            vetos_politica_consecutivos = 0
             ultimo_res = res
             if self._aborto_turno.is_set():
                 return _resposta_abortada_turno()

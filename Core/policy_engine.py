@@ -907,15 +907,36 @@ class PolicyEngine:
                 total_regras_ativas=0,
             )
 
+        _, alvo_porta_extr = self._extrair_host_e_porta_alvo(alvo_recurso)
+        if (
+            porta is not None
+            and alvo_porta_extr is not None
+            and int(porta) != int(alvo_porta_extr)
+        ):
+            p_hash = self._calcular_politica_hash(
+                cfg.versao_politica, None, None, False, cfg.default_timeout_s
+            )
+            return DecisaoPolitica(
+                permitido=False,
+                motivo=f"CONFLITO_PORTA_ALVO_EXPLICITA:porta={int(porta)}!=alvo={int(alvo_porta_extr)}",
+                regra_aplicada=None,
+                efeito_aplicado=None,
+                timeout_efetivo_s=cfg.default_timeout_s,
+                rate_limit_efetivo=0,
+                politica_hash=p_hash,
+                total_regras_ativas=total_ativas,
+            )
+        porta_eff: Optional[int] = int(porta) if porta is not None else alvo_porta_extr
+
         denies_casados: List[RegraPolitica] = []
         allows_casados: List[RegraPolitica] = []
         existe_allow_ativa = any(r.efeito == EfeitoPolitica.ALLOW for r in regras_ativas)
 
         for r in regras_ativas:
             if (
-                self._alvo_casa(r.escopo_alvos, alvo_recurso, porta=porta)
+                self._alvo_casa(r.escopo_alvos, alvo_recurso, porta=porta_eff)
                 and self._ferramenta_casa(r.ferramentas, ferramenta)
-                and self._porta_casa(r.portas, porta)
+                and self._porta_casa(r.portas, porta_eff)
             ):
                 if r.efeito == EfeitoPolitica.DENY:
                     denies_casados.append(r)

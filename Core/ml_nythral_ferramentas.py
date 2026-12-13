@@ -1129,7 +1129,9 @@ class MotorMLFerramentasNythral:
         from urllib.parse import urlsplit
 
         alvo_raw = str(alvo or "127.0.0.1").strip() or "127.0.0.1"
-        wl_s = str(ctx.caminho_wordlist or "Artefatos_Lab/wordlists/web_padrao.txt").strip()
+        _wl_repo = Path(__file__).resolve().parent.parent / "Artefatos_Lab" / "wordlists" / "web_padrao.txt"
+        wl_padrao = str(_wl_repo) if _wl_repo.is_file() else "Artefatos_Lab/wordlists/web_padrao.txt"
+        wl_s = str(ctx.caminho_wordlist or wl_padrao).strip()
         esquema = str(getattr(ctx, "esquema_http_alvo", "http") or "http").strip().lower()
         if esquema not in ("http", "https"):
             esquema = "http"

@@ -4573,24 +4573,33 @@ class SintetizadorSondasOllama:
                 mem_ctx.extend(str(x) for x in val_m)
         ja_falhou_norm = _normalizar_memoria_negativa(mem_ctx, limite=6)
 
-        alvos_formatados = [
-            f"{a['metodo']} {a['rota']}"
-            for a in alvos_top
-            if "{" not in str(a.get("rota") or "")
-        ]
+        alvos_formatados: List[str] = []
+        for a in alvos_top:
+            if "{" not in str(a.get("rota") or ""):
+                ent = f"{a['metodo']} {a['rota']}"
+                if ent not in alvos_formatados:
+                    alvos_formatados.append(ent)
         if len(alvos_formatados) < 4:
             for a in alvos_top:
                 ent = f"{a['metodo']} {a['rota']}"
                 if ent not in alvos_formatados:
                     alvos_formatados.append(ent)
 
-        resumo_ctx: Dict[str, Any] = {
-            "alvos_prioritarios": alvos_formatados[:top_k],
-            "rotas_spa": list(contexto_alvo.get("rotas_spa", ()) or ())[:6],
-            "ids_ja_existentes": list(ids_existentes)[:12],
-        }
-        if ja_falhou_norm:
-            resumo_ctx["ja_falhou"] = list(ja_falhou_norm)
+        rotas_spa_unicas: List[str] = []
+        for r_spa in (contexto_alvo.get("rotas_spa", ()) or ()):
+            s_spa = str(r_spa or "").strip()
+            if s_spa and s_spa not in rotas_spa_unicas:
+                rotas_spa_unicas.append(s_spa)
+            if len(rotas_spa_unicas) >= 6:
+                break
+
+        ids_unicos: List[str] = []
+        for id_e in ids_existentes:
+            s_id = str(id_e or "").strip()
+            if s_id and s_id not in ids_unicos:
+                ids_unicos.append(s_id)
+            if len(ids_unicos) >= 12:
+                break
 
         prefixo = "Contexto Top-8:\n"
         n_hip = max(1, min(3, int(max_sondas or 2)))
@@ -4603,35 +4612,93 @@ class SintetizadorSondasOllama:
         else:
             sufixo = "\nGere 1 ou 2 sondas novas em JSON compacto de 1 linha usando rotas de alvos_prioritarios."
 
-        max_json = max(120, orcamento_u - len(prefixo) - len(sufixo))
-        corpo_json = json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))
-        if len(corpo_json) > max_json:
-            resumo_ctx["rotas_spa"] = []
-            corpo_json = json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))
-        if len(corpo_json) > max_json:
-            resumo_ctx["ids_ja_existentes"] = list(ids_existentes)[:6]
-            corpo_json = json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))
-        if len(corpo_json) > max_json and "ja_falhou" in resumo_ctx:
-            resumo_ctx["ja_falhou"] = list(ja_falhou_norm)[:4]
-            corpo_json = json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))
-        if len(corpo_json) > max_json:
-            resumo_ctx["alvos_prioritarios"] = resumo_ctx["alvos_prioritarios"][:5]
-            corpo_json = json.dumps(resumo_ctx, ensure_ascii=False, separators=(",", ":"))[:max_json]
-
-        prompt_u = f"{prefixo}{corpo_json}{sufixo}"
+        folga_total = max(96, orcamento_u - len(prefixo) - len(sufixo))
 
         cands_fs = self.exemplos_aprovados if exemplos_aprovados is None else exemplos_aprovados
         ny_eff = self.nythral_ml if nythral_ml is None else nythral_ml
-        injetados_ids: List[str] = []
+        aprovados_fs: List[Dict[str, Any]] = []
         rejeitados_fs: List[Dict[str, str]] = []
-        omitidos_orc: List[str] = []
-
         if cands_fs:
             aprovados_fs, rejeitados_fs = self._selecionar_fewshot_dinamicos(
                 cands_fs,
                 alvos_top=alvos_top,
                 nythral_ml=ny_eff,
             )
+
+        min_ctx_json = 96
+        reserva_fs = 0
+        for item_cand in aprovados_fs:
+            bloco_len = len(f"\nEx_aprov_1:{item_cand['json_compacto']}")
+            if folga_total - bloco_len >= min_ctx_json:
+                reserva_fs = bloco_len
+                break
+
+        max_json = max(min_ctx_json, folga_total - reserva_fs)
+
+        def _dump_ctx(d: Mapping[str, Any]) -> str:
+            return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+
+        resumo_ctx: Dict[str, Any] = {
+            "alvos_prioritarios": alvos_formatados[:top_k],
+        }
+        if rotas_spa_unicas:
+            resumo_ctx["rotas_spa"] = list(rotas_spa_unicas)
+        if ids_unicos:
+            resumo_ctx["ids_ja_existentes"] = list(ids_unicos)
+        if ja_falhou_norm:
+            resumo_ctx["ja_falhou"] = list(ja_falhou_norm)
+
+        corpo_json = _dump_ctx(resumo_ctx)
+        if len(corpo_json) > max_json and "rotas_spa" in resumo_ctx:
+            resumo_ctx.pop("rotas_spa", None)
+            corpo_json = _dump_ctx(resumo_ctx)
+        if len(corpo_json) > max_json and "ids_ja_existentes" in resumo_ctx:
+            resumo_ctx["ids_ja_existentes"] = ids_unicos[:4]
+            corpo_json = _dump_ctx(resumo_ctx)
+        if len(corpo_json) > max_json and "ids_ja_existentes" in resumo_ctx:
+            resumo_ctx.pop("ids_ja_existentes", None)
+            corpo_json = _dump_ctx(resumo_ctx)
+        if len(corpo_json) > max_json and "ja_falhou" in resumo_ctx:
+            jf_curto: List[str] = []
+            for item_jf in ja_falhou_norm:
+                tok_jf = re.sub(r"\s*\([^)]*\)\s*$", "", str(item_jf)).strip()
+                if len(tok_jf) > 36:
+                    tok_jf = tok_jf[:36]
+                if tok_jf and tok_jf not in jf_curto:
+                    jf_curto.append(tok_jf)
+            for lim_jf in (4, 2, 1):
+                resumo_ctx["ja_falhou"] = jf_curto[:lim_jf]
+                corpo_json = _dump_ctx(resumo_ctx)
+                if len(corpo_json) <= max_json:
+                    break
+        if len(corpo_json) > max_json and "ja_falhou" in resumo_ctx:
+            resumo_ctx.pop("ja_falhou", None)
+            corpo_json = _dump_ctx(resumo_ctx)
+        if len(corpo_json) > max_json:
+            alvos_curtos: List[str] = []
+            for ent_a in alvos_formatados:
+                limpo_a = ent_a.split("?", 1)[0] if len(ent_a) > 40 else ent_a
+                if limpo_a not in alvos_curtos:
+                    alvos_curtos.append(limpo_a)
+            for lim_a in (6, 5, 4, 3, 2, 1):
+                resumo_ctx["alvos_prioritarios"] = alvos_curtos[:lim_a]
+                corpo_json = _dump_ctx(resumo_ctx)
+                if len(corpo_json) <= max_json:
+                    break
+        if len(corpo_json) > max_json:
+            prim_a = (alvos_formatados[0] if alvos_formatados else "GET /").split("?", 1)[0]
+            lim_str = max(12, max_json - 28)
+            resumo_ctx = {"alvos_prioritarios": [prim_a[:lim_str]]}
+            corpo_json = _dump_ctx(resumo_ctx)
+            if len(corpo_json) > max_json:
+                corpo_json = "{}"
+
+        prompt_u = f"{prefixo}{corpo_json}{sufixo}"
+
+        injetados_ids: List[str] = []
+        omitidos_orc: List[str] = []
+
+        if aprovados_fs:
             for item_fs in aprovados_fs:
                 if len(injetados_ids) >= MAX_EXEMPLOS_DINAMICOS_FEWSHOT:
                     omitidos_orc.append(str(item_fs["id"]))

@@ -1921,8 +1921,59 @@ class TerminalToolHarness:
         "/usr/share/ffuf/wordlist.txt",
     )
 
+    @staticmethod
+    def _obter_raiz_repositorio() -> Path:
+        """Retorna a raiz do repositório HIVEMIND independente do caminho de `--db` ou do CWD."""
+        return Path(__file__).resolve().parent.parent
+
+    @classmethod
+    def _caminho_wordlist_padrao_repositorio(cls) -> Path:
+        """Retorna o caminho canônico de `Artefatos_Lab/wordlists/web_padrao.txt` na raiz do projeto."""
+        return cls._obter_raiz_repositorio() / "Artefatos_Lab" / "wordlists" / "web_padrao.txt"
+
+    def resolver_caminho_wordlist(self, caminho_wl: str) -> Optional[Path]:
+        """
+        Resolve caminho de wordlist de forma independente de `--db` e do diretório atual:
+        1) Caminho customizado/absoluto ou relativo ao CWD, se existir e for legível;
+        2) Caminho relativo resolvido na raiz do repositório (`<repo>/<caminho_wl>`) sem traversal (`..`);
+        3) Fallback em `<obter_diretorio_artefatos_lab()>` para compatibilidade com laboratórios isolados;
+        4) Para `web_padrao.txt` (incluindo caminhos obsoletos ligados a `--db /tmp/...`), prioriza a raiz do projeto.
+        """
+        bruto = str(caminho_wl or "").strip()
+        if not bruto:
+            return None
+        p_raw = Path(bruto)
+        if p_raw.is_file() and os.access(str(p_raw), os.R_OK):
+            return p_raw
+
+        if not p_raw.is_absolute() and ".." not in p_raw.parts:
+            cand_repo = self._obter_raiz_repositorio() / p_raw
+            if cand_repo.is_file() and os.access(str(cand_repo), os.R_OK):
+                return cand_repo
+            dir_lab = self.obter_diretorio_artefatos_lab()
+            for cand_lab in (dir_lab / p_raw, dir_lab / "wordlists" / p_raw.name):
+                if cand_lab.is_file() and os.access(str(cand_lab), os.R_OK):
+                    return cand_lab
+
+        if p_raw.name == "web_padrao.txt":
+            p_repo = self._caminho_wordlist_padrao_repositorio()
+            if p_repo.is_file() and os.access(str(p_repo), os.R_OK):
+                return p_repo
+            p_lab = self.obter_diretorio_artefatos_lab() / "wordlists" / "web_padrao.txt"
+            if p_lab.is_file() and os.access(str(p_lab), os.R_OK):
+                return p_lab
+        return None
+
     def garantir_wordlist_local(self, forcar_recriar: bool = False) -> Path:
-        """Cria e retorna wordlist local compacta em `Artefatos_Lab/wordlists/web_padrao.txt` (`0o640`)."""
+        """
+        Retorna a wordlist local compacta `Artefatos_Lab/wordlists/web_padrao.txt` (`0o640`),
+        priorizando a raiz do repositório (independente de `--db`) quando não há raiz isolada
+        explicitamente fixada (`_raiz_segura_lab is None`), com fallback compatível em `db_dir`.
+        """
+        if not forcar_recriar and self._raiz_segura_lab is None:
+            p_repo = self._caminho_wordlist_padrao_repositorio()
+            if p_repo.is_file() and os.access(str(p_repo), os.R_OK):
+                return p_repo
         destino = self.obter_diretorio_artefatos_lab() / "wordlists" / "web_padrao.txt"
         if destino.is_file() and not forcar_recriar:
             return destino
@@ -1997,7 +2048,7 @@ class TerminalToolHarness:
                 faltas.append(f"wordlist ausente (use -w {wl_sug})")
             else:
                 wl_path = wl.split(":", 1)[0]
-                if not Path(wl_path).is_file():
+                if self.resolver_caminho_wordlist(wl_path) is None:
                     wl_sug = self.localizar_wordlist_web()
                     faltas.append(f"wordlist inexistente '{wl_path}' (use -w {wl_sug})")
             if not url:
@@ -2024,7 +2075,7 @@ class TerminalToolHarness:
                 faltas_g: List[str] = []
                 if not subcmd:
                     faltas_g.append("subcomando ausente (ex.: dir)")
-                if not wl or not Path(wl).is_file():
+                if not wl or self.resolver_caminho_wordlist(wl) is None:
                     wl_sug = self.localizar_wordlist_web()
                     faltas_g.append(f"wordlist válida ausente (use -w {wl_sug})")
                 if subcmd in ("", "dir", "vhost", "fuzz") and not url:

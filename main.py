@@ -2091,6 +2091,54 @@ def _executar_dossie_acao(
                     resp.resumo_texto,
                     usar_json,
                     CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
+                    modo_motor=resp.modo_motor,
+                    executado_autonomamente=False,
+                    dossie=None,
+                    dossie_id=None,
+                )
+            detalhe_junto_dos = "\n".join(resp.linhas_detalhe or ())
+            pre_dos = resp.pre_testes
+            veto_politica_abst = (
+                resp.modo_motor == "POLICY_VETO"
+                or (
+                    resp.modo_motor == "PORTAO_SOBERANO_ABSTENCAO"
+                    and (
+                        (pre_dos is not None and not bool(getattr(pre_dos, "t1_policy_ok", True)))
+                        or any(
+                            marc in detalhe_junto_dos
+                            for marc in (
+                                "T1 PolicyEngine",
+                                "FORA_DO_ESCOPO_ALLOW_ATIVO",
+                                "NEGADO_POR_REGRA",
+                                "POLICY_ENGINE_AUSENTE",
+                                "ERRO_AVALIACAO_POLITICA",
+                                "CONFLITO_PORTA_ALVO_EXPLICITA",
+                                "RATE_LIMIT_",
+                            )
+                        )
+                    )
+                )
+            )
+            if veto_politica_abst:
+                motivo_pol_dos = (
+                    str(getattr(pre_dos, "t1_motivo", "") or "").strip()
+                    if (pre_dos is not None and not bool(getattr(pre_dos, "t1_policy_ok", True)))
+                    else ""
+                )
+                if not motivo_pol_dos:
+                    motivo_pol_dos = resp.resumo_texto
+                return _emitir_erro_estruturado(
+                    "dossie:run",
+                    f"Execução dossie run vetada pelo PolicyEngine: {motivo_pol_dos}",
+                    usar_json,
+                    CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
+                    modo_motor=resp.modo_motor,
+                    executado_autonomamente=False,
+                    bloqueado_por_politica=True,
+                    motivo_politica=motivo_pol_dos,
+                    dossie=None,
+                    dossie_id=None,
+                    linhas_detalhe=list(resp.linhas_detalhe),
                 )
             if resp.modo_motor == "LLM_INDISPONIVEL" and not resp.executado_autonomamente:
                 # Se nenhuma fase salvou dossiê ou LLM offline antes do plano, retorna rc=4
