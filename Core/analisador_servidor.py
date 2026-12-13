@@ -3306,7 +3306,7 @@ class ConectorInternoServidor:
             "-n",
             "-T",
             "-o",
-            "LogLevel=ERROR",
+            "LogLevel=INFO",
         ]
         if usa_askpass:
             argv.extend([
@@ -3382,7 +3382,7 @@ class ConectorInternoServidor:
             "-n",
             "-T",
             "-o",
-            "LogLevel=ERROR",
+            "LogLevel=INFO",
         ]
         if usa_askpass:
             argv.extend([

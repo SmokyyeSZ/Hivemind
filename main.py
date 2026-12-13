@@ -2150,9 +2150,10 @@ def _executar_dossie_acao(
                     p_n = meta.get("passo", "?")
                     k_n = meta.get("k_max", "?")
                     ferr_p = str(meta.get("ferramenta") or "passo").strip()
-                    rc_p = meta.get("rc", "?")
+                    rc_raw = meta.get("rc", "?")
+                    rc_p = "None" if rc_raw is None else str(rc_raw)
                     causa_p = str(meta.get("causa") or "OK").strip()
-                    dur_p = float(meta.get("duracao_ms", 0.0) or 0.0)
+                    dur_p = float(meta.get("duracao_ms") or 0.0)
                     _emitir_progresso_stderr(
                         f"[dossie:run] [PASSO {p_n}/{k_n}] {ferr_p} -> rc={rc_p} status={causa_p} ({dur_p:.1f}ms)",
                         segredos=segs_prog_dos,

@@ -1062,6 +1062,108 @@ finally:
             else:
                 os.environ["HIVEMIND_MODELO_SINTETIZADOR"] = env_ant
 
+    def test_07_progresso_react_timeout_returncode_none_sem_typeerror_e_json_valido(self) -> None:
+        """Hotfix pós-ADR-044/045: TIMEOUT_OR_STALL (returncode=None) com callback_progresso não levanta TypeError."""
+        with tempfile.TemporaryDirectory(prefix="hm_adr045_t07_") as tmp:
+            tmp_p = Path(tmp)
+            db_path = str(tmp_p / "hivemind_t07.db")
+            script_lento = _criar_script_cli_executavel(
+                tmp_p,
+                "ffuf_timeout_lab.py",
+                """
+import sys, time
+if "--help" in sys.argv:
+    print("Usage: ffuf [options]")
+    print("  -u: Target URL")
+    print("  -w: Wordlist file path")
+    sys.exit(0)
+time.sleep(10.0)
+""",
+            )
+            respostas_react = [
+                {
+                    "modo": "EXECUTAR_PASSO",
+                    "ferramenta": "ffuf_lento",
+                    "args": ["-u", "http://127.0.0.1:8080/FUZZ"],
+                    "alvo_recurso": "127.0.0.1",
+                    "porta": 8080,
+                    "dominio": "cli",
+                    "deseja_mais_passos": True,
+                    "justificativa": "Testar ferramenta que estoura timeout com returncode=None",
+                },
+                {
+                    "modo": "CONCLUIDO",
+                    "resposta_final": "Fluxo finalizado normalmente apos timeout.",
+                    "deseja_mais_passos": False,
+                },
+            ]
+            eventos_obs: List[Dict[str, Any]] = []
+            linhas_stderr_fmt: List[str] = []
+
+            def _cb_progresso_real(ev: Any) -> None:
+                meta = getattr(ev, "metadados_react", None) or {}
+                if str(meta.get("fase") or "").upper() == "OBSERVATION":
+                    eventos_obs.append(dict(meta))
+                    rc_raw = meta.get("rc", "?")
+                    rc_txt = "None" if rc_raw is None else str(rc_raw)
+                    causa_txt = str(meta.get("causa") or "OK")
+                    dur_v = float(meta.get("duracao_ms") or 0.0)
+                    linhas_stderr_fmt.append(
+                        f"[dossie:run] [PASSO {meta.get('passo')}/{meta.get('k_max')}] "
+                        f"{meta.get('ferramenta')} -> rc={rc_txt} status={causa_txt} ({dur_v:.1f}ms)"
+                    )
+
+            with _ServidorOllamaReActLoopback(respostas_react, modelo="mothermind:latest") as ollama:
+                cfg = ConfiguracaoLLM(
+                    modo=ModoBackendLLM.OLLAMA,
+                    endpoint_url=ollama.endpoint_url,
+                    modelo="mothermind:latest",
+                    exigir_disponibilidade=True,
+                    validar_tags_boot=True,
+                )
+                mother = MotherMind(db_path=db_path, silencioso=True, config_llm=cfg)
+                try:
+                    mother.policy_engine.criar_regra(
+                        nome="allow_adr045_t07_timeout",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(8080,),
+                        ferramentas=("ffuf_lento",),
+                        timeout_max_s=1.0,
+                    )
+                    mother.terminal_harness.registrar_ferramenta(
+                        nome="ffuf_lento",
+                        binario=str(script_lento),
+                        usar_help=True,
+                    )
+                    proc = ProcessadorSoberanoMotherMind(mother)
+                    resp = proc.executar_plano_cognitivo_multipasso(
+                        "analise 127.0.0.1:8080",
+                        k_max=3,
+                        callback_progresso=_cb_progresso_real,
+                        auditoria_completa_servidor=True,
+                        porta_alvo_explicita=8080,
+                        modo_web="DESATIVADA",
+                    )
+                    self.assertEqual(len(eventos_obs), 1)
+                    self.assertIsNone(eventos_obs[0]["rc"])
+                    self.assertEqual(eventos_obs[0]["causa"], "TIMEOUT_OR_STALL")
+                    self.assertTrue(any("rc=None status=TIMEOUT_OR_STALL" in ln for ln in linhas_stderr_fmt))
+                    # Payload JSON da resposta serializa normalmente sem erro
+                    payload_json = json.dumps(
+                        {
+                            "modo_motor": resp.modo_motor,
+                            "resumo": resp.resumo_texto,
+                            "observacoes": eventos_obs,
+                        },
+                        ensure_ascii=False,
+                    )
+                    dados_dec = json.loads(payload_json)
+                    self.assertIsNone(dados_dec["observacoes"][0]["rc"])
+                    self.assertEqual(dados_dec["observacoes"][0]["causa"], "TIMEOUT_OR_STALL")
+                finally:
+                    mother.fechar()
+
 
 if __name__ == "__main__":
     unittest.main()

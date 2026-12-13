@@ -765,7 +765,13 @@ def _classificar_erro_transporte_ssh(
     eh_algoritmo_legado = any(m in comb_low for m in _MARCADORES_ALGORITMO_SSH_LEGADO) or (
         "ssh-rsa" in comb_low and (res_term.returncode == 255 or "offer" in comb_low)
     )
-    diag = redigir_evidencia_host_opsec(err_raw or out_raw, limite=180, colapsar_linhas=True)
+    linhas_err_uteis = [
+        ln.strip()
+        for ln in (err_raw or "").splitlines()
+        if ln.strip() and not ln.strip().lower().startswith("warning: permanently added ")
+    ]
+    fonte_diag = "\n".join(linhas_err_uteis) if linhas_err_uteis else (err_raw or out_raw)
+    diag = redigir_evidencia_host_opsec(fonte_diag, limite=180, colapsar_linhas=True)
     if not diag:
         diag = f"Falha de transporte/autenticacao SSH (rc={res_term.returncode})"
     if eh_algoritmo_legado and not ssh_legado:

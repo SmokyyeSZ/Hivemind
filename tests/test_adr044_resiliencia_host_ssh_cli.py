@@ -25,8 +25,11 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import shutil
+import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -954,6 +957,171 @@ class TestADR044ValidacaoDBCLIProgressoStderrEMermaid(unittest.TestCase):
         self.assertNotIn('sev=AL...', mermaid)
         self.assertIn('/ sev=ALTA"]', md)
         self.assertIn('/ sev=CRITICA"]', md)
+
+    def test_04_loglevel_info_preserva_stderr_negociacao_ssh_e_dica_ssh_legado(self) -> None:
+        """Hotfix pós-ADR-044: LogLevel=INFO não silencia 'Unable to negotiate' no OpenSSH 10.x."""
+        with tempfile.TemporaryDirectory(prefix="hm_hotfix_ssh_ll_") as tmp_dir:
+            gw, pe = _criar_policy_estrita(
+                os.path.join(tmp_dir, "ssh_ll.db"),
+                alvo="127.0.0.1",
+                porta=2222,
+                ferramentas=("host_declarativo", "ssh"),
+            )
+            try:
+                harness = TerminalToolHarness(policy_engine=pe)
+                conector = ConectorInternoServidor(harness=harness, policy_engine=pe)
+                cfg_padrao = ConfigConexaoSSH(host="127.0.0.1", usuario="labuser", porta=2222)
+
+                argv_sonda = conector.montar_argv_ssh(cfg_padrao, "id")
+                argv_host = conector.montar_argv_ssh_comando_validado(cfg_padrao, ["id"])
+                for argv_cur in (argv_sonda, argv_host):
+                    self.assertIn("LogLevel=INFO", argv_cur)
+                    self.assertNotIn("LogLevel=ERROR", argv_cur)
+                    self.assertNotIn("LogLevel=QUIET", argv_cur)
+                    self.assertNotIn("-q", argv_cur)
+
+                from Core.motor_host_declarativo import _classificar_erro_transporte_ssh
+                from Core.terminal_harness import (
+                    CausaErroTerminal,
+                    ClassificacaoCausaEpigenetica,
+                    ResultadoExecucaoTerminal,
+                )
+
+                res_warn_and_kex = ResultadoExecucaoTerminal(
+                    comando=argv_host,
+                    binario="ssh",
+                    returncode=255,
+                    stdout="",
+                    stderr=(
+                        "Warning: Permanently added '[10.65.176.80]:22' (RSA) to the list of known hosts.\n"
+                        "Unable to negotiate with 10.65.176.80 port 22: no matching host key type found. Their offer: ssh-rsa\n"
+                    ),
+                    duracao_ms=50.0,
+                    timed_out=False,
+                    causa=CausaErroTerminal.RUNTIME_ERROR,
+                    classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                    flags_invalidas_detectadas=(),
+                    arvore_encerrada_limpa=True,
+                )
+                eh_err, eh_leg, diag = _classificar_erro_transporte_ssh(res_warn_and_kex, ssh_legado=False)
+                self.assertTrue(eh_err)
+                self.assertTrue(eh_leg)
+                self.assertIn("no matching host key type", diag.lower())
+                self.assertIn("--ssh-legado", diag)
+                self.assertNotIn("Permanently added", diag)
+
+                res_vazio = ResultadoExecucaoTerminal(
+                    comando=argv_host,
+                    binario="ssh",
+                    returncode=255,
+                    stdout="",
+                    stderr="",
+                    duracao_ms=50.0,
+                    timed_out=False,
+                    causa=CausaErroTerminal.RUNTIME_ERROR,
+                    classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                    flags_invalidas_detectadas=(),
+                    arvore_encerrada_limpa=True,
+                )
+                eh_err_v, eh_leg_v, diag_v = _classificar_erro_transporte_ssh(res_vazio, ssh_legado=False)
+                self.assertTrue(eh_err_v)
+                self.assertFalse(eh_leg_v)
+                self.assertIn("rc=255", diag_v)
+                self.assertNotIn("--ssh-legado", diag_v)
+            finally:
+                gw.fechar()
+
+            # Prova real contra binário `ssh` do SO + socket TCP loopback simulando OpenSSH 5.5p1 (apenas ssh-rsa)
+            ssh_real = shutil.which("ssh")
+            if ssh_real:
+                def _ssh_str(b: bytes) -> bytes:
+                    return struct.pack(">I", len(b)) + b
+
+                payload = b"\x14" + os.urandom(16)
+                for item in (
+                    b"diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha256,curve25519-sha256",
+                    b"ssh-rsa",
+                    b"aes128-ctr,aes256-ctr",
+                    b"aes128-ctr,aes256-ctr",
+                    b"hmac-sha2-256,hmac-sha1",
+                    b"hmac-sha2-256,hmac-sha1",
+                    b"none",
+                    b"none",
+                    b"",
+                    b"",
+                ):
+                    payload += _ssh_str(item)
+                payload += b"\x00" + struct.pack(">I", 0)
+                pad_len = 8 - ((len(payload) + 5) % 8)
+                if pad_len < 4:
+                    pad_len += 8
+                pkt_kex = struct.pack(">IB", len(payload) + pad_len + 1, pad_len) + payload + (b"\x00" * pad_len)
+
+                srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv_sock.bind(("127.0.0.1", 0))
+                srv_sock.listen(2)
+                porta_ssh_sim = int(srv_sock.getsockname()[1])
+
+                def _servir_banner_rsa() -> None:
+                    try:
+                        srv_sock.settimeout(4.0)
+                        conn_s, _ = srv_sock.accept()
+                        with conn_s:
+                            conn_s.settimeout(2.0)
+                            conn_s.sendall(b"SSH-2.0-OpenSSH_5.5p1 Debian-6+squeeze8\r\n")
+                            try:
+                                conn_s.recv(4096)
+                            except OSError:
+                                pass
+                            conn_s.sendall(pkt_kex)
+                            try:
+                                conn_s.recv(4096)
+                            except OSError:
+                                pass
+                    except OSError:
+                        return
+
+                thr = threading.Thread(target=_servir_banner_rsa, daemon=True)
+                thr.start()
+                gw_real, pe_real = _criar_policy_estrita(
+                    os.path.join(tmp_dir, "ssh_real_kex.db"),
+                    alvo="127.0.0.1",
+                    porta=porta_ssh_sim,
+                    ferramentas=("host_declarativo", "ssh"),
+                )
+                try:
+                    h_real = TerminalToolHarness(policy_engine=pe_real)
+                    c_real = ConectorInternoServidor(harness=h_real, policy_engine=pe_real)
+                    runner_real = HostProbeRunner(policy_engine=pe_real, harness=h_real, conector_ssh=c_real)
+                    cfg_real = ConfigConexaoSSH(
+                        host="127.0.0.1",
+                        usuario="labuser",
+                        porta=porta_ssh_sim,
+                        connect_timeout_s=4,
+                        known_hosts_file=os.devnull,
+                        ssh_legado=False,
+                    )
+                    res_cat = runner_real.executar_catalogo(
+                        ssh_config=cfg_real,
+                        sonda_ids=("host_identidade_grupos_privilegiados", "host_regras_sudo_nao_interativo"),
+                    )
+                    self.assertEqual(res_cat.sondas_executadas, 0)
+                    self.assertEqual(res_cat.sondas_erro_conexao, 1)
+                    self.assertEqual(len(res_cat.resultados_sondas), 1)
+                    r0 = res_cat.resultados_sondas[0]
+                    self.assertEqual(r0.status, "ERRO_CONEXAO_SSH")
+                    self.assertEqual(r0.returncode, 255)
+                    self.assertIn("--ssh-legado", r0.detalhe)
+                    self.assertTrue(
+                        ("no matching host key type" in r0.detalhe.lower())
+                        or ("unable to negotiate" in r0.detalhe.lower()),
+                        msg=f"Esperado motivo real da negociacao SSH no detalhe: {r0.detalhe!r}",
+                    )
+                finally:
+                    srv_sock.close()
+                    thr.join(timeout=3.0)
+                    gw_real.fechar()
 
 
 if __name__ == "__main__":
