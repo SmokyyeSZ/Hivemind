@@ -1,0 +1,31 @@
+{
+  "id": "host_diretorios_path_sistema_gravaveis",
+  "descricao": "Verifica se diretorios padrao do PATH de sistema possuem permissao de escrita publica (world-writable).",
+  "categoria_lpe": "PATH_GRAVAVEL",
+  "categoria_evidencia": "IMPACTO_CONFIRMADO",
+  "severidade": "ALTA",
+  "vetor": "diretorio_path_gravavel",
+  "tecnica_mitre": "T1574.007",
+  "argv": [
+    "find",
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "-maxdepth",
+    "0",
+    "-type",
+    "d",
+    "-perm",
+    "-0002"
+  ],
+  "timeout_s": 3.0,
+  "criterios": {
+    "regex_evidencia": "^/usr/(?:local/)?s?bin$",
+    "ignorar_caixa": false,
+    "codigos_saida_aceitos": [0, 1],
+    "min_linhas_match": 1
+  },
+  "origem": "catalogo_host_base",
+  "ativo": true
+}

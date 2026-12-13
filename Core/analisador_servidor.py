@@ -1106,6 +1106,8 @@ class PosturaInternaSnapshot:
     pacotes_versoes: Tuple[str, ...] = ()
     nginx_config_resumo: Tuple[str, ...] = ()
     configs_e_perms_locais: Tuple[str, ...] = ()
+    provas_host_declarativas: Tuple[Dict[str, Any], ...] = ()
+    resumo_host_declarativo: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1139,10 +1141,24 @@ class PosturaInternaSnapshot:
             "pacotes_versoes": list(self.pacotes_versoes),
             "nginx_config_resumo": list(self.nginx_config_resumo),
             "configs_e_perms_locais": list(self.configs_e_perms_locais),
+            "provas_host_declarativas": [
+                dict(p) for p in self.provas_host_declarativas if isinstance(p, Mapping)
+            ],
+            "resumo_host_declarativo": (
+                dict(self.resumo_host_declarativo)
+                if isinstance(self.resumo_host_declarativo, Mapping)
+                else None
+            ),
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "PosturaInternaSnapshot":
+        provas_h_raw = raw.get("provas_host_declarativas", ())
+        provas_h_norm = tuple(
+            dict(p) for p in (provas_h_raw or ()) if isinstance(p, Mapping)
+        )
+        resumo_h_raw = raw.get("resumo_host_declarativo")
+        resumo_h_norm = dict(resumo_h_raw) if isinstance(resumo_h_raw, Mapping) else None
         return cls(
             modo_coleta=str(raw.get("modo_coleta", "LOCAL_OS")),
             status_coleta=str(raw.get("status_coleta", "INDISPONIVEL")),
@@ -1174,6 +1190,8 @@ class PosturaInternaSnapshot:
             pacotes_versoes=tuple(str(x) for x in raw.get("pacotes_versoes", ())),
             nginx_config_resumo=tuple(str(x) for x in raw.get("nginx_config_resumo", ())),
             configs_e_perms_locais=tuple(str(x) for x in raw.get("configs_e_perms_locais", ())),
+            provas_host_declarativas=provas_h_norm,
+            resumo_host_declarativo=resumo_h_norm,
         )
 
 
@@ -3314,6 +3332,125 @@ class ConectorInternoServidor:
 
         return validar_argv_ssh_seguro(argv, exigir_sonda_allowlist=True)
 
+    def montar_argv_ssh_comando_validado(
+        self,
+        cfg: ConfigConexaoSSH,
+        argv_remoto: Sequence[str],
+        control_path: Optional[str] = None,
+        ssh_bin: str = "ssh",
+    ) -> Tuple[str, ...]:
+        """
+        Monta `argv` OpenSSH endurecido exclusivamente para um `argv_remoto` validado pelo
+        Motor Declarativo de Host (`validar_argv_sonda_host`), sem metacaracteres nem espaços
+        internos em tokens e protegido por `validar_argv_ssh_seguro`.
+        """
+        try:
+            from Core.motor_host_declarativo import validar_argv_sonda_host
+        except ImportError:
+            from motor_host_declarativo import validar_argv_sonda_host  # type: ignore
+
+        argv_ok, erros_argv = validar_argv_sonda_host(argv_remoto)
+        if argv_ok is None:
+            raise ValueError(f"Comando remoto rejeitado pelo validador de host: {'; '.join(erros_argv)}")
+        for tok in argv_ok:
+            if any(ch.isspace() for ch in tok) or _conter_metacaractere_proibido(tok) is not None:
+                raise ValueError(f"Token remoto inseguro para transporte SSH: {tok!r}")
+
+        cfg_v = validar_spec_conexao_ssh(cfg)
+        cmd_remoto = " ".join(argv_ok)
+        usa_askpass = bool(
+            (cfg_v.senha_ssh is not None or cfg_v.senha_arquivo is not None)
+            and not cfg_v.chave_privada
+        )
+        argv: List[str] = [
+            str(ssh_bin or "ssh").strip(),
+            "-n",
+            "-T",
+            "-o",
+            "LogLevel=ERROR",
+        ]
+        if usa_askpass:
+            argv.extend([
+                "-o",
+                "PubkeyAuthentication=no",
+                "-o",
+                "PreferredAuthentications=password,keyboard-interactive",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+            ])
+        else:
+            argv.extend([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "NumberOfPasswordPrompts=0",
+            ])
+        argv.extend([
+            "-o",
+            f"ConnectTimeout={cfg_v.connect_timeout_s}",
+            "-o",
+            f"StrictHostKeyChecking={cfg_v.hostkey_policy}",
+        ])
+        if cfg_v.known_hosts_file:
+            argv.extend(["-o", f"UserKnownHostsFile={cfg_v.known_hosts_file}"])
+        if cfg_v.chave_privada:
+            argv.extend(["-o", "IdentitiesOnly=yes", "-i", cfg_v.chave_privada])
+        if control_path and sys.platform != "win32":
+            ctrl_bytes = len(control_path.encode("utf-8"))
+            if ctrl_bytes < 100 and _conter_metacaractere_caminho_proibido(control_path) is None:
+                argv.extend([
+                    "-o",
+                    "ControlMaster=auto",
+                    "-o",
+                    "ControlPersist=30",
+                    "-o",
+                    f"ControlPath={control_path}",
+                ])
+            else:
+                argv.extend(["-o", "ControlMaster=no"])
+        else:
+            argv.extend(["-o", "ControlMaster=no"])
+        argv.extend(["-p", str(cfg_v.porta)])
+        destino = f"{cfg_v.usuario}@{cfg_v.host}" if cfg_v.usuario else cfg_v.host
+        argv.append(destino)
+        argv.append(cmd_remoto)
+        return validar_argv_ssh_seguro(argv, exigir_sonda_allowlist=False)
+
+    def executar_sondas_host_declarativas(
+        self,
+        alvo_canonico: str = "local",
+        *,
+        ssh_config: Optional[ConfigConexaoSSH] = None,
+        diretorio_sondas: Optional[Path] = None,
+        sonda_ids: Optional[Sequence[str]] = None,
+        specs_explicitas: Optional[Sequence[Any]] = None,
+        nythral_ml: Optional[Any] = None,
+    ) -> Any:
+        """
+        Executa o Motor Declarativo de Host (`HostProbeRunner`) sob o mesmo `PolicyEngine` e
+        `TerminalToolHarness` do `ConectorInternoServidor` (estritamente fail-closed).
+        """
+        try:
+            from Core.motor_host_declarativo import HostProbeRunner
+        except ImportError:
+            from motor_host_declarativo import HostProbeRunner  # type: ignore
+
+        runner = HostProbeRunner(
+            policy_engine=self.policy_engine,
+            harness=self.harness,
+            conector_ssh=self,
+            diretorio_sondas=diretorio_sondas,
+            nythral_ml=nythral_ml,
+        )
+        return runner.executar_catalogo(
+            alvo_recurso=alvo_canonico,
+            ssh_config=ssh_config,
+            diretorio=diretorio_sondas,
+            sonda_ids=sonda_ids,
+            specs_explicitas=specs_explicitas,
+            nythral_ml=nythral_ml,
+        )
+
     @staticmethod
     def _resolver_senha_ssh(cfg: ConfigConexaoSSH) -> Optional[str]:
         if cfg.chave_privada:
@@ -4090,6 +4227,11 @@ class ConectorInternoServidor:
         probe_ids: Optional[Sequence[str]] = None,
         consumir_cota_sessao: bool = True,
         permitir_coleta_local_explicita: bool = False,
+        executar_host_declarativo: bool = False,
+        diretorio_sondas_host: Optional[Path] = None,
+        sondas_host_ids: Optional[Sequence[str]] = None,
+        specs_host_explicitas: Optional[Sequence[Any]] = None,
+        nythral_ml: Optional[Any] = None,
     ) -> PosturaInternaSnapshot:
         """
         Coleta o estado interno do sistema operacional por `LOCAL_OS` ou `SSH_BATCHMODE`.
@@ -4591,6 +4733,21 @@ class ConectorInternoServidor:
         else:
             status_coleta = "OK"
 
+        provas_host_decl: Tuple[Dict[str, Any], ...] = ()
+        resumo_host_decl: Optional[Dict[str, Any]] = None
+        if executar_host_declarativo and status_curto is None:
+            res_host_decl = self.executar_sondas_host_declarativas(
+                alvo_canonico=alvo_sessao,
+                ssh_config=cfg_validada,
+                diretorio_sondas=diretorio_sondas_host,
+                sonda_ids=sondas_host_ids,
+                specs_explicitas=specs_host_explicitas,
+                nythral_ml=nythral_ml,
+            )
+            provas_host_decl = tuple(p.to_dict() for p in res_host_decl.provas)
+            resumo_host_decl = res_host_decl.resumo_compacto()
+            lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
         return PosturaInternaSnapshot(
             modo_coleta=modo_coleta,
             status_coleta=status_coleta,
@@ -4622,6 +4779,8 @@ class ConectorInternoServidor:
             pacotes_versoes=tuple(pacotes_versoes),
             nginx_config_resumo=tuple(nginx_config_resumo),
             configs_e_perms_locais=tuple(configs_e_perms_locais),
+            provas_host_declarativas=provas_host_decl,
+            resumo_host_declarativo=resumo_host_decl,
         )
 
 
@@ -5846,6 +6005,32 @@ def formatar_dossie_obsidian_md(
         f"- **Contas / Montagens / Integridade:** `{len(post.contas_privilegiadas)} contas/perms`, `{len(post.montagens_seguranca)} montagens/NFS`, `{len(post.integridade_host)} sinais de integridade`",
         f"- **Pacotes / Nginx / Configs Locais:** `{len(post.pacotes_versoes)} pacote(s)`, `{len(post.nginx_config_resumo)} item(ns) nginx`, `{len(post.configs_e_perms_locais)} achado(s) config/perm`",
         f"- **Latência Coleta Interna:** `{post.latencia_total_ms:.1f} ms`",
+    ])
+    if post.resumo_host_declarativo or post.provas_host_declarativas:
+        r_hd = post.resumo_host_declarativo if isinstance(post.resumo_host_declarativo, Mapping) else {}
+        linhas.extend([
+            f"- **Motor Declarativo de Host (ADR-041):** `{int(r_hd.get('sondas_executadas', 0))}` sonda(s) executada(s), "
+            f"`{len(post.provas_host_declarativas)}` prova(s) verificada(s) SHA-256, "
+            f"`{int(r_hd.get('sondas_bloqueadas_politica', 0))}` bloqueio(s) de política",
+        ])
+        if post.provas_host_declarativas:
+            linhas.extend([
+                "",
+                "### Provas Declarativas de Host (Regra 4 — SHA-256 & OPSEC)",
+                "| Sonda | Categoria LPE | Severidade | MITRE | SHA-256 Evidência | Amostra Redigida |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |",
+            ])
+            for ph in post.provas_host_declarativas[:16]:
+                if isinstance(ph, Mapping):
+                    linhas.append(
+                        f"| `{_sanitizar_celula_md(ph.get('sonda_id', ''), 48)}` | "
+                        f"`{_sanitizar_celula_md(ph.get('categoria_lpe', ''), 32)}` | "
+                        f"**{_sanitizar_celula_md(ph.get('severidade', 'MEDIA'), 16)}** | "
+                        f"`{_sanitizar_celula_md(ph.get('tecnica_mitre', '-'), 16)}` | "
+                        f"`{_sanitizar_celula_md(str(ph.get('sha256_evidencia', ''))[:16], 20)}` | "
+                        f"`{_sanitizar_celula_md(ph.get('amostra_evidencia', ''), 120)}` |"
+                    )
+    linhas.extend([
         "",
         "## 2. Correlação Externa × Interna (`E × I`)",
         "",

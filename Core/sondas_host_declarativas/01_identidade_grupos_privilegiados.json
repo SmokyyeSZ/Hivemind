@@ -1,0 +1,19 @@
+{
+  "id": "host_identidade_grupos_privilegiados",
+  "descricao": "Audita identidade da sessao atual e associacao a grupos privilegiados de escalacao/administracao (docker, lxd, adm, wheel, sudo, disk, shadow, root).",
+  "categoria_lpe": "PRIVILEGIOS_SESSAO",
+  "categoria_evidencia": "POSTURA_VERIFICADA",
+  "severidade": "ALTA",
+  "vetor": "grupos_privilegiados_sessao",
+  "tecnica_mitre": "T1087",
+  "argv": ["id"],
+  "timeout_s": 3.0,
+  "criterios": {
+    "regex_evidencia": "(?:uid=0\\(root\\)|\\((?:docker|lxd|lxc|adm|wheel|sudo|disk|shadow|libvirt|kvm|root)\\))",
+    "ignorar_caixa": true,
+    "codigos_saida_aceitos": [0],
+    "min_linhas_match": 1
+  },
+  "origem": "catalogo_host_base",
+  "ativo": true
+}

@@ -1,0 +1,34 @@
+{
+  "id": "host_sockets_privilegiados_e_permissoes_criticas",
+  "descricao": "Audita metadados e permissoes (somente stat) de sockets privilegiados (docker/containerd/lxd) e arquivos criticos (/etc/passwd, /etc/shadow).",
+  "categoria_lpe": "SOCKETS_E_PERMISSOES",
+  "categoria_evidencia": "IMPACTO_CONFIRMADO",
+  "severidade": "CRITICA",
+  "vetor": "socket_privilegiado_ou_perm_critica",
+  "tecnica_mitre": "T1611",
+  "argv": [
+    "stat",
+    "-c",
+    "%a,%U:%G,%F,%n",
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/containerd/containerd.sock",
+    "/var/snap/lxd/common/lxd/unix.socket",
+    "/etc/passwd",
+    "/etc/shadow"
+  ],
+  "timeout_s": 3.0,
+  "criterios": {
+    "regex_evidencias": [
+      "^[0-7]?[0-7](?:[2367][0-7]|[0-7][2367]),[^,]+,socket,/(?:var/run|run|var/snap)/.*\\.sock(?:et)?$",
+      "^[0-7]?[0-7](?:[2367][0-7]|[0-7][2367]),[^,]+,regular file,/etc/passwd$",
+      "^[0-7]?[0-7](?:[2367][0-7]|[0-7][1-7]),[^,]+,regular file,/etc/shadow$"
+    ],
+    "baseline_excluir_regex": "^[0-7]?[0-7][0-7]0,root:root,socket,",
+    "ignorar_caixa": true,
+    "codigos_saida_aceitos": [0, 1],
+    "min_linhas_match": 1
+  },
+  "origem": "catalogo_host_base",
+  "ativo": true
+}

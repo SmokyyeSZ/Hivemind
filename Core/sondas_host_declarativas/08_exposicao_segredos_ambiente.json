@@ -1,0 +1,25 @@
+{
+  "id": "host_exposicao_segredos_ambiente",
+  "descricao": "Detecta exposicao de credenciais, chaves privadas ou tokens sensiveis em variaveis de ambiente com redacao OPSEC obrigatoria (Regra 4).",
+  "categoria_lpe": "EXPOSICAO_CREDENCIAIS",
+  "categoria_evidencia": "POSTURA_VERIFICADA",
+  "severidade": "ALTA",
+  "vetor": "segredos_expostos_ambiente",
+  "tecnica_mitre": "T1552.001",
+  "argv": ["env"],
+  "timeout_s": 3.0,
+  "criterios": {
+    "regex_evidencias": [
+      "^[A-Za-z0-9_]*(?:AWS_SECRET_ACCESS_KEY|PRIVATE_KEY|PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|CLIENT_SECRET)[A-Za-z0-9_]*=.+",
+      "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+      "\\beyJ[A-Za-z0-9_-]{6,}\\.eyJ[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]*",
+      "\\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\\b"
+    ],
+    "baseline_excluir_regex": "^(?:OLD)?PWD=",
+    "ignorar_caixa": true,
+    "codigos_saida_aceitos": [0],
+    "min_linhas_match": 1
+  },
+  "origem": "catalogo_host_base",
+  "ativo": true
+}

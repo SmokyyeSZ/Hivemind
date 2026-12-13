@@ -1,0 +1,19 @@
+{
+  "id": "host_regras_sudo_nao_interativo",
+  "descricao": "Verifica regras sudo nao-interativas de risco (NOPASSWD, SETENV, LD_PRELOAD, ALL) sem bloquear aguardando senha.",
+  "categoria_lpe": "SUDOERS",
+  "categoria_evidencia": "IMPACTO_CONFIRMADO",
+  "severidade": "CRITICA",
+  "vetor": "sudo_regras_permissivas",
+  "tecnica_mitre": "T1548.003",
+  "argv": ["sudo", "-n", "-l"],
+  "timeout_s": 3.0,
+  "criterios": {
+    "regex_evidencia": "(?:NOPASSWD|SETENV|LD_PRELOAD|env_keep|\\(ALL\\s*:\\s*ALL\\)\\s*(?:NOPASSWD:\\s*)?ALL|\\(ALL\\)\\s*(?:NOPASSWD:\\s*)?ALL|\\(root\\))",
+    "ignorar_caixa": true,
+    "codigos_saida_aceitos": [0],
+    "min_linhas_match": 1
+  },
+  "origem": "catalogo_host_base",
+  "ativo": true
+}
