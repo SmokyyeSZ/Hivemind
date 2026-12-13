@@ -28,14 +28,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
+import http.client
 import json
 import logging
 import math
 import os
 from pathlib import Path
 import re
+import socket
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+import urllib.parse
 
 try:
     from Core.policy_engine import (
@@ -75,6 +78,26 @@ MAX_REGEX_LEN: int = 280
 MAX_LINHAS_EVIDENCIA: int = 12
 MAX_CHARS_LINHA_EVIDENCIA: int = 220
 MAX_CHARS_AMOSTRA_EVIDENCIA: int = 420
+
+MAX_PASSOS_REACT_HOST_PADRAO: int = 0
+MAX_PASSOS_REACT_HOST_OPT_IN: int = 3
+MAX_PASSOS_REACT_HOST_TETO: int = 8
+TIMEOUT_TOTAL_REACT_HOST_PADRAO_S: float = 90.0
+TIMEOUT_TOTAL_REACT_HOST_MIN_S: float = 1.0
+TIMEOUT_TOTAL_REACT_HOST_MAX_S: float = 600.0
+MAX_REJEICOES_CONSECUTIVAS_REACT_HOST: int = 2
+MAX_CHARS_SAIDA_PASSO_REACT_HOST: int = 1600
+MAX_PISTAS_HOST_CONTEXTO: int = 48
+
+_RE_CAMINHO_ABSOLUTO_PISTA = re.compile(
+    r"(?<![A-Za-z0-9_.-])(/[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*)"
+)
+_RE_UNIDADE_SYSTEMD_PISTA = re.compile(
+    r"(?<![A-Za-z0-9._@-])([A-Za-z0-9._@-]{2,80}\.(?:service|timer|socket))\b"
+)
+_RE_LINHA_LS_LONGA = re.compile(
+    r"^[bcdlps-][rwxstST-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\S+\s+.*?\s+([A-Za-z0-9._@+-]+)(?:\s+->\s+.*)?$"
+)
 
 SEVERIDADES_HOST_PERMITIDAS: Tuple[str, ...] = ("CRITICA", "ALTA", "MEDIA", "BAIXA", "INFO")
 CATEGORIAS_EVIDENCIA_HOST_PERMITIDAS: Tuple[str, ...] = (
@@ -1262,13 +1285,14 @@ class ResultadoMotorHostDeclarativo:
     erros: Tuple[str, ...]
     duracao_ms: float
     sondas_erro_conexao: int = 0
+    investigacao_react: Optional["ResultadoInvestigacaoHostReAct"] = None
 
     @property
     def total_provas_verificadas(self) -> int:
         return sum(1 for p in self.provas if p.verificada and len(p.sha256_evidencia) == 64)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "alvo": self.alvo,
             "modo_execucao": self.modo_execucao,
             "permitido_politica": bool(self.permitido_politica),
@@ -1286,10 +1310,13 @@ class ResultadoMotorHostDeclarativo:
             "erros": list(self.erros),
             "duracao_ms": round(float(self.duracao_ms), 2),
         }
+        if self.investigacao_react is not None:
+            out["investigacao_react"] = self.investigacao_react.to_dict()
+        return out
 
     def resumo_compacto(self) -> Dict[str, Any]:
         """Retorna resumo estruturado leve próprio para anexar em `PosturaInternaSnapshot`."""
-        return {
+        out: Dict[str, Any] = {
             "alvo": self.alvo,
             "modo_execucao": self.modo_execucao,
             "permitido_politica": bool(self.permitido_politica),
@@ -1305,6 +1332,288 @@ class ResultadoMotorHostDeclarativo:
             "erros": list(self.erros[:16]),
             "duracao_ms": round(float(self.duracao_ms), 2),
         }
+        if self.investigacao_react is not None:
+            out["investigacao_react"] = self.investigacao_react.resumo_compacto()
+        return out
+
+
+@dataclass(frozen=True)
+class PassoInvestigacaoHost:
+    """Registro auditável e OPSEC-redigido de uma iteração do loop ReAct investigativo no Host (ADR-046)."""
+
+    passo: int
+    acao: str  # INVESTIGAR | CONCLUIR | ERRO_LLM
+    status: str  # EXECUTADO | PROVA_CONFIRMADA | CONCLUIDO | DUPLICADA_BLOQUEADA | PISTA_NAO_ANCORADA | ESQUEMA_INVALIDO | BLOQUEADA_POLITICA | ERRO_CONEXAO_SSH | BINARIO_AUSENTE | ERRO_EXECUCAO | ERRO_LLM
+    raciocinio: str
+    objetivo: str
+    alvo_pista: str
+    comando_sanitizado: str
+    permitido_politica: bool
+    motivo_politica: str
+    executado: bool
+    returncode: Optional[int]
+    duracao_ms: float
+    amostra_saida: str
+    pistas_novas: Tuple[str, ...] = ()
+    prova_id: str = ""
+    detalhe: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "passo": int(self.passo),
+            "acao": self.acao,
+            "status": self.status,
+            "raciocinio": self.raciocinio,
+            "objetivo": self.objetivo,
+            "alvo_pista": self.alvo_pista,
+            "comando_sanitizado": self.comando_sanitizado,
+            "permitido_politica": bool(self.permitido_politica),
+            "motivo_politica": self.motivo_politica,
+            "executado": bool(self.executado),
+            "returncode": int(self.returncode) if self.returncode is not None else None,
+            "duracao_ms": round(float(self.duracao_ms), 2),
+            "amostra_saida": self.amostra_saida,
+            "pistas_novas": list(self.pistas_novas),
+            "prova_id": self.prova_id,
+            "detalhe": self.detalhe,
+        }
+
+
+@dataclass(frozen=True)
+class ResultadoInvestigacaoHostReAct:
+    """Resumo consolidado da etapa investigativa ReAct controlada no Host (ADR-046)."""
+
+    habilitado: bool
+    executado: bool
+    alvo: str
+    modo_execucao: str
+    modelo_llm: str
+    origem_modelo: str
+    max_passos: int
+    passos_executados: int
+    iteracoes_llm: int
+    processos_executados: int
+    bloqueios_politica: int
+    duplicatas_bloqueadas: int
+    pistas_nao_ancoradas: int
+    esquemas_invalidos: int
+    motivo_parada: str
+    conclusao_final: str
+    pistas_iniciais: Tuple[str, ...]
+    pistas_descobertas: Tuple[str, ...]
+    provas: Tuple[ProvaHostVerificada, ...]
+    passos: Tuple[PassoInvestigacaoHost, ...]
+    erros: Tuple[str, ...]
+    duracao_ms: float
+    timeout_llm_efetivo_s: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "habilitado": bool(self.habilitado),
+            "executado": bool(self.executado),
+            "alvo": self.alvo,
+            "modo_execucao": self.modo_execucao,
+            "modelo_llm": self.modelo_llm,
+            "origem_modelo": self.origem_modelo,
+            "max_passos": int(self.max_passos),
+            "passos_executados": int(self.passos_executados),
+            "iteracoes_llm": int(self.iteracoes_llm),
+            "processos_executados": int(self.processos_executados),
+            "bloqueios_politica": int(self.bloqueios_politica),
+            "duplicatas_bloqueadas": int(self.duplicatas_bloqueadas),
+            "pistas_nao_ancoradas": int(self.pistas_nao_ancoradas),
+            "esquemas_invalidos": int(self.esquemas_invalidos),
+            "motivo_parada": self.motivo_parada,
+            "conclusao_final": self.conclusao_final,
+            "pistas_iniciais": list(self.pistas_iniciais),
+            "pistas_descobertas": list(self.pistas_descobertas),
+            "provas": [p.to_dict() for p in self.provas],
+            "passos": [p.to_dict() for p in self.passos],
+            "erros": list(self.erros),
+            "duracao_ms": round(float(self.duracao_ms), 2),
+            "timeout_llm_efetivo_s": round(float(self.timeout_llm_efetivo_s), 2),
+        }
+
+    def resumo_compacto(self) -> Dict[str, Any]:
+        return {
+            "habilitado": bool(self.habilitado),
+            "executado": bool(self.executado),
+            "modelo_llm": self.modelo_llm,
+            "origem_modelo": self.origem_modelo,
+            "max_passos": int(self.max_passos),
+            "passos_executados": int(self.passos_executados),
+            "iteracoes_llm": int(self.iteracoes_llm),
+            "processos_executados": int(self.processos_executados),
+            "bloqueios_politica": int(self.bloqueios_politica),
+            "duplicatas_bloqueadas": int(self.duplicatas_bloqueadas),
+            "pistas_nao_ancoradas": int(self.pistas_nao_ancoradas),
+            "esquemas_invalidos": int(self.esquemas_invalidos),
+            "motivo_parada": self.motivo_parada,
+            "conclusao_final": self.conclusao_final,
+            "total_provas_investigativas": len(self.provas),
+            "pistas_descobertas": list(self.pistas_descobertas[:20]),
+            "passos": [p.to_dict() for p in self.passos[:16]],
+            "erros": list(self.erros[:10]),
+            "duracao_ms": round(float(self.duracao_ms), 2),
+            "timeout_llm_efetivo_s": round(float(self.timeout_llm_efetivo_s), 2),
+        }
+
+
+def normalizar_assinatura_argv_host(argv: Sequence[str]) -> Tuple[str, ...]:
+    """
+    Constrói assinatura canônica de `argv` para deduplicação no ciclo ReAct do Host,
+    normalizando caminhos absolutos e ordem de flags curtas equivalentes (`ls -la` == `ls -al`).
+    """
+    if not argv:
+        return ()
+    binario = str(argv[0]).strip()
+    args = [str(a).strip() for a in argv[1:]]
+    if binario in ("ls", "ss"):
+        letras: Set[str] = set()
+        outros: List[str] = []
+        for a in args:
+            if a.startswith("-") and not a.startswith("--") and len(a) >= 2:
+                letras.update(a[1:])
+            elif a.startswith("/"):
+                outros.append(os.path.normpath(a))
+            else:
+                outros.append(a)
+        flag_norm = ("-" + "".join(sorted(letras)),) if letras else ()
+        return (binario, *flag_norm, *sorted(outros))
+    norm_args = [os.path.normpath(a) if a.startswith("/") else a for a in args]
+    return (binario, *norm_args)
+
+
+def extrair_pistas_evidencias_host(
+    textos: Sequence[str],
+    *,
+    diretorio_base: str = "",
+    limite: int = MAX_PISTAS_HOST_CONTEXTO,
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """
+    Extrai pistas concretas observadas (caminhos absolutos, diretórios-pai imediatos e unidades
+    systemd `*.service`/`*.timer`/`*.socket`) exclusivamente a partir de evidências reais coletadas.
+    """
+    caminhos: List[str] = []
+    vistos_c: Set[str] = set()
+    unidades: List[str] = []
+    vistos_u: Set[str] = set()
+
+    def _add_caminho(raw_p: str) -> None:
+        p = str(raw_p or "").strip().rstrip(".,:;)]}'\"")
+        if not p.startswith("/") or len(p) < 2 or len(p) > MAX_ARG_LEN:
+            return
+        if _contem_metacaractere_shell(p) is not None or _contem_path_traversal(p):
+            return
+        norm = os.path.normpath(p)
+        if norm == "/" or norm in _CAT_CAMINHOS_SENSIVEIS_BLOQUEADOS:
+            return
+        if norm not in vistos_c and len(caminhos) < limite:
+            vistos_c.add(norm)
+            caminhos.append(norm)
+        pai = os.path.dirname(norm)
+        if (
+            pai
+            and pai != "/"
+            and pai != norm
+            and pai not in _CAT_CAMINHOS_SENSIVEIS_BLOQUEADOS
+            and pai not in vistos_c
+            and len(caminhos) < limite
+        ):
+            vistos_c.add(pai)
+            caminhos.append(pai)
+
+    def _add_unidade(raw_u: str) -> None:
+        u = str(raw_u or "").strip()
+        if not u or _contem_metacaractere_shell(u) is not None:
+            return
+        if re.fullmatch(r"[A-Za-z0-9._@:-]{3,96}", u) and u not in vistos_u and len(unidades) < limite:
+            vistos_u.add(u)
+            unidades.append(u)
+
+    dir_norm = ""
+    if diretorio_base and diretorio_base.startswith("/") and not _contem_path_traversal(diretorio_base):
+        dir_norm = os.path.normpath(diretorio_base)
+        if dir_norm != "/":
+            _add_caminho(dir_norm)
+
+    for txt in textos or ():
+        s = str(txt or "")
+        if not s:
+            continue
+        for m_c in _RE_CAMINHO_ABSOLUTO_PISTA.finditer(s):
+            _add_caminho(m_c.group(1))
+        for m_u in _RE_UNIDADE_SYSTEMD_PISTA.finditer(s):
+            _add_unidade(m_u.group(1))
+        if dir_norm and dir_norm != "/":
+            for ln in s.splitlines():
+                ln_s = ln.strip()
+                if not ln_s or ln_s.startswith("total "):
+                    continue
+                m_ls = _RE_LINHA_LS_LONGA.match(ln_s)
+                if m_ls:
+                    nome_ent = m_ls.group(1)
+                    if nome_ent not in (".", ".."):
+                        _add_caminho(os.path.join(dir_norm, nome_ent))
+                elif re.fullmatch(r"[A-Za-z0-9._@+-]{1,96}", ln_s) and ln_s not in (".", ".."):
+                    _add_caminho(os.path.join(dir_norm, ln_s))
+
+    return tuple(caminhos), tuple(unidades)
+
+
+def _validar_ancoragem_evidencia_react_host(
+    argv_ok: Tuple[str, ...],
+    *,
+    caminhos_ancorados: frozenset[str],
+    unidades_ancoradas: frozenset[str],
+    tem_evidencia_inicial: bool,
+) -> Tuple[bool, str]:
+    """
+    Exige que todo caminho absoluto ou unidade systemd investigada pelo loop ReAct do Host
+    esteja ancorado em evidências reais já coletadas na sessão (anti-alucinação / escopo).
+    """
+    binario = argv_ok[0]
+    args = argv_ok[1:]
+
+    caminhos_cmd = [os.path.normpath(a) for a in args if a.startswith("/")]
+    for cp in caminhos_cmd:
+        if cp not in caminhos_ancorados:
+            return False, f"caminho '{cp}' nao consta nas evidencias coletadas da sessao"
+
+    if binario == "systemctl" and args:
+        sub = args[0]
+        if sub in ("status", "cat", "show"):
+            unidades_cmd = [a for a in args[1:] if not a.startswith("-")]
+            if not unidades_cmd:
+                return False, f"'systemctl {sub}' exige unidade concreta observada nas evidencias"
+            for u in unidades_cmd:
+                if u not in unidades_ancoradas:
+                    return False, f"unidade systemd '{u}' nao consta nas evidencias coletadas"
+        elif not tem_evidencia_inicial:
+            return False, "sem evidencias iniciais coletadas para investigar via systemctl"
+        return True, ""
+
+    if not caminhos_cmd and not tem_evidencia_inicial:
+        return False, f"sem pistas ou evidencias iniciais para executar '{binario}'"
+    return True, ""
+
+
+def resolver_config_ollama_de_adapter(llm_adapter: Optional[Any]) -> Tuple[str, int, str]:
+    """Extrai `(host, porta, modelo_ativo)` de um adaptador LLM local quando disponível."""
+    host = "127.0.0.1"
+    porta = 11434
+    modelo = ""
+    if llm_adapter is None:
+        return host, porta, modelo
+    modelo = str(getattr(llm_adapter, "modelo", "") or "").strip()
+    ep_url = str(getattr(llm_adapter, "endpoint_url", "") or "").strip()
+    if ep_url:
+        parsed = urllib.parse.urlparse(ep_url if "://" in ep_url else f"http://{ep_url}")
+        h_p = (parsed.hostname or "").strip().lower()
+        if h_p in ("127.0.0.1", "localhost"):
+            host = "127.0.0.1"
+            porta = int(parsed.port or 11434)
+    return host, porta, modelo
 
 
 def _linha_excluida_por_baseline(linha: str, spec: SondaHostSpec, rx_base: Optional[re.Pattern[str]]) -> bool:
@@ -2088,10 +2397,21 @@ class HostProbeRunner:
         specs_explicitas: Optional[Sequence[Any]] = None,
         nythral_ml: Optional[Any] = None,
         callback_progresso: Optional[Callable[[Dict[str, Any]], None]] = None,
+        max_passos_react_host: int = MAX_PASSOS_REACT_HOST_PADRAO,
+        timeout_total_react_s: float = TIMEOUT_TOTAL_REACT_HOST_PADRAO_S,
+        timeout_llm_react_s: Optional[float] = None,
+        llm_adapter_react: Optional[Any] = None,
+        ollama_host_react: str = "127.0.0.1",
+        ollama_porta_react: int = 11434,
+        modelo_llm_react: str = "auto",
+        modelo_sessao_ativo_react: str = "",
+        evidencias_extras_react: Sequence[str] = (),
     ) -> ResultadoMotorHostDeclarativo:
         """
         Executa um catálogo de sondas declarativas de host sob governança estritamente fail-closed.
         Pré-valida a política da sessão antes de carregar/executar qualquer processo.
+        Quando `max_passos_react_host > 0`, aciona a etapa investigativa ReAct controlada
+        (`HostReactInvestigator`) sobre as evidências reais coletadas (ADR-046).
         """
         t0 = time.perf_counter()
         ny_eff = nythral_ml if nythral_ml is not None else self.nythral_ml
@@ -2162,6 +2482,7 @@ class HostProbeRunner:
         sondas_bin_ausente = 0
         sondas_erro_conexao = 0
         total_itens = len(itens_exec)
+        argvs_catalogo_exec: List[Tuple[str, ...]] = []
 
         def _emitir_prog(payload_p: Dict[str, Any]) -> None:
             if callback_progresso is None:
@@ -2229,10 +2550,14 @@ class HostProbeRunner:
             elif res_s.executada:
                 sondas_executadas += 1
                 processos_executados += 1
+                if isinstance(item, SondaHostSpec):
+                    argvs_catalogo_exec.append(tuple(item.argv))
+                elif isinstance(item, Mapping) and isinstance(item.get("argv"), (list, tuple)):
+                    argvs_catalogo_exec.append(tuple(str(x) for x in item["argv"]))
                 if res_s.confirmada and res_s.prova is not None:
                     provas.append(res_s.prova)
 
-        return ResultadoMotorHostDeclarativo(
+        res_base = ResultadoMotorHostDeclarativo(
             alvo=alvo_eff,
             modo_execucao=modo_exec,
             permitido_politica=True,
@@ -2250,6 +2575,1172 @@ class HostProbeRunner:
             duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
 
+        # Etapa investigativa ReAct controlada no Host (opt-in — ADR-046)
+        passos_react_req = 0
+        if not isinstance(max_passos_react_host, bool):
+            try:
+                passos_react_req = int(max_passos_react_host or 0)
+            except (TypeError, ValueError):
+                passos_react_req = 0
+        bloqueio_total_cat = (
+            len(itens_exec) > 0
+            and processos_executados == 0
+            and sondas_bloqueadas > 0
+            and sondas_bin_ausente == 0
+        )
+        erro_ssh_total_cat = sondas_erro_conexao > 0 and sondas_executadas == 0 and len(provas) == 0
+
+        if passos_react_req > 0 and not bloqueio_total_cat and not erro_ssh_total_cat:
+            h_ol, p_ol, mod_adp = resolver_config_ollama_de_adapter(llm_adapter_react)
+            host_react_eff = ollama_host_react if ollama_host_react != "127.0.0.1" else h_ol
+            porta_react_eff = ollama_porta_react if ollama_porta_react != 11434 else p_ol
+            mod_sess_eff = str(modelo_sessao_ativo_react or mod_adp or "").strip()
+            investigador = HostReactInvestigator(
+                self,
+                llm_adapter=llm_adapter_react,
+                ollama_host=host_react_eff,
+                ollama_porta=porta_react_eff,
+                modelo=modelo_llm_react,
+                modelo_sessao_ativo=mod_sess_eff,
+                timeout_llm_s=timeout_llm_react_s,
+            )
+            res_react = investigador.investigar(
+                res_base,
+                alvo_recurso=alvo_recurso,
+                porta=porta,
+                ssh_config=ssh_config,
+                max_passos=passos_react_req,
+                timeout_total_s=timeout_total_react_s,
+                callback_progresso=callback_progresso,
+                nythral_ml=ny_eff,
+                argvs_ja_executados=argvs_catalogo_exec,
+                evidencias_extras=evidencias_extras_react,
+            )
+            provas_finais = list(provas)
+            vistos_pr: Set[Tuple[str, str]] = {
+                (p.sonda_id, p.sha256_evidencia) for p in provas_finais
+            }
+            for pr_r in res_react.provas:
+                ch_r = (pr_r.sonda_id, pr_r.sha256_evidencia)
+                if ch_r not in vistos_pr:
+                    vistos_pr.add(ch_r)
+                    provas_finais.append(pr_r)
+            erros_finais = list(erros_gerais)
+            for err_r in res_react.erros:
+                if err_r not in erros_finais:
+                    erros_finais.append(err_r)
+            return ResultadoMotorHostDeclarativo(
+                alvo=alvo_eff,
+                modo_execucao=modo_exec,
+                permitido_politica=True,
+                motivo_politica=mot_sessao,
+                provas=tuple(provas_finais),
+                resultados_sondas=tuple(resultados),
+                sondas_carregadas=len(itens_exec),
+                sondas_executadas=sondas_executadas,
+                processos_executados=processos_executados + int(res_react.processos_executados),
+                sondas_bloqueadas_politica=sondas_bloqueadas + int(res_react.bloqueios_politica),
+                sondas_binario_ausente=sondas_bin_ausente,
+                sondas_erro_conexao=sondas_erro_conexao,
+                esquemas_invalidos=esquemas_invalidos + int(res_react.esquemas_invalidos),
+                erros=tuple(erros_finais),
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                investigacao_react=res_react,
+            )
+
+        return res_base
+
+
+class HostReactInvestigator:
+    """
+    Loop investigativo ReAct controlado para auditoria de postura de Host (ADR-046).
+
+    Invariantes de segurança e engenharia:
+    - Estritamente guiado por LLM ativo (adaptador ou Ollama local) — zero heurísticas `if/else`
+      fingindo cognição quando o modelo está indisponível.
+    - Fail-closed sob `PolicyEngine`: toda ação respeita escopo, política e cota; qualquer veto
+      do `PolicyEngine` encerra imediatamente com `0` execuções fora da política.
+    - Comandos validados exclusivamente via `validar_argv_sonda_host()` (`BINARIOS_HOST_ALLOWLIST`
+      somente leitura, zero `shell=True`) e ancorados nas evidências reais já coletadas.
+    - Deduplicação canônica de comandos, limite rígido de passos/tempo, parada antecipada sem pistas
+      úteis, redação OPSEC (Regra 4) e tratamento seguro de `returncode=None`.
+    """
+
+    _SYSTEM_PROMPT_REACT_HOST: str = (
+        "Auditor de configuracao e postura Linux somente leitura (HIVEMIND Host ReAct). "
+        "Analise exclusivamente as evidencias reais em <EVIDENCIA_HOST_NAO_CONFIAVEL> e decida "
+        "o proximo passo de inspecao somente leitura usando APENAS comandos em lista argv da "
+        "allowlist (cat, stat, ls, find, systemctl, ps, ss, getcap, id, uname, crontab, env, sudo -n -l) "
+        "sobre caminhos ou unidades ja observados nas evidencias, sem repetir comandos ja executados. "
+        "Nunca sugira escrita, alteracao de arquivos, shell ou caminhos inventados. "
+        "Quando nao houver mais pistas uteis a verificar, responda com acao='CONCLUIR'. "
+        "Responda EXCLUSIVAMENTE um objeto JSON compacto em 1 linha com as chaves: "
+        '{"acao":"INVESTIGAR"|"CONCLUIR","raciocinio":"...","objetivo":"...",'
+        '"argv":["cat","/caminho/observado"],"alvo_pista":"/caminho/observado",'
+        '"categoria_lpe":"POSTURA_SISTEMA","severidade":"MEDIA","tecnica_mitre":"T1053.003",'
+        '"confirmar_prova":false,"conclusao_final":""}.'
+    )
+
+    def __init__(
+        self,
+        runner: HostProbeRunner,
+        *,
+        llm_adapter: Optional[Any] = None,
+        ollama_host: str = "127.0.0.1",
+        ollama_porta: int = 11434,
+        modelo: str = "auto",
+        modelo_fallback: str = "qwen2.5-coder:3b",
+        modelo_sessao_ativo: str = "",
+        keep_alive: str = "10m",
+        timeout_llm_s: Optional[float] = None,
+    ) -> None:
+        self.runner = runner
+        self.llm_adapter = llm_adapter
+        self.ollama_host = str(ollama_host or "127.0.0.1").strip() or "127.0.0.1"
+        self.ollama_porta = int(ollama_porta or 11434)
+        self.modelo_fallback = str(modelo_fallback or "qwen2.5-coder:3b").strip()
+        self.modelo_sessao_ativo = str(modelo_sessao_ativo or "").strip()
+        self.keep_alive = str(keep_alive or "10m").strip()
+        self.timeout_llm_s = timeout_llm_s
+        mod_in = str(modelo or "").strip()
+        self._auto_modelo = bool(not mod_in or mod_in.lower() == "auto")
+        self.modelo = mod_in if not self._auto_modelo else self.modelo_fallback
+        self.origem_modelo: str = "explicito" if not self._auto_modelo else "pendente"
+
+    def _resolver_timeout_llm_s(self) -> float:
+        try:
+            from Core.validacao_controlada import resolver_timeout_sintetizador_s
+        except ImportError:
+            from validacao_controlada import resolver_timeout_sintetizador_s  # type: ignore
+
+        to_eff, _ = resolver_timeout_sintetizador_s(
+            timeout_explicito=self.timeout_llm_s,
+            modo_profundo=False,
+        )
+        return float(to_eff)
+
+    def _resolver_modelo_efetivo(self) -> str:
+        if self.llm_adapter is not None and hasattr(self.llm_adapter, "planejar_passo_cognitivo"):
+            mod_adp = str(getattr(self.llm_adapter, "modelo", "") or "").strip()
+            if mod_adp:
+                self.modelo = mod_adp
+                self.origem_modelo = "llm_adapter"
+                return self.modelo
+        if not self._auto_modelo and self.origem_modelo != "pendente":
+            return self.modelo
+        try:
+            from Core.validacao_controlada import selecionar_modelo_leve_ollama
+        except ImportError:
+            from validacao_controlada import selecionar_modelo_leve_ollama  # type: ignore
+
+        escolhido, origem = selecionar_modelo_leve_ollama(
+            self.ollama_host,
+            self.ollama_porta,
+            modelo_sessao_ativo=self.modelo_sessao_ativo,
+            consultar_api_ps=True,
+            modelo_fallback=self.modelo_fallback,
+        )
+        self.modelo = escolhido
+        self.origem_modelo = origem
+        self._auto_modelo = False
+        return self.modelo
+
+    def _consultar_llm(
+        self,
+        mensagens: Sequence[Mapping[str, str]],
+        *,
+        timeout_s: float,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        if self.llm_adapter is not None and hasattr(self.llm_adapter, "planejar_passo_cognitivo"):
+            self._resolver_modelo_efetivo()
+            try:
+                obj_raw = self.llm_adapter.planejar_passo_cognitivo(
+                    system_prompt=self._SYSTEM_PROMPT_REACT_HOST,
+                    mensagens=[dict(m) for m in mensagens],
+                    timeout_s=max(0.2, float(timeout_s)),
+                    num_predict_override=420,
+                    temperature_override=0.1,
+                )
+                if isinstance(obj_raw, Mapping):
+                    return dict(obj_raw), None
+                return None, "LLM nao retornou objeto JSON valido"
+            except (RuntimeError, ValueError, OSError, TypeError) as exc_adp:
+                return None, redigir_evidencia_host_opsec(str(exc_adp), limite=180, colapsar_linhas=True)
+
+        conn: Optional[http.client.HTTPConnection] = None
+        modelo_eff = self._resolver_modelo_efetivo()
+        msgs_env = [{"role": "system", "content": self._SYSTEM_PROMPT_REACT_HOST}] + [
+            dict(m) for m in mensagens
+        ]
+        try:
+            payload = json.dumps(
+                {
+                    "model": modelo_eff,
+                    "stream": False,
+                    "format": "json",
+                    "keep_alive": self.keep_alive,
+                    "messages": msgs_env,
+                    "options": {"temperature": 0.1, "num_predict": 420},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            conn = http.client.HTTPConnection(
+                self.ollama_host,
+                self.ollama_porta,
+                timeout=max(0.2, float(timeout_s)),
+            )
+            conn.request(
+                "POST",
+                "/api/chat",
+                body=payload,
+                headers={"Content-Type": "application/json", "Connection": "close"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read(65536).decode("utf-8", errors="replace")
+            if resp.status != 200 or not raw:
+                return None, f"Ollama HTTP {resp.status}"
+            env_js = json.loads(raw)
+            conteudo = str((env_js.get("message") or {}).get("content") or "").strip()
+            if not conteudo:
+                return None, "Resposta vazia do Ollama"
+            obj = json.loads(conteudo)
+            if not isinstance(obj, dict):
+                return None, "Payload JSON do Ollama nao e objeto"
+            return obj, None
+        except (TimeoutError, socket.timeout):
+            return None, f"timeout apos {float(timeout_s):.2f}s"
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_ol:
+            return None, redigir_evidencia_host_opsec(str(exc_ol), limite=180, colapsar_linhas=True)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError as exc_c:
+                    logger.debug("[HOST-REACT] Fechamento conexao Ollama ignorado: %s", exc_c)
+
+    def _verificar_politica_acao(
+        self,
+        *,
+        alvo_eff: str,
+        porta_eff: Optional[int],
+        argv_ok: Tuple[str, ...],
+        ssh_config: Optional[Any],
+        passo_num: int,
+    ) -> Tuple[bool, str, Optional[Any], Optional[Any]]:
+        ferr_exec = "ssh" if ssh_config is not None else argv_ok[0]
+        ok_r, mot_r, dec_r = self.runner._avaliar_politica(
+            alvo_recurso=alvo_eff,
+            ferramenta=self.runner.nome_ferramenta,
+            porta=porta_eff,
+            consumir_cota=False,
+            acao_auditoria="INVESTIGACAO_HOST_REACT_BLOQUEADA",
+            origem=f"HostReactInvestigator.passo_{passo_num}:runner",
+        )
+        if not ok_r:
+            return False, mot_r, dec_r, None
+
+        ok_b, mot_b, dec_b = self.runner._avaliar_politica(
+            alvo_recurso=alvo_eff,
+            ferramenta=ferr_exec,
+            porta=porta_eff,
+            consumir_cota=False,
+            acao_auditoria="INVESTIGACAO_HOST_REACT_BLOQUEADA",
+            origem=f"HostReactInvestigator.passo_{passo_num}:binario",
+        )
+        if not ok_b:
+            return False, mot_b, dec_r, dec_b
+
+        # Em modo SSH, respeita também regras DENY explícitas sobre o binário remoto solicitado
+        if ssh_config is not None and self.runner.policy_engine is not None:
+            av_fn = getattr(self.runner.policy_engine, "avaliar", None)
+            if callable(av_fn):
+                try:
+                    dec_rem = av_fn(
+                        alvo=alvo_eff,
+                        ferramenta=argv_ok[0],
+                        porta=porta_eff,
+                        modo="cli",
+                        consumir_cota=False,
+                    )
+                    ef_rem = str(getattr(getattr(dec_rem, "efeito_aplicado", ""), "value", getattr(dec_rem, "efeito_aplicado", ""))).upper()
+                    mot_rem = str(getattr(dec_rem, "motivo", "") or "")
+                    if ef_rem == "DENY" and not mot_rem.startswith("FORA_DO_ESCOPO_ALLOW_ATIVO"):
+                        reg_aud = getattr(self.runner.policy_engine, "registrar_auditoria", None)
+                        if callable(reg_aud):
+                            reg_aud(
+                                "INVESTIGACAO_HOST_REACT_BLOQUEADA",
+                                {
+                                    "alvo": alvo_eff,
+                                    "ferramenta": argv_ok[0],
+                                    "motivo": mot_rem or "NEGADO_POR_REGRA",
+                                    "origem": f"HostReactInvestigator.passo_{passo_num}:binario_remoto",
+                                },
+                            )
+                        return False, mot_rem or "NEGADO_POR_REGRA", dec_r, dec_rem
+                except Exception as exc_rem:
+                    mot_ex = f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc_rem).__name__}"
+                    return False, mot_ex, dec_r, None
+
+        return True, mot_b, dec_r, dec_b
+
+    def _executar_argv_governado(
+        self,
+        argv_ok: Tuple[str, ...],
+        *,
+        alvo_eff: str,
+        porta_eff: Optional[int],
+        ssh_config: Optional[Any],
+        dec_runner: Optional[Any],
+        dec_bin: Optional[Any],
+        passo_num: int,
+    ) -> Tuple[Optional[ResultadoExecucaoTerminal], Optional[str], Optional[str]]:
+        """Executa `argv_ok` validado via `TerminalToolHarness` ou SSH governado com cota única."""
+        ferr_exec = "ssh" if ssh_config is not None else argv_ok[0]
+        ask_dir: Optional[str] = None
+        env_exec: Optional[Dict[str, str]] = None
+        argv_exec: Tuple[str, ...] = argv_ok
+        timeout_exec = float(self.runner.timeout_padrao_s)
+
+        try:
+            if ssh_config is not None:
+                conector = self.runner.conector_ssh
+                montar_fn = getattr(conector, "montar_argv_ssh_comando_validado", None)
+                if conector is None or not callable(montar_fn):
+                    return None, "TRANSPORTE_SSH_INDISPONIVEL", "ConectorInternoServidor indisponivel para SSH."
+                argv_exec = tuple(montar_fn(ssh_config, argv_ok))
+                timeout_exec = max(timeout_exec, float(getattr(ssh_config, "connect_timeout_s", 5)) + 2.0)
+                resolver_pw = getattr(conector, "_resolver_senha_ssh", None)
+                criar_ask = getattr(conector, "_criar_askpass_efemero", None)
+                if callable(resolver_pw) and callable(criar_ask):
+                    senha_eff = resolver_pw(ssh_config)
+                    if senha_eff is not None:
+                        ask_dir, ask_script = criar_ask(senha_eff)
+                        env_exec = {
+                            "SSH_ASKPASS": ask_script,
+                            "SSH_ASKPASS_REQUIRE": "force",
+                            "DISPLAY": "hivemind:0",
+                        }
+
+            consumir_no_harness = True
+            regra_r = getattr(dec_runner, "regra_aplicada", None)
+            regra_b = getattr(dec_bin, "regra_aplicada", None)
+            rate_r = int(getattr(dec_runner, "rate_limit_efetivo", 0) or 0)
+            rate_b = int(getattr(dec_bin, "rate_limit_efetivo", 0) or 0)
+            if regra_r != regra_b and rate_r > 0 and rate_b == 0:
+                ok_c, mot_c, _ = self.runner._avaliar_politica(
+                    alvo_recurso=alvo_eff,
+                    ferramenta=self.runner.nome_ferramenta,
+                    porta=porta_eff,
+                    consumir_cota=True,
+                    acao_auditoria="INVESTIGACAO_HOST_REACT_BLOQUEADA",
+                    origem=f"HostReactInvestigator.passo_{passo_num}:cota_runner",
+                )
+                if not ok_c:
+                    return None, mot_c, f"Cota excedida ({self.runner.nome_ferramenta}): {mot_c}"
+                consumir_no_harness = False
+
+            harness = self.runner._obter_harness()
+            res_term = harness.executar_comando(
+                argv_exec,
+                timeout_s=timeout_exec,
+                env_extra=env_exec,
+                alvo_recurso=alvo_eff,
+                porta=porta_eff,
+                consumir_cota=consumir_no_harness,
+                ferramenta_politica=ferr_exec,
+                modo_politica="cli",
+            )
+            return res_term, None, None
+        except ValueError as exc_v:
+            return None, "VALIDACAO_TRANSPORTE_REJEITADA", redigir_evidencia_host_opsec(
+                str(exc_v), limite=200, colapsar_linhas=True
+            )
+        finally:
+            if ask_dir is not None and self.runner.conector_ssh is not None:
+                limpar_ask = getattr(self.runner.conector_ssh, "_limpar_askpass_efemero", None)
+                if callable(limpar_ask):
+                    limpar_ask(ask_dir)
+
+    def investigar(
+        self,
+        resultado_base: ResultadoMotorHostDeclarativo,
+        *,
+        alvo_recurso: str = "local",
+        porta: Optional[int] = None,
+        ssh_config: Optional[Any] = None,
+        max_passos: int = MAX_PASSOS_REACT_HOST_OPT_IN,
+        timeout_total_s: float = TIMEOUT_TOTAL_REACT_HOST_PADRAO_S,
+        callback_progresso: Optional[Callable[[Dict[str, Any]], None]] = None,
+        nythral_ml: Optional[Any] = None,
+        argvs_ja_executados: Sequence[Sequence[str]] = (),
+        evidencias_extras: Sequence[str] = (),
+    ) -> ResultadoInvestigacaoHostReAct:
+        """
+        Executa o ciclo investigativo ReAct controlado sobre as evidências coletadas pelas sondas
+        iniciais, respeitando orçamento de passos/tempo, deduplicação e `PolicyEngine` fail-closed.
+        """
+        t0 = time.perf_counter()
+        ny_eff = nythral_ml if nythral_ml is not None else self.runner.nythral_ml
+        modo_exec = "SSH_BATCHMODE" if ssh_config is not None else "LOCAL_OS"
+
+        porta_eff: Optional[int] = porta
+        alvo_eff = str(alvo_recurso or resultado_base.alvo or "local").strip() or "local"
+        if ssh_config is not None:
+            if porta_eff is None:
+                porta_eff = getattr(ssh_config, "porta", 22)
+            host_ssh = str(getattr(ssh_config, "host", "") or "").strip()
+            usr_ssh = str(getattr(ssh_config, "usuario", "") or "").strip()
+            if host_ssh:
+                alvo_eff = (
+                    f"{usr_ssh}@{host_ssh}:{porta_eff}" if usr_ssh else f"{host_ssh}:{porta_eff}"
+                )
+
+        if isinstance(max_passos, bool) or int(max_passos or 0) <= 0:
+            return ResultadoInvestigacaoHostReAct(
+                habilitado=False,
+                executado=False,
+                alvo=alvo_eff,
+                modo_execucao=modo_exec,
+                modelo_llm="",
+                origem_modelo="",
+                max_passos=0,
+                passos_executados=0,
+                iteracoes_llm=0,
+                processos_executados=0,
+                bloqueios_politica=0,
+                duplicatas_bloqueadas=0,
+                pistas_nao_ancoradas=0,
+                esquemas_invalidos=0,
+                motivo_parada="DESATIVADO",
+                conclusao_final="",
+                pistas_iniciais=(),
+                pistas_descobertas=(),
+                provas=(),
+                passos=(),
+                erros=(),
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timeout_llm_efetivo_s=0.0,
+            )
+
+        max_passos_eff = max(1, min(MAX_PASSOS_REACT_HOST_TETO, int(max_passos)))
+        to_total_raw = (
+            TIMEOUT_TOTAL_REACT_HOST_PADRAO_S
+            if isinstance(timeout_total_s, bool)
+            else float(timeout_total_s or TIMEOUT_TOTAL_REACT_HOST_PADRAO_S)
+        )
+        if not math.isfinite(to_total_raw) or to_total_raw <= 0.0:
+            to_total_raw = TIMEOUT_TOTAL_REACT_HOST_PADRAO_S
+        timeout_total_eff = max(
+            TIMEOUT_TOTAL_REACT_HOST_MIN_S,
+            min(TIMEOUT_TOTAL_REACT_HOST_MAX_S, to_total_raw),
+        )
+        timeout_llm_eff = self._resolver_timeout_llm_s()
+
+        def _emitir_prog(ev_p: Dict[str, Any]) -> None:
+            if callback_progresso is None:
+                return
+            try:
+                callback_progresso(ev_p)
+            except Exception as exc_cb:
+                logger.debug("[HOST-REACT] Callback de progresso ignorado: %s", exc_cb)
+
+        # Portão fail-closed de entrada ANTES de chamar o LLM ou executar qualquer comando
+        ok_ent, mot_ent, _ = self.runner._avaliar_politica(
+            alvo_recurso=alvo_eff,
+            ferramenta=self.runner.nome_ferramenta,
+            porta=porta_eff,
+            consumir_cota=False,
+            acao_auditoria="INVESTIGACAO_HOST_REACT_BLOQUEADA",
+            origem="HostReactInvestigator.investigar",
+        )
+        if not ok_ent:
+            return ResultadoInvestigacaoHostReAct(
+                habilitado=True,
+                executado=False,
+                alvo=alvo_eff,
+                modo_execucao=modo_exec,
+                modelo_llm="",
+                origem_modelo="",
+                max_passos=max_passos_eff,
+                passos_executados=0,
+                iteracoes_llm=0,
+                processos_executados=0,
+                bloqueios_politica=1,
+                duplicatas_bloqueadas=0,
+                pistas_nao_ancoradas=0,
+                esquemas_invalidos=0,
+                motivo_parada="BLOQUEADO_POLITICA",
+                conclusao_final="",
+                pistas_iniciais=(),
+                pistas_descobertas=(),
+                provas=(),
+                passos=(),
+                erros=(f"Investigacao ReAct no Host vetada pelo PolicyEngine: {mot_ent}",),
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timeout_llm_efetivo_s=timeout_llm_eff,
+            )
+
+        # Coleta evidências iniciais reais e pré-popula deduplicação com comandos do catálogo
+        textos_evidencia: List[str] = []
+        resumos_provas_iniciais: List[str] = []
+        assinaturas_executadas: Set[Tuple[str, ...]] = set()
+        for argv_cat in argvs_ja_executados or ():
+            if argv_cat:
+                assinaturas_executadas.add(normalizar_assinatura_argv_host(argv_cat))
+
+        for pv in resultado_base.provas:
+            textos_evidencia.append(pv.amostra_evidencia)
+            textos_evidencia.extend(pv.linhas_evidencia)
+            resumos_provas_iniciais.append(
+                f"[{pv.severidade}] {pv.sonda_id} ({pv.categoria_lpe}): "
+                f"{redigir_evidencia_host_opsec(pv.amostra_evidencia, limite=180, colapsar_linhas=True)}"
+            )
+            toks_cmd = [t for t in str(pv.comando_sanitizado or "").split() if t]
+            if toks_cmd:
+                assinaturas_executadas.add(normalizar_assinatura_argv_host(toks_cmd))
+
+        for rs in resultado_base.resultados_sondas:
+            if rs.executada and rs.detalhe:
+                textos_evidencia.append(rs.detalhe)
+
+        for ex_txt in evidencias_extras or ():
+            if ex_txt:
+                textos_evidencia.append(str(ex_txt))
+
+        caminhos_ini, unidades_ini = extrair_pistas_evidencias_host(textos_evidencia)
+        caminhos_set: Set[str] = set(caminhos_ini)
+        unidades_set: Set[str] = set(unidades_ini)
+        pistas_iniciais = tuple(list(caminhos_ini) + list(unidades_ini))
+        pistas_descobertas: List[str] = []
+        tem_evidencia_inicial = bool(pistas_iniciais or resultado_base.provas or evidencias_extras)
+
+        if not tem_evidencia_inicial:
+            return ResultadoInvestigacaoHostReAct(
+                habilitado=True,
+                executado=False,
+                alvo=alvo_eff,
+                modo_execucao=modo_exec,
+                modelo_llm="",
+                origem_modelo="",
+                max_passos=max_passos_eff,
+                passos_executados=0,
+                iteracoes_llm=0,
+                processos_executados=0,
+                bloqueios_politica=0,
+                duplicatas_bloqueadas=0,
+                pistas_nao_ancoradas=0,
+                esquemas_invalidos=0,
+                motivo_parada="SEM_PISTAS_UTEIS",
+                conclusao_final="Nenhuma pista ou evidencia inicial elegivel para investigacao complementar.",
+                pistas_iniciais=(),
+                pistas_descobertas=(),
+                provas=(),
+                passos=(),
+                erros=(),
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timeout_llm_efetivo_s=timeout_llm_eff,
+            )
+
+        _emitir_prog({
+            "evento": "react_inicio",
+            "alvo": alvo_eff,
+            "modo": modo_exec,
+            "max_passos": max_passos_eff,
+            "pistas_iniciais": len(pistas_iniciais),
+        })
+
+        contexto_inicial_json = json.dumps(
+            {
+                "alvo": alvo_eff,
+                "modo": modo_exec,
+                "max_passos": max_passos_eff,
+                "provas_declarativas": resumos_provas_iniciais[:12],
+                "caminhos_observados": sorted(caminhos_set)[:24],
+                "unidades_observadas": sorted(unidades_set)[:12],
+                "binarios_permitidos": sorted(BINARIOS_HOST_ALLOWLIST),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        mensagens: List[Dict[str, str]] = [
+            {
+                "role": "user",
+                "content": (
+                    "Contexto real inicial da auditoria de host:\n"
+                    "<EVIDENCIA_HOST_NAO_CONFIAVEL>\n"
+                    f"{contexto_inicial_json}\n"
+                    "</EVIDENCIA_HOST_NAO_CONFIAVEL>\n"
+                    "Decida o passo 1 (INVESTIGAR uma pista relevante ainda nao verificada ou CONCLUIR)."
+                ),
+            }
+        ]
+
+        passos_reg: List[PassoInvestigacaoHost] = []
+        provas_novas: List[ProvaHostVerificada] = []
+        erros_react: List[str] = []
+        passos_executados = 0
+        iteracoes_llm = 0
+        processos_executados = 0
+        bloqueios_politica = 0
+        duplicatas_bloqueadas = 0
+        pistas_nao_ancoradas = 0
+        esquemas_invalidos = 0
+        rejeicoes_consecutivas = 0
+        motivo_parada = "ORCAMENTO_PASSOS"
+        conclusao_final = ""
+        max_iter_total = max_passos_eff + MAX_REJEICOES_CONSECUTIVAS_REACT_HOST + 2
+
+        while passos_executados < max_passos_eff and iteracoes_llm < max_iter_total:
+            decorrido_s = time.perf_counter() - t0
+            restante_s = timeout_total_eff - decorrido_s
+            if restante_s <= 0.05:
+                motivo_parada = "ORCAMENTO_TEMPO"
+                break
+
+            iteracoes_llm += 1
+            to_chamada_llm = min(timeout_llm_eff, max(0.25, restante_s))
+            t_passo = time.perf_counter()
+            obj_llm, err_llm = self._consultar_llm(mensagens, timeout_s=to_chamada_llm)
+            if obj_llm is None:
+                det_err_llm = err_llm or "LLM indisponivel"
+                erros_react.append(f"[react_host:iter_{iteracoes_llm}] {det_err_llm}")
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="ERRO_LLM",
+                        status="ERRO_LLM",
+                        raciocinio="",
+                        objetivo="",
+                        alvo_pista="",
+                        comando_sanitizado="",
+                        permitido_politica=True,
+                        motivo_politica="",
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
+                        amostra_saida="",
+                        detalhe=det_err_llm,
+                    )
+                )
+                motivo_parada = "LLM_INDISPONIVEL" if passos_executados == 0 else "ERRO_LLM"
+                break
+
+            acao_raw = str(obj_llm.get("acao") or obj_llm.get("action") or "").strip().upper()
+            raciocinio = redigir_evidencia_host_opsec(
+                str(obj_llm.get("raciocinio") or obj_llm.get("thought") or ""),
+                limite=200,
+                colapsar_linhas=True,
+            )
+            objetivo = redigir_evidencia_host_opsec(
+                str(obj_llm.get("objetivo") or ""),
+                limite=160,
+                colapsar_linhas=True,
+            )
+            alvo_pista = redigir_evidencia_host_opsec(
+                str(obj_llm.get("alvo_pista") or ""),
+                limite=160,
+                colapsar_linhas=True,
+            )
+
+            if acao_raw in ("CONCLUIR", "FINALIZAR", "DONE", "STOP"):
+                conclusao_final = redigir_evidencia_host_opsec(
+                    str(obj_llm.get("conclusao_final") or raciocinio or "Investigacao concluida."),
+                    limite=320,
+                    colapsar_linhas=True,
+                )
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="CONCLUIR",
+                        status="CONCLUIDO",
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado="",
+                        permitido_politica=True,
+                        motivo_politica="CONCLUIDO",
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
+                        amostra_saida="",
+                        detalhe=conclusao_final,
+                    )
+                )
+                _emitir_prog({
+                    "evento": "react_passo",
+                    "passo": passos_executados,
+                    "max_passos": max_passos_eff,
+                    "status": "CONCLUIDO",
+                    "comando": "",
+                    "returncode": None,
+                    "duracao_ms": round((time.perf_counter() - t_passo) * 1000.0, 2),
+                })
+                motivo_parada = "CONCLUIDO_LLM"
+                break
+
+            if acao_raw != "INVESTIGAR":
+                esquemas_invalidos += 1
+                rejeicoes_consecutivas += 1
+                det_inv = f"acao invalida '{acao_raw or '(vazia)'}'; use INVESTIGAR ou CONCLUIR"
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao=acao_raw or "INVALIDA",
+                        status="ESQUEMA_INVALIDO",
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado="",
+                        permitido_politica=False,
+                        motivo_politica="ESQUEMA_INVALIDO",
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
+                        amostra_saida="",
+                        detalhe=det_inv,
+                    )
+                )
+                if rejeicoes_consecutivas >= MAX_REJEICOES_CONSECUTIVAS_REACT_HOST:
+                    motivo_parada = "LIMITE_REJEICOES_CONSECUTIVAS"
+                    break
+                mensagens.append({"role": "assistant", "content": json.dumps(obj_llm, ensure_ascii=False)[:400]})
+                mensagens.append({"role": "user", "content": f"[ESQUEMA-INVALIDO] {det_inv}."})
+                continue
+
+            argv_raw = obj_llm.get("argv")
+            argv_ok, errs_argv = validar_argv_sonda_host(argv_raw)
+            if argv_ok is None:
+                esquemas_invalidos += 1
+                rejeicoes_consecutivas += 1
+                det_argv = redigir_evidencia_host_opsec("; ".join(errs_argv), limite=200, colapsar_linhas=True)
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="INVESTIGAR",
+                        status="ESQUEMA_INVALIDO",
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado="",
+                        permitido_politica=False,
+                        motivo_politica="ESQUEMA_INVALIDO",
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
+                        amostra_saida="",
+                        detalhe=det_argv,
+                    )
+                )
+                if rejeicoes_consecutivas >= MAX_REJEICOES_CONSECUTIVAS_REACT_HOST:
+                    motivo_parada = "LIMITE_REJEICOES_CONSECUTIVAS"
+                    break
+                mensagens.append({"role": "assistant", "content": json.dumps(obj_llm, ensure_ascii=False)[:400]})
+                mensagens.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[ARGV-REJEITADO] {det_argv}. Use apenas lista argv somente leitura da allowlist "
+                            "ou responda acao='CONCLUIR'."
+                        ),
+                    }
+                )
+                continue
+
+            cmd_san = redigir_evidencia_host_opsec(" ".join(argv_ok), limite=220, colapsar_linhas=True)
+            ok_anc, mot_anc = _validar_ancoragem_evidencia_react_host(
+                argv_ok,
+                caminhos_ancorados=frozenset(caminhos_set),
+                unidades_ancoradas=frozenset(unidades_set),
+                tem_evidencia_inicial=tem_evidencia_inicial,
+            )
+            if not ok_anc:
+                pistas_nao_ancoradas += 1
+                rejeicoes_consecutivas += 1
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="INVESTIGAR",
+                        status="PISTA_NAO_ANCORADA",
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado=cmd_san,
+                        permitido_politica=False,
+                        motivo_politica="PISTA_NAO_ANCORADA",
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
+                        amostra_saida="",
+                        detalhe=mot_anc,
+                    )
+                )
+                if rejeicoes_consecutivas >= MAX_REJEICOES_CONSECUTIVAS_REACT_HOST:
+                    motivo_parada = "LIMITE_REJEICOES_CONSECUTIVAS"
+                    break
+                mensagens.append({"role": "assistant", "content": json.dumps(obj_llm, ensure_ascii=False)[:400]})
+                mensagens.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[PISTA-NAO-ANCORADA] {mot_anc}. Caminhos disponiveis: "
+                            f"{sorted(caminhos_set)[:16]}. Unidades: {sorted(unidades_set)[:8]}. "
+                            "Escolha uma pista observada ou responda acao='CONCLUIR'."
+                        ),
+                    }
+                )
+                continue
+
+            sig_cmd = normalizar_assinatura_argv_host(argv_ok)
+            if sig_cmd in assinaturas_executadas:
+                duplicatas_bloqueadas += 1
+                rejeicoes_consecutivas += 1
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="INVESTIGAR",
+                        status="DUPLICADA_BLOQUEADA",
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado=cmd_san,
+                        permitido_politica=True,
+                        motivo_politica="DUPLICADA_BLOQUEADA",
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
+                        amostra_saida="",
+                        detalhe=f"Comando ja executado nesta sessao: {cmd_san}",
+                    )
+                )
+                if rejeicoes_consecutivas >= MAX_REJEICOES_CONSECUTIVAS_REACT_HOST:
+                    motivo_parada = "LIMITE_REJEICOES_CONSECUTIVAS"
+                    break
+                mensagens.append({"role": "assistant", "content": json.dumps(obj_llm, ensure_ascii=False)[:400]})
+                mensagens.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[ANTI-DUPLICATA] Comando '{cmd_san}' ja foi executado nesta sessao. "
+                            "Escolha outra pista/comando inedito ou responda acao='CONCLUIR'."
+                        ),
+                    }
+                )
+                continue
+
+            # Portão fail-closed do PolicyEngine antes de qualquer execução real
+            ok_pol, mot_pol, dec_r, dec_b = self._verificar_politica_acao(
+                alvo_eff=alvo_eff,
+                porta_eff=porta_eff,
+                argv_ok=argv_ok,
+                ssh_config=ssh_config,
+                passo_num=passos_executados + 1,
+            )
+            if not ok_pol:
+                bloqueios_politica += 1
+                erros_react.append(f"[react_host] bloqueado pelo PolicyEngine ({argv_ok[0]}): {mot_pol}")
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="INVESTIGAR",
+                        status="BLOQUEADA_POLITICA",
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado=cmd_san,
+                        permitido_politica=False,
+                        motivo_politica=mot_pol,
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=round((time.perf_counter() - t_passo) * 1000.0, 2),
+                        amostra_saida="",
+                        detalhe=f"Acao negada pelo PolicyEngine: {mot_pol}",
+                    )
+                )
+                _emitir_prog({
+                    "evento": "react_passo",
+                    "passo": passos_executados + 1,
+                    "max_passos": max_passos_eff,
+                    "status": "BLOQUEADA_POLITICA",
+                    "comando": cmd_san,
+                    "returncode": None,
+                    "duracao_ms": round((time.perf_counter() - t_passo) * 1000.0, 2),
+                })
+                motivo_parada = "BLOQUEADO_POLITICA"
+                break
+
+            res_term, mot_exec_err, det_exec_err = self._executar_argv_governado(
+                argv_ok,
+                alvo_eff=alvo_eff,
+                porta_eff=porta_eff,
+                ssh_config=ssh_config,
+                dec_runner=dec_r,
+                dec_bin=dec_b,
+                passo_num=passos_executados + 1,
+            )
+            lat_passo_ms = round((time.perf_counter() - t_passo) * 1000.0, 2)
+            if res_term is None:
+                if mot_exec_err and ("COTA" in mot_exec_err or "RATE_LIMIT" in mot_exec_err or "POLITICA" in mot_exec_err or "DENY" in mot_exec_err):
+                    bloqueios_politica += 1
+                    motivo_parada = "BLOQUEADO_POLITICA"
+                    st_e = "BLOQUEADA_POLITICA"
+                else:
+                    st_e = "ERRO_EXECUCAO"
+                erros_react.append(f"[react_host] {det_exec_err or mot_exec_err}")
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="INVESTIGAR",
+                        status=st_e,
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado=cmd_san,
+                        permitido_politica=(st_e != "BLOQUEADA_POLITICA"),
+                        motivo_politica=str(mot_exec_err or "ERRO_EXECUCAO"),
+                        executado=False,
+                        returncode=None,
+                        duracao_ms=lat_passo_ms,
+                        amostra_saida="",
+                        detalhe=str(det_exec_err or ""),
+                    )
+                )
+                if st_e == "BLOQUEADA_POLITICA":
+                    break
+                rejeicoes_consecutivas += 1
+                if rejeicoes_consecutivas >= MAX_REJEICOES_CONSECUTIVAS_REACT_HOST:
+                    motivo_parada = "LIMITE_REJEICOES_CONSECUTIVAS"
+                    break
+                continue
+
+            if getattr(res_term, "bloqueado_por_politica", False):
+                mot_h = str(getattr(res_term, "motivo_politica", "") or "NEGADO_POR_POLITICA")
+                bloqueios_politica += 1
+                erros_react.append(f"[react_host] bloqueado pelo TerminalToolHarness: {mot_h}")
+                passos_reg.append(
+                    PassoInvestigacaoHost(
+                        passo=iteracoes_llm,
+                        acao="INVESTIGAR",
+                        status="BLOQUEADA_POLITICA",
+                        raciocinio=raciocinio,
+                        objetivo=objetivo,
+                        alvo_pista=alvo_pista,
+                        comando_sanitizado=cmd_san,
+                        permitido_politica=False,
+                        motivo_politica=mot_h,
+                        executado=False,
+                        returncode=res_term.returncode,
+                        duracao_ms=lat_passo_ms,
+                        amostra_saida="",
+                        detalhe=f"Bloqueado pelo TerminalToolHarness: {mot_h}",
+                    )
+                )
+                motivo_parada = "BLOQUEADO_POLITICA"
+                break
+
+            assinaturas_executadas.add(sig_cmd)
+            rejeicoes_consecutivas = 0
+            processos_executados += 1
+            passos_executados += 1
+
+            if ssh_config is not None:
+                eh_err_ssh, _, diag_ssh = _classificar_erro_transporte_ssh(
+                    res_term,
+                    ssh_legado=bool(getattr(ssh_config, "ssh_legado", False)),
+                )
+                if eh_err_ssh:
+                    erros_react.append(f"[react_host] erro conexao SSH: {diag_ssh}")
+                    passos_reg.append(
+                        PassoInvestigacaoHost(
+                            passo=iteracoes_llm,
+                            acao="INVESTIGAR",
+                            status="ERRO_CONEXAO_SSH",
+                            raciocinio=raciocinio,
+                            objetivo=objetivo,
+                            alvo_pista=alvo_pista,
+                            comando_sanitizado=cmd_san,
+                            permitido_politica=True,
+                            motivo_politica=mot_pol,
+                            executado=True,
+                            returncode=res_term.returncode,
+                            duracao_ms=lat_passo_ms,
+                            amostra_saida="",
+                            detalhe=diag_ssh,
+                        )
+                    )
+                    motivo_parada = "ERRO_CONEXAO_SSH"
+                    break
+
+            saida_bruta = str(res_term.stdout or "")
+            erro_bruto = str(res_term.stderr or "")
+            saida_red = redigir_evidencia_host_opsec(
+                saida_bruta,
+                limite=MAX_CHARS_SAIDA_PASSO_REACT_HOST,
+                colapsar_linhas=False,
+            )
+            amostra_red = redigir_evidencia_host_opsec(
+                saida_bruta or erro_bruto,
+                limite=MAX_CHARS_AMOSTRA_EVIDENCIA,
+                colapsar_linhas=True,
+            )
+
+            dir_ls_base = ""
+            if argv_ok[0] == "ls":
+                cands_dir = [a for a in argv_ok[1:] if a.startswith("/")]
+                if len(cands_dir) == 1:
+                    dir_ls_base = cands_dir[0]
+
+            novos_c, novos_u = extrair_pistas_evidencias_host([saida_red], diretorio_base=dir_ls_base)
+            pistas_novas_passo: List[str] = []
+            for cp_n in novos_c:
+                if cp_n not in caminhos_set:
+                    caminhos_set.add(cp_n)
+                    pistas_novas_passo.append(cp_n)
+                    if cp_n not in pistas_descobertas:
+                        pistas_descobertas.append(cp_n)
+            for un_n in novos_u:
+                if un_n not in unidades_set:
+                    unidades_set.add(un_n)
+                    pistas_novas_passo.append(un_n)
+                    if un_n not in pistas_descobertas:
+                        pistas_descobertas.append(un_n)
+
+            status_passo = "EXECUTADO"
+            prova_id_passo = ""
+            if res_term.causa == CausaErroTerminal.BINARY_NOT_FOUND:
+                status_passo = "BINARIO_AUSENTE"
+            elif res_term.causa == CausaErroTerminal.TIMEOUT_OR_STALL:
+                status_passo = "ERRO_EXECUCAO"
+            elif res_term.returncode == 0 and saida_red.strip():
+                confirmar_pr = bool(obj_llm.get("confirmar_prova") or obj_llm.get("achado_confirmado"))
+                if confirmar_pr:
+                    cat_lpe_p = str(obj_llm.get("categoria_lpe") or "POSTURA_SISTEMA").strip().upper()
+                    if cat_lpe_p not in CATEGORIAS_LPE_PERMITIDAS:
+                        cat_lpe_p = "POSTURA_SISTEMA"
+                    sev_p = str(obj_llm.get("severidade") or "MEDIA").strip().upper()
+                    if sev_p not in SEVERIDADES_HOST_PERMITIDAS:
+                        sev_p = "MEDIA"
+                    mitre_p = str(obj_llm.get("tecnica_mitre") or "").strip().upper()
+                    if mitre_p and not _RE_MITRE_TECNICA.fullmatch(mitre_p):
+                        mitre_p = ""
+                    linhas_ev_p = tuple(
+                        ln.strip()[:MAX_CHARS_LINHA_EVIDENCIA]
+                        for ln in saida_red.splitlines()
+                        if ln.strip()
+                    )[:MAX_LINHAS_EVIDENCIA]
+                    if linhas_ev_p:
+                        spec_dyn = SondaHostSpec(
+                            id=f"host_react_p{passos_executados}_{argv_ok[0]}",
+                            descricao=objetivo or f"Inspecao investigativa ReAct ({argv_ok[0]})",
+                            categoria_lpe=cat_lpe_p,
+                            categoria_evidencia="POSTURA_VERIFICADA",
+                            severidade=sev_p,
+                            vetor=f"react_host_{argv_ok[0]}",
+                            tecnica_mitre=mitre_p,
+                            argv=argv_ok,
+                            origem="react_host",
+                        )
+                        prova_p = _construir_prova_host(
+                            spec_dyn,
+                            alvo=alvo_eff,
+                            modo_execucao=modo_exec,
+                            returncode=0,
+                            linhas_evidencia_redigidas=linhas_ev_p,
+                            total_matches=len(linhas_ev_p),
+                            comando_executado=argv_ok,
+                        )
+                        provas_novas.append(prova_p)
+                        prova_id_passo = prova_p.prova_id
+                        status_passo = "PROVA_CONFIRMADA"
+                        _notificar_nythral_sonda_host(
+                            ny_eff,
+                            sonda_id=spec_dyn.id,
+                            categoria_lpe=cat_lpe_p,
+                            prova_confirmada=True,
+                        )
+
+            passos_reg.append(
+                PassoInvestigacaoHost(
+                    passo=iteracoes_llm,
+                    acao="INVESTIGAR",
+                    status=status_passo,
+                    raciocinio=raciocinio,
+                    objetivo=objetivo,
+                    alvo_pista=alvo_pista,
+                    comando_sanitizado=cmd_san,
+                    permitido_politica=True,
+                    motivo_politica=mot_pol,
+                    executado=True,
+                    returncode=res_term.returncode,
+                    duracao_ms=lat_passo_ms,
+                    amostra_saida=amostra_red,
+                    pistas_novas=tuple(pistas_novas_passo[:12]),
+                    prova_id=prova_id_passo,
+                    detalhe=f"rc={res_term.returncode} causa={res_term.causa.value}",
+                )
+            )
+            _emitir_prog({
+                "evento": "react_passo",
+                "passo": passos_executados,
+                "max_passos": max_passos_eff,
+                "status": status_passo,
+                "comando": cmd_san,
+                "returncode": res_term.returncode,
+                "duracao_ms": lat_passo_ms,
+            })
+
+            mensagens.append({"role": "assistant", "content": json.dumps(obj_llm, ensure_ascii=False)[:400]})
+            mensagens.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Resultado do passo {passos_executados}/{max_passos_eff} "
+                        f"(cmd='{cmd_san}', rc={res_term.returncode}, status={status_passo}):\n"
+                        "<EVIDENCIA_HOST_NAO_CONFIAVEL>\n"
+                        f"{saida_red or amostra_red or '(sem saida)'}\n"
+                        "</EVIDENCIA_HOST_NAO_CONFIAVEL>\n"
+                        f"Pistas novas descobertas: {pistas_novas_passo[:10]}.\n"
+                        "Decida o proximo passo inedito ou responda acao='CONCLUIR'."
+                    ),
+                }
+            )
+
+        res_final_react = ResultadoInvestigacaoHostReAct(
+            habilitado=True,
+            executado=(passos_executados > 0),
+            alvo=alvo_eff,
+            modo_execucao=modo_exec,
+            modelo_llm=str(self.modelo or ""),
+            origem_modelo=str(self.origem_modelo or ""),
+            max_passos=max_passos_eff,
+            passos_executados=passos_executados,
+            iteracoes_llm=iteracoes_llm,
+            processos_executados=processos_executados,
+            bloqueios_politica=bloqueios_politica,
+            duplicatas_bloqueadas=duplicatas_bloqueadas,
+            pistas_nao_ancoradas=pistas_nao_ancoradas,
+            esquemas_invalidos=esquemas_invalidos,
+            motivo_parada=motivo_parada,
+            conclusao_final=conclusao_final,
+            pistas_iniciais=pistas_iniciais[:MAX_PISTAS_HOST_CONTEXTO],
+            pistas_descobertas=tuple(pistas_descobertas[:MAX_PISTAS_HOST_CONTEXTO]),
+            provas=tuple(provas_novas),
+            passos=tuple(passos_reg),
+            erros=tuple(erros_react),
+            duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            timeout_llm_efetivo_s=timeout_llm_eff,
+        )
+        _emitir_prog({
+            "evento": "react_fim",
+            "alvo": alvo_eff,
+            "modo": modo_exec,
+            "passos_executados": passos_executados,
+            "max_passos": max_passos_eff,
+            "motivo_parada": motivo_parada,
+            "provas_novas": len(provas_novas),
+            "duracao_ms": res_final_react.duracao_ms,
+        })
+        return res_final_react
+
 
 __all__ = [
     "BINARIOS_HOST_ALLOWLIST",
@@ -2258,22 +3749,32 @@ __all__ = [
     "DIRETORIO_SONDAS_HOST_DECLARATIVAS",
     "DIRETORIO_SONDAS_HOST_PADRAO",
     "HostProbeRunner",
+    "HostReactInvestigator",
+    "MAX_PASSOS_REACT_HOST_OPT_IN",
+    "MAX_PASSOS_REACT_HOST_PADRAO",
+    "MAX_PASSOS_REACT_HOST_TETO",
     "MOTIVO_ERRO_AVALIACAO_POLITICA",
     "MOTIVO_POLICY_ENGINE_AUSENTE",
+    "PassoInvestigacaoHost",
     "ProvaHostVerificada",
     "ResultadoExecucaoSondaHost",
+    "ResultadoInvestigacaoHostReAct",
     "ResultadoMotorHostDeclarativo",
     "SEVERIDADES_HOST_PERMITIDAS",
     "SondaHostSpec",
     "TIMEOUT_HOST_MAX_S",
     "TIMEOUT_HOST_MIN_S",
+    "TIMEOUT_TOTAL_REACT_HOST_PADRAO_S",
     "calcular_sha256_evidencia_host",
     "carregar_catalogo_sondas_host",
     "construir_assinatura_nythral_host",
+    "extrair_pistas_evidencias_host",
+    "normalizar_assinatura_argv_host",
     "redigir_evidencia_host_opsec",
     "resolver_argv_fallback_sudo_legado",
     "resolver_caminho_fallback_sbin_ssh",
     "resolver_caminhos_fallback_sbin_ssh",
+    "resolver_config_ollama_de_adapter",
     "validar_argv_sonda_host",
     "validar_esquema_sonda_host",
 ]

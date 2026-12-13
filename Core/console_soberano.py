@@ -6926,6 +6926,8 @@ class ProcessadorSoberanoMotherMind:
         permitir_coleta_local_explicita: bool = False,
         executar_host_declarativo: bool = False,
         sondas_host_ids: Optional[Sequence[str]] = None,
+        max_passos_react_host: int = 0,
+        timeout_total_react_s: float = 90.0,
     ) -> Tuple[PosturaInternaSnapshot, Tuple[str, ...]]:
         harness: Optional[TerminalToolHarness] = getattr(self.mother, "terminal_harness", None)
         if harness is not None and not harness.listar_ferramentas():
@@ -6991,6 +6993,9 @@ class ProcessadorSoberanoMotherMind:
                     executar_host_declarativo=bool(executar_host_declarativo),
                     sondas_host_ids=sondas_host_ids,
                     nythral_ml=getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None),
+                    max_passos_react_host=max_passos_react_host,
+                    timeout_total_react_s=timeout_total_react_s,
+                    llm_adapter_react=getattr(self.mother, "llm_adapter", None),
                 )
             except PermissionError as exc:
                 dica = diagnosticar_erro_ssh_amigavel(str(exc), alvo=alvo_canonico)
@@ -7782,6 +7787,8 @@ class ProcessadorSoberanoMotherMind:
         porta_alvo_explicita: Optional[int] = None,
         executar_host_declarativo: bool = False,
         sondas_host_ids: Optional[Sequence[str]] = None,
+        max_passos_react_host: int = 0,
+        timeout_total_react_s: float = 90.0,
     ) -> RespostaSoberana:
         """
         Motor cognitivo multi-passo ReAct dirigido pelo adaptador LLM ativo:
@@ -9053,6 +9060,8 @@ class ProcessadorSoberanoMotherMind:
                     permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
                     executar_host_declarativo=bool(executar_host_declarativo),
                     sondas_host_ids=sondas_host_ids,
+                    max_passos_react_host=max_passos_react_host,
+                    timeout_total_react_s=timeout_total_react_s,
                 )
                 passos_executados += 1
                 if postura_interna_coletada.status_coleta in ("OK", "PARCIAL"):
@@ -10614,6 +10623,8 @@ class ProcessadorSoberanoMotherMind:
                         permitir_coleta_local_explicita=bool(permitir_coleta_interna_lab),
                         executar_host_declarativo=bool(executar_host_declarativo),
                         sondas_host_ids=sondas_host_ids,
+                        max_passos_react_host=max_passos_react_host,
+                        timeout_total_react_s=timeout_total_react_s,
                     )
                     evidencias_linhas.extend(linhas_int_pos)
             if self._aborto_turno.is_set():
@@ -11150,6 +11161,8 @@ class ProcessadorSoberanoMotherMind:
         postura_missao: str = "RED",
         executar_host_declarativo: bool = False,
         sondas_host_ids: Optional[Sequence[str]] = None,
+        max_passos_react_host: int = 0,
+        timeout_total_react_s: float = 90.0,
     ) -> RespostaSoberana:
         """Executa análise completa Externa + Interna + Superfície Web WAHH 2e sobre o alvo especificado."""
         alvo_limpo = str(alvo or "").strip()
@@ -11235,6 +11248,8 @@ class ProcessadorSoberanoMotherMind:
             porta_alvo_explicita=porta_alvo_explicita,
             executar_host_declarativo=bool(executar_host_declarativo),
             sondas_host_ids=sondas_host_ids,
+            max_passos_react_host=max_passos_react_host,
+            timeout_total_react_s=timeout_total_react_s,
         )
 
     def _extrair_parametros_recon_natural(
@@ -11468,6 +11483,9 @@ class ProcessadorSoberanoMotherMind:
         parser.add_argument("--web-wordlist", default=None)
         parser.add_argument("--host-declarativo", action="store_true")
         parser.add_argument("--sondas-host", default=None)
+        parser.add_argument("--react-host", dest="react_host", action="store_true", default=False)
+        parser.add_argument("--max-passos-react-host", dest="max_passos_react_host", type=int, default=None)
+        parser.add_argument("--timeout-react-host", dest="timeout_react_host", type=float, default=90.0)
 
         # Normaliza forma mista natural `... senha <valor>` antes de `parse_args`
         args_norm: List[str] = []
@@ -11563,6 +11581,12 @@ class ProcessadorSoberanoMotherMind:
             if itens_sh:
                 sondas_host_norm = itens_sh
 
+        max_passos_react_an = 0
+        if getattr(ns, "max_passos_react_host", None) is not None:
+            max_passos_react_an = max(0, int(ns.max_passos_react_host))
+        elif getattr(ns, "react_host", False):
+            max_passos_react_an = 3
+
         return self.executar_analise_completa_servidor(
             alvo=str(ns.alvo).strip(),
             ssh_config=ssh_cfg,
@@ -11571,8 +11595,10 @@ class ProcessadorSoberanoMotherMind:
             modo_web=modo_web_arg,
             rotas_web_extras=rotas_extras,
             postura_missao=postura_missao,
-            executar_host_declarativo=bool(getattr(ns, "host_declarativo", False)),
+            executar_host_declarativo=bool(getattr(ns, "host_declarativo", False) or max_passos_react_an > 0),
             sondas_host_ids=sondas_host_norm,
+            max_passos_react_host=max_passos_react_an,
+            timeout_total_react_s=float(getattr(ns, "timeout_react_host", 90.0) or 90.0),
         )
 
     def _executar_comando_host_lpe(self, args: Sequence[str]) -> RespostaSoberana:
@@ -11610,6 +11636,8 @@ class ProcessadorSoberanoMotherMind:
                 tokens_norm.extend(["--catalogo-dir", t_s.split("=", 1)[1]])
             elif low_t.startswith("porta="):
                 tokens_norm.extend(["--porta-ssh", t_s.split("=", 1)[1]])
+            elif low_t.startswith("react="):
+                tokens_norm.extend(["--max-passos-react-host", t_s.split("=", 1)[1]])
             else:
                 tokens_norm.append(t_s)
 
@@ -11625,6 +11653,9 @@ class ProcessadorSoberanoMotherMind:
         parser.add_argument("--sondas", default=None)
         parser.add_argument("--catalogo-dir", dest="catalogo_dir", default=None)
         parser.add_argument("--salvar-dossie", dest="salvar_dossie", action="store_true")
+        parser.add_argument("--react-host", dest="react_host", action="store_true", default=False)
+        parser.add_argument("--max-passos-react-host", dest="max_passos_react_host", default=None)
+        parser.add_argument("--timeout-react-host", dest="timeout_react_host", default="90.0")
 
         try:
             ns = parser.parse_args(tokens_norm)
@@ -11697,6 +11728,22 @@ class ProcessadorSoberanoMotherMind:
                 if not cat_cand.is_dir():
                     raise ValueError(f"diretorio de catalogo inexistente: {cat_cand}")
                 cat_dir = cat_cand
+
+            max_passos_react_hl = 0
+            if ns.max_passos_react_host is not None:
+                raw_mr = str(ns.max_passos_react_host).strip()
+                if not raw_mr.isdigit():
+                    raise ValueError(f"--max-passos-react-host invalido (esperado inteiro >= 0): {ns.max_passos_react_host!r}")
+                max_passos_react_hl = int(raw_mr)
+            elif ns.react_host:
+                max_passos_react_hl = 3
+
+            try:
+                timeout_react_hl = float(str(ns.timeout_react_host).strip())
+                if not math.isfinite(timeout_react_hl) or timeout_react_hl <= 0.0:
+                    raise ValueError("timeout deve ser positivo e finito")
+            except ValueError as exc_tr:
+                raise ValueError(f"--timeout-react-host invalido: {ns.timeout_react_host!r} ({exc_tr})") from exc_tr
         except ValueError as exc_sint:
             return RespostaSoberana(
                 rota=TipoRotaInteracao.ACAO_ATIVA,
@@ -11722,6 +11769,9 @@ class ProcessadorSoberanoMotherMind:
             diretorio_sondas=cat_dir,
             sonda_ids=sondas_ids,
             nythral_ml=getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None),
+            max_passos_react_host=max_passos_react_hl,
+            timeout_total_react_s=timeout_react_hl,
+            llm_adapter_react=getattr(self.mother, "llm_adapter", None),
         )
 
         bloqueado_total = (not res.permitido_politica) or (
@@ -11782,6 +11832,8 @@ class ProcessadorSoberanoMotherMind:
                 ),
             )
 
+        inv_r_cs = getattr(res, "investigacao_react", None)
+        passos_react_cs = int(getattr(inv_r_cs, "passos_executados", 0) or 0) if inv_r_cs is not None else 0
         dossie_id_salvo: Optional[int] = None
         risco_salvo: Optional[float] = None
         if ns.salvar_dossie and hasattr(self.mother, "salvar_dossie_servidor"):
@@ -11807,6 +11859,16 @@ class ProcessadorSoberanoMotherMind:
                 externos=(),
                 postura=snap_h,
             )
+            sint_txt_cs = f"Auditoria declarativa de host ({res.total_provas_verificadas} prova(s) SHA-256)."
+            mod_llm_cs = "motor_host_declarativo"
+            if inv_r_cs is not None and inv_r_cs.habilitado:
+                sint_txt_cs = (
+                    f"Auditoria de host declarativa + ReAct ({res.total_provas_verificadas} prova(s) SHA-256, "
+                    f"react={inv_r_cs.passos_executados}/{inv_r_cs.max_passos} parada={inv_r_cs.motivo_parada})."
+                )
+                if inv_r_cs.conclusao_final:
+                    sint_txt_cs = f"{sint_txt_cs} {inv_r_cs.conclusao_final}"
+                mod_llm_cs = str(inv_r_cs.modelo_llm or "motor_host_declarativo")
             dossie_h = DossieServidorAlvo(
                 id=None,
                 alvo_canonico=alvo_eff,
@@ -11817,11 +11879,11 @@ class ProcessadorSoberanoMotherMind:
                 superficie_externa=(),
                 postura_interna=snap_h,
                 correlacao=corr_h,
-                sintese_llm=f"Auditoria declarativa de host ({res.total_provas_verificadas} prova(s) SHA-256).",
-                modelo_llm="motor_host_declarativo",
+                sintese_llm=sint_txt_cs,
+                modelo_llm=mod_llm_cs,
                 risco_score=corr_h.risco_score,
                 paranoia_media=0.0,
-                passos_executados=res.sondas_executadas,
+                passos_executados=res.sondas_executadas + passos_react_cs,
                 criado_em=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             )
             dossie_id_salvo = self.mother.salvar_dossie_servidor(dossie_h)
@@ -11833,6 +11895,15 @@ class ProcessadorSoberanoMotherMind:
             f"bloqueadas={res.sondas_bloqueadas_politica} bin_ausente={res.sondas_binario_ausente} "
             f"latencia={res.duracao_ms:.1f}ms"
         ]
+        if inv_r_cs is not None and inv_r_cs.habilitado:
+            linhas_out.append(
+                f"react_host: passos={inv_r_cs.passos_executados}/{inv_r_cs.max_passos} "
+                f"parada={inv_r_cs.motivo_parada} modelo={inv_r_cs.modelo_llm or '-'} "
+                f"provas_novas={len(inv_r_cs.provas)} bloqueios={inv_r_cs.bloqueios_politica} "
+                f"duplicatas={inv_r_cs.duplicatas_bloqueadas}"
+            )
+            if inv_r_cs.conclusao_final:
+                linhas_out.append(f"  conclusao_react: {inv_r_cs.conclusao_final}")
         if dossie_id_salvo is not None and risco_salvo is not None:
             linhas_out.append(f"dossie_id=#{dossie_id_salvo} risco_score={risco_salvo:.4f}")
         for pv in res.provas[:16]:

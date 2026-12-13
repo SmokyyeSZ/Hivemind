@@ -3468,6 +3468,8 @@ class MotherMind:
         postura_missao: str = "RED",
         executar_host_declarativo: bool = False,
         sondas_host_ids: Optional[Sequence[str]] = None,
+        max_passos_react_host: int = 0,
+        timeout_total_react_s: float = 90.0,
     ) -> Any:
         """Fachada soberana para orquestração da análise completa Externa + Interna + Web de servidor."""
         proc = self._obter_processador_soberano(colonia=colonia)
@@ -3481,6 +3483,8 @@ class MotherMind:
             postura_missao=postura_missao,
             executar_host_declarativo=executar_host_declarativo,
             sondas_host_ids=sondas_host_ids,
+            max_passos_react_host=max_passos_react_host,
+            timeout_total_react_s=timeout_total_react_s,
         )
 
     def fechar(self) -> None:

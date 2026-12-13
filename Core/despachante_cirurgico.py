@@ -1065,7 +1065,12 @@ class DespachanteCirurgico:
             ferramenta="validador_ofensivo",
             consumir_cota=False,
         )
-        from Core.validacao_controlada import avaliar_conselho_sondas_declarativas, extrair_memoria_negativa_probes
+        from Core.validacao_controlada import (
+            ENV_TIMEOUT_SINTETIZADOR_S,
+            avaliar_conselho_sondas_declarativas,
+            extrair_memoria_negativa_probes,
+            resolver_timeout_sintetizador_s,
+        )
 
         ja_falhou_ini = [f"GET {rota}:{st_obs}"] if st_obs in (401, 403, 404, 405) else []
         sint = SintetizadorSondasOllama(
@@ -1076,12 +1081,18 @@ class DespachanteCirurgico:
             auto_selecionar_modelo=False,
             modo_divergente=True,
         )
+        env_to_sint = str(os.environ.get(ENV_TIMEOUT_SINTETIZADOR_S, "") or "").strip()
+        if env_to_sint:
+            timeout_sint_pontual: Optional[float] = None
+        else:
+            to_padrao_sint, _ = resolver_timeout_sintetizador_s()
+            timeout_sint_pontual = max(to_padrao_sint, float(self.timeout_sintese_s))
         specs_prop, n_inv, errs_sint = sint.propor_sondas(
             contexto_pontual,
             ids_existentes=[s.id for s in specs_cat],
             memoria_negativa=ja_falhou_ini,
             max_sondas=2,
-            timeout_s=max(40.0, float(self.timeout_sintese_s)),
+            timeout_s=timeout_sint_pontual,
             modo_divergente=True,
             exemplos_aprovados=specs_cat,
         )

@@ -25,10 +25,12 @@ import http.client
 from http.cookies import SimpleCookie
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -56,6 +58,82 @@ METODOS_HTTP_PERMITIDOS: Tuple[str, ...] = ("GET", "POST", "PUT", "DELETE", "PAT
 CATEGORIAS_EVIDENCIA_PERMITIDAS: Tuple[str, ...] = ("POC_VALIDADA", "IMPACTO_CONFIRMADO")
 MODOS_DIFF_PERMITIDOS: Tuple[str, ...] = ("DIFERENTE", "IGUAL", "STATUS_DIFERENTE")
 FONTES_EXTRACAO_PERMITIDAS: Tuple[str, ...] = ("json", "header", "cookie", "regex")
+
+ENV_TIMEOUT_SINTETIZADOR_S: str = "HIVEMIND_SINTETIZADOR_TIMEOUT_S"
+TIMEOUT_SINTETIZADOR_PADRAO_S: float = 90.0
+TIMEOUT_SINTETIZADOR_PROFUNDO_S: float = 120.0
+TIMEOUT_SINTETIZADOR_MIN_S: float = 1.0
+TIMEOUT_SINTETIZADOR_EXPLICITO_MIN_S: float = 0.2
+TIMEOUT_SINTETIZADOR_MAX_S: float = 600.0
+
+
+def resolver_timeout_sintetizador_s(
+    timeout_explicito: Optional[Any] = None,
+    *,
+    timeout_instancia: Optional[Any] = None,
+    modo_profundo: bool = False,
+    env_valor: Optional[str] = None,
+) -> Tuple[float, str]:
+    """
+    Resolve de forma segura o timeout efetivo (em segundos) do `SintetizadorSondasOllama`
+    (ADR-046), priorizando:
+      1) `timeout_explicito` informado na chamada;
+      2) `timeout_instancia` configurado no construtor;
+      3) variável de ambiente `HIVEMIND_SINTETIZADOR_TIMEOUT_S`;
+      4) padrão resiliente para inferência local em CPU (`90.0s`, ou `120.0s` em `modo_profundo`).
+
+    Rejeita valores booleanos, não-numéricos, `<= 0` ou não-finitos (`NaN`/`Inf`) fazendo
+    fallback seguro e limitando valores positivos extremos ao teto `[MIN, MAX]`.
+    Retorna `(timeout_efetivo_s, origem_timeout)`.
+    """
+
+    def _parse_positivo_finito(bruto: Any) -> Optional[float]:
+        if bruto is None or isinstance(bruto, bool):
+            return None
+        if isinstance(bruto, str):
+            s = bruto.strip()
+            if not s:
+                return None
+            try:
+                v = float(s)
+            except ValueError:
+                return None
+        elif isinstance(bruto, (int, float)):
+            v = float(bruto)
+        else:
+            return None
+        if not math.isfinite(v) or v <= 0.0:
+            return None
+        return v
+
+    val_exp = _parse_positivo_finito(timeout_explicito)
+    if val_exp is not None:
+        clamped = max(TIMEOUT_SINTETIZADOR_EXPLICITO_MIN_S, min(TIMEOUT_SINTETIZADOR_MAX_S, val_exp))
+        origem = "explicito" if clamped == val_exp else "explicito_ajustado"
+        return round(clamped, 3), origem
+
+    val_inst = _parse_positivo_finito(timeout_instancia)
+    if val_inst is not None:
+        clamped = max(TIMEOUT_SINTETIZADOR_EXPLICITO_MIN_S, min(TIMEOUT_SINTETIZADOR_MAX_S, val_inst))
+        origem = "instancia" if clamped == val_inst else "instancia_ajustado"
+        return round(clamped, 3), origem
+
+    bruto_env = env_valor if env_valor is not None else os.environ.get(ENV_TIMEOUT_SINTETIZADOR_S, "")
+    if bruto_env is not None and str(bruto_env).strip():
+        val_env = _parse_positivo_finito(str(bruto_env))
+        if val_env is not None:
+            clamped = max(TIMEOUT_SINTETIZADOR_MIN_S, min(TIMEOUT_SINTETIZADOR_MAX_S, val_env))
+            origem = "env" if clamped == val_env else "env_ajustado"
+            return round(clamped, 3), origem
+        logger.debug(
+            "[SINTESE-SONDAS] Ignorando %s inválido (%r); aplicando timeout padrão seguro.",
+            ENV_TIMEOUT_SINTETIZADOR_S,
+            bruto_env,
+        )
+
+    if modo_profundo:
+        return TIMEOUT_SINTETIZADOR_PROFUNDO_S, "padrao_profundo"
+    return TIMEOUT_SINTETIZADOR_PADRAO_S, "padrao"
 
 _RE_ID_SONDA = re.compile(r"^[a-zA-Z0-9._:-]{3,64}$")
 _RE_NOME_VAR_SESSAO = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,39}$")
@@ -4323,6 +4401,7 @@ class SintetizadorSondasOllama:
         temperatura_divergente: float = 0.32,
         exemplos_aprovados: Sequence[Any] = (),
         nythral_ml: Optional[Any] = None,
+        timeout_s: Optional[float] = None,
     ) -> None:
         self.llm_adapter = llm_adapter
         self.ollama_host = str(ollama_host or "127.0.0.1").strip()
@@ -4338,6 +4417,10 @@ class SintetizadorSondasOllama:
         self.origem_modelo: str = "explicito" if not self._auto_selecionar else "pendente"
         self.exemplos_aprovados: Tuple[Any, ...] = tuple(exemplos_aprovados or ())
         self.nythral_ml: Optional[Any] = nythral_ml
+        self.timeout_s: Optional[float] = timeout_s
+        self.ultimo_timeout_efetivo_s: float = 0.0
+        self.ultima_origem_timeout: str = ""
+        self._ultimo_erro_ollama_direto: str = ""
         self.ultimas_tentativas_autocorrecao: int = 0
         self.ultimo_erro_indisponibilidade: bool = False
         self.ultimo_prompt_chars: int = 0
@@ -4379,6 +4462,7 @@ class SintetizadorSondasOllama:
         num_predict: int = 450,
     ) -> Optional[Dict[str, Any]]:
         conn: Optional[http.client.HTTPConnection] = None
+        self._ultimo_erro_ollama_direto = ""
         modelo_eff = self.resolver_modelo_efetivo()
         if isinstance(prompt_ou_mensagens, str):
             msgs_env = [
@@ -4406,14 +4490,21 @@ class SintetizadorSondasOllama:
             resp = conn.getresponse()
             raw = resp.read(65536).decode("utf-8", errors="replace")
             if resp.status != 200 or not raw:
+                self._ultimo_erro_ollama_direto = f"HTTP {resp.status}"
                 return None
             envelope = json.loads(raw)
             conteudo = str((envelope.get("message") or {}).get("content") or "").strip()
             if not conteudo:
+                self._ultimo_erro_ollama_direto = "resposta vazia do Ollama"
                 return None
             obj = json.loads(conteudo)
             return obj if isinstance(obj, dict) else None
+        except (TimeoutError, socket.timeout) as exc_to:
+            self._ultimo_erro_ollama_direto = f"timeout apos {float(timeout_s):.2f}s"
+            logger.debug("[SINTESE-SONDAS] Timeout ao consultar Ollama local (%s, %.2fs): %s", modelo_eff, float(timeout_s), exc_to)
+            return None
         except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
+            self._ultimo_erro_ollama_direto = str(exc) or type(exc).__name__
             logger.debug("[SINTESE-SONDAS] Falha ao consultar Ollama local (%s): %s", modelo_eff, exc)
             return None
         finally:
@@ -4453,6 +4544,9 @@ class SintetizadorSondasOllama:
             num_predict=int(num_predict),
         )
         if not isinstance(obj, Mapping):
+            det_ol = str(self._ultimo_erro_ollama_direto or "").strip()
+            if det_ol:
+                return None, f"sintetizador indisponivel ({det_ol})"
             return None, "sintetizador indisponivel ou resposta JSON invalida"
         return dict(obj), None
 
@@ -4843,14 +4937,13 @@ class SintetizadorSondasOllama:
         )
         max_sondas_eff = max(3, int(max_sondas or 3)) if modo_profundo else max(1, int(max_sondas or 2))
         num_predict_eff = 680 if (modo_profundo or max_sondas_eff >= 3) else 450
-        if timeout_s is not None:
-            timeout_eff = float(timeout_s)
-        elif modo_profundo:
-            timeout_eff = 55.0
-        elif div_ativo:
-            timeout_eff = 40.0
-        else:
-            timeout_eff = 35.0
+        timeout_eff, origem_timeout = resolver_timeout_sintetizador_s(
+            timeout_explicito=timeout_s,
+            timeout_instancia=self.timeout_s,
+            modo_profundo=bool(modo_profundo),
+        )
+        self.ultimo_timeout_efetivo_s = float(timeout_eff)
+        self.ultima_origem_timeout = str(origem_timeout)
         temp_inicial = self.temperatura_divergente if div_ativo else 0.1
         dedup_est = (
             bool(deduplicar_assinatura_estrutural)
@@ -4913,6 +5006,8 @@ class SintetizadorSondasOllama:
             self.ultimo_trace_sintese = {
                 "modelo_escolhido": str(modelo_eff or self.modelo),
                 "origem_modelo": str(self.origem_modelo or ""),
+                "timeout_efetivo_s": round(float(timeout_eff), 2),
+                "origem_timeout": str(origem_timeout),
                 "modo_divergente": bool(div_ativo),
                 "temperatura_usada": float(temp_inicial),
                 "num_predict_usado": int(num_predict_eff),
@@ -5408,9 +5503,14 @@ class ValidadorControlado:
                 limite=6,
             )
             conselho_trace: List[Dict[str, Any]] = []
+            to_sint_base, orig_to_sint_base = resolver_timeout_sintetizador_s(
+                modo_profundo=bool(modo_profundo_sintese),
+            )
             trace_base_sint: Dict[str, Any] = {
                 "modelo_escolhido": "",
                 "origem_modelo": "",
+                "timeout_efetivo_s": round(float(to_sint_base), 2),
+                "origem_timeout": str(orig_to_sint_base),
                 "modo_divergente": bool(modo_divergente_sintese),
                 "temperatura_usada": 0.32 if modo_divergente_sintese else 0.1,
                 "num_predict_usado": 680 if modo_profundo_sintese else 450,

@@ -2165,6 +2165,21 @@ def _executar_dossie_acao(
                 ):
                     _emitir_progresso_stderr(f"[dossie:run] {resumo_ev}", segredos=segs_prog_dos)
 
+            max_passos_react_dos = 0
+            raw_mr_dos = getattr(args, "max_passos_react_host", None)
+            if raw_mr_dos is not None:
+                if isinstance(raw_mr_dos, bool) or int(raw_mr_dos) < 0:
+                    return _emitir_erro_estruturado(
+                        "dossie:run",
+                        f"--max-passos-react-host inválido: {raw_mr_dos!r}.",
+                        usar_json,
+                        CodigoSaidaCLI.ERRO_USO,
+                    )
+                max_passos_react_dos = int(raw_mr_dos)
+            elif bool(getattr(args, "react_host", False)):
+                max_passos_react_dos = 3
+            timeout_react_dos = float(getattr(args, "timeout_react_host", 90.0) or 90.0)
+
             resp = mother_run.executar_analise_completa_servidor(
                 alvo=alvo,
                 ssh_config=ssh_cfg,
@@ -2172,8 +2187,10 @@ def _executar_dossie_acao(
                 callback_progresso=_cb_progresso_dossie,
                 modo_web=modo_web_cli,
                 rotas_web_extras=rotas_extras,
-                executar_host_declarativo=bool(getattr(args, "host_declarativo", False)),
+                executar_host_declarativo=bool(getattr(args, "host_declarativo", False) or max_passos_react_dos > 0),
                 sondas_host_ids=sondas_host_cli,
+                max_passos_react_host=max_passos_react_dos,
+                timeout_total_react_s=timeout_react_dos,
             )
             if resp.modo_motor in ("SCOPE_VETO", "PEP_SSH_VETO"):
                 return _emitir_erro_estruturado(
@@ -2373,6 +2390,45 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
         (str(getattr(args, "senha", "")),) if getattr(args, "senha", None) else ()
     )
 
+    max_passos_react_cli = 0
+    raw_mr_cli = getattr(args, "max_passos_react_host", None)
+    if raw_mr_cli is not None:
+        if isinstance(raw_mr_cli, bool):
+            return _emitir_erro_estruturado(
+                "host-lpe",
+                f"--max-passos-react-host inválido (bool não aceito): {raw_mr_cli!r}.",
+                usar_json,
+                CodigoSaidaCLI.ERRO_USO,
+            )
+        try:
+            max_passos_react_cli = int(raw_mr_cli)
+            if max_passos_react_cli < 0:
+                raise ValueError("deve ser >= 0")
+        except (TypeError, ValueError) as exc_mr:
+            return _emitir_erro_estruturado(
+                "host-lpe",
+                f"--max-passos-react-host inválido: {raw_mr_cli!r} ({exc_mr}).",
+                usar_json,
+                CodigoSaidaCLI.ERRO_USO,
+            )
+    elif bool(getattr(args, "react_host", False)):
+        max_passos_react_cli = 3
+
+    timeout_react_raw = getattr(args, "timeout_react_host", 90.0)
+    try:
+        if isinstance(timeout_react_raw, bool):
+            raise ValueError("bool não aceito")
+        timeout_react_cli = float(timeout_react_raw)
+        if not (timeout_react_cli > 0.0 and timeout_react_cli < float("inf")):
+            raise ValueError("deve ser positivo e finito")
+    except (TypeError, ValueError) as exc_tr:
+        return _emitir_erro_estruturado(
+            "host-lpe",
+            f"--timeout-react-host inválido: {timeout_react_raw!r} ({exc_tr}).",
+            usar_json,
+            CodigoSaidaCLI.ERRO_USO,
+        )
+
     def _cb_progresso_host(ev: Dict[str, Any]) -> None:
         tipo_ev = str(ev.get("evento") or "").strip().lower()
         idx_ev = ev.get("indice", "?")
@@ -2386,11 +2442,49 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
             )
         elif tipo_ev == "fim":
             st_ev = str(ev.get("status") or "?").strip()
-            dur_ev = float(ev.get("duracao_ms", 0.0) or 0.0)
+            dur_ev = float(ev.get("duracao_ms") or 0.0)
             _emitir_progresso_stderr(
                 f"[host-lpe] [{idx_ev}/{tot_ev}] {sid_ev} -> {st_ev} ({dur_ev:.1f}ms)",
                 segredos=segs_prog_host,
             )
+        elif tipo_ev == "react_inicio":
+            _emitir_progresso_stderr(
+                f"[host-lpe:react] iniciando investigação controlada (max_passos={ev.get('max_passos', '?')}, "
+                f"pistas={ev.get('pistas_iniciais', 0)})...",
+                segredos=segs_prog_host,
+            )
+        elif tipo_ev == "react_passo":
+            rc_raw_r = ev.get("returncode")
+            rc_txt_r = "None" if rc_raw_r is None else str(rc_raw_r)
+            dur_r = float(ev.get("duracao_ms") or 0.0)
+            cmd_r = str(ev.get("comando") or "-").strip()
+            _emitir_progresso_stderr(
+                f"[host-lpe:react] [{ev.get('passo', '?')}/{ev.get('max_passos', '?')}] "
+                f"{ev.get('status', '?')} cmd={cmd_r} rc={rc_txt_r} ({dur_r:.1f}ms)",
+                segredos=segs_prog_host,
+            )
+        elif tipo_ev == "react_fim":
+            dur_rf = float(ev.get("duracao_ms") or 0.0)
+            _emitir_progresso_stderr(
+                f"[host-lpe:react] encerrado ({ev.get('motivo_parada', '?')}) "
+                f"passos={ev.get('passos_executados', 0)}/{ev.get('max_passos', 0)} "
+                f"provas_novas={ev.get('provas_novas', 0)} ({dur_rf:.1f}ms)",
+                segredos=segs_prog_host,
+            )
+
+    ollama_host_cli = "127.0.0.1"
+    ollama_porta_cli = 11434
+    ep_llm_cli = str(getattr(args, "endpoint", "") or "").strip()
+    if ep_llm_cli:
+        import urllib.parse as _up_cli
+
+        parsed_ep = _up_cli.urlparse(ep_llm_cli if "://" in ep_llm_cli else f"http://{ep_llm_cli}")
+        h_ep = (parsed_ep.hostname or "").strip().lower()
+        if h_ep in ("127.0.0.1", "localhost"):
+            ollama_host_cli = "127.0.0.1"
+            ollama_porta_cli = int(parsed_ep.port or 11434)
+    mod_llm_arg = str(getattr(args, "modelo", "") or "").strip()
+    modelo_react_cli = mod_llm_arg if (mod_llm_arg and mod_llm_arg != "mothermind") else "auto"
 
     pe = getattr(mother, "policy_engine", None)
     harness = getattr(mother, "terminal_harness", None)
@@ -2404,6 +2498,12 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
         sonda_ids=sondas_filtro,
         nythral_ml=getattr(getattr(mother, "nythral", None), "ml_ferramentas", None),
         callback_progresso=_cb_progresso_host,
+        max_passos_react_host=max_passos_react_cli,
+        timeout_total_react_s=timeout_react_cli,
+        llm_adapter_react=getattr(mother, "llm_adapter", None),
+        ollama_host_react=ollama_host_cli,
+        ollama_porta_react=ollama_porta_cli,
+        modelo_llm_react=modelo_react_cli,
     )
 
     bloqueado_total = (not res.permitido_politica) or (
@@ -2468,6 +2568,8 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
             _emitir_saida(f"[HOST-LPE-ERRO] {msg_ssh_err}", usar_json=False, erro=True)
         return int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA)
 
+    inv_r_cli = getattr(res, "investigacao_react", None)
+    passos_react_cli_exec = int(getattr(inv_r_cli, "passos_executados", 0) or 0) if inv_r_cli is not None else 0
     dossie_id_salvo: Optional[int] = None
     risco_score_salvo: Optional[float] = None
     correlacao_dict: Optional[Dict[str, Any]] = None
@@ -2494,6 +2596,16 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
             externos=(),
             postura=snap_h,
         )
+        sint_cli_txt = f"Auditoria declarativa de host via CLI ({res.total_provas_verificadas} prova(s) SHA-256)."
+        mod_cli_llm = "motor_host_declarativo"
+        if inv_r_cli is not None and inv_r_cli.habilitado:
+            sint_cli_txt = (
+                f"Auditoria de host declarativa + ReAct via CLI ({res.total_provas_verificadas} prova(s) SHA-256, "
+                f"react={inv_r_cli.passos_executados}/{inv_r_cli.max_passos} parada={inv_r_cli.motivo_parada})."
+            )
+            if inv_r_cli.conclusao_final:
+                sint_cli_txt = f"{sint_cli_txt} {inv_r_cli.conclusao_final}"
+            mod_cli_llm = str(inv_r_cli.modelo_llm or "motor_host_declarativo")
         dossie_h = DossieServidorAlvo(
             id=None,
             alvo_canonico=alvo_eff,
@@ -2504,11 +2616,11 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
             superficie_externa=(),
             postura_interna=snap_h,
             correlacao=corr_h,
-            sintese_llm=f"Auditoria declarativa de host via CLI ({res.total_provas_verificadas} prova(s) SHA-256).",
-            modelo_llm="motor_host_declarativo",
+            sintese_llm=sint_cli_txt,
+            modelo_llm=mod_cli_llm,
             risco_score=corr_h.risco_score,
             paranoia_media=0.0,
-            passos_executados=res.sondas_executadas,
+            passos_executados=res.sondas_executadas + passos_react_cli_exec,
             criado_em=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         )
         dossie_id_salvo = mother.salvar_dossie_servidor(dossie_h)
@@ -2535,6 +2647,15 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
             f"provas_sha256={res.total_provas_verificadas} "
             f"bloqueadas={res.sondas_bloqueadas_politica} bin_ausente={res.sondas_binario_ausente}"
         ]
+        if inv_r_cli is not None and inv_r_cli.habilitado:
+            linhas_txt.append(
+                f"  react_host: passos={inv_r_cli.passos_executados}/{inv_r_cli.max_passos} "
+                f"parada={inv_r_cli.motivo_parada} modelo={inv_r_cli.modelo_llm or '-'} "
+                f"provas_novas={len(inv_r_cli.provas)} bloqueios={inv_r_cli.bloqueios_politica} "
+                f"duplicatas={inv_r_cli.duplicatas_bloqueadas}"
+            )
+            if inv_r_cli.conclusao_final:
+                linhas_txt.append(f"  conclusao_react: {inv_r_cli.conclusao_final}")
         if dossie_id_salvo is not None and risco_score_salvo is not None:
             linhas_txt.append(f"  dossie_id=#{dossie_id_salvo} risco_score={risco_score_salvo:.4f}")
         for pv in res.provas:
@@ -3294,6 +3415,27 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
         dest="sondas_host",
         default=None,
         help="Filtro CSV opcional de IDs de sondas declarativas de host (ex.: id1,id2).",
+    )
+    p_drun.add_argument(
+        "--react-host",
+        dest="react_host",
+        action="store_true",
+        default=False,
+        help="Opt-in (ADR-046): ativa etapa investigativa ReAct controlada no Host após as sondas declarativas.",
+    )
+    p_drun.add_argument(
+        "--max-passos-react-host",
+        dest="max_passos_react_host",
+        type=int,
+        default=None,
+        help="Orçamento máximo de passos investigativos ReAct no Host (0 desativa; 1..8 ativa automaticamente).",
+    )
+    p_drun.add_argument(
+        "--timeout-react-host",
+        dest="timeout_react_host",
+        type=float,
+        default=90.0,
+        help="Orçamento total de tempo (s) para o ciclo ReAct investigativo no Host (padrão: 90.0).",
     )
     _adicionar_flags_comuns_subparser(p_drun, False)
     _adicionar_flags_llm(p_drun, False, modo_padrao="ollama")
@@ -4386,7 +4528,29 @@ def construir_parser() -> argparse.ArgumentParser:
         default=False,
         help="Correlaciona e persiste o resultado em dossie_servidores_alvo no SQLite WAL.",
     )
+    p_host.add_argument(
+        "--react-host",
+        dest="react_host",
+        action="store_true",
+        default=False,
+        help="Opt-in (ADR-046): ativa etapa investigativa ReAct controlada no Host sob PolicyEngine.",
+    )
+    p_host.add_argument(
+        "--max-passos-react-host",
+        dest="max_passos_react_host",
+        type=int,
+        default=None,
+        help="Orçamento máximo de passos investigativos ReAct no Host (0 desativa; 1..8 ativa automaticamente).",
+    )
+    p_host.add_argument(
+        "--timeout-react-host",
+        dest="timeout_react_host",
+        type=float,
+        default=90.0,
+        help="Orçamento total de tempo (s) para o ciclo ReAct investigativo no Host (padrão: 90.0).",
+    )
     _adicionar_flags_comuns_subparser(p_host, True)
+    _adicionar_flags_llm(p_host, True)
 
     p_ml = sub.add_parser(
         "ml",

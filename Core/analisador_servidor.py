@@ -3550,10 +3550,20 @@ class ConectorInternoServidor:
         specs_explicitas: Optional[Sequence[Any]] = None,
         nythral_ml: Optional[Any] = None,
         callback_progresso: Optional[Callable[[Dict[str, Any]], None]] = None,
+        max_passos_react_host: int = 0,
+        timeout_total_react_s: float = 90.0,
+        timeout_llm_react_s: Optional[float] = None,
+        llm_adapter_react: Optional[Any] = None,
+        ollama_host_react: str = "127.0.0.1",
+        ollama_porta_react: int = 11434,
+        modelo_llm_react: str = "auto",
+        modelo_sessao_ativo_react: str = "",
+        evidencias_extras_react: Sequence[str] = (),
     ) -> Any:
         """
         Executa o Motor Declarativo de Host (`HostProbeRunner`) sob o mesmo `PolicyEngine` e
-        `TerminalToolHarness` do `ConectorInternoServidor` (estritamente fail-closed).
+        `TerminalToolHarness` do `ConectorInternoServidor` (estritamente fail-closed), com
+        suporte opt-in ao ciclo investigativo ReAct no Host (ADR-046).
         """
         try:
             from Core.motor_host_declarativo import HostProbeRunner
@@ -3575,6 +3585,15 @@ class ConectorInternoServidor:
             specs_explicitas=specs_explicitas,
             nythral_ml=nythral_ml,
             callback_progresso=callback_progresso,
+            max_passos_react_host=max_passos_react_host,
+            timeout_total_react_s=timeout_total_react_s,
+            timeout_llm_react_s=timeout_llm_react_s,
+            llm_adapter_react=llm_adapter_react,
+            ollama_host_react=ollama_host_react,
+            ollama_porta_react=ollama_porta_react,
+            modelo_llm_react=modelo_llm_react,
+            modelo_sessao_ativo_react=modelo_sessao_ativo_react,
+            evidencias_extras_react=evidencias_extras_react,
         )
 
     @staticmethod
@@ -4358,6 +4377,9 @@ class ConectorInternoServidor:
         sondas_host_ids: Optional[Sequence[str]] = None,
         specs_host_explicitas: Optional[Sequence[Any]] = None,
         nythral_ml: Optional[Any] = None,
+        max_passos_react_host: int = 0,
+        timeout_total_react_s: float = 90.0,
+        llm_adapter_react: Optional[Any] = None,
     ) -> PosturaInternaSnapshot:
         """
         Coleta o estado interno do sistema operacional por `LOCAL_OS` ou `SSH_BATCHMODE`.
@@ -4861,7 +4883,17 @@ class ConectorInternoServidor:
 
         provas_host_decl: Tuple[Dict[str, Any], ...] = ()
         resumo_host_decl: Optional[Dict[str, Any]] = None
-        if executar_host_declarativo and status_curto is None:
+        ativar_host_decl = bool(executar_host_declarativo) or (
+            not isinstance(max_passos_react_host, bool) and int(max_passos_react_host or 0) > 0
+        )
+        if ativar_host_decl and status_curto is None:
+            pistas_snap_react: List[str] = []
+            if not isinstance(max_passos_react_host, bool) and int(max_passos_react_host or 0) > 0:
+                pistas_snap_react.extend(cron_e_timers[:16])
+                pistas_snap_react.extend(servicos_systemd[:16])
+                pistas_snap_react.extend(suid_e_caps[:16])
+                pistas_snap_react.extend(configs_e_perms_locais[:16])
+                pistas_snap_react.extend(regras_sudo[:12])
             res_host_decl = self.executar_sondas_host_declarativas(
                 alvo_canonico=alvo_sessao,
                 ssh_config=cfg_validada,
@@ -4869,6 +4901,10 @@ class ConectorInternoServidor:
                 sonda_ids=sondas_host_ids,
                 specs_explicitas=specs_host_explicitas,
                 nythral_ml=nythral_ml,
+                max_passos_react_host=max_passos_react_host,
+                timeout_total_react_s=timeout_total_react_s,
+                llm_adapter_react=llm_adapter_react,
+                evidencias_extras_react=tuple(pistas_snap_react),
             )
             provas_host_decl = tuple(p.to_dict() for p in res_host_decl.provas)
             resumo_host_decl = res_host_decl.resumo_compacto()
@@ -6287,6 +6323,51 @@ def formatar_dossie_obsidian_md(
                         f"`{_sanitizar_celula_md(str(ph.get('sha256_evidencia', ''))[:16], 20)}` | "
                         f"`{_sanitizar_celula_md(amostra_seg, 120)}` |"
                     )
+        inv_react_md = r_hd.get("investigacao_react") if isinstance(r_hd.get("investigacao_react"), Mapping) else None
+        if inv_react_md and inv_react_md.get("habilitado"):
+            try:
+                from Core.motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_react_md
+            except ImportError:
+                from motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_react_md  # type: ignore
+
+            concl_r = _redigir_react_md(
+                str(inv_react_md.get("conclusao_final") or ""),
+                limite=240,
+                colapsar_linhas=True,
+            )
+            linhas.extend([
+                "",
+                "### Investigação ReAct no Host (ADR-046)",
+                f"- **Ciclo ReAct Host:** `{int(inv_react_md.get('passos_executados', 0))}/{int(inv_react_md.get('max_passos', 0))}` passo(s) executado(s), "
+                f"parada=`{_sanitizar_celula_md(inv_react_md.get('motivo_parada', '-'), 40)}`, "
+                f"modelo=`{_sanitizar_celula_md(inv_react_md.get('modelo_llm', '-') or '-', 48)}`, "
+                f"bloqueios_politica=`{int(inv_react_md.get('bloqueios_politica', 0))}`, "
+                f"duplicatas_bloqueadas=`{int(inv_react_md.get('duplicatas_bloqueadas', 0))}`",
+            ])
+            if concl_r:
+                linhas.append(f"- **Conclusão Investigativa (OPSEC):** {_sanitizar_celula_md(concl_r, 240)}")
+            passos_r_md = inv_react_md.get("passos") if isinstance(inv_react_md.get("passos"), list) else []
+            if passos_r_md:
+                linhas.extend([
+                    "| Passo | Status | Comando | RC | Amostra Redigida |",
+                    "| :--- | :--- | :--- | :--- | :--- |",
+                ])
+                for pr_m in passos_r_md[:12]:
+                    if isinstance(pr_m, Mapping):
+                        rc_m = pr_m.get("returncode")
+                        rc_txt = "-" if rc_m is None else str(rc_m)
+                        am_m = _redigir_react_md(
+                            str(pr_m.get("amostra_saida") or pr_m.get("detalhe") or ""),
+                            limite=110,
+                            colapsar_linhas=True,
+                        )
+                        linhas.append(
+                            f"| `{int(pr_m.get('passo', 0))}` | "
+                            f"`{_sanitizar_celula_md(pr_m.get('status', ''), 28)}` | "
+                            f"`{_sanitizar_celula_md(pr_m.get('comando_sanitizado', '-') or '-', 64)}` | "
+                            f"`{rc_txt}` | "
+                            f"`{_sanitizar_celula_md(am_m or '-', 110)}` |"
+                        )
     linhas.extend([
         "",
         "## 2. Correlação Externa × Interna (`E × I`)",

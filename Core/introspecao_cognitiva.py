@@ -706,6 +706,16 @@ def _reconstruir_narrativa_eventos(
         {
             "modelo_escolhido": str(trace_decl.get("modelo_escolhido") or tel_decl.get("modelo_sintetizador") or ""),
             "origem_modelo": str(trace_decl.get("origem_modelo") or ""),
+            **(
+                {"timeout_efetivo_s": round(float(trace_decl["timeout_efetivo_s"]), 2)}
+                if isinstance(trace_decl.get("timeout_efetivo_s"), (int, float))
+                else {}
+            ),
+            **(
+                {"origem_timeout": str(trace_decl["origem_timeout"])}
+                if trace_decl.get("origem_timeout")
+                else {}
+            ),
             "modo_divergente": bool(trace_decl.get("modo_divergente", False)),
             "temperatura_usada": round(float(trace_decl.get("temperatura_usada", 0.1) or 0.1), 2),
             "num_predict_usado": int(trace_decl.get("num_predict_usado", 450) or 450),
