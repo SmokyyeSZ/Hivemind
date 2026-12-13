@@ -448,7 +448,14 @@ class TestADR030LabN5ValidacaoControlada(unittest.TestCase):
                 self.assertEqual(y_rw.b2[:11], b2_11)
                 self.assertTrue(y_rw.verificar_integridade_persistida())
 
-                saude_pre = auditar_saude_triade_ml(y_rw, None)
+                saude_parc = auditar_saude_triade_ml(y_rw, None)
+                self.assertEqual(saude_parc.status, "INCOMPLETO")
+                self.assertEqual(saude_parc.motores_ausentes, ("nythral", "murphy"))
+                self.assertTrue(saude_parc.sha256_ok_yuki)
+
+                ny_rw = MotorMLFerramentasNythral(db_gateway=gw)
+                mp_rw = MotorMLOpsecMurphy(db_gateway=gw)
+                saude_pre = auditar_saude_triade_ml(y_rw, ny_rw, murphy_ml=mp_rw)
                 self.assertEqual(saude_pre.status, "SAUDAVEL")
                 self.assertTrue(saude_pre.sha256_ok_yuki)
 

@@ -44,6 +44,7 @@ from Core.ml_blindagem import (
     auditar_saude_triade_ml,
     avaliar_admissao_experiencia,
 )
+from Core.ml_murphy_opsec import MotorMLOpsecMurphy
 from Core.ml_nythral_ferramentas import ContextoFerramentaML, MotorMLFerramentasNythral
 from Core.ml_yuki_taticas import EstadoSituacionalAlvo, MotorMLTaticasYuki
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
@@ -422,6 +423,7 @@ sys.exit(0)
             try:
                 yuki = MotorMLTaticasYuki(db_gateway=gw)
                 nyth = MotorMLFerramentasNythral(db_gateway=gw)
+                murphy = MotorMLOpsecMurphy(db_gateway=gw)
                 est = EstadoSituacionalAlvo(tem_ip_alvo=1.0, postura_red=1.0)
                 for _ in range(6):
                     yuki.registrar_episodio(est, "recon_portas_inicial", 0.5)
@@ -430,11 +432,19 @@ sys.exit(0)
                 sha_bom = yuki.obter_resumo_status()["sha256_prefix"]
                 ep_bom = yuki.obter_resumo_status()["episodios_reais"]
                 ent_bom = yuki.obter_resumo_status()["entropia_mlp_neutra"]
-                rel_ok = auditar_saude_triade_ml(yuki, nyth)
+
+                # Auditoria parcial sem Murphy deve reportar INCOMPLETO (nunca SAUDAVEL)
+                rel_parc = auditar_saude_triade_ml(yuki, nyth)
+                self.assertEqual(rel_parc.status, "INCOMPLETO")
+                self.assertEqual(rel_parc.motores_ausentes, ("murphy",))
+                self.assertFalse(rel_parc.requer_rollback_automatico)
+
+                # Auditoria completa com os 3 motores íntegros -> SAUDAVEL
+                rel_ok = auditar_saude_triade_ml(yuki, nyth, murphy_ml=murphy)
                 self.assertEqual(rel_ok.status, "SAUDAVEL")
                 self.assertFalse(rel_ok.requer_rollback_automatico)
 
-                ckpt_id = mgr.criar_checkpoint(yuki, nyth, motivo="pre_lab_n1", nivel_lab=1)
+                ckpt_id = mgr.criar_checkpoint(yuki, nyth, murphy_ml=murphy, motivo="pre_lab_n1", nivel_lab=1)
                 self.assertGreaterEqual(ckpt_id, 1)
                 self.assertEqual(len(mgr.listar_checkpoints()), 1)
 
@@ -442,18 +452,18 @@ sys.exit(0)
                 yuki.b2[0] = 25.0
                 yuki.episodios_reais = 15
                 yuki._persistir_politica()
-                rel_crit = auditar_saude_triade_ml(yuki, nyth)
+                rel_crit = auditar_saude_triade_ml(yuki, nyth, murphy_ml=murphy)
                 self.assertEqual(rel_crit.status, "CORRUPCAO_CRITICA")
                 self.assertTrue(rel_crit.requer_rollback_automatico)
                 self.assertLess(rel_crit.entropia_yuki, 0.70)
 
                 # Rollback atômico restaura bit-a-bit pesos, episódios e SHA-256
-                res_rb = mgr.restaurar_checkpoint(yuki, nyth, checkpoint_id=ckpt_id)
+                res_rb = mgr.restaurar_checkpoint(yuki, nyth, murphy_ml=murphy, checkpoint_id=ckpt_id)
                 self.assertEqual(res_rb["checkpoint_id"], ckpt_id)
                 self.assertEqual(yuki.obter_resumo_status()["episodios_reais"], ep_bom)
                 self.assertEqual(yuki.obter_resumo_status()["sha256_prefix"], sha_bom)
                 self.assertAlmostEqual(yuki.obter_resumo_status()["entropia_mlp_neutra"], ent_bom, places=4)
-                self.assertEqual(auditar_saude_triade_ml(yuki, nyth).status, "SAUDAVEL")
+                self.assertEqual(auditar_saude_triade_ml(yuki, nyth, murphy_ml=murphy).status, "SAUDAVEL")
             finally:
                 gw.fechar()
 

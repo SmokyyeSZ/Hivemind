@@ -31,6 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -730,6 +731,8 @@ class MotorMLOpsecMurphy:
         self.soma_brier: float = 0.0
         self._brier_recentes: List[float] = []
         self.sha256_ultimo: str = ""
+        self.corrupcao_boot_detectada: bool = False
+        self.motivo_corrupcao_boot: str = ""
         self._priors: Dict[str, Tuple[float, float]] = {}
         self._replay_buffer: List[Tuple[List[float], float]] = []
         self._replay_chaves_prior: List[str] = []
@@ -778,6 +781,8 @@ class MotorMLOpsecMurphy:
         self._brier_recentes = []
         self._platt_a = 1.0
         self._platt_b = 0.0
+        self.corrupcao_boot_detectada = False
+        self.motivo_corrupcao_boot = ""
         self._resetar_momentos_adam()
         self.sha256_ultimo = self._calcular_sha256_pesos()
 
@@ -907,6 +912,127 @@ class MotorMLOpsecMurphy:
             self.episodios_com_sinal,
         )
 
+    @staticmethod
+    def _converter_float_finito(valor: Any, campo: str) -> float:
+        if isinstance(valor, bool) or valor is None:
+            raise ValueError(f"valor_invalido:{campo}")
+        num = float(valor)
+        if not math.isfinite(num):
+            raise ValueError(f"peso_nao_finito:{campo}")
+        return num
+
+    @staticmethod
+    def _converter_int_nao_negativo(valor: Any, campo: str) -> int:
+        if isinstance(valor, bool) or valor is None:
+            raise ValueError(f"valor_invalido:{campo}")
+        num = int(valor)
+        if num < 0:
+            raise ValueError(f"valor_negativo:{campo}")
+        return num
+
+    @classmethod
+    def validar_payload_persistido(
+        cls,
+        *,
+        dim_entrada: Any,
+        dim_oculta: Any,
+        w1_raw: Any,
+        b1_raw: Any,
+        w2_raw: Any,
+        b2_raw: Any,
+        episodios_totais: Any,
+        episodios_com_sinal: Any,
+        sha256_salvo: Any,
+        soma_brier: Any = 0.0,
+        priors_raw: Any = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Valida integridade estrutural, finitude numérica e digest SHA-256 de um payload
+        candidato de `ml_murphy_modelo` ANTES de ativar pesos em memória (ADR-040).
+        """
+        sha_salvo_s = str(sha256_salvo or "").strip()
+        if not sha_salvo_s:
+            return False, "sha256_ausente_em_registro_persistido", None
+
+        try:
+            dim_e = cls._converter_int_nao_negativo(dim_entrada, "dim_entrada")
+            dim_h = cls._converter_int_nao_negativo(dim_oculta, "dim_oculta")
+            if dim_e != DIM_CONTEXTO_MURPHY or dim_h != DIM_OCULTA_MURPHY:
+                return (
+                    False,
+                    f"dimensao_invalida(entrada={dim_e},oculta={dim_h})",
+                    None,
+                )
+
+            w1_obj = json.loads(w1_raw) if isinstance(w1_raw, str) else w1_raw
+            b1_obj = json.loads(b1_raw) if isinstance(b1_raw, str) else b1_raw
+            w2_obj = json.loads(w2_raw) if isinstance(w2_raw, str) else w2_raw
+
+            if (
+                not isinstance(w1_obj, list)
+                or len(w1_obj) != DIM_OCULTA_MURPHY
+                or not isinstance(b1_obj, list)
+                or len(b1_obj) != DIM_OCULTA_MURPHY
+                or not isinstance(w2_obj, list)
+                or len(w2_obj) != DIM_OCULTA_MURPHY
+            ):
+                return False, "estrutura_invalida:dimensoes_tensores", None
+
+            w1_f: List[List[float]] = []
+            for idx_r, linha in enumerate(w1_obj):
+                if not isinstance(linha, list) or len(linha) != DIM_CONTEXTO_MURPHY:
+                    return False, f"estrutura_invalida:W1_linha_{idx_r}", None
+                w1_f.append(
+                    [cls._converter_float_finito(v, f"W1[{idx_r}][{idx_c}]") for idx_c, v in enumerate(linha)]
+                )
+
+            b1_f = [cls._converter_float_finito(v, f"b1[{idx}]") for idx, v in enumerate(b1_obj)]
+            w2_f = [cls._converter_float_finito(v, f"W2[{idx}]") for idx, v in enumerate(w2_obj)]
+            b2_f = cls._converter_float_finito(b2_raw, "b2")
+            ep_tot = cls._converter_int_nao_negativo(episodios_totais, "episodios_totais")
+            ep_sin = cls._converter_int_nao_negativo(episodios_com_sinal, "episodios_com_sinal")
+            soma_br_f = cls._converter_float_finito(0.0 if soma_brier is None else soma_brier, "soma_brier")
+
+            priors_ok: Dict[str, Tuple[float, float]] = {}
+            if priors_raw is not None:
+                priors_obj = json.loads(priors_raw) if isinstance(priors_raw, str) else priors_raw
+                if not isinstance(priors_obj, Mapping):
+                    return False, "estrutura_invalida:priors_json", None
+                for k, ab in priors_obj.items():
+                    if not isinstance(ab, (list, tuple)) or len(ab) != 2:
+                        return False, f"estrutura_invalida:prior_{k}", None
+                    a_f = cls._converter_float_finito(ab[0], f"prior[{k}][0]")
+                    b_f = cls._converter_float_finito(ab[1], f"prior[{k}][1]")
+                    priors_ok[str(k)] = (a_f, b_f)
+        except json.JSONDecodeError as exc:
+            return False, f"json_corrompido:{exc.msg}", None
+        except (ValueError, TypeError) as exc:
+            return False, str(exc) or "payload_invalido", None
+
+        sha_calc = cls._calcular_sha256_de_campos(w1_f, b1_f, w2_f, b2_f, ep_tot, ep_sin)
+        if not hmac.compare_digest(sha_calc, sha_salvo_s):
+            return (
+                False,
+                f"divergencia_sha256(esperado={sha_salvo_s[:12]},obtido={sha_calc[:12]})",
+                None,
+            )
+
+        return (
+            True,
+            "",
+            {
+                "W1": w1_f,
+                "b1": b1_f,
+                "W2": w2_f,
+                "b2": b2_f,
+                "episodios_totais": ep_tot,
+                "episodios_com_sinal": ep_sin,
+                "soma_brier": soma_br_f,
+                "priors": priors_ok,
+                "sha256": sha_salvo_s,
+            },
+        )
+
     def _carregar_do_banco(self) -> None:
         if self.db_gateway is None:
             return
@@ -936,47 +1062,56 @@ class MotorMLOpsecMurphy:
             self._persistir_modelo()
             return
 
-        try:
-            dim_e, dim_h = int(mod_row[0]), int(mod_row[1])
-            w1 = json.loads(str(mod_row[2]))
-            b1 = json.loads(str(mod_row[3]))
-            w2 = json.loads(str(mod_row[4]))
-            b2 = float(mod_row[5])
-            ep_tot = int(mod_row[6] or 0)
-            ep_sin = int(mod_row[7] or 0)
-            soma_br = float(mod_row[8] or 0.0)
-            priors_raw = json.loads(str(mod_row[9]))
-            sha_salvo = str(mod_row[10] or "")
-            if (
-                dim_e == DIM_CONTEXTO_MURPHY
-                and dim_h == DIM_OCULTA_MURPHY
-                and len(w1) == DIM_OCULTA_MURPHY
-                and len(b1) == DIM_OCULTA_MURPHY
-                and len(w2) == DIM_OCULTA_MURPHY
-            ):
-                self.W1 = [[float(v) for v in linha] for linha in w1]
-                self.b1 = [float(v) for v in b1]
-                self.W2 = [float(v) for v in w2]
-                self.b2 = b2
-                self.episodios_totais = ep_tot
-                self.episodios_com_sinal = ep_sin
-                self.soma_brier = soma_br
-                self.sha256_ultimo = sha_salvo
-                if isinstance(priors_raw, Mapping):
-                    for k, ab in priors_raw.items():
-                        if isinstance(ab, (list, tuple)) and len(ab) == 2:
-                            self._priors[str(k)] = (float(ab[0]), float(ab[1]))
-        except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            logger.warning("[MURPHY-ML] Falha ao carregar modelo persistido (%s); mantendo inicialização limpa.", exc)
+        valido, motivo_erro, dados_ok = self.validar_payload_persistido(
+            dim_entrada=mod_row[0],
+            dim_oculta=mod_row[1],
+            w1_raw=mod_row[2],
+            b1_raw=mod_row[3],
+            w2_raw=mod_row[4],
+            b2_raw=mod_row[5],
+            episodios_totais=mod_row[6],
+            episodios_com_sinal=mod_row[7],
+            soma_brier=mod_row[8],
+            priors_raw=mod_row[9],
+            sha256_salvo=mod_row[10],
+        )
+        if not valido or dados_ok is None:
+            self.corrupcao_boot_detectada = True
+            self.motivo_corrupcao_boot = motivo_erro or "integridade_murphy_invalida"
+            self._replay_buffer.clear()
+            self._replay_chaves_prior.clear()
+            self._platt_a = 1.0
+            self._platt_b = 0.0
+            logger.warning(
+                "[MURPHY-ML] Integridade violada no boot (%s); pesos adulterados rejeitados e inicialização limpa preservada.",
+                self.motivo_corrupcao_boot,
+            )
+            return
+
+        self.W1 = dados_ok["W1"]
+        self.b1 = dados_ok["b1"]
+        self.W2 = dados_ok["W2"]
+        self.b2 = dados_ok["b2"]
+        self.episodios_totais = dados_ok["episodios_totais"]
+        self.episodios_com_sinal = dados_ok["episodios_com_sinal"]
+        self.soma_brier = dados_ok["soma_brier"]
+        self.sha256_ultimo = dados_ok["sha256"]
+        self.corrupcao_boot_detectada = False
+        self.motivo_corrupcao_boot = ""
+        for k, ab in dados_ok["priors"].items():
+            self._priors[k] = ab
 
         self._replay_buffer.clear()
         self._replay_chaves_prior.clear()
         for ferr_r, ctx_j, y_r in reversed(exp_rows):
             try:
-                vec = [float(v) for v in json.loads(str(ctx_j))]
-                if len(vec) == DIM_CONTEXTO_MURPHY:
-                    self._replay_buffer.append((vec, float(y_r)))
-                    self._replay_chaves_prior.append(_chave_prior_de_vetor(str(ferr_r or "generica"), vec))
+                vec_obj = json.loads(str(ctx_j))
+                if not isinstance(vec_obj, list) or len(vec_obj) != DIM_CONTEXTO_MURPHY:
+                    continue
+                vec = [self._converter_float_finito(v, "replay_x") for v in vec_obj]
+                y_val = self._converter_float_finito(y_r, "replay_y")
+                self._replay_buffer.append((vec, y_val))
+                self._replay_chaves_prior.append(_chave_prior_de_vetor(str(ferr_r or "generica"), vec))
             except (ValueError, TypeError, json.JSONDecodeError) as exc_e:
                 logger.debug("[MURPHY-ML] Experiência ignorada ao recarregar replay: %s", exc_e)
         self._recalibrar_platt_online()
@@ -1803,10 +1938,15 @@ class MotorMLOpsecMurphy:
         Verifica integridade criptográfica SHA-256 em memória E no registro persistido WAL
         de forma independente (evita falso positivo quando outro processo atualiza o WAL
         concorrentemente, mantendo paridade exata com `MotorMLTaticasYuki`).
+        Retorna False imediatamente se corrupção foi detectada no boot.
         """
         with self._lock:
+            if self.corrupcao_boot_detectada:
+                return False
+            if not self.verificar_finitude_pesos():
+                return False
             sha_mem = self._calcular_sha256_pesos()
-            if not self.sha256_ultimo or sha_mem != self.sha256_ultimo:
+            if not self.sha256_ultimo or not hmac.compare_digest(sha_mem, self.sha256_ultimo):
                 return False
             if self.db_gateway is None:
                 return True
@@ -1814,8 +1954,8 @@ class MotorMLOpsecMurphy:
             def _ler(conn: sqlite3.Connection) -> Optional[Tuple[Any, ...]]:
                 return conn.execute(
                     """
-                    SELECT w1_json, b1_json, w2_json, b2_val,
-                           episodios_totais, episodios_com_sinal, sha256_pesos
+                    SELECT dim_entrada, dim_oculta, w1_json, b1_json, w2_json, b2_val,
+                           episodios_totais, episodios_com_sinal, soma_brier, priors_json, sha256_pesos
                     FROM ml_murphy_modelo
                     WHERE id = 1
                     """
@@ -1824,18 +1964,20 @@ class MotorMLOpsecMurphy:
             row = self.db_gateway.executar_leitura(_ler)
             if row is None:
                 return True
-            try:
-                sha_disco = self._calcular_sha256_de_campos(
-                    json.loads(str(row[0])),
-                    json.loads(str(row[1])),
-                    json.loads(str(row[2])),
-                    float(row[3]),
-                    int(row[4] or 0),
-                    int(row[5] or 0),
-                )
-            except (ValueError, TypeError, json.JSONDecodeError):
-                return False
-            return str(row[6] or "") == sha_disco
+            valido, _, _ = self.validar_payload_persistido(
+                dim_entrada=row[0],
+                dim_oculta=row[1],
+                w1_raw=row[2],
+                b1_raw=row[3],
+                w2_raw=row[4],
+                b2_raw=row[5],
+                episodios_totais=row[6],
+                episodios_com_sinal=row[7],
+                soma_brier=row[8],
+                priors_raw=row[9],
+                sha256_salvo=row[10],
+            )
+            return bool(valido)
 
     verificar_integridade_persistida = verificar_integridade_sha256
 
@@ -1859,28 +2001,46 @@ class MotorMLOpsecMurphy:
         w1 = snap["W1"]
         b1 = snap["b1"]
         w2 = snap["W2"]
-        b2 = float(snap["b2"])
+        b2 = self._converter_float_finito(snap["b2"], "snapshot_b2")
         if (
-            len(w1) != DIM_OCULTA_MURPHY
+            not isinstance(w1, list)
+            or len(w1) != DIM_OCULTA_MURPHY
+            or not isinstance(b1, list)
             or len(b1) != DIM_OCULTA_MURPHY
+            or not isinstance(w2, list)
             or len(w2) != DIM_OCULTA_MURPHY
         ):
             raise ValueError("Dimensões incompatíveis no snapshot da Murphy ML.")
+        w1_val: List[List[float]] = []
+        for idx_r, linha in enumerate(w1):
+            if not isinstance(linha, list) or len(linha) != DIM_CONTEXTO_MURPHY:
+                raise ValueError(f"Dimensão incompatível na linha {idx_r} de W1 no snapshot da Murphy ML.")
+            w1_val.append([self._converter_float_finito(v, f"snapshot_W1[{idx_r}]") for v in linha])
+        b1_val = [self._converter_float_finito(v, "snapshot_b1") for v in b1]
+        w2_val = [self._converter_float_finito(v, "snapshot_W2") for v in w2]
+        ep_tot_val = self._converter_int_nao_negativo(snap.get("episodios_totais", 0), "snapshot_episodios_totais")
+        ep_sin_val = self._converter_int_nao_negativo(snap.get("episodios_com_sinal", 0), "snapshot_episodios_com_sinal")
+        soma_br_val = self._converter_float_finito(snap.get("soma_brier", 0.0), "snapshot_soma_brier")
         with self._lock:
-            self.W1 = [[float(v) for v in linha] for linha in w1]
-            self.b1 = [float(v) for v in b1]
-            self.W2 = [float(v) for v in w2]
+            self.W1 = w1_val
+            self.b1 = b1_val
+            self.W2 = w2_val
             self.b2 = b2
-            self.episodios_totais = int(snap.get("episodios_totais", 0))
-            self.episodios_com_sinal = int(snap.get("episodios_com_sinal", 0))
-            self.soma_brier = float(snap.get("soma_brier", 0.0))
+            self.episodios_totais = ep_tot_val
+            self.episodios_com_sinal = ep_sin_val
+            self.soma_brier = soma_br_val
+            self.corrupcao_boot_detectada = False
+            self.motivo_corrupcao_boot = ""
             self._resetar_momentos_adam()
             self._priors.clear()
             priors_in = snap.get("priors")
             if isinstance(priors_in, Mapping) and priors_in:
                 for k, ab in priors_in.items():
                     if isinstance(ab, (list, tuple)) and len(ab) == 2:
-                        self._priors[str(k)] = (float(ab[0]), float(ab[1]))
+                        self._priors[str(k)] = (
+                            self._converter_float_finito(ab[0], f"snapshot_prior[{k}][0]"),
+                            self._converter_float_finito(ab[1], f"snapshot_prior[{k}][1]"),
+                        )
             else:
                 self._inicializar_priors_padrao()
             self._recalibrar_platt_online()
@@ -2051,6 +2211,8 @@ class MotorMLOpsecMurphy:
                 "pesos_finitos": finitos,
                 "buffer_replay": len(self._replay_buffer),
                 "integridade_sha256_ok": self.verificar_integridade_sha256(),
+                "corrupcao_boot_detectada": bool(self.corrupcao_boot_detectada),
+                "motivo_corrupcao_boot": str(self.motivo_corrupcao_boot),
                 "sha256_prefix": self.sha256_ultimo[:16],
                 "auditorias_limpeza_total": tot_aud,
                 "auditorias_limpeza_ok": limpas_aud,

@@ -26,6 +26,7 @@ from typing import Any, Dict, List
 from Core.console_soberano import ProcessadorSoberanoMotherMind, RespostaSoberana, TipoRotaInteracao
 from Core.labs_curriculo import ServidorLabCurriculo
 from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
+from Core.ml_murphy_opsec import MotorMLOpsecMurphy
 from Core.ml_nythral_ferramentas import ContextoFerramentaML, MotorMLFerramentasNythral
 from Core.ml_yuki_taticas import (
     EstadoSituacionalAlvo,
@@ -168,8 +169,17 @@ class TestADR023EstabilidadeN2YukiEntropiaERigorLabs(unittest.TestCase):
                 top_web = max(range(len(p_web)), key=lambda k: p_web[k])
                 self.assertNotEqual(top_fw, top_web)
 
-                # Auditor e checkpoint WAL preservam métrica contextual e integridade
-                rel = auditar_saude_triade_ml(yuki, None)
+                # Auditoria parcial (sem Nythral/Murphy) reporta INCOMPLETO preservando métrica contextual
+                rel_parc = auditar_saude_triade_ml(yuki, None)
+                self.assertEqual(rel_parc.status, "INCOMPLETO")
+                self.assertEqual(rel_parc.motores_ausentes, ("nythral", "murphy"))
+                self.assertFalse(rel_parc.requer_rollback_automatico)
+                self.assertAlmostEqual(rel_parc.entropia_yuki_contextual, ent_ctx, places=4)
+
+                # Auditoria completa com os 3 motores íntegros e checkpoint WAL preservam métrica contextual
+                nyth = MotorMLFerramentasNythral(db_gateway=gw)
+                murphy = MotorMLOpsecMurphy(db_gateway=gw)
+                rel = auditar_saude_triade_ml(yuki, nyth, murphy_ml=murphy)
                 self.assertIn(rel.status, ("SAUDAVEL", "ATENCAO"))
                 self.assertFalse(rel.requer_rollback_automatico)
                 self.assertAlmostEqual(rel.entropia_yuki_contextual, ent_ctx, places=4)

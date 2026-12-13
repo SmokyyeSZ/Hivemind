@@ -60,8 +60,10 @@ try:
         _chave_prior_de_vetor,
     )
     from Core.ml_nythral_ferramentas import (
+        DIM_CONTEXTO_NYTHRAL,
         MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
         MotorMLFerramentasNythral,
+        ReceitaFerramentaML,
         calcular_recompensa_suavizada,
     )
     from Core.ml_yuki_taticas import (
@@ -117,8 +119,10 @@ except ImportError:
         _chave_prior_de_vetor,
     )
     from ml_nythral_ferramentas import (  # type: ignore
+        DIM_CONTEXTO_NYTHRAL,
         MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
         MotorMLFerramentasNythral,
+        ReceitaFerramentaML,
         calcular_recompensa_suavizada,
     )
     from ml_yuki_taticas import (  # type: ignore
@@ -325,8 +329,49 @@ def _hidratar_yuki_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[MotorML
     }
 
 
-def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
-    """Lê receitas LinUCB e penalidades de flag da Nythral ML estritamente em `?mode=ro`."""
+def _validar_matriz_nythral_ro(
+    a_inv_raw: Any,
+    b_vec_raw: Any,
+) -> Tuple[bool, List[List[float]], List[float]]:
+    """Valida dimensões e finitude numérica estrita de `(A_inv, b_vec)` da Nythral em modo RO."""
+    if not isinstance(a_inv_raw, list) or len(a_inv_raw) != DIM_CONTEXTO_NYTHRAL:
+        return False, [[float("nan")]], [float("nan")]
+    if not isinstance(b_vec_raw, list) or len(b_vec_raw) != DIM_CONTEXTO_NYTHRAL:
+        return False, [[float("nan")]], [float("nan")]
+    a_out: List[List[float]] = []
+    for ln in a_inv_raw:
+        if not isinstance(ln, list) or len(ln) != DIM_CONTEXTO_NYTHRAL:
+            return False, [[float("nan")]], [float("nan")]
+        linha_f: List[float] = []
+        for v in ln:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return False, [[float("nan")]], [float("nan")]
+            vf = float(v)
+            if not math.isfinite(vf):
+                return False, [[float("nan")]], [float("nan")]
+            linha_f.append(vf)
+        a_out.append(linha_f)
+    b_out: List[float] = []
+    for v in b_vec_raw:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False, [[float("nan")]], [float("nan")]
+        vf = float(v)
+        if not math.isfinite(vf):
+            return False, [[float("nan")]], [float("nan")]
+        b_out.append(vf)
+    return True, a_out, b_out
+
+
+def _hidratar_nythral_ro(
+    conn: sqlite3.Connection,
+    tabs: Set[str],
+) -> Tuple[MotorMLFerramentasNythral, Dict[str, Any]]:
+    """Reconstrói `MotorMLFerramentasNythral` em memória estritamente via `?mode=ro` sem escritas SQLite."""
+    nythral = MotorMLFerramentasNythral(db_gateway=None)
+    nythral._receitas.clear()
+    nythral._penalidades_flag.clear()
+    nythral._sondas_padroes.clear()
+
     receitas_ativas: List[Dict[str, Any]] = []
     receitas_arquivadas: List[Dict[str, Any]] = []
     penalidades: List[Dict[str, Any]] = []
@@ -345,34 +390,67 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
             """
         ).fetchall()
         for r in rows_r:
-            a_inv = _json_loads_seguro(r[5], [])
-            b_vec = _json_loads_seguro(r[6], [])
-            if not (_todos_finitos(a_inv) and _todos_finitos(b_vec)):
+            a_inv_raw = _json_loads_seguro(r[5], None)
+            b_vec_raw = _json_loads_seguro(r[6], None)
+            mat_ok, a_inv_mem, b_vec_mem = _validar_matriz_nythral_ro(a_inv_raw, b_vec_raw)
+            if not mat_ok:
                 matrizes_finitas = False
+            args_list = _json_loads_seguro(r[2], [])
+            if not isinstance(args_list, list):
+                args_list = []
+            prereq_list = _json_loads_seguro(r[4], [])
+            if not isinstance(prereq_list, list):
+                prereq_list = []
             usos = int(r[7] or 0)
             suc = int(r[8] or 0)
             ativa = bool(r[12])
             if ativa:
                 total_usos += usos
                 total_sucessos += suc
-            rec_med = round(float(r[11] or 0.0), 4)
-            origem_rec = str(r[13] or "")
+            rec_med_raw = float(r[11] or 0.0)
+            rec_med = round(rec_med_raw, 4)
+            origem_rec = str(r[13] or "seed")
+            rid_str = str(r[0])
+            ferr_str = str(r[1]).lower()
+            to_val = float(r[3] or 15.0)
+            yield_val = float(r[9] or 0.0)
+            lat_val = float(r[10] or 0.0)
+            atual_str = str(r[14] or "")
+
+            nythral._receitas[rid_str] = ReceitaFerramentaML(
+                receita_id=rid_str,
+                ferramenta=ferr_str,
+                args_template=tuple(str(x) for x in args_list),
+                timeout_sugerido_s=to_val,
+                prerequisitos=tuple(str(x) for x in prereq_list),
+                A_inv=a_inv_mem,
+                b_vec=b_vec_mem,
+                usos=usos,
+                sucessos=suc,
+                yield_medio=yield_val,
+                latencia_media_ms=lat_val,
+                recompensa_media=rec_med_raw,
+                ativa=ativa,
+                origem=origem_rec,
+                atualizado_em=atual_str,
+            )
+
             item = {
-                "receita_id": str(r[0]),
+                "receita_id": rid_str,
                 "ferramenta": str(r[1]),
-                "args_template": _json_loads_seguro(r[2], []),
-                "timeout_sugerido_s": round(float(r[3] or 0.0), 2),
-                "prerequisitos": _json_loads_seguro(r[4], []),
+                "args_template": args_list,
+                "timeout_sugerido_s": round(to_val, 2),
+                "prerequisitos": prereq_list,
                 "usos": usos,
                 "sucessos": suc,
                 "taxa_sucesso": round(float(suc) / float(usos), 4) if usos > 0 else 0.0,
-                "yield_medio": round(float(r[9] or 0.0), 3),
-                "latencia_media_ms": round(float(r[10] or 0.0), 1),
+                "yield_medio": round(yield_val, 3),
+                "latencia_media_ms": round(lat_val, 1),
                 "recompensa_media": rec_med,
                 "recompensa_suavizada": calcular_recompensa_suavizada(rec_med, usos, origem_rec),
                 "ativa": ativa,
                 "origem": origem_rec,
-                "atualizado_em": str(r[14] or ""),
+                "atualizado_em": atual_str,
             }
             if ativa:
                 receitas_ativas.append(item)
@@ -401,6 +479,14 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
             pen_val = round(float(r[5] or 0.0), 3)
             if pen_val <= 0.0:
                 continue
+            chave_p = (str(r[0]).lower(), str(r[1]), str(r[2]))
+            nythral._penalidades_flag[chave_p] = {
+                "falhas": int(r[3] or 0),
+                "sucessos": int(r[4] or 0),
+                "penalidade": float(r[5] or 0.0),
+                "ultima_causa": str(r[6] or ""),
+                "atualizado_em": str(r[7] or ""),
+            }
             penalidades.append(
                 {
                     "ferramenta": str(r[0]),
@@ -414,6 +500,41 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
                 }
             )
 
+    if "ml_nythral_sondas_padroes" in tabs:
+        cols_sp_r = {
+            str(c[1])
+            for c in conn.execute("PRAGMA table_info(ml_nythral_sondas_padroes)").fetchall()
+        }
+        col_auth_expr = "usa_autenticacao" if "usa_autenticacao" in cols_sp_r else "0 AS usa_autenticacao"
+        rows_sp = conn.execute(
+            f"""
+            SELECT assinatura_chave, metodo, eh_multistep, usa_response_diff, usa_extracao_var,
+                   tipo_criterio, classe_rota, {col_auth_expr}, n_exec, k_provas, n_erros_esquema,
+                   n_negacoes_politica, ultimo_status_http, atualizado_em
+            FROM ml_nythral_sondas_padroes
+            """
+        ).fetchall()
+        for sp in rows_sp:
+            chave_s = str(sp[0] or "").strip()
+            if not chave_s:
+                continue
+            nythral._sondas_padroes[chave_s] = {
+                "assinatura_chave": chave_s,
+                "metodo": str(sp[1] or "GET").upper(),
+                "eh_multistep": bool(int(sp[2] or 0)),
+                "usa_response_diff": bool(int(sp[3] or 0)),
+                "usa_extracao_var": bool(int(sp[4] or 0)),
+                "tipo_criterio": str(sp[5] or "status_only"),
+                "classe_rota": str(sp[6] or "colecao_ou_raiz"),
+                "usa_autenticacao": bool(int(sp[7] or 0)),
+                "n_exec": max(0, int(sp[8] or 0)),
+                "k_provas": max(0, int(sp[9] or 0)),
+                "n_erros_esquema": max(0, int(sp[10] or 0)),
+                "n_negacoes_politica": max(0, int(sp[11] or 0)),
+                "ultimo_status_http": int(sp[12] or 0),
+                "atualizado_em": str(sp[13] or ""),
+            }
+
     taxa_ok = round(float(total_sucessos) / float(total_usos), 4) if total_usos > 0 else 0.0
     status = {
         "receitas_ativas": len(receitas_ativas),
@@ -422,14 +543,21 @@ def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
         "total_execucoes_aprendidas": total_usos,
         "taxa_sucesso_global": taxa_ok,
         "penalidades_flags_ativas": len(penalidades),
-        "matrizes_finitas": matrizes_finitas,
+        "padroes_sondas_aprendidos": len(nythral._sondas_padroes),
+        "matrizes_finitas": bool(matrizes_finitas and nythral.verificar_finitude_matrizes()),
     }
-    return {
+    return nythral, {
         "status": status,
         "receitas_ativas": receitas_ativas,
         "receitas_arquivadas": receitas_arquivadas[:40],
         "penalidades_flags": penalidades,
     }
+
+
+def _ler_nythral_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str, Any]:
+    """Lê receitas LinUCB e penalidades de flag da Nythral ML estritamente em `?mode=ro`."""
+    _, info = _hidratar_nythral_ro(conn, tabs)
+    return info
 
 
 def _hidratar_murphy_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[MotorMLOpsecMurphy, Dict[str, Any]]:
@@ -452,45 +580,38 @@ def _hidratar_murphy_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[Motor
             """
         ).fetchone()
         if row is not None:
-            w1 = _json_loads_seguro(row[2], [])
-            b1 = _json_loads_seguro(row[3], [])
-            w2 = _json_loads_seguro(row[4], [])
-            b2 = float(row[5] or -0.5)
-            ep_tot = int(row[6] or 0)
-            ep_sin = int(row[7] or 0)
-            soma_br = float(row[8] or 0.0)
-            priors_raw = _json_loads_seguro(row[9], {})
-            sha_salvo = str(row[10] or "")
             atualizado_em = str(row[11] or "")
-            if (
-                int(row[0] or 0) == DIM_CONTEXTO_MURPHY
-                and int(row[1] or 0) == DIM_OCULTA_MURPHY
-                and isinstance(w1, list)
-                and len(w1) == DIM_OCULTA_MURPHY
-                and isinstance(b1, list)
-                and len(b1) == DIM_OCULTA_MURPHY
-                and isinstance(w2, list)
-                and len(w2) == DIM_OCULTA_MURPHY
-            ):
-                murphy.W1 = [[float(v) for v in ln] for ln in w1]
-                murphy.b1 = [float(v) for v in b1]
-                murphy.W2 = [float(v) for v in w2]
-                murphy.b2 = b2
-                murphy.episodios_totais = ep_tot
-                murphy.episodios_com_sinal = ep_sin
-                murphy.soma_brier = soma_br
-                if isinstance(priors_raw, Mapping) and priors_raw:
-                    priors_ok: Dict[str, Tuple[float, float]] = {}
-                    for k, pair in priors_raw.items():
-                        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-                            priors_ok[str(k)] = (float(pair[0]), float(pair[1]))
-                    if priors_ok:
-                        murphy._priors = priors_ok
-                sha_calc = MotorMLOpsecMurphy._calcular_sha256_de_campos(
-                    murphy.W1, murphy.b1, murphy.W2, murphy.b2, ep_tot, ep_sin
-                )
-                sha_ok = (sha_calc == sha_salvo)
-                murphy.sha256_ultimo = sha_salvo
+            valido_m, motivo_m, dados_m = MotorMLOpsecMurphy.validar_payload_persistido(
+                dim_entrada=row[0],
+                dim_oculta=row[1],
+                w1_raw=row[2],
+                b1_raw=row[3],
+                w2_raw=row[4],
+                b2_raw=row[5],
+                episodios_totais=row[6],
+                episodios_com_sinal=row[7],
+                soma_brier=row[8],
+                priors_raw=row[9],
+                sha256_salvo=row[10],
+            )
+            if valido_m and dados_m is not None:
+                murphy.W1 = dados_m["W1"]
+                murphy.b1 = dados_m["b1"]
+                murphy.W2 = dados_m["W2"]
+                murphy.b2 = dados_m["b2"]
+                murphy.episodios_totais = dados_m["episodios_totais"]
+                murphy.episodios_com_sinal = dados_m["episodios_com_sinal"]
+                murphy.soma_brier = dados_m["soma_brier"]
+                if dados_m["priors"]:
+                    murphy._priors = dict(dados_m["priors"])
+                murphy.sha256_ultimo = dados_m["sha256"]
+                murphy.corrupcao_boot_detectada = False
+                murphy.motivo_corrupcao_boot = ""
+                sha_ok = True
+            else:
+                murphy.corrupcao_boot_detectada = True
+                murphy.motivo_corrupcao_boot = motivo_m or "integridade_murphy_invalida"
+                sha_ok = False
 
     if "ml_murphy_experiencias" in tabs:
         rows_e = conn.execute(
@@ -507,10 +628,14 @@ def _hidratar_murphy_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[Motor
             brier_ep = (p_prev - y_real) ** 2
             murphy._brier_recentes.append(brier_ep)
             vec_raw = _json_loads_seguro(r[9], [])
-            if isinstance(vec_raw, list) and len(vec_raw) == DIM_CONTEXTO_MURPHY:
-                vec_f = [float(v) for v in vec_raw]
-                murphy._replay_buffer.append((vec_f, y_real))
-                murphy._replay_chaves_prior.append(_chave_prior_de_vetor(str(r[1] or "generica"), vec_f))
+            if not murphy.corrupcao_boot_detectada and isinstance(vec_raw, list) and len(vec_raw) == DIM_CONTEXTO_MURPHY:
+                try:
+                    vec_f = [MotorMLOpsecMurphy._converter_float_finito(v, "replay_ro") for v in vec_raw]
+                    if math.isfinite(y_real):
+                        murphy._replay_buffer.append((vec_f, y_real))
+                        murphy._replay_chaves_prior.append(_chave_prior_de_vetor(str(r[1] or "generica"), vec_f))
+                except (ValueError, TypeError):
+                    logger.debug("[WEB-API-RO] Experiência Murphy não-finita ignorada na hidratação RO.")
             experiencias.append(
                 {
                     "id": int(r[0]),
@@ -527,7 +652,8 @@ def _hidratar_murphy_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[Motor
             )
         if len(murphy._brier_recentes) > 40:
             murphy._brier_recentes = murphy._brier_recentes[-40:]
-        murphy._recalibrar_platt_online()
+        if not murphy.corrupcao_boot_detectada:
+            murphy._recalibrar_platt_online()
 
     if "ml_murphy_auditorias" in tabs:
         row_cnt = conn.execute(
@@ -576,23 +702,24 @@ def _hidratar_murphy_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Tuple[Motor
 
 
 def _auditar_saude_ro(
-    yuki_mem: MotorMLTaticasYuki,
+    yuki_mem: Optional[MotorMLTaticasYuki],
     yuki_info: Mapping[str, Any],
+    nythral_mem: Optional[MotorMLFerramentasNythral],
     nythral_info: Mapping[str, Any],
-    murphy_mem: MotorMLOpsecMurphy,
+    murphy_mem: Optional[MotorMLOpsecMurphy],
     murphy_info: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """Audita integridade completa dos 3 cérebros usando exatamente os limiares da ADR-022/027."""
-    rel = auditar_saude_triade_ml(yuki_mem, None, murphy_ml=murphy_mem).to_dict()
+    """Audita integridade completa dos 3 cérebros hidratados em RO usando `auditar_saude_triade_ml` (ADR-040)."""
+    rel = auditar_saude_triade_ml(yuki_mem, nythral_mem, murphy_ml=murphy_mem).to_dict()
     achados = list(rel.get("achados") or [])
-    status = str(rel.get("status") or "SAUDAVEL")
+    status = str(rel.get("status") or "INCOMPLETO")
     rollback_auto = bool(rel.get("requer_rollback_automatico", False))
 
     st_y = yuki_info.get("status") or {}
     st_n = nythral_info.get("status") or {}
     st_m = murphy_info.get("status") or {}
 
-    rel["receitas_ativas_nythral"] = int(st_n.get("receitas_ativas", 0) or 0)
+    rel["receitas_ativas_nythral"] = int(st_n.get("receitas_ativas", rel.get("receitas_ativas_nythral", 0)) or 0)
     if not bool(st_y.get("integridade_sha256_ok", True)):
         rel["sha256_ok_yuki"] = False
         msg_y = "Integridade SHA-256 da política Yuki ML violada."
@@ -912,9 +1039,9 @@ def obter_overview_ro(
     """Retorna snapshot global consolidado (Topbar + Sidebar Esquerda) em `?mode=ro`."""
     with _sessao_sqlite_ro(db_path) as (conn, tabs):
         yuki_mem, yuki_info = _hidratar_yuki_ro(conn, tabs)
-        nythral_info = _ler_nythral_ro(conn, tabs)
+        nythral_mem, nythral_info = _hidratar_nythral_ro(conn, tabs)
         murphy_mem, murphy_info = _hidratar_murphy_ro(conn, tabs)
-        saude = _auditar_saude_ro(yuki_mem, yuki_info, nythral_info, murphy_mem, murphy_info)
+        saude = _auditar_saude_ro(yuki_mem, yuki_info, nythral_mem, nythral_info, murphy_mem, murphy_info)
         labs = _ler_labs_conn_ro(conn, tabs)
         pol = _ler_politicas_conn_ro(conn, tabs)
         cve_st = BaseCVEOffline.obter_status_somente_leitura(conn)
@@ -1232,9 +1359,9 @@ def obter_status_ml_detalhado_ro(db_path: str) -> Dict[str, Any]:
     """Retorna telemetria científica completa de Yuki, Nythral, Murphy, Saúde e Checkpoints (`?mode=ro`)."""
     with _sessao_sqlite_ro(db_path) as (conn, tabs):
         yuki_mem, yuki_info = _hidratar_yuki_ro(conn, tabs)
-        nythral_info = _ler_nythral_ro(conn, tabs)
+        nythral_mem, nythral_info = _hidratar_nythral_ro(conn, tabs)
         murphy_mem, murphy_info = _hidratar_murphy_ro(conn, tabs)
-        saude = _auditar_saude_ro(yuki_mem, yuki_info, nythral_info, murphy_mem, murphy_info)
+        saude = _auditar_saude_ro(yuki_mem, yuki_info, nythral_mem, nythral_info, murphy_mem, murphy_info)
         checkpoints = _ler_checkpoints_conn_ro(conn, tabs, limite=25)
     return {
         "yuki": yuki_info,

@@ -349,7 +349,29 @@ export class MlAcademyTabController {
 
     // 3) Blindagem & Checkpoints WAL
     const saudeClass =
-      sd.status === "SAUDAVEL" ? "badge-emerald" : sd.status === "ATENCAO" ? "badge-amber" : "badge-crimson";
+      sd.status === "SAUDAVEL"
+        ? "badge-emerald"
+        : sd.status === "ATENCAO"
+          ? "badge-amber"
+          : sd.status === "INCOMPLETO"
+            ? "badge-cyan"
+            : sd.status === "CORRUPCAO_CRITICA"
+              ? "badge-crimson"
+              : "badge-neutral";
+    const saudeCalloutClass =
+      sd.status === "SAUDAVEL"
+        ? "callout-emerald"
+        : sd.status === "ATENCAO"
+          ? "callout-amber"
+          : sd.status === "INCOMPLETO"
+            ? "callout-cyan"
+            : sd.status === "CORRUPCAO_CRITICA"
+              ? "callout-crimson"
+              : "";
+    const ausentesTxt =
+      Array.isArray(sd.motores_ausentes) && sd.motores_ausentes.length > 0
+        ? ` | Ausentes: ${sd.motores_ausentes.join(", ")}`
+        : "";
     const ckptBody = el("tbody");
     if (ckpts.length === 0) {
       ckptBody.appendChild(el("tr", null, el("td", { colSpan: "7", className: "muted-text", text: "Nenhum checkpoint persistido em ml_triade_checkpoints." })));
@@ -395,8 +417,8 @@ export class MlAcademyTabController {
           "div",
           { className: "panel-body tab-container" },
           el("div", {
-            className: `callout-box ${sd.status === "SAUDAVEL" ? "callout-emerald" : "callout-amber"}`,
-            text: `${sd.recomendacao || ""}${(sd.achados || []).length ? " | Achados: " + sd.achados.join(" ; ") : ""}`,
+            className: `callout-box${saudeCalloutClass ? " " + saudeCalloutClass : ""}`,
+            text: `${sd.recomendacao || ""}${ausentesTxt}${(sd.achados || []).length ? " | Achados: " + sd.achados.join(" ; ") : ""}`,
           }),
           el(
             "div",

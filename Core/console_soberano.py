@@ -757,6 +757,8 @@ class ProcessadorSoberanoMotherMind:
             linhas.append(
                 f"Status Geral : {rel_s.status} | rollback_auto={rel_s.requer_rollback_automatico}"
             )
+            if rel_s.motores_ausentes:
+                linhas.append(f"Ausentes     : {', '.join(rel_s.motores_ausentes)}")
             linhas.append(
                 f"Yuki ML      : ep={rel_s.episodios_yuki} | H(pi)={rel_s.entropia_yuki:.3f} "
                 f"(ctx={rel_s.entropia_yuki_contextual:.3f}) | "

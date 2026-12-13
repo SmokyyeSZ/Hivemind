@@ -536,7 +536,7 @@ export class OpsTabController {
     const yk = tr.yuki || {};
     const ny = tr.nythral || {};
     const mp = tr.murphy || {};
-    this.refs.leftTriadBadge.textContent = sd.status || "OK";
+    this.refs.leftTriadBadge.textContent = sd.status || "INCOMPLETO";
 
     const ykPct = Math.round((yk.peso_mlp_atual || 0) * 100);
     const nyPct = Math.round((ny.taxa_sucesso_global || 0) * 100);

@@ -3005,6 +3005,8 @@ def _cmd_ml(args: argparse.Namespace) -> int:
                     f"  Nythral ML : receitas_ativas={rel.receitas_ativas_nythral} | checkpoints={len(ckpts)}",
                     f"  Murphy ML  : ep={rel.episodios_murphy} (sinal={rel.episodios_sinal_murphy}) | preditivo={rel.murphy_preditivo_ativo} | ||W||_2={rel.norma_l2_murphy:.3f} | brier={rel.brier_murphy:.3f} | sha256_ok={rel.sha256_ok_murphy}",
                 ]
+                if rel.motores_ausentes:
+                    linhas.append(f"  Ausentes   : {', '.join(rel.motores_ausentes)}")
                 for ach in rel.achados:
                     linhas.append(f"  ! {ach}")
                 linhas.append(f"  Recomendacao: {rel.recomendacao}")

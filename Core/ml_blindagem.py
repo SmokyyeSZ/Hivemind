@@ -38,6 +38,11 @@ BRIER_ATENCAO_MURPHY: float = 0.45
 QUEDA_SCORE_ATENCAO: float = 25.0
 MAX_CHECKPOINTS_PADRAO: int = 20
 
+STATUS_SAUDE_SAUDAVEL: str = "SAUDAVEL"
+STATUS_SAUDE_ATENCAO: str = "ATENCAO"
+STATUS_SAUDE_INCOMPLETO: str = "INCOMPLETO"
+STATUS_SAUDE_CORRUPCAO_CRITICA: str = "CORRUPCAO_CRITICA"
+
 
 @dataclass(frozen=True)
 class DecisaoAdmissaoML:
@@ -136,7 +141,7 @@ def avaliar_admissao_experiencia(
 class RelatorioSaudeML:
     """Boletim objetivo do Auditor Automático Pós-Rodada da Tríade ML (Camada 3)."""
 
-    status: str  # "SAUDAVEL" | "ATENCAO" | "CORRUPCAO_CRITICA"
+    status: str  # "SAUDAVEL" | "ATENCAO" | "INCOMPLETO" | "CORRUPCAO_CRITICA"
     requer_rollback_automatico: bool
     entropia_yuki: float
     norma_l2_yuki: float
@@ -154,11 +159,14 @@ class RelatorioSaudeML:
     brier_murphy: float = 0.0
     sha256_ok_murphy: bool = True
     murphy_preditivo_ativo: bool = False
+    motores_ausentes: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "status": self.status,
             "requer_rollback_automatico": self.requer_rollback_automatico,
+            "triade_completa": len(self.motores_ausentes) == 0,
+            "motores_ausentes": list(self.motores_ausentes),
             "entropia_yuki": round(float(self.entropia_yuki), 4),
             "entropia_yuki_contextual": round(float(self.entropia_yuki_contextual), 4),
             "norma_l2_yuki": round(float(self.norma_l2_yuki), 4),
@@ -194,11 +202,24 @@ def auditar_saude_triade_ml(
 ) -> RelatorioSaudeML:
     """
     Audita invariantes numéricas e operacionais de Yuki ML, Nythral ML e Murphy ML em < 1 ms.
-    Sinaliza `CORRUPCAO_CRITICA` apenas para falhas objetivas de integridade/colapso
-    que justifiquem rollback automático seguro.
+
+    Precedência determinística de severidade (ADR-040):
+    1. `CORRUPCAO_CRITICA`: qualquer motor presente com falha de integridade SHA-256,
+       corrupção no boot, pesos não-finitos, explosão L2 ou colapso severo de entropia;
+    2. `INCOMPLETO`: sem corrupção crítica, mas faltando pelo menos 1 dos 3 motores da Tríade;
+    3. `ATENCAO`: Tríade completa sem corrupção crítica, porém com alertas operacionais;
+    4. `SAUDAVEL`: exclusivamente quando os 3 motores estão presentes e saudáveis.
     """
     criticos: List[str] = []
     atencoes: List[str] = []
+    motores_ausentes: List[str] = []
+
+    if yuki_ml is None:
+        motores_ausentes.append("yuki")
+    if nythral_ml is None:
+        motores_ausentes.append("nythral")
+    if murphy_ml is None:
+        motores_ausentes.append("murphy")
 
     ent_yuki = 0.0
     ent_yuki_ctx = 0.0
@@ -270,9 +291,17 @@ def auditar_saude_triade_ml(
         norma_murphy = float(st_m.get("norma_l2_pesos", 0.0) or 0.0)
         brier_murphy = float(st_m.get("brier_medio", 0.0) or 0.0)
         sha_ok_murphy = bool(st_m.get("integridade_sha256_ok", True))
+        corrupcao_boot_m = bool(st_m.get("corrupcao_boot_detectada", False))
+        motivo_boot_m = str(st_m.get("motivo_corrupcao_boot", "") or "").strip()
         pesos_fin_m = bool(st_m.get("pesos_finitos", True))
         murphy_pred = bool(st_m.get("preditivo_ativo", False))
 
+        if corrupcao_boot_m:
+            sha_ok_murphy = False
+            det_boot = f" ({motivo_boot_m})" if motivo_boot_m else ""
+            criticos.append(
+                f"Corrupção detectada no boot do crítico OPSEC Murphy ML{det_boot}; pesos adulterados rejeitados."
+            )
         if not sha_ok_murphy:
             criticos.append("Integridade SHA-256 do crítico OPSEC Murphy ML violada.")
         if (not pesos_fin_m) or (not math.isfinite(norma_murphy)) or (not math.isfinite(brier_murphy)):
@@ -303,15 +332,31 @@ def auditar_saude_triade_ml(
                 f"Queda abrupta de score na rodada ({float(score_atual):.1f}% vs média histórica {media_hist:.1f}%)."
             )
 
+    avisos_incompleto: List[str] = []
+    if motores_ausentes:
+        avisos_incompleto.append(
+            f"Auditoria parcial da Tríade ML: motor(es) ausente(s) -> {', '.join(motores_ausentes)}."
+        )
+
     if criticos:
-        status = "CORRUPCAO_CRITICA"
+        status = STATUS_SAUDE_CORRUPCAO_CRITICA
         rec_txt = "Rollback automático recomendado/acionado para o último checkpoint WAL saudável."
+        achados_finais = tuple(criticos + avisos_incompleto + atencoes)
+    elif motores_ausentes:
+        status = STATUS_SAUDE_INCOMPLETO
+        rec_txt = (
+            "Auditoria parcial da Tríade ML: forneça todos os 3 motores "
+            f"(ausente(s): {', '.join(motores_ausentes)}) para certificar saúde completa."
+        )
+        achados_finais = tuple(avisos_incompleto + atencoes)
     elif atencoes:
-        status = "ATENCAO"
+        status = STATUS_SAUDE_ATENCAO
         rec_txt = "Aprendizado válido preservado; inspecione os avisos ou use `/ml rollback` se necessário."
+        achados_finais = tuple(atencoes)
     else:
-        status = "SAUDAVEL"
+        status = STATUS_SAUDE_SAUDAVEL
         rec_txt = "Tríade ML numericamente íntegra e diversificada; pronta para continuar o treino."
+        achados_finais = ()
 
     return RelatorioSaudeML(
         status=status,
@@ -323,7 +368,7 @@ def auditar_saude_triade_ml(
         episodios_yuki=ep_yuki,
         receitas_ativas_nythral=recs_ativas,
         episodios_quarentena=int(episodios_quarentena),
-        achados=tuple(criticos + atencoes),
+        achados=achados_finais,
         recomendacao=rec_txt,
         entropia_yuki_contextual=ent_yuki_ctx,
         episodios_murphy=ep_murphy,
@@ -332,6 +377,7 @@ def auditar_saude_triade_ml(
         brier_murphy=brier_murphy,
         sha256_ok_murphy=sha_ok_murphy,
         murphy_preditivo_ativo=murphy_pred,
+        motores_ausentes=tuple(motores_ausentes),
     )
 
 

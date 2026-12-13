@@ -150,7 +150,7 @@ function renderTopbarAndSidebar(ov) {
     }
   }
   const mlEl = document.getElementById("top-ml-status");
-  if (mlEl) mlEl.textContent = sd.status || "OK";
+  if (mlEl) mlEl.textContent = sd.status || "INCOMPLETO";
   const mpEl = document.getElementById("top-murphy-status");
   if (mpEl) {
     const modoMpRaw = String(mp.modo_ml || "WARMUP");
@@ -184,7 +184,13 @@ function renderTopbarAndSidebar(ov) {
 
   // Sidebar Esquerda (Aba 2 — Tríade ML)
   const mlBadge = document.getElementById("side-ml-badge");
-  if (mlBadge) mlBadge.textContent = sd.status || "OK";
+  if (mlBadge) {
+    mlBadge.textContent = sd.status || "INCOMPLETO";
+    mlBadge.title =
+      Array.isArray(sd.motores_ausentes) && sd.motores_ausentes.length > 0
+        ? `Auditoria parcial — ausente(s): ${sd.motores_ausentes.join(", ")}`
+        : sd.recomendacao || "";
+  }
 
   const sideTriade = document.getElementById("side-triade-body");
   if (sideTriade) {
