@@ -61,17 +61,17 @@ def _jwt_sintetico_teste() -> str:
 
 
 @contextlib.contextmanager
-def _policy_loopback_estrita(porta: int):
+def _policy_loopback_estrita(porta: int, ferramenta: str = "validador_ofensivo"):
     with tempfile.TemporaryDirectory() as tmpdir:
         gw = GerenciadorSQLiteWAL(os.path.join(tmpdir, "policy_adr032.db"))
         try:
             pe = PolicyEngine(gw)
             pe.criar_regra(
-                nome=f"allow_loopback_adr032_{int(porta)}",
+                nome=f"allow_loopback_adr032_{ferramenta}_{int(porta)}",
                 efeito=EfeitoPolitica.ALLOW,
                 escopo_alvos=("127.0.0.1",),
                 portas=(int(porta),),
-                ferramentas=("validador_ofensivo",),
+                ferramentas=(str(ferramenta),),
             )
             yield pe
         finally:
@@ -262,22 +262,24 @@ class TestADR032MotorDeclarativoERegra5(unittest.TestCase):
 
     def test_02_modulepreload_chunks_e_filtro_html_curl(self) -> None:
         with _ServidorAppModernaLoopback() as srv:
-            resumo = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=srv.porta,
-                usar_tls=False,
-                modo_web=MODO_WEB_RAPIDA,
-                timeout_s=2.0,
-            )
-            self.assertIn("/chunk-LazyBoard.js", resumo.scripts_js)
-            fp = resumo.fluxo_profundo
-            self.assertIsInstance(fp, dict)
-            rotas_spa = set(fp.get("rotas_spa", ()))
-            rotas_js = {e["rota"].split("?", 1)[0] for e in fp.get("endpoints_js", ())}
-            self.assertIn("/#/score-board", rotas_spa)
-            self.assertIn("/#/vault-status", rotas_spa)
-            self.assertIn("/rest/admin/application-version", rotas_js)
-            self.assertIn("/api/Items", rotas_js)
+            with _policy_loopback_estrita(srv.porta, ferramenta="web_sonda") as pe_web:
+                resumo = analisar_superficie_web_alvo(
+                    "127.0.0.1",
+                    porta=srv.porta,
+                    usar_tls=False,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_web,
+                    timeout_s=2.0,
+                )
+                self.assertIn("/chunk-LazyBoard.js", resumo.scripts_js)
+                fp = resumo.fluxo_profundo
+                self.assertIsInstance(fp, dict)
+                rotas_spa = set(fp.get("rotas_spa", ()))
+                rotas_js = {e["rota"].split("?", 1)[0] for e in fp.get("endpoints_js", ())}
+                self.assertIn("/#/score-board", rotas_spa)
+                self.assertIn("/#/vault-status", rotas_spa)
+                self.assertIn("/rest/admin/application-version", rotas_js)
+                self.assertIn("/api/Items", rotas_js)
 
         # Filtro anti-fallback HTML no acumulador do curl para .js/.json/.map/.yml
         stdout_spa_html = (

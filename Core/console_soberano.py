@@ -2995,6 +2995,9 @@ class ProcessadorSoberanoMotherMind:
     @staticmethod
     def _calibrar_ffuf_soft404_pre_exec(
         argv_cmd: Tuple[str, ...],
+        *,
+        policy_engine: Optional[Any] = None,
+        escopo_pinado: FrozenSet[str] = frozenset(),
     ) -> Tuple[Tuple[str, ...], Optional[int], str]:
         """
         Antes de executar `ffuf`, calibra baseline Soft-404 (2 sondas inexistentes) quando
@@ -3024,7 +3027,16 @@ class ProcessadorSoberanoMotherMind:
             return argv_cmd, None, ""
         if not host_u or not (1 <= porta_u <= 65535):
             return argv_cmd, None, ""
-        base = calibrar_baseline_soft404(host_u, porta_u, usar_tls=usar_tls_u, timeout_s=1.5)
+        base = calibrar_baseline_soft404(
+            host_u,
+            porta_u,
+            usar_tls=usar_tls_u,
+            timeout_s=1.5,
+            policy_engine=policy_engine,
+            escopo_pinado=escopo_pinado,
+            ferramenta="ffuf",
+            consumir_cota=False,
+        )
         if base.ativo and base.tamanho_bytes > 0:
             argv_cal = (argv_cmd[0], *args_list, "-fs", str(int(base.tamanho_bytes)))
             nota = (
@@ -6750,7 +6762,10 @@ class ProcessadorSoberanoMotherMind:
             if porta_alvo_explicita is not None and "nmap" in ferr_sub_low:
                 argv_sub = self._restringir_nmap_porta_explicita(argv_sub, int(porta_alvo_explicita))
             if ferr_sub_low == "ffuf":
-                argv_sub, _, nota_s404_sub = self._calibrar_ffuf_soft404_pre_exec(argv_sub)
+                argv_sub, _, nota_s404_sub = self._calibrar_ffuf_soft404_pre_exec(
+                    argv_sub,
+                    policy_engine=getattr(self.mother, "policy_engine", None),
+                )
                 if nota_s404_sub:
                     linhas_onda.append(nota_s404_sub)
             if dom_sub == DominioOperacional.REDE_SONDA and ferr_sub_low not in ("", "tcp_sonda", "probe"):
@@ -8946,7 +8961,10 @@ class ProcessadorSoberanoMotherMind:
             if porta_alvo_eff is not None and "nmap" in ferr_passo_low:
                 argv_cmd = self._restringir_nmap_porta_explicita(argv_cmd, int(porta_alvo_eff))
             if ferr_passo_low == "ffuf":
-                argv_cmd, _, nota_s404_p = self._calibrar_ffuf_soft404_pre_exec(argv_cmd)
+                argv_cmd, _, nota_s404_p = self._calibrar_ffuf_soft404_pre_exec(
+                    argv_cmd,
+                    policy_engine=getattr(self.mother, "policy_engine", None),
+                )
                 if nota_s404_p:
                     evidencias_linhas.append(f"[PASSO {passo_idx}/{k_lim}] {nota_s404_p}")
             if ferr_passo_low in ("tcp_sonda", "probe") and porta_passo_eff is not None:

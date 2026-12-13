@@ -300,13 +300,27 @@ class TestADR033MultiStepChunksERelatorioRedTeam(unittest.TestCase):
 
     def test_01_extracao_profunda_chunks_angular_rotas_spa_e_metodos_http(self) -> None:
         with _ServidorAngularMultiStepLoopback() as srv:
-            resumo = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=srv.porta,
-                usar_tls=False,
-                modo_web=MODO_WEB_RAPIDA,
-                timeout_s=3.0,
-            )
+            with tempfile.TemporaryDirectory(prefix="hm_adr033_web_") as tmp_pe:
+                gw_pe = GerenciadorSQLiteWAL(os.path.join(tmp_pe, "policy_adr033_web.db"))
+                try:
+                    pe_web = PolicyEngine(gw_pe)
+                    pe_web.criar_regra(
+                        nome=f"allow_web_adr033_{srv.porta}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(srv.porta,),
+                        ferramentas=("web_sonda",),
+                    )
+                    resumo = analisar_superficie_web_alvo(
+                        "127.0.0.1",
+                        porta=srv.porta,
+                        usar_tls=False,
+                        modo_web=MODO_WEB_RAPIDA,
+                        policy_engine=pe_web,
+                        timeout_s=3.0,
+                    )
+                finally:
+                    gw_pe.fechar()
             fp = resumo.fluxo_profundo
             self.assertIsInstance(fp, dict)
 

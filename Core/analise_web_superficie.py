@@ -24,6 +24,17 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
+try:
+    from Core.policy_engine import (
+        MOTIVO_ERRO_AVALIACAO_POLITICA,
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+    )
+except ImportError:
+    from policy_engine import (  # type: ignore
+        MOTIVO_ERRO_AVALIACAO_POLITICA,
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+    )
+
 logger = logging.getLogger("Hivemind.AnaliseWeb")
 
 MODO_WEB_COMPLETA = "COMPLETA"
@@ -820,22 +831,42 @@ def calibrar_baseline_soft404(
     usar_tls: bool = False,
     timeout_s: float = 2.0,
     hostname_sni: Optional[str] = None,
+    policy_engine: Any = None,
+    escopo_pinado: FrozenSet[str] = frozenset(),
+    ferramenta: str = "web_sonda",
+    consumir_cota: bool = False,
 ) -> BaselineSoft404:
     """
     Calibra detecção de Soft-404 / SPA Catch-All sondando 2 caminhos inexistentes distintos.
+    Opera estritamente em modo fail-closed (ADR-040): sem `PolicyEngine` ativo e autorização
+    explícita, aborta antes de qualquer operação de rede retornando `BaselineSoft404(ativo=False)`.
     Ativa o filtro somente quando ambos retornam HTTP 200 com hash SHA-256 ou tamanho/tipo
     consistentes (comportamento típico de Angular/React/Vue fallback para `index.html`).
     """
+    perm_cal, mot_cal, to_pol, _ = _avaliar_politica_web(
+        policy_engine,
+        alvo=host,
+        porta=porta,
+        escopo_pinado=escopo_pinado,
+        consumir_cota=consumir_cota,
+        ferramenta=ferramenta,
+    )
+    if not perm_cal:
+        logger.debug("[ANALISE-WEB] Calibração soft-404 bloqueada por política (fail-closed): %s", mot_cal)
+        return BaselineSoft404(ativo=False)
+
+    porta_int = int(porta)
+    timeout_eff = min(float(timeout_s), to_pol) if to_pol > 0.0 else float(timeout_s)
     sni_alvo = hostname_sni or host
     resultados: List[Tuple[int, str, bytes]] = []
     for probe in _PROBES_SOFT404:
         try:
             st, hdrs, corpo = _requisicao_http_bruta(
                 host,
-                int(porta),
+                porta_int,
                 probe,
                 usar_tls=usar_tls,
-                timeout_s=timeout_s,
+                timeout_s=timeout_eff,
                 hostname_sni=sni_alvo,
             )
             ct = next((v for k, v in hdrs if k.lower() == "content-type"), "")
@@ -1195,6 +1226,16 @@ def _confirmar_rota_sensivel(
     return False, "outro", "", False
 
 
+def _porta_segura_resumo(porta: Any) -> int:
+    """Converte porta para inteiro de telemetria sem aceitar bool nem levantar exceção."""
+    if isinstance(porta, bool):
+        return 0
+    try:
+        return int(porta)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _avaliar_politica_web(
     policy_engine: Any,
     *,
@@ -1202,8 +1243,10 @@ def _avaliar_politica_web(
     porta: int,
     escopo_pinado: FrozenSet[str],
     consumir_cota: bool = False,
+    ferramenta: str = "web_sonda",
+    auditar_negacao: bool = True,
 ) -> Tuple[bool, str, float, int]:
-    """Valida Target Scope Pinning e consulta PolicyEngine para ferramenta web_sonda."""
+    """Valida Target Scope Pinning e consulta PolicyEngine em modo estritamente fail-closed (ADR-040)."""
     if escopo_pinado:
         alvo_norm = str(alvo or "").strip().strip("[]").lower()
         escopo_norm = {str(s).strip().strip("[]").lower() for s in escopo_pinado if str(s).strip()}
@@ -1211,26 +1254,61 @@ def _avaliar_politica_web(
             return False, f"Alvo '{alvo}' fora do escopo pinado autorizado ({sorted(escopo_norm)}).", 0.0, 0
 
     if policy_engine is None:
-        return True, "", 0.0, 0
+        return False, MOTIVO_POLICY_ENGINE_AUSENTE, 0.0, 0
+    avaliar_fn = getattr(policy_engine, "avaliar", None)
+    if not callable(avaliar_fn):
+        return False, MOTIVO_POLICY_ENGINE_AUSENTE, 0.0, 0
+
+    ferr_eff = str(ferramenta or "web_sonda").strip() or "web_sonda"
     try:
-        decisao = policy_engine.avaliar(
+        if isinstance(porta, bool):
+            raise ValueError(f"Porta inválida: {porta!r}")
+        porta_int = int(porta)
+        decisao = avaliar_fn(
             alvo_recurso=alvo,
-            ferramenta="web_sonda",
-            porta=int(porta),
+            ferramenta=ferr_eff,
+            porta=porta_int,
             modo="rede",
-            consumir_cota=consumir_cota,
+            consumir_cota=bool(consumir_cota),
         )
     except Exception as exc:
-        logger.warning(f"[ANALISE-WEB] Erro ao avaliar PolicyEngine (fail-closed): {exc}")
-        return False, f"Falha ao avaliar PolicyEngine (fail-closed): {exc}", 0.0, 0
+        logger.warning("[ANALISE-WEB] Erro ao avaliar PolicyEngine (fail-closed): %s", exc)
+        return False, f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc).__name__} (fail-closed)", 0.0, 0
+
+    if decisao is None:
+        return False, "NEGADO_POR_POLITICA", 0.0, 0
 
     efeito_raw = getattr(decisao, "efeito_aplicado", getattr(decisao, "efeito", None))
-    efeito = str(getattr(efeito_raw, "value", efeito_raw or "ALLOW")).upper()
-    permitido = bool(getattr(decisao, "permitido", True))
-    timeout_eff = float(getattr(decisao, "timeout_efetivo_s", 0.0) or 0.0)
-    rate_eff = int(getattr(decisao, "rate_limit_efetivo", 0) or 0)
-    if not permitido or efeito == "DENY":
-        return False, str(getattr(decisao, "motivo", "Bloqueado pelo PolicyEngine")), timeout_eff, rate_eff
+    efeito = str(getattr(efeito_raw, "value", efeito_raw or "")).strip().upper()
+    permitido = getattr(decisao, "permitido", False) is True and efeito != "DENY"
+    try:
+        raw_to = getattr(decisao, "timeout_efetivo_s", 0.0)
+        timeout_eff = float(raw_to) if raw_to is not None else 0.0
+    except (TypeError, ValueError):
+        timeout_eff = 0.0
+    try:
+        raw_rate = getattr(decisao, "rate_limit_efetivo", 0)
+        rate_eff = int(raw_rate) if raw_rate is not None else 0
+    except (TypeError, ValueError):
+        rate_eff = 0
+    if not permitido:
+        motivo = str(getattr(decisao, "motivo", "") or "NEGADO_POR_POLITICA")
+        if auditar_negacao and hasattr(policy_engine, "registrar_evento_auditoria"):
+            try:
+                policy_engine.registrar_evento_auditoria(
+                    "WEB_SUPERFICIE_BLOQUEADA",
+                    {
+                        "alvo": alvo,
+                        "porta": porta_int,
+                        "ferramenta": ferr_eff,
+                        "motivo": motivo,
+                        "regra": getattr(decisao, "regra_aplicada", None),
+                        "origem": "analise_web_superficie",
+                    },
+                )
+            except Exception as exc_aud:
+                logger.debug("[ANALISE-WEB] Falha ao gravar auditoria de bloqueio: %s", exc_aud)
+        return False, motivo, timeout_eff, rate_eff
     return True, "", timeout_eff, rate_eff
 
 
@@ -1295,7 +1373,7 @@ def analisar_superficie_web_alvo(
     if modo_norm in ("DESATIVADA", "OFF", "SEM_WEB"):
         return ResumoSuperficieWeb(
             alvo=host,
-            porta=int(porta),
+            porta=_porta_segura_resumo(porta),
             usar_tls=bool(usar_tls),
             modo_execucao=MODO_WEB_DESATIVADA,
             rotas_testadas=0,
@@ -1308,14 +1386,14 @@ def analisar_superficie_web_alvo(
     permitido, motivo_veto, timeout_pol, rate_pol = _avaliar_politica_web(
         policy_engine,
         alvo=host,
-        porta=int(porta),
+        porta=porta,
         escopo_pinado=escopo_pinado,
         consumir_cota=False,
     )
     if not permitido:
         return ResumoSuperficieWeb(
             alvo=host,
-            porta=int(porta),
+            porta=_porta_segura_resumo(porta),
             usar_tls=bool(usar_tls),
             modo_execucao=MODO_WEB_BLOQUEADO,
             rotas_testadas=0,
@@ -1323,6 +1401,7 @@ def analisar_superficie_web_alvo(
             motivo_bloqueio=motivo_veto,
             achados_web=(f"[WEB-BLOQUEADO-POLITICA] {motivo_veto}",),
         )
+    porta_int = int(porta)
 
     max_rotas, prof_max = _carregar_limites_dinamicos(
         policy_engine,
@@ -1393,7 +1472,7 @@ def analisar_superficie_web_alvo(
         perm_404, _, to_404, _ = _avaliar_politica_web(
             policy_engine,
             alvo=host,
-            porta=int(porta),
+            porta=porta_int,
             escopo_pinado=escopo_pinado,
             consumir_cota=True,
         )
@@ -1401,10 +1480,14 @@ def analisar_superficie_web_alvo(
             req_to_404 = min(timeout_eff, to_404) if to_404 > 0.0 else timeout_eff
             baseline_404 = calibrar_baseline_soft404(
                 host,
-                int(porta),
+                porta_int,
                 usar_tls=usar_tls,
                 timeout_s=req_to_404,
                 hostname_sni=sni_alvo,
+                policy_engine=policy_engine,
+                escopo_pinado=escopo_pinado,
+                ferramenta="web_sonda",
+                consumir_cota=False,
             )
 
     while fila and rotas_testadas < max_rotas:
@@ -1978,6 +2061,8 @@ __all__ = [
     "MODO_WEB_COMPLETA",
     "MODO_WEB_DESATIVADA",
     "MODO_WEB_RAPIDA",
+    "MOTIVO_ERRO_AVALIACAO_POLITICA",
+    "MOTIVO_POLICY_ENGINE_AUSENTE",
     "ROTAS_CRITICAS_WAHH2E",
     "ROTAS_RAPIDAS_WAHH2E",
     "ResumoSuperficieWeb",

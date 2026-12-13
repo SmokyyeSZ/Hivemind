@@ -823,6 +823,7 @@ def calibrar_murphy_em_loopback(
     portas_dinamicas: bool = True,
     callback_ciclo: Optional[Callable[[Dict[str, Any]], None]] = None,
     logger_operacional: Optional[Any] = None,
+    policy_engine: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Executa bateria balanceada 100% real em loopback contra `ServidorLabCurriculo(3)` e
@@ -843,6 +844,7 @@ def calibrar_murphy_em_loopback(
         from Core.ml_murphy_opsec import MotorMLOpsecMurphy, construir_contexto_opsec
         from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
         from Core.ml_yuki_taticas import MotorMLTaticasYuki
+        from Core.policy_engine import PolicyEngine
     except ImportError:
         from analise_web_superficie import (  # type: ignore
             MODO_WEB_RAPIDA,
@@ -853,10 +855,13 @@ def calibrar_murphy_em_loopback(
         from ml_murphy_opsec import MotorMLOpsecMurphy, construir_contexto_opsec  # type: ignore
         from ml_nythral_ferramentas import MotorMLFerramentasNythral  # type: ignore
         from ml_yuki_taticas import MotorMLTaticasYuki  # type: ignore
+        from policy_engine import PolicyEngine  # type: ignore
 
     alvo_sinais_eff = max(1, int(alvo_sinais))
     max_ciclos_eff = max(1, int(max_ciclos))
     t0_total = time.monotonic()
+
+    policy_cal = policy_engine if policy_engine is not None else PolicyEngine(db_gateway)
 
     yuki_ml = MotorMLTaticasYuki(db_gateway=db_gateway)
     nyth_ml = MotorMLFerramentasNythral(db_gateway=db_gateway)
@@ -1015,6 +1020,8 @@ def calibrar_murphy_em_loopback(
                     porta_alvo,
                     usar_tls=usar_tls_pos,
                     modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=policy_cal,
+                    escopo_pinado=frozenset({ip_alvo}),
                     max_rotas_override=5,
                     profundidade_override=0,
                     timeout_s=2.0,

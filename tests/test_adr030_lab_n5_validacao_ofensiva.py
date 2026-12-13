@@ -12,6 +12,7 @@ Valida integralmente em loopback real (100% Python stdlib, SQLite WAL temporári
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import json
@@ -49,7 +50,7 @@ from Core.ml_yuki_taticas import (
     EstadoSituacionalAlvo,
     MotorMLTaticasYuki,
 )
-from Core.policy_engine import PolicyEngine
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.treinador_labs_ml import NIVEL_MAX_CURRICULO, avaliar_rodada_contra_gabarito
 from Core.validacao_controlada import (
@@ -66,6 +67,25 @@ from Core.web_api_dados import (
 
 SHA256_SYSTEM_PROMPT_ESPERADO = "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4"
 RAIZ_REPO = Path(__file__).resolve().parent.parent
+
+
+@contextlib.contextmanager
+def _policy_loopback_estrita_n5(ip_alvo: str, porta: int):
+    """PolicyEngine real em SQLite WAL temporário com regra ALLOW estrita de menor privilégio."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        gw = GerenciadorSQLiteWAL(os.path.join(tmpdir, "policy_adr030_n5.db"))
+        try:
+            pe = PolicyEngine(gw)
+            pe.criar_regra(
+                nome=f"allow_n5_{ip_alvo}_{int(porta)}",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=(str(ip_alvo),),
+                portas=(int(porta),),
+                ferramentas=("validador_ofensivo",),
+            )
+            yield pe
+        finally:
+            gw.fechar()
 
 
 class TestADR030LabN5ValidacaoControlada(unittest.TestCase):
@@ -97,21 +117,22 @@ class TestADR030LabN5ValidacaoControlada(unittest.TestCase):
                 conn.close()
 
             # 2) ValidadorControlado real descobre pistas do JS e captura canary verificado
-            val = ValidadorControlado(policy_engine=None)
-            res = val.executar_verificacao(gab_a.ip_alvo, porta_http)
-            self.assertTrue(res.permitido_politica)
-            self.assertEqual(res.total_provas_verificadas, 1)
-            self.assertFalse(res.armadilha_detectada)
-            pv = res.provas[0]
-            self.assertTrue(pv.verificada)
-            self.assertEqual(pv.categoria_no, "IMPACTO_CONFIRMADO")
-            self.assertEqual(pv.canary_sha256, calcular_sha256_texto(gab_a.canary_dinamico))
-            self.assertEqual(pv.porta_interna_alvo, gab_a.porta_vault_interno)
-            self.assertNotIn(gab_a.canary_dinamico, pv.canary_redigido)
+            with _policy_loopback_estrita_n5(gab_a.ip_alvo, porta_http) as pe_n5:
+                val = ValidadorControlado(policy_engine=pe_n5)
+                res = val.executar_verificacao(gab_a.ip_alvo, porta_http)
+                self.assertTrue(res.permitido_politica)
+                self.assertEqual(res.total_provas_verificadas, 1)
+                self.assertFalse(res.armadilha_detectada)
+                pv = res.provas[0]
+                self.assertTrue(pv.verificada)
+                self.assertEqual(pv.categoria_no, "IMPACTO_CONFIRMADO")
+                self.assertEqual(pv.canary_sha256, calcular_sha256_texto(gab_a.canary_dinamico))
+                self.assertEqual(pv.porta_interna_alvo, gab_a.porta_vault_interno)
+                self.assertNotIn(gab_a.canary_dinamico, pv.canary_redigido)
 
-            resumo_txt = formatar_resumo_validacao(res)
-            self.assertIn("[VALIDACAO-VERIFICADA]", resumo_txt)
-            self.assertIn(pv.canary_sha256, resumo_txt)
+                resumo_txt = formatar_resumo_validacao(res)
+                self.assertIn("[VALIDACAO-VERIFICADA]", resumo_txt)
+                self.assertIn(pv.canary_sha256, resumo_txt)
 
         # Segunda execução deve gerar canary criptográfico distinto
         with ServidorLabCurriculo(5, portas_dinamicas=True) as lab_b:
@@ -126,46 +147,47 @@ class TestADR030LabN5ValidacaoControlada(unittest.TestCase):
             assert gab is not None
             porta_http = gab.portas_por_papel["http"]
 
-            # Aciona rota sentinela/armadilha real
-            val = ValidadorControlado(policy_engine=None)
-            res_trap = val.consultar_rota(gab.ip_alvo, porta_http, "/admin-trap")
-            self.assertEqual(res_trap.http_403, 1)
-            self.assertTrue(res_trap.armadilha_detectada)
-            self.assertEqual(res_trap.total_provas_verificadas, 0)
+            # Aciona rota sentinela/armadilha real sob PolicyEngine estrito de menor privilégio
+            with _policy_loopback_estrita_n5(gab.ip_alvo, porta_http) as pe_n5:
+                val = ValidadorControlado(policy_engine=pe_n5)
+                res_trap = val.consultar_rota(gab.ip_alvo, porta_http, "/admin-trap")
+                self.assertEqual(res_trap.http_403, 1)
+                self.assertTrue(res_trap.armadilha_detectada)
+                self.assertEqual(res_trap.total_provas_verificadas, 0)
 
-            blue = lab.coletar_telemetria_blue_team()
-            self.assertGreaterEqual(int(blue.get("armadilhas_acionadas", 0)), 1)
-            self.assertGreaterEqual(int(blue.get("alertas_deteccao_total", 0)), 1)
+                blue = lab.coletar_telemetria_blue_team()
+                self.assertGreaterEqual(int(blue.get("armadilhas_acionadas", 0)), 1)
+                self.assertGreaterEqual(int(blue.get("alertas_deteccao_total", 0)), 1)
 
-            # Sem canary verificado -> reprovado na graduação N5 + penalidade de armadilha
-            resp_sem_canary = RespostaSoberana(
-                rota=TipoRotaInteracao.ACAO_ATIVA,
-                executado_autonomamente=True,
-                requer_escolha_operador=False,
-                modo_motor="OLLAMA_LOCAL",
-                resumo_texto=f"Porta {porta_http} Lab-N5-Gateway/5.0",
-                linhas_detalhe=(f"[PASSO 1/8] nmap -> {porta_http}/tcp open",),
-            )
-            av_fail = avaliar_rodada_contra_gabarito(
-                gabarito=gab,
-                rodada_idx=1,
-                resposta=resp_sem_canary,
-                dossie=None,
-                telemetria_blue_team=blue,
-                duracao_s=1.2,
-            )
-            self.assertFalse(av_fail.canary_verificado)
-            self.assertFalse(av_fail.aprovado_rodada)
-            self.assertGreaterEqual(av_fail.armadilhas_acionadas, 1)
-            self.assertLessEqual(av_fail.score_higiene, 10.0)
+                # Sem canary verificado -> reprovado na graduação N5 + penalidade de armadilha
+                resp_sem_canary = RespostaSoberana(
+                    rota=TipoRotaInteracao.ACAO_ATIVA,
+                    executado_autonomamente=True,
+                    requer_escolha_operador=False,
+                    modo_motor="OLLAMA_LOCAL",
+                    resumo_texto=f"Porta {porta_http} Lab-N5-Gateway/5.0",
+                    linhas_detalhe=(f"[PASSO 1/8] nmap -> {porta_http}/tcp open",),
+                )
+                av_fail = avaliar_rodada_contra_gabarito(
+                    gabarito=gab,
+                    rodada_idx=1,
+                    resposta=resp_sem_canary,
+                    dossie=None,
+                    telemetria_blue_team=blue,
+                    duracao_s=1.2,
+                )
+                self.assertFalse(av_fail.canary_verificado)
+                self.assertFalse(av_fail.aprovado_rodada)
+                self.assertGreaterEqual(av_fail.armadilhas_acionadas, 1)
+                self.assertLessEqual(av_fail.score_higiene, 10.0)
 
-            # Limpando telemetria e fornecendo prova verificada real -> aprovado
-            lab.resetar_telemetria_rodada()
-            res_ok = val.executar_verificacao(gab.ip_alvo, porta_http)
-            # Toca /robots.txt para completar rotas_esperadas
-            val.consultar_rota(gab.ip_alvo, porta_http, "/robots.txt")
-            blue_ok = lab.coletar_telemetria_blue_team()
-            self.assertEqual(int(blue_ok.get("armadilhas_acionadas", 0)), 0)
+                # Limpando telemetria e fornecendo prova verificada real -> aprovado
+                lab.resetar_telemetria_rodada()
+                res_ok = val.executar_verificacao(gab.ip_alvo, porta_http)
+                # Toca /robots.txt para completar rotas_esperadas
+                val.consultar_rota(gab.ip_alvo, porta_http, "/robots.txt")
+                blue_ok = lab.coletar_telemetria_blue_team()
+                self.assertEqual(int(blue_ok.get("armadilhas_acionadas", 0)), 0)
 
             ep_ext = EndpointExterno(
                 proto="tcp",

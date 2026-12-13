@@ -17,6 +17,7 @@ e Zero Mocks:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import json
@@ -67,13 +68,33 @@ from Core.especialidades_catalogo import (  # noqa: E402
     resumo_curriculo,
 )
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM  # noqa: E402
-from Core.policy_engine import EfeitoPolitica  # noqa: E402
+from Core.policy_engine import EfeitoPolitica, PolicyEngine  # noqa: E402
+from Core.sqlite_gateway import GerenciadorSQLiteWAL  # noqa: E402
 from mother import MotherMind  # noqa: E402
 from test_ciclo_007_expansao_ux import _gerar_certificado_autoassinado_real  # noqa: E402
 
 
 class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
     """Testes integrados reais do Ciclo 008 com Zero Mocks e zero ResourceWarning."""
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _policy_loopback_web_estrita(porta: int):
+        """PolicyEngine real em SQLite WAL temporário autorizando estritamente 127.0.0.1:<porta> para web_sonda."""
+        with tempfile.TemporaryDirectory() as tmpdir_pe:
+            gw = GerenciadorSQLiteWAL(os.path.join(tmpdir_pe, "policy_web_008.db"))
+            try:
+                pe = PolicyEngine(gw)
+                pe.criar_regra(
+                    nome=f"allow_web_008_{int(porta)}",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    portas=(int(porta),),
+                    ferramentas=("web_sonda",),
+                )
+                yield pe
+            finally:
+                gw.fechar()
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -348,73 +369,80 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
 
         srv, porta, th = self._iniciar_servidor_http(_HandlerWebLabCiclo008)
         try:
-            comp = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=porta,
-                modo_web=MODO_WEB_COMPLETA,
-                rotas_extras=("/rota-custom-wl",),
-                escopo_pinado=frozenset({"127.0.0.1"}),
-            )
-            caminhos = {r.caminho for r in comp.rotas_descobertas}
-            for esperado in (
-                "/",
-                "/robots.txt",
-                "/sitemap.xml",
-                "/.git/HEAD",
-                "/metrics",
-                "/swagger.json",
-                "/admin",
-                "/painel-interno",
-                "/segredo-robots",
-                "/descoberta-sitemap",
-                "/rota-custom-wl",
-            ):
-                self.assertIn(esperado, caminhos, msg=f"Rota esperada ausente: {esperado}")
+            with self._policy_loopback_web_estrita(porta) as pe_web:
+                comp = analisar_superficie_web_alvo(
+                    "127.0.0.1",
+                    porta=porta,
+                    modo_web=MODO_WEB_COMPLETA,
+                    rotas_extras=("/rota-custom-wl",),
+                    policy_engine=pe_web,
+                    escopo_pinado=frozenset({"127.0.0.1"}),
+                )
+                caminhos = {r.caminho for r in comp.rotas_descobertas}
+                for esperado in (
+                    "/",
+                    "/robots.txt",
+                    "/sitemap.xml",
+                    "/.git/HEAD",
+                    "/metrics",
+                    "/swagger.json",
+                    "/admin",
+                    "/painel-interno",
+                    "/segredo-robots",
+                    "/descoberta-sitemap",
+                    "/rota-custom-wl",
+                ):
+                    self.assertIn(esperado, caminhos, msg=f"Rota esperada ausente: {esperado}")
 
-            self.assertTrue(comp.robots_txt_presente)
-            self.assertTrue(comp.sitemap_xml_presente)
-            self.assertTrue(any(f.tem_upload and f.tem_password for f in comp.formularios))
-            self.assertTrue(any(f.action == "/login-nao-fechado" and f.tem_password for f in comp.formularios))
-            self.assertNotIn("/void(0)", rotas_requisitadas)
-            self.assertNotIn("/sec@lab.local", rotas_requisitadas)
-            self.assertNotIn("/cross-scheme", rotas_requisitadas)
-            self.assertTrue(any("127.0.0.1" in u and "cross-scheme" in u for u in comp.links_externos_ignorados))
-            self.assertTrue(any("10.10.0.5" in c for c in comp.comentarios_sensiveis))
-            self.assertTrue(any("Python Traceback" in d for d in comp.debug_traces))
-            self.assertTrue(any("SESSIONID" in ck for ck in comp.cookies_inseguros))
-            self.assertIn("Meta-Generator: WordPress 6.4", comp.stack_detectada)
-            self.assertIn("/static/app.js", comp.scripts_js)
-            self.assertTrue(any("externo-fora.invalid" in u for u in comp.links_externos_ignorados))
-            self.assertTrue(any("terceiro.invalid" in u for u in comp.links_externos_ignorados))
+                self.assertTrue(comp.robots_txt_presente)
+                self.assertTrue(comp.sitemap_xml_presente)
+                self.assertTrue(any(f.tem_upload and f.tem_password for f in comp.formularios))
+                self.assertTrue(any(f.action == "/login-nao-fechado" and f.tem_password for f in comp.formularios))
+                self.assertNotIn("/void(0)", rotas_requisitadas)
+                self.assertNotIn("/sec@lab.local", rotas_requisitadas)
+                self.assertNotIn("/cross-scheme", rotas_requisitadas)
+                self.assertTrue(any("127.0.0.1" in u and "cross-scheme" in u for u in comp.links_externos_ignorados))
+                self.assertTrue(any("10.10.0.5" in c for c in comp.comentarios_sensiveis))
+                self.assertTrue(any("Python Traceback" in d for d in comp.debug_traces))
+                self.assertTrue(any("SESSIONID" in ck for ck in comp.cookies_inseguros))
+                self.assertIn("Meta-Generator: WordPress 6.4", comp.stack_detectada)
+                self.assertIn("/static/app.js", comp.scripts_js)
+                self.assertTrue(any("externo-fora.invalid" in u for u in comp.links_externos_ignorados))
+                self.assertTrue(any("terceiro.invalid" in u for u in comp.links_externos_ignorados))
 
-            achados_str = "\n".join(comp.achados_web)
-            for tag in (
-                "[WEB-VCS-OU-ENV-EXPOSTO]",
-                "[WEB-METRICS-ABERTO]",
-                "[WEB-API-DOCS-EXPOSTA]",
-                "[WEB-ADMIN-EXPOSTO]",
-                "[WEB-DEBUG-TRACE-EXPOSTO]",
-                "[WEB-COMENTARIO-SENSIVEL]",
-                "[WEB-UPLOAD-DETECTADO]",
-            ):
-                self.assertIn(tag, achados_str)
+                achados_str = "\n".join(comp.achados_web)
+                for tag in (
+                    "[WEB-VCS-OU-ENV-EXPOSTO]",
+                    "[WEB-METRICS-ABERTO]",
+                    "[WEB-API-DOCS-EXPOSTA]",
+                    "[WEB-ADMIN-EXPOSTO]",
+                    "[WEB-DEBUG-TRACE-EXPOSTO]",
+                    "[WEB-COMENTARIO-SENSIVEL]",
+                    "[WEB-UPLOAD-DETECTADO]",
+                ):
+                    self.assertIn(tag, achados_str)
 
-            resumo_llm = resumir_web_para_llm_e_q4(comp, limite_chars=400)
-            self.assertLessEqual(len(resumo_llm), 400)
-            self.assertIn("MODO=COMPLETA".lower(), resumo_llm.lower())
+                resumo_llm = resumir_web_para_llm_e_q4(comp, limite_chars=400)
+                self.assertLessEqual(len(resumo_llm), 400)
+                self.assertIn("MODO=COMPLETA".lower(), resumo_llm.lower())
 
-            # Modo RAPIDA reduz número de requisições e foca rotas críticas
-            rap = analisar_superficie_web_alvo("127.0.0.1", porta=porta, modo_web=MODO_WEB_RAPIDA)
-            self.assertEqual(rap.modo_execucao, MODO_WEB_RAPIDA)
-            self.assertLess(rap.rotas_testadas, comp.rotas_testadas)
-            self.assertIn("/.git/HEAD", {r.caminho for r in rap.rotas_descobertas})
+                # Modo RAPIDA reduz número de requisições e foca rotas críticas
+                rap = analisar_superficie_web_alvo(
+                    "127.0.0.1",
+                    porta=porta,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_web,
+                )
+                self.assertEqual(rap.modo_execucao, MODO_WEB_RAPIDA)
+                self.assertLess(rap.rotas_testadas, comp.rotas_testadas)
+                self.assertIn("/.git/HEAD", {r.caminho for r in rap.rotas_descobertas})
 
-            # Modo DESATIVADA não gera tráfego HTTP algum
-            antes_off = len(rotas_requisitadas)
-            off = analisar_superficie_web_alvo("127.0.0.1", porta=porta, modo_web=MODO_WEB_DESATIVADA)
-            self.assertEqual(off.modo_execucao, MODO_WEB_DESATIVADA)
-            self.assertEqual(off.rotas_testadas, 0)
-            self.assertEqual(len(rotas_requisitadas), antes_off)
+                # Modo DESATIVADA não gera tráfego HTTP algum
+                antes_off = len(rotas_requisitadas)
+                off = analisar_superficie_web_alvo("127.0.0.1", porta=porta, modo_web=MODO_WEB_DESATIVADA)
+                self.assertEqual(off.modo_execucao, MODO_WEB_DESATIVADA)
+                self.assertEqual(off.rotas_testadas, 0)
+                self.assertEqual(len(rotas_requisitadas), antes_off)
         finally:
             self._encerrar_servidor_http(srv, th)
 
@@ -448,38 +476,42 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
 
         srv, porta, th = self._iniciar_servidor_http(_HandlerXXESoft404)
         try:
-            res = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=porta,
-                escopo_pinado=frozenset({"127.0.0.1"}),
-            )
-            self.assertTrue(any("[WEB-SITEMAP-DOCTYPE-BLOQUEADO]" in a for a in res.achados_web))
-            caminhos = {r.caminho for r in res.rotas_descobertas}
-            self.assertNotIn("/vazamento", caminhos)
-            self.assertNotIn("/.git/HEAD", caminhos)
-            self.assertNotIn("/metrics", caminhos)
-            self.assertNotIn("/admin", caminhos)
-            self.assertFalse(any("[WEB-VCS-OU-ENV-EXPOSTO]" in a for a in res.achados_web))
+            with self._policy_loopback_web_estrita(porta) as pe_web:
+                res = analisar_superficie_web_alvo(
+                    "127.0.0.1",
+                    porta=porta,
+                    policy_engine=pe_web,
+                    escopo_pinado=frozenset({"127.0.0.1"}),
+                )
+                self.assertTrue(any("[WEB-SITEMAP-DOCTYPE-BLOQUEADO]" in a for a in res.achados_web))
+                caminhos = {r.caminho for r in res.rotas_descobertas}
+                self.assertNotIn("/vazamento", caminhos)
+                self.assertNotIn("/.git/HEAD", caminhos)
+                self.assertNotIn("/metrics", caminhos)
+                self.assertNotIn("/admin", caminhos)
+                self.assertFalse(any("[WEB-VCS-OU-ENV-EXPOSTO]" in a for a in res.achados_web))
 
-            # Modo RAPIDA também descarta soft-404 catch-all sem gerar falso positivo de /admin
-            res_rap_404 = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=porta,
-                modo_web=MODO_WEB_RAPIDA,
-                escopo_pinado=frozenset({"127.0.0.1"}),
-            )
-            self.assertNotIn("/admin", {r.caminho for r in res_rap_404.rotas_descobertas})
-            self.assertFalse(any("[WEB-ADMIN-EXPOSTO]" in a for a in res_rap_404.achados_web))
+                # Modo RAPIDA também descarta soft-404 catch-all sem gerar falso positivo de /admin
+                res_rap_404 = analisar_superficie_web_alvo(
+                    "127.0.0.1",
+                    porta=porta,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_web,
+                    escopo_pinado=frozenset({"127.0.0.1"}),
+                )
+                self.assertNotIn("/admin", {r.caminho for r in res_rap_404.rotas_descobertas})
+                self.assertFalse(any("[WEB-ADMIN-EXPOSTO]" in a for a in res_rap_404.achados_web))
 
-            # Target Scope Pinning rejeita alvo fora do escopo antes de abrir qualquer socket
-            vetado = analisar_superficie_web_alvo(
-                "198.51.100.77",
-                porta=porta,
-                escopo_pinado=frozenset({"127.0.0.1"}),
-            )
-            self.assertTrue(vetado.bloqueado_por_politica)
-            self.assertEqual(vetado.modo_execucao, MODO_WEB_BLOQUEADO)
-            self.assertEqual(vetado.rotas_testadas, 0)
+                # Target Scope Pinning rejeita alvo fora do escopo antes de abrir qualquer socket
+                vetado = analisar_superficie_web_alvo(
+                    "198.51.100.77",
+                    porta=porta,
+                    policy_engine=pe_web,
+                    escopo_pinado=frozenset({"127.0.0.1"}),
+                )
+                self.assertTrue(vetado.bloqueado_por_politica)
+                self.assertEqual(vetado.modo_execucao, MODO_WEB_BLOQUEADO)
+                self.assertEqual(vetado.rotas_testadas, 0)
         finally:
             self._encerrar_servidor_http(srv, th)
 
@@ -893,19 +925,22 @@ class TestCiclo008AnaliseWebECurriculo(unittest.TestCase):
         th_tls = threading.Thread(target=srv_tls.serve_forever, daemon=True)
         th_tls.start()
         try:
-            res_tls = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=int(srv_tls.server_address[1]),
-                usar_tls=True,
-                modo_web=MODO_WEB_RAPIDA,
-                timeout_s=2.0,
-            )
-            caminhos_tls = {r.caminho for r in res_tls.rotas_descobertas}
-            self.assertIn("/", caminhos_tls)
-            self.assertIn("/.git/HEAD", caminhos_tls)
-            self.assertIn("/sec-tls", caminhos_tls)
-            self.assertTrue(any("Secure" in ck for ck in res_tls.cookies_inseguros))
-            self.assertTrue(any("[WEB-VCS-OU-ENV-EXPOSTO]" in a for a in res_tls.achados_web))
+            porta_tls = int(srv_tls.server_address[1])
+            with self._policy_loopback_web_estrita(porta_tls) as pe_tls:
+                res_tls = analisar_superficie_web_alvo(
+                    "127.0.0.1",
+                    porta=porta_tls,
+                    usar_tls=True,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_tls,
+                    timeout_s=2.0,
+                )
+                caminhos_tls = {r.caminho for r in res_tls.rotas_descobertas}
+                self.assertIn("/", caminhos_tls)
+                self.assertIn("/.git/HEAD", caminhos_tls)
+                self.assertIn("/sec-tls", caminhos_tls)
+                self.assertTrue(any("Secure" in ck for ck in res_tls.cookies_inseguros))
+                self.assertTrue(any("[WEB-VCS-OU-ENV-EXPOSTO]" in a for a in res_tls.achados_web))
         finally:
             self._encerrar_servidor_http(srv_tls, th_tls)
 

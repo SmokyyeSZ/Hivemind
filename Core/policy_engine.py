@@ -39,6 +39,9 @@ except ImportError:
 
 logger = logging.getLogger("Hivemind.PolicyEngine")
 
+MOTIVO_POLICY_ENGINE_AUSENTE: str = "POLICY_ENGINE_AUSENTE_FAIL_CLOSED"
+MOTIVO_ERRO_AVALIACAO_POLITICA: str = "ERRO_AVALIACAO_POLITICA_FAIL_CLOSED"
+
 _DEFAULTS_CONFIG_COLONIA: Dict[str, str] = {
     "max_spores": "5",
     "capacidade_fila": "64",

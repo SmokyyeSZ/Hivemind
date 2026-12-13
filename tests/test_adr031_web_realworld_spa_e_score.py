@@ -44,6 +44,7 @@ from Core.analise_web_superficie import (
 )
 from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.coordenador_triade_ml import CoordenadorTriadeML
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.ml_murphy_opsec import MotorMLOpsecMurphy, extrair_sinais_deteccao_saida
 from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
@@ -58,6 +59,25 @@ def _b64url_json(obj: dict) -> str:
 
 def _montar_jwt_teste(header: dict, payload: dict, sig: str = "sig_demo_1234567890") -> str:
     return f"{_b64url_json(header)}.{_b64url_json(payload)}.{sig}"
+
+
+@contextlib.contextmanager
+def _policy_loopback_estrita_adr031(porta: int, ferramentas: tuple[str, ...] = ("web_sonda",)):
+    """PolicyEngine real em SQLite WAL temporário com regra ALLOW estrita de menor privilégio."""
+    with tempfile.TemporaryDirectory(prefix="hm_adr031_pe_") as tmpdir:
+        gw = GerenciadorSQLiteWAL(os.path.join(tmpdir, "policy_adr031.db"))
+        try:
+            pe = PolicyEngine(gw)
+            pe.criar_regra(
+                nome=f"allow_adr031_{int(porta)}",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=("127.0.0.1",),
+                portas=(int(porta),),
+                ferramentas=tuple(ferramentas),
+            )
+            yield pe
+        finally:
+            gw.fechar()
 
 
 class _ServidorSPATeste:
@@ -274,35 +294,48 @@ class TestADR031WebRealWorldSPAEScore(unittest.TestCase):
 
     def test_03_anti_soft404_spa_content_type_js_e_compactacao_react(self) -> None:
         with _ServidorSPATeste() as spa:
-            # 3a. Calibração via 2 sondas inexistentes detecta catch-all HTML 200
-            base = calibrar_baseline_soft404("127.0.0.1", spa.porta, usar_tls=False, timeout_s=2.0)
-            self.assertTrue(base.ativo)
-            self.assertTrue(base.eh_spa_html)
-            self.assertEqual(base.tamanho_bytes, len(spa.index_html))
-            self.assertTrue(base.corresponde_soft404(200, "text/html; charset=utf-8", spa.index_html))
-            self.assertFalse(base.corresponde_soft404(200, "application/json", spa.rest_status_json))
+            with _policy_loopback_estrita_adr031(spa.porta, ferramentas=("web_sonda", "ffuf")) as pe_spa:
+                # 3a. Calibração via 2 sondas inexistentes detecta catch-all HTML 200
+                base = calibrar_baseline_soft404(
+                    "127.0.0.1",
+                    spa.porta,
+                    usar_tls=False,
+                    timeout_s=2.0,
+                    policy_engine=pe_spa,
+                    escopo_pinado=frozenset({"127.0.0.1"}),
+                )
+                self.assertTrue(base.ativo)
+                self.assertTrue(base.eh_spa_html)
+                self.assertEqual(base.tamanho_bytes, len(spa.index_html))
+                self.assertTrue(base.corresponde_soft404(200, "text/html; charset=utf-8", spa.index_html))
+                self.assertFalse(base.corresponde_soft404(200, "application/json", spa.rest_status_json))
 
-            # 3b. Calibração automática pré-execução do ffuf injeta -fs <baseline_size>
-            argv_ffuf = ("ffuf", "-u", f"http://127.0.0.1:{spa.porta}/FUZZ", "-w", "wl.txt")
-            argv_cal, tam_cal, nota_cal = ProcessadorSoberanoMotherMind._calibrar_ffuf_soft404_pre_exec(argv_ffuf)
-            self.assertEqual(tam_cal, len(spa.index_html))
-            self.assertIn("-fs", argv_cal)
-            self.assertIn(str(len(spa.index_html)), argv_cal)
-            self.assertIn("SOFT404-CALIBRADO", nota_cal)
+                # 3b. Calibração automática pré-execução do ffuf injeta -fs <baseline_size>
+                argv_ffuf = ("ffuf", "-u", f"http://127.0.0.1:{spa.porta}/FUZZ", "-w", "wl.txt")
+                argv_cal, tam_cal, nota_cal = ProcessadorSoberanoMotherMind._calibrar_ffuf_soft404_pre_exec(
+                    argv_ffuf,
+                    policy_engine=pe_spa,
+                    escopo_pinado=frozenset({"127.0.0.1"}),
+                )
+                self.assertEqual(tam_cal, len(spa.index_html))
+                self.assertIn("-fs", argv_cal)
+                self.assertIn(str(len(spa.index_html)), argv_cal)
+                self.assertIn("SOFT404-CALIBRADO", nota_cal)
 
-            # 3c. Crawler web descarta rotas soft-404 (ex.: /admin, /swagger.json) e /missing.js (text/html)
-            resumo = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=spa.porta,
-                usar_tls=False,
-                modo_web=MODO_WEB_RAPIDA,
-                timeout_s=2.0,
-            )
-            caminhos_desc = {r.caminho for r in resumo.rotas_descobertas}
-            self.assertNotIn("/admin", caminhos_desc)
-            self.assertNotIn("/swagger.json", caminhos_desc)
-            self.assertNotIn("/missing.js", caminhos_desc)
-            self.assertFalse(any("[WEB-ADMIN-EXPOSTO]" in a for a in resumo.achados_web))
+                # 3c. Crawler web descarta rotas soft-404 (ex.: /admin, /swagger.json) e /missing.js (text/html)
+                resumo = analisar_superficie_web_alvo(
+                    "127.0.0.1",
+                    porta=spa.porta,
+                    usar_tls=False,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_spa,
+                    timeout_s=2.0,
+                )
+                caminhos_desc = {r.caminho for r in resumo.rotas_descobertas}
+                self.assertNotIn("/admin", caminhos_desc)
+                self.assertNotIn("/swagger.json", caminhos_desc)
+                self.assertNotIn("/missing.js", caminhos_desc)
+                self.assertFalse(any("[WEB-ADMIN-EXPOSTO]" in a for a in resumo.achados_web))
 
         # 3d. Compactação de rajadas repetitivas do ffuf e pós-filtro no acumulador
         linhas_spam = [
@@ -336,13 +369,15 @@ class TestADR031WebRealWorldSPAEScore(unittest.TestCase):
 
     def test_04_bundles_js_dinamicos_rotas_spa_headers_custom_e_jwt_passivo(self) -> None:
         with _ServidorSPATeste() as spa:
-            resumo = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=spa.porta,
-                usar_tls=False,
-                modo_web=MODO_WEB_RAPIDA,
-                timeout_s=2.0,
-            )
+            with _policy_loopback_estrita_adr031(spa.porta, ferramentas=("web_sonda",)) as pe_spa:
+                resumo = analisar_superficie_web_alvo(
+                    "127.0.0.1",
+                    porta=spa.porta,
+                    usar_tls=False,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_spa,
+                    timeout_s=2.0,
+                )
             self.assertIn("/main.js", resumo.scripts_js)
             fp = resumo.fluxo_profundo
             self.assertIsInstance(fp, dict)

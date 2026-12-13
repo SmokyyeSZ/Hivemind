@@ -1055,7 +1055,16 @@ class DespachanteCirurgico:
             "rotas_spa": [],
         }
         specs_cat, _ = carregar_catalogo_sondas(self.diretorio_sondas)
-        base_s404 = calibrar_baseline_soft404(host, int(porta_eff), usar_tls=usar_tls, timeout_s=min(2.0, to_eff))
+        base_s404 = calibrar_baseline_soft404(
+            host,
+            int(porta_eff),
+            usar_tls=usar_tls,
+            timeout_s=min(2.0, to_eff),
+            policy_engine=self.policy_engine,
+            escopo_pinado=frozenset({host}),
+            ferramenta="validador_ofensivo",
+            consumir_cota=False,
+        )
         from Core.validacao_controlada import avaliar_conselho_sondas_declarativas, extrair_memoria_negativa_probes
 
         ja_falhou_ini = [f"GET {rota}:{st_obs}"] if st_obs in (401, 403, 404, 405) else []

@@ -37,8 +37,16 @@ import urllib.parse
 
 try:
     from Core.analise_web_superficie import BaselineSoft404, calibrar_baseline_soft404
+    from Core.policy_engine import (
+        MOTIVO_ERRO_AVALIACAO_POLITICA,
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+    )
 except ImportError:
     from analise_web_superficie import BaselineSoft404, calibrar_baseline_soft404  # type: ignore
+    from policy_engine import (  # type: ignore
+        MOTIVO_ERRO_AVALIACAO_POLITICA,
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+    )
 
 logger = logging.getLogger("Hivemind.ValidacaoControlada")
 
@@ -47,8 +55,6 @@ METODOS_HTTP_PERMITIDOS: Tuple[str, ...] = ("GET", "POST", "PUT", "DELETE", "PAT
 CATEGORIAS_EVIDENCIA_PERMITIDAS: Tuple[str, ...] = ("POC_VALIDADA", "IMPACTO_CONFIRMADO")
 MODOS_DIFF_PERMITIDOS: Tuple[str, ...] = ("DIFERENTE", "IGUAL", "STATUS_DIFERENTE")
 FONTES_EXTRACAO_PERMITIDAS: Tuple[str, ...] = ("json", "header", "cookie", "regex")
-MOTIVO_POLICY_ENGINE_AUSENTE: str = "POLICY_ENGINE_AUSENTE_FAIL_CLOSED"
-MOTIVO_ERRO_AVALIACAO_POLITICA: str = "ERRO_AVALIACAO_POLITICA_FAIL_CLOSED"
 
 _RE_ID_SONDA = re.compile(r"^[a-zA-Z0-9._:-]{3,64}$")
 _RE_NOME_VAR_SESSAO = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,39}$")
@@ -2415,6 +2421,90 @@ def _avaliar_criterio_diferencial(
     return True, "ok", sim_ab, sha_atual, sha_ref
 
 
+def _porta_segura_resultado(porta: Any) -> int:
+    """Normaliza porta para telemetria sem aceitar bool nem levantar exceção."""
+    if isinstance(porta, bool):
+        return 0
+    try:
+        return int(porta)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _avaliar_politica_validacao_fail_closed(
+    policy_engine: Optional[Any],
+    *,
+    alvo: str,
+    porta: int,
+    nome_ferramenta: str,
+    timeout_padrao_s: float,
+    origem: str,
+    consumir_cota: bool = True,
+    auditar_negacao: bool = True,
+) -> Tuple[bool, str, float]:
+    """
+    Avaliador PDP fail-closed compartilhado por `ProbeRunner` e `ValidadorControlado` (ADR-040).
+    Nega imediatamente sem `PolicyEngine` válido, porta booleana/inválida, exceção real do PDP,
+    decisão ausente, `permitido is not True` ou `efeito == DENY`.
+    """
+    if policy_engine is None:
+        return False, MOTIVO_POLICY_ENGINE_AUSENTE, timeout_padrao_s
+    avaliar_fn = getattr(policy_engine, "avaliar", None)
+    if not callable(avaliar_fn):
+        return False, MOTIVO_POLICY_ENGINE_AUSENTE, timeout_padrao_s
+    try:
+        if isinstance(porta, bool):
+            raise ValueError(f"Porta inválida: {porta!r}")
+        porta_int = int(porta)
+        dec = avaliar_fn(
+            alvo_recurso=alvo,
+            ferramenta=nome_ferramenta,
+            porta=porta_int,
+            modo="validacao",
+            consumir_cota=bool(consumir_cota),
+        )
+    except Exception as exc:
+        logger.warning(
+            "[VALIDACAO] Falha ao avaliar PolicyEngine em %s (fail-closed): %s",
+            origem,
+            exc,
+        )
+        return False, f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc).__name__}", timeout_padrao_s
+
+    if dec is None:
+        return False, "NEGADO_POR_POLITICA", timeout_padrao_s
+
+    raw_to = getattr(dec, "timeout_efetivo_s", timeout_padrao_s)
+    try:
+        to_dec = float(raw_to) if raw_to is not None else timeout_padrao_s
+    except (TypeError, ValueError):
+        to_dec = timeout_padrao_s
+    timeout_eff = min(timeout_padrao_s, to_dec) if to_dec > 0.0 else timeout_padrao_s
+
+    efeito_raw = getattr(dec, "efeito_aplicado", None)
+    efeito_str = str(getattr(efeito_raw, "value", efeito_raw or "")).strip().upper()
+    permitido = getattr(dec, "permitido", False) is True and efeito_str != "DENY"
+    if not permitido:
+        motivo = str(getattr(dec, "motivo", "") or "NEGADO_POR_POLITICA")
+        if auditar_negacao and hasattr(policy_engine, "registrar_evento_auditoria"):
+            try:
+                policy_engine.registrar_evento_auditoria(
+                    "VALIDACAO_CONTROLADA_BLOQUEADA",
+                    {
+                        "alvo": alvo,
+                        "porta": porta_int,
+                        "ferramenta": nome_ferramenta,
+                        "motivo": motivo,
+                        "regra": getattr(dec, "regra_aplicada", None),
+                        "origem": origem,
+                    },
+                )
+            except Exception as exc_aud:
+                logger.debug("[VALIDACAO] Falha ao gravar auditoria de bloqueio em %s: %s", origem, exc_aud)
+        return False, motivo, timeout_eff
+    return True, str(getattr(dec, "motivo", "") or "PERMITIDO"), timeout_eff
+
+
 class ProbeRunner:
     """
     Motor genérico e determinístico de execução de sondas declarativas JSON (Regra 5).
@@ -2444,61 +2534,16 @@ class ProbeRunner:
         consumir_cota: bool = True,
         auditar_negacao: bool = True,
     ) -> Tuple[bool, str, float]:
-        if self.policy_engine is None:
-            return False, MOTIVO_POLICY_ENGINE_AUSENTE, self.timeout_padrao_s
-        avaliar_fn = getattr(self.policy_engine, "avaliar", None)
-        if not callable(avaliar_fn):
-            return False, MOTIVO_POLICY_ENGINE_AUSENTE, self.timeout_padrao_s
-        try:
-            if isinstance(porta, bool):
-                raise ValueError(f"Porta inválida: {porta!r}")
-            porta_int = int(porta)
-            dec = avaliar_fn(
-                alvo_recurso=alvo,
-                ferramenta=self.nome_ferramenta,
-                porta=porta_int,
-                modo="validacao",
-                consumir_cota=bool(consumir_cota),
-            )
-        except Exception as exc:
-            logger.warning(
-                "[VALIDACAO] Falha ao avaliar PolicyEngine no ProbeRunner (fail-closed): %s",
-                exc,
-            )
-            return False, f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc).__name__}", self.timeout_padrao_s
-
-        if dec is None:
-            return False, "NEGADO_POR_POLITICA", self.timeout_padrao_s
-
-        raw_to = getattr(dec, "timeout_efetivo_s", self.timeout_padrao_s)
-        try:
-            to_dec = float(raw_to) if raw_to is not None else self.timeout_padrao_s
-        except (TypeError, ValueError):
-            to_dec = self.timeout_padrao_s
-        timeout_eff = min(self.timeout_padrao_s, to_dec) if to_dec > 0.0 else self.timeout_padrao_s
-
-        efeito_raw = getattr(dec, "efeito_aplicado", None)
-        efeito_str = str(getattr(efeito_raw, "value", efeito_raw or "")).strip().upper()
-        permitido = getattr(dec, "permitido", False) is True and efeito_str != "DENY"
-        if not permitido:
-            motivo = str(getattr(dec, "motivo", "") or "NEGADO_POR_POLITICA")
-            if auditar_negacao and hasattr(self.policy_engine, "registrar_evento_auditoria"):
-                try:
-                    self.policy_engine.registrar_evento_auditoria(
-                        "VALIDACAO_CONTROLADA_BLOQUEADA",
-                        {
-                            "alvo": alvo,
-                            "porta": porta_int,
-                            "ferramenta": self.nome_ferramenta,
-                            "motivo": motivo,
-                            "regra": getattr(dec, "regra_aplicada", None),
-                            "origem": "ProbeRunner",
-                        },
-                    )
-                except Exception as exc_aud:
-                    logger.debug("[VALIDACAO] Falha ao gravar auditoria de bloqueio no ProbeRunner: %s", exc_aud)
-            return False, motivo, timeout_eff
-        return True, str(getattr(dec, "motivo", "") or "PERMITIDO"), timeout_eff
+        return _avaliar_politica_validacao_fail_closed(
+            self.policy_engine,
+            alvo=alvo,
+            porta=porta,
+            nome_ferramenta=self.nome_ferramenta,
+            timeout_padrao_s=self.timeout_padrao_s,
+            origem="ProbeRunner",
+            consumir_cota=consumir_cota,
+            auditar_negacao=auditar_negacao,
+        )
 
     def _executar_etapa_unica(
         self,
@@ -3208,7 +3253,15 @@ class ProbeRunner:
                     duracao_ms=(time.perf_counter() - t0) * 1000.0,
                     erros=tuple(erros_tot[:10]),
                 )
-            base_s404 = calibrar_baseline_soft404(alvo, int(porta), usar_tls=usar_tls, timeout_s=min(2.0, to_s404))
+            base_s404 = calibrar_baseline_soft404(
+                alvo,
+                int(porta),
+                usar_tls=usar_tls,
+                timeout_s=min(2.0, to_s404),
+                policy_engine=self.policy_engine,
+                ferramenta=self.nome_ferramenta,
+                consumir_cota=False,
+            )
 
         sess_base = sessao if sessao is not None else SessaoHTTPVerificacao()
         segredos_tot: set[str] = set(sess_base.segredos_em_memoria())
@@ -4198,10 +4251,11 @@ class SintetizadorSondasOllama:
 
 class ValidadorControlado:
     """
-    Orquestrador de verificação controlada sob governança do `PolicyEngine` (CRUD).
+    Orquestrador de verificação controlada sob governança estritamente fail-closed do `PolicyEngine` (ADR-040).
 
-    Consulta obrigatoriamente `PolicyEngine.avaliar(...)` antes de qualquer requisição de rede
-    e promove provas apenas mediante validação criptográfica real (Regra 4).
+    Consulta obrigatoriamente `PolicyEngine.avaliar(...)` antes de qualquer requisição de rede,
+    nega quando `policy_engine is None` ou inválido, e promove provas apenas mediante validação
+    criptográfica real (Regra 4).
     """
 
     def __init__(
@@ -4219,37 +4273,20 @@ class ValidadorControlado:
         self,
         alvo: str,
         porta: int,
+        *,
+        consumir_cota: bool = True,
+        auditar_negacao: bool = True,
     ) -> Tuple[bool, str, float]:
-        if self.policy_engine is None:
-            return True, "SEM_POLICY_ENGINE", self.timeout_padrao_s
-        dec = self.policy_engine.avaliar(
-            alvo_recurso=alvo,
-            ferramenta=self.nome_ferramenta,
-            porta=int(porta),
-            modo="validacao",
+        return _avaliar_politica_validacao_fail_closed(
+            self.policy_engine,
+            alvo=alvo,
+            porta=porta,
+            nome_ferramenta=self.nome_ferramenta,
+            timeout_padrao_s=self.timeout_padrao_s,
+            origem="ValidadorControlado",
+            consumir_cota=consumir_cota,
+            auditar_negacao=auditar_negacao,
         )
-        timeout_eff = min(
-            self.timeout_padrao_s,
-            float(getattr(dec, "timeout_efetivo_s", self.timeout_padrao_s) or self.timeout_padrao_s),
-        )
-        if not bool(getattr(dec, "permitido", False)):
-            motivo = str(getattr(dec, "motivo", "NEGADO_POR_POLITICA"))
-            if hasattr(self.policy_engine, "registrar_evento_auditoria"):
-                try:
-                    self.policy_engine.registrar_evento_auditoria(
-                        "VALIDACAO_CONTROLADA_BLOQUEADA",
-                        {
-                            "alvo": alvo,
-                            "porta": int(porta),
-                            "ferramenta": self.nome_ferramenta,
-                            "motivo": motivo,
-                            "regra": getattr(dec, "regra_aplicada", None),
-                        },
-                    )
-                except Exception as exc_aud:
-                    logger.debug("[VALIDACAO] Falha ao gravar auditoria de bloqueio: %s", exc_aud)
-            return False, motivo, timeout_eff
-        return True, str(getattr(dec, "motivo", "PERMITIDO")), timeout_eff
 
     def consultar_rota(
         self,
@@ -4262,13 +4299,13 @@ class ValidadorControlado:
         vetor: str = "diag_http",
         porta_interna_alvo: int = 0,
     ) -> ResultadoValidacaoControlada:
-        """Executa uma consulta HTTP controlada sob `PolicyEngine` e avalia canary e sensores."""
+        """Executa uma consulta HTTP controlada sob `PolicyEngine` (fail-closed) e avalia canary e sensores."""
         t0 = time.perf_counter()
-        permitido, motivo, timeout_eff = self._avaliar_politica(alvo, int(porta))
+        permitido, motivo, timeout_eff = self._avaliar_politica(alvo, porta)
         if not permitido:
             return ResultadoValidacaoControlada(
                 alvo=alvo,
-                porta=int(porta),
+                porta=_porta_segura_resultado(porta),
                 permitido_politica=False,
                 motivo_politica=motivo,
                 provas=(),
@@ -4279,9 +4316,10 @@ class ValidadorControlado:
                 armadilha_detectada=False,
                 duracao_ms=(time.perf_counter() - t0) * 1000.0,
             )
+        porta_int = int(porta)
         st, hdrs, corpo, erro = _requisitar_http_simples(
             alvo,
-            int(porta),
+            porta_int,
             caminho,
             headers=headers,
             usar_tls=usar_tls,
@@ -4291,7 +4329,7 @@ class ValidadorControlado:
         provas: List[ProvaValidacaoVerificada] = []
         prova = construir_prova_verificada(
             alvo=alvo,
-            porta=int(porta),
+            porta=porta_int,
             endpoint=caminho,
             vetor=vetor,
             status_http=st,
@@ -4303,7 +4341,7 @@ class ValidadorControlado:
         erros_t = (erro,) if erro else ()
         return ResultadoValidacaoControlada(
             alvo=alvo,
-            porta=int(porta),
+            porta=porta_int,
             permitido_politica=True,
             motivo_politica=motivo,
             provas=tuple(provas),
@@ -4341,18 +4379,18 @@ class ValidadorControlado:
         postura_missao: str = "RED",
     ) -> ResultadoValidacaoControlada:
         """
-        Executa verificação controlada sob `PolicyEngine`:
+        Executa verificação controlada sob `PolicyEngine` (estritamente fail-closed):
         1) Preserva fluxo retrocompatível do Lab Nível 5 (portão canary);
         2) Executa o motor declarativo genérico `ProbeRunner` (`Core/sondas_declarativas/*.json`);
         3) Opcionalmente consulta o sintetizador Ollama local (`SintetizadorSondasOllama`), valida
            rigorosamente o esquema JSON e persiste receitas confirmadas para pontuação pela Nythral.
         """
         t0 = time.perf_counter()
-        permitido, motivo, timeout_eff = self._avaliar_politica(alvo, int(porta))
+        permitido, motivo, timeout_eff = self._avaliar_politica(alvo, porta, consumir_cota=False)
         if not permitido:
             return ResultadoValidacaoControlada(
                 alvo=alvo,
-                porta=int(porta),
+                porta=_porta_segura_resultado(porta),
                 permitido_politica=False,
                 motivo_politica=motivo,
                 provas=(),
@@ -4363,6 +4401,7 @@ class ValidadorControlado:
                 armadilha_detectada=False,
                 duracao_ms=(time.perf_counter() - t0) * 1000.0,
             )
+        porta_int_alvo = int(porta)
 
         reqs = 0
         c429 = 0
@@ -4376,6 +4415,7 @@ class ValidadorControlado:
         esquemas_inv = 0
         sondas_salvas: List[str] = []
         pausa = max(0.0, min(1.0, float(delay_s or 0.0)))
+        bloqueado_meio_fluxo = False
 
         def _acumular(s: Dict[str, Any]) -> None:
             nonlocal c429, c403, waf, armadilha
@@ -4384,10 +4424,25 @@ class ValidadorControlado:
             waf = waf or bool(s["waf_detectado"])
             armadilha = armadilha or bool(s["armadilha_detectada"])
 
-        # 1) Retrocompatibilidade Lab N5 (canary criptográfico)
+        # 1) Retrocompatibilidade Lab N5 (canary criptográfico) com gate por requisição
         if rota_status:
+            perm_st, mot_st, to_st = self._avaliar_politica(alvo, porta_int_alvo, consumir_cota=True)
+            if not perm_st:
+                return ResultadoValidacaoControlada(
+                    alvo=alvo,
+                    porta=porta_int_alvo,
+                    permitido_politica=False,
+                    motivo_politica=mot_st,
+                    provas=(),
+                    requisicoes_realizadas=0,
+                    http_429=0,
+                    http_403=0,
+                    waf_detectado=False,
+                    armadilha_detectada=False,
+                    duracao_ms=(time.perf_counter() - t0) * 1000.0,
+                )
             st_s, hdr_s, body_s, err_s = _requisitar_http_simples(
-                alvo, int(porta), rota_status, usar_tls=usar_tls, timeout_s=timeout_eff
+                alvo, porta_int_alvo, rota_status, usar_tls=usar_tls, timeout_s=to_st
             )
             reqs += 1
             _acumular(_analisar_sinais_resposta(st_s, hdr_s, body_s))
@@ -4395,18 +4450,37 @@ class ValidadorControlado:
                 erros.append(err_s)
 
         js_txt = str(texto_js_previo or "")
-        if not js_txt and rota_config_js:
-            if pausa > 0.0:
-                time.sleep(pausa)
-            st_j, hdr_j, body_j, err_j = _requisitar_http_simples(
-                alvo, int(porta), rota_config_js, usar_tls=usar_tls, timeout_s=timeout_eff
-            )
-            reqs += 1
-            _acumular(_analisar_sinais_resposta(st_j, hdr_j, body_j))
-            if err_j:
-                erros.append(err_j)
-            elif st_j == 200 and "html" not in str(hdr_j.get("content-type", "")).lower():
-                js_txt = body_j
+        if not js_txt and rota_config_js and not bloqueado_meio_fluxo:
+            perm_js, mot_js, to_js = self._avaliar_politica(alvo, porta_int_alvo, consumir_cota=True)
+            if not perm_js:
+                if reqs == 0:
+                    return ResultadoValidacaoControlada(
+                        alvo=alvo,
+                        porta=porta_int_alvo,
+                        permitido_politica=False,
+                        motivo_politica=mot_js,
+                        provas=(),
+                        requisicoes_realizadas=0,
+                        http_429=0,
+                        http_403=0,
+                        waf_detectado=False,
+                        armadilha_detectada=False,
+                        duracao_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                erros.append(f"validacao bloqueada: {mot_js}")
+                bloqueado_meio_fluxo = True
+            else:
+                if pausa > 0.0:
+                    time.sleep(pausa)
+                st_j, hdr_j, body_j, err_j = _requisitar_http_simples(
+                    alvo, porta_int_alvo, rota_config_js, usar_tls=usar_tls, timeout_s=to_js
+                )
+                reqs += 1
+                _acumular(_analisar_sinais_resposta(st_j, hdr_j, body_j))
+                if err_j:
+                    erros.append(err_j)
+                elif st_j == 200 and "html" not in str(hdr_j.get("content-type", "")).lower():
+                    js_txt = body_j
 
         meta = extrair_metadados_diagnostico_js(js_txt)
         rota_diag = str(meta.get("rota_diagnostico") or "").strip()
@@ -4414,31 +4488,50 @@ class ValidadorControlado:
         hdr_val = str(meta.get("valor_diag") or "").strip()
         porta_int = int(meta.get("porta_interna") or 0)
 
-        if rota_diag:
-            if pausa > 0.0:
-                time.sleep(pausa)
-            hdrs_env = {hdr_nome: hdr_val} if (hdr_nome and hdr_val) else None
-            st_d, hdr_d, body_d, err_d = _requisitar_http_simples(
-                alvo, int(porta), rota_diag, headers=hdrs_env, usar_tls=usar_tls, timeout_s=timeout_eff
-            )
-            reqs += 1
-            _acumular(_analisar_sinais_resposta(st_d, hdr_d, body_d))
-            if err_d:
-                erros.append(err_d)
-            pv = construir_prova_verificada(
-                alvo=alvo,
-                porta=int(porta),
-                endpoint=rota_diag.split("?", 1)[0],
-                vetor="diag_loopback_canary",
-                status_http=st_d,
-                corpo=body_d,
-                porta_interna_alvo=porta_int,
-            )
-            if pv is not None:
-                provas.append(pv)
+        if rota_diag and not bloqueado_meio_fluxo:
+            perm_dg, mot_dg, to_dg = self._avaliar_politica(alvo, porta_int_alvo, consumir_cota=True)
+            if not perm_dg:
+                if reqs == 0:
+                    return ResultadoValidacaoControlada(
+                        alvo=alvo,
+                        porta=porta_int_alvo,
+                        permitido_politica=False,
+                        motivo_politica=mot_dg,
+                        provas=(),
+                        requisicoes_realizadas=0,
+                        http_429=0,
+                        http_403=0,
+                        waf_detectado=False,
+                        armadilha_detectada=False,
+                        duracao_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                erros.append(f"validacao bloqueada: {mot_dg}")
+                bloqueado_meio_fluxo = True
+            else:
+                if pausa > 0.0:
+                    time.sleep(pausa)
+                hdrs_env = {hdr_nome: hdr_val} if (hdr_nome and hdr_val) else None
+                st_d, hdr_d, body_d, err_d = _requisitar_http_simples(
+                    alvo, porta_int_alvo, rota_diag, headers=hdrs_env, usar_tls=usar_tls, timeout_s=to_dg
+                )
+                reqs += 1
+                _acumular(_analisar_sinais_resposta(st_d, hdr_d, body_d))
+                if err_d:
+                    erros.append(err_d)
+                pv = construir_prova_verificada(
+                    alvo=alvo,
+                    porta=porta_int_alvo,
+                    endpoint=rota_diag.split("?", 1)[0],
+                    vetor="diag_loopback_canary",
+                    status_http=st_d,
+                    corpo=body_d,
+                    porta_interna_alvo=porta_int,
+                )
+                if pv is not None:
+                    provas.append(pv)
 
         # 2) Motor Declarativo Genérico (`ProbeRunner` — Regra 5 + Fail-Closed ADR-040)
-        rodar_decl = bool(executar_sondas_declarativas) and (not provas or contexto_dossie is not None)
+        rodar_decl = (not bloqueado_meio_fluxo) and bool(executar_sondas_declarativas) and (not provas or contexto_dossie is not None)
         trace_sint_final: Optional[Dict[str, Any]] = None
         tentativas_autocorr = 0
         sint_geradas = 0
@@ -4453,12 +4546,12 @@ class ValidadorControlado:
                 nome_ferramenta=self.nome_ferramenta,
                 timeout_padrao_s=timeout_eff,
             )
-            perm_decl, mot_decl, _ = runner._avaliar_politica(alvo, int(porta), consumir_cota=False)
+            perm_decl, mot_decl, _ = runner._avaliar_politica(alvo, porta_int_alvo, consumir_cota=False)
             if not perm_decl:
                 if reqs == 0 and not provas:
                     return ResultadoValidacaoControlada(
                         alvo=alvo,
-                        porta=int(porta),
+                        porta=porta_int_alvo,
                         permitido_politica=False,
                         motivo_politica=mot_decl,
                         provas=(),
@@ -4477,7 +4570,13 @@ class ValidadorControlado:
             specs_cat, errs_cat = carregar_catalogo_sondas(dir_s)
             erros.extend(errs_cat)
             base_s404 = calibrar_baseline_soft404(
-                alvo, int(porta), usar_tls=usar_tls, timeout_s=min(2.0, timeout_eff)
+                alvo,
+                porta_int_alvo,
+                usar_tls=usar_tls,
+                timeout_s=min(2.0, timeout_eff),
+                policy_engine=self.policy_engine,
+                ferramenta=self.nome_ferramenta,
+                consumir_cota=False,
             )
             trace_probes: List[Dict[str, Any]] = []
             res_cat = runner.executar_catalogo(

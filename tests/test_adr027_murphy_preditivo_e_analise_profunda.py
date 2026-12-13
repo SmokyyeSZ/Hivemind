@@ -52,6 +52,7 @@ from Core.ml_murphy_opsec import (
 )
 from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
 from Core.ml_yuki_taticas import MotorMLTaticasYuki
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.treinador_labs_ml import calibrar_murphy_em_loopback
 from mother import MotherMind
@@ -289,15 +290,29 @@ class TestADR027MurphyPreditivoEAnaliseProfunda(unittest.TestCase):
         t_srv = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         t_srv.start()
         try:
-            resumo = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta,
-                usar_tls=False,
-                modo_web=MODO_WEB_RAPIDA,
-                max_rotas_override=6,
-                profundidade_override=0,
-                timeout_s=2.0,
-            )
+            with tempfile.TemporaryDirectory(prefix="hm_adr027_web_") as tmp_pe:
+                gw_pe = GerenciadorSQLiteWAL(os.path.join(tmp_pe, "policy_adr027.db"))
+                try:
+                    pe = PolicyEngine(gw_pe)
+                    pe.criar_regra(
+                        nome=f"allow_web_adr027_{porta}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(porta,),
+                        ferramentas=("web_sonda",),
+                    )
+                    resumo = analisar_superficie_web_alvo(
+                        "127.0.0.1",
+                        porta,
+                        usar_tls=False,
+                        modo_web=MODO_WEB_RAPIDA,
+                        policy_engine=pe,
+                        max_rotas_override=6,
+                        profundidade_override=0,
+                        timeout_s=2.0,
+                    )
+                finally:
+                    gw_pe.fechar()
 
             # ZERO requisições extras: nenhum endpoint JS nem recurso CSS foi disparado na rede
             self.assertEqual(len(reqs_recebidas), resumo.rotas_testadas)

@@ -47,6 +47,8 @@ from Core.escudo_simplex import DominioOperacional, EscudoSimplexRTA
 from Core.genoma_spores import GerenciadorGenomaSpores
 from Core.intelligence_gatherer import SinaisCampoAlvo
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.telemetria_stream import TelemetriaStream
 from Core.terminal_harness import ResultadoExecucaoTerminal, CausaErroTerminal
 from Core.tui_colonia import CockpitColoniaTUI
@@ -204,6 +206,15 @@ class TestCiclo009ColoniaVivaESSHLab(unittest.TestCase):
         t_srv.start()
 
         db_path = os.path.join(self.tmpdir.name, "sprt_colonia.db")
+        gw_pe_web = GerenciadorSQLiteWAL(os.path.join(self.tmpdir.name, "policy_web_009.db"))
+        pe_web = PolicyEngine(gw_pe_web)
+        pe_web.criar_regra(
+            nome=f"allow_web_009_{int(porta_web)}",
+            efeito=EfeitoPolitica.ALLOW,
+            escopo_alvos=("127.0.0.1",),
+            portas=(int(porta_web),),
+            ferramentas=("web_sonda",),
+        )
         dir_gen = os.path.join(self.tmpdir.name, "gen_colonia")
         gen_mgr = GerenciadorGenomaSpores(diretorio_base=dir_gen)
         stream = TelemetriaStream(mostrar_no_terminal=False, limite_historico=128)
@@ -263,6 +274,7 @@ class TestCiclo009ColoniaVivaESSHLab(unittest.TestCase):
                     "127.0.0.1",
                     porta=porta_web,
                     modo_web="RAPIDA",
+                    policy_engine=pe_web,
                     timeout_s=2.0,
                     callback_progresso=_cb_p,
                     controlador_campo=_ctrl_w,
@@ -328,6 +340,7 @@ class TestCiclo009ColoniaVivaESSHLab(unittest.TestCase):
             mother.vincular_telemetria_stream(None)
             stream.encerrar()
             mother.fechar()
+            gw_pe_web.fechar()
             srv.shutdown()
             srv.server_close()
             t_srv.join(timeout=2.0)

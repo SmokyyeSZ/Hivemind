@@ -38,6 +38,7 @@ from Core.ml_nythral_ferramentas import (
     calcular_recompensa_suavizada,
 )
 from Core.ml_yuki_taticas import EstadoSituacionalAlvo, MotorMLTaticasYuki
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.terminal_harness import CausaErroTerminal
 from Core.web_api_dados import obter_status_ml_detalhado_ro
@@ -508,16 +509,30 @@ class TestHotfixPosAdr030SeteAjustes(unittest.TestCase):
 
     def test_06_fluxo_web_contadores_2xx_e_403_sincronizados(self) -> None:
         with _ServidorWebRealLoopback() as srv_web:
-            resumo = analisar_superficie_web_alvo(
-                host="127.0.0.1",
-                porta=srv_web.porta,
-                usar_tls=False,
-                modo_web="RAPIDA",
-                timeout_s=2.0,
-            )
-            d_web = resumo.to_dict()
-            self.assertGreaterEqual(int(d_web["http_2xx_count"]), 3)
-            self.assertGreaterEqual(int(d_web["http_403_count"]), 1)
+            with tempfile.TemporaryDirectory(prefix="hm_hotfix_web_") as tmp_pe:
+                gw_pe = GerenciadorSQLiteWAL(os.path.join(tmp_pe, "policy_hotfix.db"))
+                try:
+                    pe = PolicyEngine(gw_pe)
+                    pe.criar_regra(
+                        nome=f"allow_web_hotfix_{srv_web.porta}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(srv_web.porta,),
+                        ferramentas=("web_sonda",),
+                    )
+                    resumo = analisar_superficie_web_alvo(
+                        host="127.0.0.1",
+                        porta=srv_web.porta,
+                        usar_tls=False,
+                        modo_web="RAPIDA",
+                        policy_engine=pe,
+                        timeout_s=2.0,
+                    )
+                    d_web = resumo.to_dict()
+                    self.assertGreaterEqual(int(d_web["http_2xx_count"]), 3)
+                    self.assertGreaterEqual(int(d_web["http_403_count"]), 1)
+                finally:
+                    gw_pe.fechar()
 
         # Retrocompatibilidade com dossiê já persistido (formato Dossiê #35 sem http_2xx_count)
         legado_raw = {

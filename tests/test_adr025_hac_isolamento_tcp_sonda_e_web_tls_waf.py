@@ -28,6 +28,7 @@ from Core.ml_nythral_ferramentas import (
     MotorMLFerramentasNythral,
     _normalizar_template_args,
 )
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.terminal_harness import CausaErroTerminal
 from mother import MotherMind
@@ -342,20 +343,34 @@ class TestADR025HACIsolamentoTcpSondaEWebTLSWAF(unittest.TestCase):
         t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
         t_srv.start()
         try:
-            # Limite baixo (8 rotas << 61): só encontra /segredo-prioritario se robots.txt entrar na frente da fila
-            # e o 429 transiente for re-enfileirado após Retry-After.
-            res = analisar_superficie_web_alvo(
-                "127.0.0.1",
-                porta=porta,
-                usar_tls=False,
-                modo_web=MODO_WEB_COMPLETA,
-                timeout_s=2.0,
-                max_rotas_override=10,
-            )
-            caminhos = {r.caminho for r in res.rotas_descobertas}
-            self.assertIn("/robots.txt", caminhos)
-            self.assertIn("/segredo-prioritario", caminhos)
-            self.assertGreaterEqual(estado_srv["hits_segredo"], 2)
+            with tempfile.TemporaryDirectory(prefix="hm_adr025_web_") as tmp_pe:
+                gw_pe = GerenciadorSQLiteWAL(str(Path(tmp_pe) / "policy_adr025.db"))
+                try:
+                    pe = PolicyEngine(gw_pe)
+                    pe.criar_regra(
+                        nome=f"allow_web_adr025_{porta}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(porta,),
+                        ferramentas=("web_sonda",),
+                    )
+                    # Limite baixo (8 rotas << 61): só encontra /segredo-prioritario se robots.txt entrar na frente da fila
+                    # e o 429 transiente for re-enfileirado após Retry-After.
+                    res = analisar_superficie_web_alvo(
+                        "127.0.0.1",
+                        porta=porta,
+                        usar_tls=False,
+                        modo_web=MODO_WEB_COMPLETA,
+                        policy_engine=pe,
+                        timeout_s=2.0,
+                        max_rotas_override=10,
+                    )
+                    caminhos = {r.caminho for r in res.rotas_descobertas}
+                    self.assertIn("/robots.txt", caminhos)
+                    self.assertIn("/segredo-prioritario", caminhos)
+                    self.assertGreaterEqual(estado_srv["hits_segredo"], 2)
+                finally:
+                    gw_pe.fechar()
         finally:
             srv.shutdown()
             srv.server_close()

@@ -283,13 +283,26 @@ class TestADR036DespachanteCirurgico(unittest.TestCase):
                     "confianca": 0.95,
                 }
             ]
-            desp = DespachanteCirurgico(
-                db_path=self.db_path,
-                logs_dir=self.logs_dir,
-                ollama_host="127.0.0.1",
-                ollama_porta=porta_ol,
-            )
-            res = desp.processar_ordem(f"extraia as rotas de login do JS de 127.0.0.1:{porta_web}")
+            gw_pe = GerenciadorSQLiteWAL(str(self.base_dir / "policy_adr036_web.db"))
+            try:
+                pe_web = PolicyEngine(gw_pe)
+                pe_web.criar_regra(
+                    nome=f"allow_web_adr036_{porta_web}",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    portas=(porta_web,),
+                    ferramentas=("web_sonda",),
+                )
+                desp = DespachanteCirurgico(
+                    db_path=self.db_path,
+                    logs_dir=self.logs_dir,
+                    policy_engine=pe_web,
+                    ollama_host="127.0.0.1",
+                    ollama_porta=porta_ol,
+                )
+                res = desp.processar_ordem(f"extraia as rotas de login do JS de 127.0.0.1:{porta_web}")
+            finally:
+                gw_pe.fechar()
             self.assertTrue(res.executado_cirurgicamente)
             self.assertTrue(res.sucesso)
             self.assertEqual(res.intencao, "INSPECIONAR_WEB_JS")
