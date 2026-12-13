@@ -595,7 +595,8 @@ class TestADR042FeedbackTriadeMLNythral(unittest.TestCase):
                 self.assertEqual(pont_cron["n_exec"], 1)
                 self.assertEqual(pont_cron["k_provas"], 1)
                 self.assertIn("crit=host_persistencia_agendada", pont_cron["assinatura_chave"])
-                self.assertIn("rota=host_host_adr042_cron_gravavel", pont_cron["assinatura_chave"])
+                self.assertIn("rota=host_adr042_cron_gravavel", pont_cron["assinatura_chave"])
+                self.assertNotIn("host_host_", pont_cron["assinatura_chave"])
 
                 # Propaga erro de esquema de receita de host inválida (2x) -> zera b_nov mesmo com n_exec==0
                 receita_invalida = {

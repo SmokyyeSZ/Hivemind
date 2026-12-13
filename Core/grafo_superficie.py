@@ -98,7 +98,20 @@ def _extrair_tag_alerta(texto: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+_RE_SEV_EXPLICITA_ALERTA = re.compile(
+    r"\bSEV(?:ERIDADE)?\s*=\s*(CRITICA|CRITICAL|ALTA|HIGH|MEDIA|MEDIUM|BAIXA|LOW|INFO)\b",
+    re.IGNORECASE,
+)
+_RE_ALERTA_HOST_DECL = re.compile(
+    r"^\s*\[HOST-(?:LPE-VERIFICADO|POSTURA-VERIFICADA)\]\s+([^\s(]+)(?:.*?sha256=([0-9a-fA-F]{8,64}))?",
+    re.IGNORECASE,
+)
+
+
 def _classificar_severidade_alerta_hardening(texto: str) -> str:
+    m_sev = _RE_SEV_EXPLICITA_ALERTA.search(str(texto or ""))
+    if m_sev is not None:
+        return _normalizar_severidade(m_sev.group(1))
     up = str(texto or "").upper()
     if any(
         k in up
@@ -418,7 +431,19 @@ def construir_grafo_superficie(
         perm_vistos.add(chave_norm)
         perm_itens.append((limpo, sev, pai, origem))
 
+    sev_host_por_chave: Dict[Tuple[str, str], str] = {}
+    sev_host_por_sonda: Dict[str, str] = {}
     if post is not None:
+        for ph in list(getattr(post, "provas_host_declarativas", ()) or ()):
+            if not isinstance(ph, Mapping):
+                continue
+            sev_ph_norm = _normalizar_severidade(str(ph.get("severidade") or ""))
+            sonda_ph = str(ph.get("sonda_id") or ph.get("vetor") or "").strip().lower()
+            sha_ph = str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or "").strip().lower()
+            if sonda_ph:
+                sev_host_por_sonda[sonda_ph] = sev_ph_norm
+                if sha_ph:
+                    sev_host_por_chave[(sonda_ph, sha_ph[:16])] = sev_ph_norm
         if getattr(post, "sudo_nopasswd", None) is True:
             _coletar_perm("sudo_nopasswd ativo no hospedeiro", "critica", id_alvo, "postura_interna")
         for cfg_p in list(getattr(post, "configs_e_perms_locais", ()) or ())[:8]:
@@ -437,7 +462,18 @@ def construir_grafo_superficie(
             al_txt = str(al or "").strip()
             if not al_txt:
                 continue
-            _coletar_perm(al_txt, _classificar_severidade_alerta_hardening(al_txt), id_alvo, "alertas_hardening")
+            sev_al: Optional[str] = None
+            m_hd = _RE_ALERTA_HOST_DECL.match(al_txt)
+            if m_hd is not None:
+                sonda_m = str(m_hd.group(1) or "").strip().lower()
+                sha_m = str(m_hd.group(2) or "").strip().lower()[:16]
+                if sonda_m and sha_m and (sonda_m, sha_m) in sev_host_por_chave:
+                    sev_al = sev_host_por_chave[(sonda_m, sha_m)]
+                elif sonda_m and sonda_m in sev_host_por_sonda:
+                    sev_al = sev_host_por_sonda[sonda_m]
+            if sev_al is None:
+                sev_al = _classificar_severidade_alerta_hardening(al_txt)
+            _coletar_perm(al_txt, sev_al, id_alvo, "alertas_hardening")
     for desc_w, sev_w, pai_w, orig_w in achados_web_postura[:6]:
         _coletar_perm(desc_w, sev_w, pai_w, orig_w)
 

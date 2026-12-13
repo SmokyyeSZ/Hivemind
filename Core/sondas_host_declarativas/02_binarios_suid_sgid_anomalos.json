@@ -29,6 +29,7 @@
       "crontab",
       "unix_chkpwd",
       "ssh-keysign",
+      "ssh-agent",
       "chage",
       "expiry",
       "write",

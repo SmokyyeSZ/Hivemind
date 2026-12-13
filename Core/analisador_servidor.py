@@ -1258,6 +1258,13 @@ _PESOS_SEVERIDADE_HOST_DECLARATIVO: Dict[str, float] = {
     "BAIXA": 0.05,
     "INFO": 0.0,
 }
+_ORDEM_SEVERIDADE_HOST_DECLARATIVO: Dict[str, int] = {
+    "CRITICA": 0,
+    "ALTA": 1,
+    "MEDIA": 2,
+    "BAIXA": 3,
+    "INFO": 4,
+}
 _TETO_PESO_HOST_DECLARATIVO: float = 0.55
 _RE_SHA256_64HEX = re.compile(r"^[0-9a-fA-F]{64}$")
 _TOKENS_EXPOSICAO_CRITICA_COMPROVADA: Tuple[str, ...] = (
@@ -3345,32 +3352,14 @@ class ConectorInternoServidor:
 
         return validar_argv_ssh_seguro(argv, exigir_sonda_allowlist=True)
 
-    def montar_argv_ssh_comando_validado(
+    def _montar_argv_ssh_para_comando_remoto(
         self,
         cfg: ConfigConexaoSSH,
-        argv_remoto: Sequence[str],
+        cmd_remoto: str,
         control_path: Optional[str] = None,
         ssh_bin: str = "ssh",
     ) -> Tuple[str, ...]:
-        """
-        Monta `argv` OpenSSH endurecido exclusivamente para um `argv_remoto` validado pelo
-        Motor Declarativo de Host (`validar_argv_sonda_host`), sem metacaracteres nem espaços
-        internos em tokens e protegido por `validar_argv_ssh_seguro`.
-        """
-        try:
-            from Core.motor_host_declarativo import validar_argv_sonda_host
-        except ImportError:
-            from motor_host_declarativo import validar_argv_sonda_host  # type: ignore
-
-        argv_ok, erros_argv = validar_argv_sonda_host(argv_remoto)
-        if argv_ok is None:
-            raise ValueError(f"Comando remoto rejeitado pelo validador de host: {'; '.join(erros_argv)}")
-        for tok in argv_ok:
-            if any(ch.isspace() for ch in tok) or _conter_metacaractere_proibido(tok) is not None:
-                raise ValueError(f"Token remoto inseguro para transporte SSH: {tok!r}")
-
         cfg_v = validar_spec_conexao_ssh(cfg)
-        cmd_remoto = " ".join(argv_ok)
         usa_askpass = bool(
             (cfg_v.senha_ssh is not None or cfg_v.senha_arquivo is not None)
             and not cfg_v.chave_privada
@@ -3428,6 +3417,70 @@ class ConectorInternoServidor:
         argv.append(destino)
         argv.append(cmd_remoto)
         return validar_argv_ssh_seguro(argv, exigir_sonda_allowlist=False)
+
+    def montar_argv_ssh_comando_validado(
+        self,
+        cfg: ConfigConexaoSSH,
+        argv_remoto: Sequence[str],
+        control_path: Optional[str] = None,
+        ssh_bin: str = "ssh",
+    ) -> Tuple[str, ...]:
+        """
+        Monta `argv` OpenSSH endurecido exclusivamente para um `argv_remoto` validado pelo
+        Motor Declarativo de Host (`validar_argv_sonda_host`), sem metacaracteres nem espaços
+        internos em tokens e protegido por `validar_argv_ssh_seguro`.
+        """
+        try:
+            from Core.motor_host_declarativo import validar_argv_sonda_host
+        except ImportError:
+            from motor_host_declarativo import validar_argv_sonda_host  # type: ignore
+
+        argv_ok, erros_argv = validar_argv_sonda_host(argv_remoto)
+        if argv_ok is None:
+            raise ValueError(f"Comando remoto rejeitado pelo validador de host: {'; '.join(erros_argv)}")
+        for tok in argv_ok:
+            if any(ch.isspace() for ch in tok) or _conter_metacaractere_proibido(tok) is not None:
+                raise ValueError(f"Token remoto inseguro para transporte SSH: {tok!r}")
+
+        return self._montar_argv_ssh_para_comando_remoto(
+            cfg,
+            " ".join(argv_ok),
+            control_path=control_path,
+            ssh_bin=ssh_bin,
+        )
+
+    def montar_argv_ssh_fallback_sbin_validado(
+        self,
+        cfg: ConfigConexaoSSH,
+        argv_canonico: Sequence[str],
+        control_path: Optional[str] = None,
+        ssh_bin: str = "ssh",
+    ) -> Tuple[str, ...]:
+        """
+        Monta `argv` OpenSSH endurecido exclusivamente para o retry interno controlado em
+        `/usr/sbin/<bin>` de utilitários na allowlist `_BINARIOS_FALLBACK_SBIN_SSH` (ex.: `getcap`),
+        revalidando o `argv_canonico` por `validar_argv_sonda_host` e `validar_argv_ssh_seguro`.
+        """
+        try:
+            from Core.motor_host_declarativo import resolver_caminho_fallback_sbin_ssh
+        except ImportError:
+            from motor_host_declarativo import resolver_caminho_fallback_sbin_ssh  # type: ignore
+
+        argv_fb = resolver_caminho_fallback_sbin_ssh(argv_canonico)
+        if argv_fb is None:
+            raise ValueError(
+                f"Fallback /usr/sbin SSH rejeitado (fora da allowlist controlada): {argv_canonico!r}"
+            )
+        for tok in argv_fb:
+            if any(ch.isspace() for ch in tok) or _conter_metacaractere_proibido(tok) is not None:
+                raise ValueError(f"Token remoto inseguro no fallback /usr/sbin SSH: {tok!r}")
+
+        return self._montar_argv_ssh_para_comando_remoto(
+            cfg,
+            " ".join(argv_fb),
+            control_path=control_path,
+            ssh_bin=ssh_bin,
+        )
 
     def executar_sondas_host_declarativas(
         self,
@@ -5509,11 +5562,8 @@ class CorrelatorExternoInterno:
             except ImportError:
                 from motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_opsec  # type: ignore
 
-            peso_host_acum = 0.0
+            provas_host_validas: List[Tuple[int, str, str, Mapping[str, Any], str]] = []
             provas_host_vistas: Set[Tuple[str, str]] = set()
-            # inv: peso_host_acum == soma dos pesos adicionados para provas únicas válidas em provas_host_brutas[0..i),
-            #      0.0 <= peso_host_acum <= _TETO_PESO_HOST_DECLARATIVO.
-            # term: iteração linear sobre sequência finita provas_host_brutas.
             for idx_ph, ph in enumerate(provas_host_brutas):
                 if not isinstance(ph, Mapping):
                     continue
@@ -5531,6 +5581,25 @@ class CorrelatorExternoInterno:
                 sev_ph = str(ph.get("severidade") or "MEDIA").strip().upper()
                 if sev_ph not in _PESOS_SEVERIDADE_HOST_DECLARATIVO:
                     sev_ph = "MEDIA"
+                provas_host_validas.append(
+                    (
+                        _ORDEM_SEVERIDADE_HOST_DECLARATIVO.get(sev_ph, 2),
+                        sonda_ph,
+                        sha_ph,
+                        ph,
+                        sev_ph,
+                    )
+                )
+
+            # Ordena provas por severidade decrescente (CRITICA > ALTA > MEDIA > BAIXA > INFO),
+            # com desempate determinístico por (sonda_id, sha256_evidencia) antes do teto 0.55.
+            provas_host_validas.sort(key=lambda item: (item[0], item[1], item[2]))
+
+            peso_host_acum = 0.0
+            # inv: peso_host_acum == soma dos pesos adicionados para provas únicas válidas ordenadas,
+            #      0.0 <= peso_host_acum <= _TETO_PESO_HOST_DECLARATIVO.
+            # term: iteração linear sobre sequência finita provas_host_validas.
+            for _, sonda_ph, sha_ph, ph, sev_ph in provas_host_validas:
                 cat_lpe_ph = str(ph.get("categoria_lpe") or "POSTURA_SISTEMA").strip().upper()
                 cat_ev_ph = str(ph.get("categoria_evidencia") or "POSTURA_VERIFICADA").strip().upper()
                 mitre_ph = str(ph.get("tecnica_mitre") or "").strip().upper()
@@ -5826,6 +5895,7 @@ def _montar_comando_curl_reproducao(pv: Mapping[str, Any], alvo_padrao: str) -> 
 def _construir_secao_relatorio_redteam(
     dossie: DossieServidorAlvo,
     provas_verif_md: Sequence[Mapping[str, Any]],
+    provas_host_impacto_md: Sequence[Mapping[str, Any]] = (),
 ) -> List[str]:
     """Gera seção estruturada estilo Red Team / Bug Bounty (cobertura + fichas de reprodução OPSEC)."""
     bundles_set: List[str] = []
@@ -5913,7 +5983,7 @@ def _construir_secao_relatorio_redteam(
         "### Fichas de Reprodução (`IMPACTO_VERIFICADO`)",
     ]
 
-    if not provas_verif_md:
+    if not provas_verif_md and not provas_host_impacto_md:
         linhas.append(
             "- Nenhum achado `IMPACTO_VERIFICADO` confirmado para emissão de ficha de reprodução (apenas evidências verificadas com SHA-256 são reportadas)."
         )
@@ -5959,6 +6029,54 @@ def _construir_secao_relatorio_redteam(
             f"- **Impacto Técnico:** {impacto}",
             f"- **Recomendação de Remediação:** {recomendacao}",
         ])
+
+    if provas_host_impacto_md:
+        try:
+            from Core.motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_rt
+        except ImportError:
+            from motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_rt  # type: ignore
+
+        fichas_host_ord = sorted(
+            provas_host_impacto_md,
+            key=lambda ph: (
+                _ORDEM_SEVERIDADE_HOST_DECLARATIVO.get(
+                    str(ph.get("severidade") or "MEDIA").strip().upper(), 2
+                ),
+                str(ph.get("sonda_id") or ph.get("vetor") or ""),
+                str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or ""),
+            ),
+        )
+        for idx_h, ph in enumerate(fichas_host_ord[:12], start=1):
+            sev_h = str(ph.get("severidade") or "ALTA").strip().upper()
+            sonda_h = _sanitizar_celula_md(ph.get("sonda_id") or ph.get("vetor") or f"host_{idx_h}", 64)
+            cat_h = _sanitizar_celula_md(ph.get("categoria_lpe") or "POSTURA_SISTEMA", 36)
+            mitre_h = _sanitizar_celula_md(ph.get("tecnica_mitre") or "-", 16)
+            alvo_h = _sanitizar_celula_md(ph.get("alvo") or dossie.alvo_canonico, 64)
+            modo_h = _sanitizar_celula_md(ph.get("modo_execucao") or dossie.modo_interno, 24)
+            sha_h = _sanitizar_celula_md(
+                str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or "")[:16], 16
+            )
+            amostra_h = _sanitizar_celula_md(
+                _redigir_host_rt(str(ph.get("amostra_evidencia") or "-"), limite=140, colapsar_linhas=True),
+                140,
+            )
+            cmd_h = _redigir_host_rt(
+                str(ph.get("comando_sanitizado") or "(sonda declarativa somente leitura)"),
+                limite=200,
+                colapsar_linhas=True,
+            ).replace("```", "'''")
+            linhas.extend([
+                "",
+                f"#### Achado H{idx_h:02d} — `{sonda_h}` (`{cat_h}`)",
+                f"- **Severidade Estimada:** `{sev_h}` | **Status:** `Confirmado (SHA-256: {sha_h})` | **Ativo / Modo:** `{alvo_h}` (`{modo_h}`)",
+                f"- **Técnica MITRE ATT&CK:** `{mitre_h}` | **Evidência Observada (Regra 4):** `{amostra_h}`",
+                "- **Comando de Reprodução (Somente Leitura — Redigido OPSEC Regra 4):**",
+                "```bash",
+                cmd_h,
+                "```",
+                "- **Impacto Técnico:** Vetor local/remoto de escalação de privilégio ou exposição de postura confirmado por prova criptográfica SHA-256.",
+                "- **Recomendação de Remediação:** Aplicar princípio do menor privilégio (restringir sudoers/SUID/capabilities/permissões graváveis e rotacionar/isolar segredos de ambiente).",
+            ])
 
     return linhas
 
@@ -6317,6 +6435,28 @@ def formatar_dossie_obsidian_md(
         and pv.get("verificada") is True
         and str(pv.get("evidencia_sha256", "") or "").strip()
     ]
+    provas_host_impacto_md = sorted(
+        [
+            ph
+            for ph in (getattr(post, "provas_host_declarativas", ()) or ())
+            if isinstance(ph, Mapping)
+            and ph.get("verificada") is True
+            and _RE_SHA256_64HEX.fullmatch(
+                str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or "").strip()
+            )
+            and (
+                str(ph.get("severidade") or "").strip().upper() in ("CRITICA", "ALTA")
+                or str(ph.get("categoria_evidencia") or "").strip().upper() == "IMPACTO_CONFIRMADO"
+            )
+        ],
+        key=lambda ph: (
+            _ORDEM_SEVERIDADE_HOST_DECLARATIVO.get(
+                str(ph.get("severidade") or "MEDIA").strip().upper(), 2
+            ),
+            str(ph.get("sonda_id") or ph.get("vetor") or ""),
+            str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or ""),
+        ),
+    )
     linhas.extend(["", "## Validação Controlada & Impacto Verificado (Regra 4)"])
     if provas_verif_md:
         linhas.extend([
@@ -6332,12 +6472,44 @@ def formatar_dossie_obsidian_md(
                 f"`{_sanitizar_celula_md(str(pv.get('evidencia_sha256', ''))[:16])}` | "
                 f"`{int(pv.get('status_http', 0) or 0)}` |"
             )
-    else:
+    if provas_host_impacto_md:
+        try:
+            from Core.motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_imp
+        except ImportError:
+            from motor_host_declarativo import redigir_evidencia_host_opsec as _redigir_host_imp  # type: ignore
+
+        if provas_verif_md:
+            linhas.append("")
+        linhas.extend([
+            "| Categoria | Sonda Host / Vetor | Severidade | MITRE | SHA-256 Evidência | Amostra Redigida |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ])
+        for ph in provas_host_impacto_md[:12]:
+            amostra_h_seg = _redigir_host_imp(
+                str(ph.get("amostra_evidencia") or ""),
+                limite=120,
+                colapsar_linhas=True,
+            )
+            linhas.append(
+                f"| **HOST_LPE_VERIFICADO** | "
+                f"`{_sanitizar_celula_md(ph.get('sonda_id', ph.get('vetor', '')), 56)}` | "
+                f"**{_sanitizar_celula_md(str(ph.get('severidade', 'ALTA')).upper(), 16)}** | "
+                f"`{_sanitizar_celula_md(ph.get('tecnica_mitre', '-'), 16)}` | "
+                f"`{_sanitizar_celula_md(str(ph.get('sha256_evidencia') or ph.get('evidencia_sha256') or '')[:16])}` | "
+                f"`{_sanitizar_celula_md(amostra_h_seg, 120)}` |"
+            )
+    if not provas_verif_md and not provas_host_impacto_md:
         linhas.append(
             "- Nenhuma validação de impacto confirmada neste dossiê (Regra 4 — somente evidências criptográficas verificadas são promovidas)."
         )
 
-    linhas.extend(_construir_secao_relatorio_redteam(dossie, provas_verif_md))
+    linhas.extend(
+        _construir_secao_relatorio_redteam(
+            dossie,
+            provas_verif_md,
+            provas_host_impacto_md=provas_host_impacto_md,
+        )
+    )
 
     if incluir_grafo_mermaid:
         grafo_md = construir_grafo_superficie(dossie, cves_offline=matches_cve_md)

@@ -112,6 +112,14 @@ BINARIOS_HOST_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+# Allowlist interna estrita de utilitários de administração instalados em `/usr/sbin`
+# em Debian/Ubuntu (ausentes do PATH padrão de sessões SSH não-login). Nunca relaxa
+# `validar_argv_sonda_host()` para receitas JSON.
+_BINARIOS_FALLBACK_SBIN_SSH: frozenset[str] = frozenset({"getcap"})
+_MAPA_FALLBACK_SBIN_SSH: Dict[str, str] = {
+    "getcap": "/usr/sbin/getcap",
+}
+
 _METACARACTERES_SHELL_PROIBIDOS: Tuple[str, ...] = (
     "\x00",
     "\r",
@@ -227,16 +235,71 @@ _RE_AUTH_HEADER_OPSEC = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6
 _RE_AWS_KEY_ID_OPSEC = re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
 _RE_URL_CRED_OPSEC = re.compile(r"(?i)([a-z][a-z0-9+.-]*://[^/\s:@]{1,64}:)([^/\s@]{2,128})(@)")
 _RE_SHADOW_HASH_OPSEC = re.compile(r"\$[1256y]\$(?:rounds=\d+\$)?[A-Za-z0-9./$]{12,}")
+_MARCADORES_OPSEC_EXATOS: frozenset[str] = frozenset(
+    {
+        "[REDIGIDO_OPSEC]",
+        "[JWT_REDIGIDO_OPSEC]",
+        "[TOKEN_REDIGIDO_OPSEC]",
+        "[CHAVE_PRIVADA_REDIGIDA_OPSEC]",
+        "[HASH_SHADOW_REDIGIDO_OPSEC]",
+        "[AWS_KEY_REDIGIDO_OPSEC]",
+    }
+)
+_RE_AUTH_MARCADOR_OPSEC = re.compile(
+    r"^(?:Bearer|Basic)\s+(\[[A-Z0-9_]*REDIGID[OA]_OPSEC\])$",
+    re.IGNORECASE,
+)
+_RE_PREFIXO_MARCADOR_COM_PIPE = re.compile(
+    r"^(\[[A-Z0-9_]*REDIGID[OA]_OPSEC\])(\s*\|\s*.*)$"
+)
 _RE_ENV_LINHA_SEGREDO = re.compile(
     r"(?im)^(\s*(?:export\s+)?(?!(?:OLD)?PWD\s*=)[A-Za-z_][A-Za-z0-9_.-]*"
     r"(?:PASSWORD|PASSWD|[_-]PWD|SECRET|TOKEN|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|CREDENTIAL)"
     r"[A-Za-z0-9_.-]*\s*=\s*)(.+)$"
 )
 _RE_KV_INLINE_SEGREDO = re.compile(
-    r"(?i)(?<!OLD)(\"?(?!(?:OLD)?PWD\"?\s*[:=])[A-Za-z0-9_.-]*"
-    r"(?:PASSWORD|PASSWD|[_-]PWD|SECRET|TOKEN|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|CREDENTIAL)"
-    r"[A-Za-z0-9_.-]*\"?\s*[:=]\s*['\"]?)([^\s'\",;}\]]{2,})(['\"]?)"
+    r"(?i)(?<![A-Za-z0-9_.-])(\"?(?!(?:OLD)?PWD\"?\s*[:=])(?!NOPASSWD\"?\s*:)"
+    r"[A-Za-z0-9_.-]*(?:PASSWORD|PASSWD|[_-]PWD|SECRET|TOKEN|API[_-]?KEY|APIKEY|"
+    r"PRIVATE[_-]?KEY|ACCESS[_-]?KEY|CREDENTIAL)[A-Za-z0-9_.-]*\"?\s*[:=]\s*['\"]?)"
+    r"((?:Bearer|Basic)\s+\[[A-Z0-9_]*REDIGID[OA]_OPSEC\]|\[[A-Z0-9_]*REDIGID[OA]_OPSEC\]|[^\s'\",;}\]]{2,})(['\"]?)"
 )
+
+
+def _valor_ja_redigido_opsec(valor: str) -> bool:
+    """Retorna True somente quando o valor inteiro já é um marcador OPSEC canônico."""
+    v = str(valor or "").strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1].strip()
+    if v in _MARCADORES_OPSEC_EXATOS:
+        return True
+    m_auth = _RE_AUTH_MARCADOR_OPSEC.fullmatch(v)
+    return bool(m_auth and m_auth.group(1) in _MARCADORES_OPSEC_EXATOS)
+
+
+def _substituir_env_linha_opsec(m: re.Match[str]) -> str:
+    prefixo = m.group(1)
+    val = m.group(2)
+    if _valor_ja_redigido_opsec(val):
+        return m.group(0)
+    m_pipe = _RE_PREFIXO_MARCADOR_COM_PIPE.match(val.strip())
+    if m_pipe and m_pipe.group(1) in _MARCADORES_OPSEC_EXATOS:
+        marc = m_pipe.group(1)
+        resto = m_pipe.group(2)
+        partes_sep = re.split(r"(\s*\|\s*)", resto)
+        out_partes: List[str] = []
+        for idx_p, seg in enumerate(partes_sep):
+            if idx_p % 2 == 1:
+                out_partes.append(seg)
+            else:
+                out_partes.append(_RE_ENV_LINHA_SEGREDO.sub(_substituir_env_linha_opsec, seg))
+        return f"{prefixo}{marc}{''.join(out_partes)}"
+    return f"{prefixo}[REDIGIDO_OPSEC]"
+
+
+def _substituir_kv_inline_opsec(m: re.Match[str]) -> str:
+    if _valor_ja_redigido_opsec(m.group(2)):
+        return m.group(0)
+    return f"{m.group(1)}[REDIGIDO_OPSEC]{m.group(3) or ''}"
 
 
 def calcular_sha256_evidencia_host(texto: str) -> str:
@@ -254,6 +317,9 @@ def redigir_evidencia_host_opsec(
     Aplica redação OPSEC obrigatória (Regra 4) sobre qualquer amostra, linha de saída ou
     detalhe de sonda de host antes de armazenar em memória de prova ou serializar em JSON.
 
+    Garante idempotência estrita (`f(f(x)) == f(x)`), preserva diretivas `NOPASSWD:` de
+    `sudoers` e marcadores já redigidos (`[JWT_REDIGIDO_OPSEC]`, `[REDIGIDO_OPSEC]`, etc.).
+
     Remove/mascara:
     - Blocos de chave privada PEM (`-----BEGIN ... PRIVATE KEY-----`) completos ou truncados;
     - Tokens JWT (`eyJ...`);
@@ -270,13 +336,13 @@ def redigir_evidencia_host_opsec(
     s = _RE_PEM_BLOCO_TRUNCADO.sub("[CHAVE_PRIVADA_REDIGIDA_OPSEC]", s)
     s = _RE_JWT_OPSEC.sub("[JWT_REDIGIDO_OPSEC]", s)
     s = _RE_AUTH_HEADER_OPSEC.sub(r"\1 [TOKEN_REDIGIDO_OPSEC]", s)
-    s = _RE_URL_CRED_OPSEC.sub(r"\1[REDIGIDO_OPSEC]\3", s)
-    s = _RE_SHADOW_HASH_OPSEC.sub("[HASH_SHADOW_REDIGIDO_OPSEC]", s)
-    s = _RE_ENV_LINHA_SEGREDO.sub(r"\1[REDIGIDO_OPSEC]", s)
-    s = _RE_KV_INLINE_SEGREDO.sub(
-        lambda m: f"{m.group(1)}[REDIGIDO_OPSEC]{m.group(3) or ''}",
+    s = _RE_URL_CRED_OPSEC.sub(
+        lambda m: m.group(0) if _valor_ja_redigido_opsec(m.group(2)) else f"{m.group(1)}[REDIGIDO_OPSEC]{m.group(3)}",
         s,
     )
+    s = _RE_SHADOW_HASH_OPSEC.sub("[HASH_SHADOW_REDIGIDO_OPSEC]", s)
+    s = _RE_ENV_LINHA_SEGREDO.sub(_substituir_env_linha_opsec, s)
+    s = _RE_KV_INLINE_SEGREDO.sub(_substituir_kv_inline_opsec, s)
     s = _RE_AWS_KEY_ID_OPSEC.sub("[AWS_KEY_REDIGIDO_OPSEC]", s)
     if colapsar_linhas:
         s = " | ".join(ln.strip() for ln in s.splitlines() if ln.strip())
@@ -565,6 +631,24 @@ def validar_argv_sonda_host(argv: Any) -> Tuple[Optional[Tuple[str, ...]], Tuple
     if erros:
         return None, tuple(erros)
     return tuple(tokens), ()
+
+
+def resolver_caminho_fallback_sbin_ssh(argv_canonico: Sequence[str]) -> Optional[Tuple[str, ...]]:
+    """
+    Resolve, de forma estritamente fail-closed, o par de fallback `/usr/sbin/<bin>` para
+    utilitários na allowlist interna `_BINARIOS_FALLBACK_SBIN_SSH` (ex.: `getcap` em SSH
+    não-login Debian/Ubuntu), revalidando primeiro o `argv_canonico` por `validar_argv_sonda_host`.
+    """
+    argv_ok, _ = validar_argv_sonda_host(argv_canonico)
+    if argv_ok is None:
+        return None
+    bin_base = argv_ok[0]
+    if bin_base not in _BINARIOS_FALLBACK_SBIN_SSH:
+        return None
+    caminho_fixo = _MAPA_FALLBACK_SBIN_SSH.get(bin_base)
+    if not caminho_fixo:
+        return None
+    return (caminho_fixo, *argv_ok[1:])
 
 
 @dataclass(frozen=True)
@@ -869,16 +953,24 @@ def construir_assinatura_nythral_host(sonda_id: str, categoria_lpe: str) -> Dict
     """
     Constrói assinatura estrutural inequívoca (`metodo="HOST"`, prefixo `host_`) para
     registrar sondas declarativas de host na `MotorMLFerramentasNythral` sem qualquer
-    colisão com sondas Web HTTP (`GET`/`POST`/etc.).
+    colisão com sondas Web HTTP (`GET`/`POST`/etc.) e sem duplicação `host_host_`.
     """
     cat_slug = (
-        re.sub(r"[^a-z0-9_]+", "_", str(categoria_lpe or "postura").strip().lower()).strip("_")[:32]
+        re.sub(r"[^a-z0-9_]+", "_", str(categoria_lpe or "postura").strip().lower()).strip("_")
         or "postura"
     )
+    while cat_slug.startswith("host_"):
+        cat_slug = cat_slug[5:].lstrip("_")
+    cat_slug = (cat_slug[:35].rstrip("_")) or "postura"
+
     sid_slug = (
-        re.sub(r"[^a-z0-9_]+", "_", str(sonda_id or "sonda").strip().lower()).strip("_")[:34]
+        re.sub(r"[^a-z0-9_]+", "_", str(sonda_id or "sonda").strip().lower()).strip("_")
         or "sonda"
     )
+    while sid_slug.startswith("host_"):
+        sid_slug = sid_slug[5:].lstrip("_")
+    sid_slug = (sid_slug[:35].rstrip("_")) or "sonda"
+
     return {
         "metodo": "HOST",
         "eh_multistep": False,
@@ -1196,9 +1288,11 @@ def _construir_prova_host(
     returncode: int,
     linhas_evidencia_redigidas: Tuple[str, ...],
     total_matches: int,
+    comando_executado: Optional[Sequence[str]] = None,
 ) -> ProvaHostVerificada:
     """Constrói `ProvaHostVerificada` imutável com `sha256_evidencia` determinístico e Regra 4."""
-    comando_sanitizado = redigir_evidencia_host_opsec(" ".join(spec.argv), limite=240, colapsar_linhas=True)
+    argv_cmd = tuple(comando_executado) if comando_executado else spec.argv
+    comando_sanitizado = redigir_evidencia_host_opsec(" ".join(argv_cmd), limite=240, colapsar_linhas=True)
     amostra_redigida = redigir_evidencia_host_opsec(
         " | ".join(linhas_evidencia_redigidas),
         limite=MAX_CHARS_AMOSTRA_EVIDENCIA,
@@ -1465,6 +1559,7 @@ class HostProbeRunner:
         ask_dir: Optional[str] = None
         env_exec: Optional[Dict[str, str]] = None
         argv_exec: Tuple[str, ...] = spec.argv
+        argv_remoto_efetivo: Tuple[str, ...] = spec.argv
         timeout_exec = float(spec.timeout_s or self.timeout_padrao_s)
 
         try:
@@ -1534,16 +1629,70 @@ class HostProbeRunner:
                     consumir_no_harness = False
 
             harness = self._obter_harness()
+            conector_fb = self.conector_ssh
+            montar_sbin_fn = getattr(
+                conector_fb, "montar_argv_ssh_fallback_sbin_validado", None
+            )
+            argv_remoto_fb = (
+                resolver_caminho_fallback_sbin_ssh(spec.argv)
+                if (ssh_config is not None and spec.argv[0] in _BINARIOS_FALLBACK_SBIN_SSH)
+                else None
+            )
+            elegivel_retry_sbin_ssh = bool(
+                ssh_config is not None
+                and callable(montar_sbin_fn)
+                and argv_remoto_fb is not None
+            )
+
+            # Quando elegível ao retry controlado `/usr/sbin/<bin>` em SSH, adia o débito único
+            # da cota para o desfecho final da sonda (evita falso `RATE_LIMIT_EXCEDIDO` no retry
+            # interno sob `rate_limit_por_min=1` sem jamais enfraquecer a avaliação fail-closed).
+            consumir_tentativa_1 = False if elegivel_retry_sbin_ssh else consumir_no_harness
             res_term: ResultadoExecucaoTerminal = harness.executar_comando(
                 argv_exec,
                 timeout_s=timeout_exec,
                 env_extra=env_exec,
                 alvo_recurso=alvo_eff,
                 porta=porta_eff,
-                consumir_cota=consumir_no_harness,
+                consumir_cota=consumir_tentativa_1,
                 ferramenta_politica=ferr_exec,
                 modo_politica="cli",
             )
+            if elegivel_retry_sbin_ssh and not getattr(res_term, "bloqueado_por_politica", False):
+                precisa_retry_sbin = (
+                    (
+                        res_term.causa == CausaErroTerminal.BINARY_NOT_FOUND
+                        or res_term.returncode == 127
+                    )
+                    and "não localizado no path" not in (res_term.stderr or "").lower()
+                )
+                if precisa_retry_sbin and callable(montar_sbin_fn) and argv_remoto_fb is not None:
+                    argv_fallback_ssh = tuple(montar_sbin_fn(ssh_config, spec.argv))
+                    res_retry: ResultadoExecucaoTerminal = harness.executar_comando(
+                        argv_fallback_ssh,
+                        timeout_s=timeout_exec,
+                        env_extra=env_exec,
+                        alvo_recurso=alvo_eff,
+                        porta=porta_eff,
+                        consumir_cota=consumir_no_harness,
+                        ferramenta_politica=ferr_exec,
+                        modo_politica="cli",
+                    )
+                    res_term = res_retry
+                    if (
+                        not getattr(res_term, "bloqueado_por_politica", False)
+                        and res_term.causa != CausaErroTerminal.BINARY_NOT_FOUND
+                    ):
+                        argv_remoto_efetivo = argv_remoto_fb
+                elif consumir_no_harness:
+                    self._avaliar_politica(
+                        alvo_recurso=alvo_eff,
+                        ferramenta=ferr_exec,
+                        porta=porta_eff,
+                        consumir_cota=True,
+                        acao_auditoria="SONDA_HOST_DECLARATIVA_BLOQUEADA",
+                        origem=f"HostProbeRunner.executar_sonda:{spec.id}:cota_binario",
+                    )
         except ValueError as exc_val:
             return ResultadoExecucaoSondaHost(
                 sonda_id=spec.id,
@@ -1603,7 +1752,7 @@ class HostProbeRunner:
                 returncode=res_term.returncode,
                 duracao_ms=lat_ms,
                 prova=None,
-                detalhe=f"Binario opcional ausente no host: '{argv_exec[0]}'",
+                detalhe=f"Binario opcional ausente no host: '{spec.argv[0]}'",
             )
 
         if res_term.causa == CausaErroTerminal.TIMEOUT_OR_STALL:
@@ -1677,6 +1826,7 @@ class HostProbeRunner:
             returncode=int(res_term.returncode),
             linhas_evidencia_redigidas=linhas_ev,
             total_matches=total_matches,
+            comando_executado=argv_remoto_efetivo,
         )
         _notificar_nythral_sonda_host(
             ny_eff,
@@ -1844,6 +1994,7 @@ __all__ = [
     "carregar_catalogo_sondas_host",
     "construir_assinatura_nythral_host",
     "redigir_evidencia_host_opsec",
+    "resolver_caminho_fallback_sbin_ssh",
     "validar_argv_sonda_host",
     "validar_esquema_sonda_host",
 ]
