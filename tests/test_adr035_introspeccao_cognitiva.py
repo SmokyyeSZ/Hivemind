@@ -51,6 +51,8 @@ from Core.introspecao_cognitiva import (
 )
 from Core.logger_operacional import LoggerOperacionalSessao
 from Core.ml_nythral_ferramentas import ContextoFerramentaML
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
     SintetizadorSondasOllama,
     ValidadorControlado,
@@ -427,27 +429,40 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
                 modelo="auto",
                 auto_selecionar_modelo=True,
             )
-            val = ValidadorControlado(policy_engine=None, timeout_padrao_s=3.0)
-            ctx_dossie = {
-                "rotas_descobertas": ["/api/public/info", "/api/private/secret"],
-                "endpoints_js": [
-                    {"metodo": "GET", "rota": "/api/public/info"},
-                    {"metodo": "GET", "rota": "/api/private/secret"},
-                ],
-                "achados_web": ["HTTP 403 em /api/private/secret"],
-                "rotas_spa": ["/login"],
-            }
-            res_v = val.executar_verificacao(
-                "127.0.0.1",
-                porta_alvo,
-                rota_status="",
-                rota_config_js="",
-                contexto_dossie=ctx_dossie,
-                executar_sondas_declarativas=True,
-                diretorio_sondas=self.sondas_dir,
-                sintetizador_llm=sint,
-                persistir_sintetizadas=True,
-            )
+            with tempfile.TemporaryDirectory() as tmpdir_pe:
+                gw_pol = GerenciadorSQLiteWAL(os.path.join(tmpdir_pe, "policy_adr035.db"))
+                try:
+                    pe_ok = PolicyEngine(gw_pol)
+                    pe_ok.criar_regra(
+                        nome=f"allow_loopback_adr035_{porta_alvo}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(porta_alvo,),
+                        ferramentas=("validador_ofensivo",),
+                    )
+                    val = ValidadorControlado(policy_engine=pe_ok, timeout_padrao_s=3.0)
+                    ctx_dossie = {
+                        "rotas_descobertas": ["/api/public/info", "/api/private/secret"],
+                        "endpoints_js": [
+                            {"metodo": "GET", "rota": "/api/public/info"},
+                            {"metodo": "GET", "rota": "/api/private/secret"},
+                        ],
+                        "achados_web": ["HTTP 403 em /api/private/secret"],
+                        "rotas_spa": ["/login"],
+                    }
+                    res_v = val.executar_verificacao(
+                        "127.0.0.1",
+                        porta_alvo,
+                        rota_status="",
+                        rota_config_js="",
+                        contexto_dossie=ctx_dossie,
+                        executar_sondas_declarativas=True,
+                        diretorio_sondas=self.sondas_dir,
+                        sintetizador_llm=sint,
+                        persistir_sintetizadas=True,
+                    )
+                finally:
+                    gw_pol.fechar()
             self.assertIsNotNone(res_v.trace_sintetizador)
             tr = dict(res_v.trace_sintetizador or {})
             self.assertEqual(tr["modelo_escolhido"], "qwen2.5-coder:3b")

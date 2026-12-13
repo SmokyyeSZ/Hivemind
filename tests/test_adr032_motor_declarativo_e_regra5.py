@@ -40,7 +40,7 @@ from Core.coordenador_triade_ml import CoordenadorTriadeML
 from Core.ml_murphy_opsec import MotorMLOpsecMurphy
 from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
 from Core.ml_yuki_taticas import MotorMLTaticasYuki
-from Core.policy_engine import PolicyEngine
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
     DIRETORIO_SONDAS_PADRAO,
@@ -58,6 +58,24 @@ def _jwt_sintetico_teste() -> str:
     h = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
     p = base64.urlsafe_b64encode(b'{"sub":"usr1","role":"tester"}').decode("ascii").rstrip("=")
     return f"{h}.{p}.assinatura_teste_123456"
+
+
+@contextlib.contextmanager
+def _policy_loopback_estrita(porta: int):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        gw = GerenciadorSQLiteWAL(os.path.join(tmpdir, "policy_adr032.db"))
+        try:
+            pe = PolicyEngine(gw)
+            pe.criar_regra(
+                nome=f"allow_loopback_adr032_{int(porta)}",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=("127.0.0.1",),
+                portas=(int(porta),),
+                ferramentas=("validador_ofensivo",),
+            )
+            yield pe
+        finally:
+            gw.fechar()
 
 
 class _ServidorAppModernaLoopback:
@@ -298,8 +316,8 @@ class TestADR032MotorDeclarativoERegra5(unittest.TestCase):
         self.assertIn("/openapi.json", mapa_ok[("tcp", 3000)].rotas_web_descobertas)
 
     def test_03_probe_runner_sessao_response_diff_soft404_e_opsec(self) -> None:
-        with _ServidorAppModernaLoopback() as srv:
-            runner = ProbeRunner(diretorio_sondas=DIRETORIO_SONDAS_PADRAO)
+        with _ServidorAppModernaLoopback() as srv, _policy_loopback_estrita(srv.porta) as pe_ok:
+            runner = ProbeRunner(policy_engine=pe_ok, diretorio_sondas=DIRETORIO_SONDAS_PADRAO)
             ctx_app = {
                 "endpoints_js": ["/api/Items", "/rest/admin/application-version"],
                 "rotas_descobertas": ["/metrics", "/"],
@@ -449,21 +467,33 @@ class TestADR032MotorDeclarativoERegra5(unittest.TestCase):
                     ollama_porta=oll_srv.porta,
                     modelo="qwen2.5-coder:3b",
                 )
-                val = ValidadorControlado()
-                res_s = val.executar_verificacao(
-                    "127.0.0.1",
-                    app_srv.porta,
-                    rota_status="",
-                    rota_config_js="",
-                    contexto_dossie={
-                        "endpoints_js": ["/rest/admin/application-version"],
-                        "rotas_descobertas": ["/metrics"],
-                    },
-                    executar_sondas_declarativas=True,
-                    diretorio_sondas=dir_sondas_tmp,
-                    sintetizador_llm=sint,
-                    persistir_sintetizadas=True,
-                )
+                gw_pol = GerenciadorSQLiteWAL(os.path.join(tmpdir, "policy_sint_adr032.db"))
+                try:
+                    pe_sint = PolicyEngine(gw_pol)
+                    pe_sint.criar_regra(
+                        nome=f"allow_loopback_sint_{app_srv.porta}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(app_srv.porta,),
+                        ferramentas=("validador_ofensivo",),
+                    )
+                    val = ValidadorControlado(policy_engine=pe_sint)
+                    res_s = val.executar_verificacao(
+                        "127.0.0.1",
+                        app_srv.porta,
+                        rota_status="",
+                        rota_config_js="",
+                        contexto_dossie={
+                            "endpoints_js": ["/rest/admin/application-version"],
+                            "rotas_descobertas": ["/metrics"],
+                        },
+                        executar_sondas_declarativas=True,
+                        diretorio_sondas=dir_sondas_tmp,
+                        sintetizador_llm=sint,
+                        persistir_sintetizadas=True,
+                    )
+                finally:
+                    gw_pol.fechar()
                 self.assertEqual(res_s.esquemas_invalidos, 1)
                 self.assertIn("versao_aplicacao_rest_json", res_s.sondas_aprovadas)
                 self.assertIn("versao_aplicacao_rest_json", res_s.sondas_sintetizadas_salvas)
@@ -518,8 +548,8 @@ class TestADR032MotorDeclarativoERegra5(unittest.TestCase):
                 gw.fechar()
 
     def test_05_promocao_impacto_verificado_e_invariantes_adr032(self) -> None:
-        with _ServidorAppModernaLoopback() as srv:
-            runner = ProbeRunner(diretorio_sondas=DIRETORIO_SONDAS_PADRAO)
+        with _ServidorAppModernaLoopback() as srv, _policy_loopback_estrita(srv.porta) as pe_ok:
+            runner = ProbeRunner(policy_engine=pe_ok, diretorio_sondas=DIRETORIO_SONDAS_PADRAO)
             res_cat = runner.executar_catalogo(
                 "127.0.0.1",
                 srv.porta,

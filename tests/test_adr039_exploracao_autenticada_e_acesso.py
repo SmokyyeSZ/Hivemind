@@ -59,6 +59,7 @@ from Core.ml_nythral_ferramentas import (
     MotorMLFerramentasNythral,
     normalizar_assinatura_estrutural_sonda,
 )
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
     DIRETORIO_SONDAS_PADRAO,
@@ -79,6 +80,24 @@ def _token_sessao_teste(sub: str, uid: int) -> str:
         json.dumps({"sub": sub, "uid": uid}, separators=(",", ":")).encode("utf-8")
     ).decode("ascii").rstrip("=")
     return f"{hdr}.{pay}.sig_adr039_{uid}"
+
+
+@contextlib.contextmanager
+def _policy_loopback_estrita(porta: int):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        gw = GerenciadorSQLiteWAL(os.path.join(tmpdir, "policy_adr039.db"))
+        try:
+            pe = PolicyEngine(gw)
+            pe.criar_regra(
+                nome=f"allow_loopback_adr039_{int(porta)}",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=("127.0.0.1",),
+                portas=(int(porta),),
+                ferramentas=("validador_ofensivo",),
+            )
+            yield pe
+        finally:
+            gw.fechar()
 
 
 class _ServidorAppAutenticadaADR039:
@@ -517,7 +536,7 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
         )
         self.assertEqual(errs_v, ())
 
-        with _ServidorAppAutenticadaADR039() as srv:
+        with _ServidorAppAutenticadaADR039() as srv, _policy_loopback_estrita(srv.porta) as pe_ok:
             sess_a = SessaoHTTPVerificacao()
             rand_hex_1 = sess_a.variaveis["rand_hex"]
             rand_pass_1 = sess_a.variaveis["rand_pass"]
@@ -525,7 +544,7 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
             self.assertEqual(len(rand_hex_1), 10)
             self.assertIn(rand_hex_1, rand_email_1)
 
-            runner = ProbeRunner()
+            runner = ProbeRunner(policy_engine=pe_ok)
             trace_cat: List[Dict[str, Any]] = []
             res_cat = runner.executar_catalogo(
                 "127.0.0.1",
@@ -572,8 +591,8 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
             }
 
             # 1) Alvo vulnerável a IDOR/BOLA -> confirma prova SHA-256 objetiva
-            with _ServidorAppAutenticadaADR039(idor_vulneravel=True) as srv_vuln:
-                runner = ProbeRunner(diretorio_sondas=dir_s)
+            with _ServidorAppAutenticadaADR039(idor_vulneravel=True) as srv_vuln, _policy_loopback_estrita(srv_vuln.porta) as pe_vuln:
+                runner = ProbeRunner(policy_engine=pe_vuln, diretorio_sondas=dir_s)
                 tr_v: List[Dict[str, Any]] = []
                 res_v = runner.executar_catalogo(
                     "127.0.0.1",
@@ -593,14 +612,14 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
                 self.assertNotIn("@lab.invalid", dump_pv)
 
             # 2) Alvo seguro retornando 403 Forbidden -> ZERO provas
-            with _ServidorAppAutenticadaADR039(idor_vulneravel=False) as srv_seg:
-                runner_seg = ProbeRunner(diretorio_sondas=dir_s)
+            with _ServidorAppAutenticadaADR039(idor_vulneravel=False) as srv_seg, _policy_loopback_estrita(srv_seg.porta) as pe_seg:
+                runner_seg = ProbeRunner(policy_engine=pe_seg, diretorio_sondas=dir_s)
                 res_seg = runner_seg.executar_catalogo("127.0.0.1", srv_seg.porta, contexto_alvo=ctx_dinamico)
                 self.assertEqual(res_seg.total_provas_verificadas, 0)
 
             # 3) Alvo devolvendo sempre o recurso do próprio usuário mesmo com ID=1 -> ZERO falsos positivos
-            with _ServidorAppAutenticadaADR039(idor_vulneravel=True, idor_sempre_proprio=True) as srv_eco:
-                runner_eco = ProbeRunner(diretorio_sondas=dir_s)
+            with _ServidorAppAutenticadaADR039(idor_vulneravel=True, idor_sempre_proprio=True) as srv_eco, _policy_loopback_estrita(srv_eco.porta) as pe_eco:
+                runner_eco = ProbeRunner(policy_engine=pe_eco, diretorio_sondas=dir_s)
                 res_eco = runner_eco.executar_catalogo("127.0.0.1", srv_eco.porta, contexto_alvo=ctx_dinamico)
                 self.assertEqual(res_eco.total_provas_verificadas, 0)
 
@@ -638,8 +657,8 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
             mass_assignment_vulneravel=True,
             higiene_sql_vulneravel=True,
             normalizacao_403_vulneravel=True,
-        ) as srv:
-            val = ValidadorControlado(timeout_padrao_s=3.0)
+        ) as srv, _policy_loopback_estrita(srv.porta) as pe_srv:
+            val = ValidadorControlado(policy_engine=pe_srv, timeout_padrao_s=3.0)
             res = val.executar_verificacao(
                 "127.0.0.1",
                 srv.porta,
@@ -666,8 +685,8 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
             mass_assignment_vulneravel=False,
             higiene_sql_vulneravel=False,
             normalizacao_403_vulneravel=False,
-        ) as srv_ok:
-            val_ok = ValidadorControlado(timeout_padrao_s=3.0)
+        ) as srv_ok, _policy_loopback_estrita(srv_ok.porta) as pe_ok:
+            val_ok = ValidadorControlado(policy_engine=pe_ok, timeout_padrao_s=3.0)
             res_ok = val_ok.executar_verificacao(
                 "127.0.0.1",
                 srv_ok.porta,
@@ -824,14 +843,14 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
                 st_vivo = obter_status_vivo(db_mig, ollama_endpoint="http://127.0.0.1:1", logs_dir=logs_dir, timeout_ollama_s=0.3)
                 self.assertGreaterEqual(int(st_vivo["triade_ml"]["nythral"]["padroes_sondas_autenticados"]), 1)
 
-                with _ServidorAppAutenticadaADR039() as srv_app, _ServidorOllamaAuthADR039([resp_auth_ollama]) as srv_ol2:
+                with _ServidorAppAutenticadaADR039() as srv_app, _ServidorOllamaAuthADR039([resp_auth_ollama]) as srv_ol2, _policy_loopback_estrita(srv_app.porta) as pe_app:
                     sint_r = SintetizadorSondasOllama(
                         ollama_host="127.0.0.1",
                         ollama_porta=srv_ol2.porta,
                         modelo="qwen2.5-coder:3b",
                         modo_divergente=True,
                     )
-                    val_r = ValidadorControlado(timeout_padrao_s=3.0)
+                    val_r = ValidadorControlado(policy_engine=pe_app, timeout_padrao_s=3.0)
                     res_r = val_r.executar_verificacao(
                         "127.0.0.1",
                         srv_app.porta,

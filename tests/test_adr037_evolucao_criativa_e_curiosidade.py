@@ -53,6 +53,7 @@ from Core.ml_nythral_ferramentas import (
     MotorMLFerramentasNythral,
 )
 from Core.ml_yuki_taticas import MotorMLTaticasYuki
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from mother import MotherMind
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
@@ -637,7 +638,15 @@ class TestADR037EvolucaoCriativaECuriosidade(unittest.TestCase):
                         modelo="qwen2.5-coder:3b",
                         modo_divergente=True,
                     )
-                    val = ValidadorControlado(timeout_padrao_s=3.0)
+                    pe_ok = PolicyEngine(gw)
+                    pe_ok.criar_regra(
+                        nome=f"allow_loopback_adr037_{srv_app.porta}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(srv_app.porta,),
+                        ferramentas=("validador_ofensivo",),
+                    )
+                    val = ValidadorControlado(policy_engine=pe_ok, timeout_padrao_s=3.0)
                     ctx = {
                         "endpoints_js_por_metodo": {
                             "GET": ["/api/items", "/rest/admin/version"],

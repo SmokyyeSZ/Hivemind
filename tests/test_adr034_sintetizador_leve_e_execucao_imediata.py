@@ -37,6 +37,8 @@ from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.coordenador_triade_ml import CoordenadorTriadeML
 from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
 from Core.ml_yuki_taticas import MotorMLTaticasYuki
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
     DIRETORIO_SONDAS_PADRAO,
     SintetizadorSondasOllama,
@@ -311,43 +313,55 @@ class TestADR034SintetizadorLeveEExecucaoImediata(unittest.TestCase):
                     "endpoints_js": ["/api/Feedbacks"],
                     "endpoints_js_por_metodo": {"GET": ["/api/Feedbacks", "/rest/admin/application-version"]},
                 }
-                val = ValidadorControlado()
-                res1 = val.executar_verificacao(
-                    "127.0.0.1",
-                    srv_app.porta,
-                    rota_status="",
-                    rota_config_js="",
-                    contexto_dossie=ctx_alvo,
-                    executar_sondas_declarativas=True,
-                    diretorio_sondas=dir_sondas_tmp,
-                    sintetizador_llm=sint,
-                    persistir_sintetizadas=True,
-                )
-                self.assertTrue(res1.permitido_politica)
-                self.assertFalse(res1.sintetizador_indisponivel)
-                self.assertEqual(res1.modelo_sintetizador, "qwen2.5-coder:3b")
-                self.assertEqual(res1.sondas_sintetizadas_geradas, 1)
-                self.assertIn("versao_aplicacao_exposta", res1.sondas_sintetizadas_aprovadas)
-                self.assertIn("versao_aplicacao_exposta", res1.sondas_sintetizadas_salvas)
-                self.assertGreaterEqual(res1.total_provas_verificadas, 3)
+                gw_pol = GerenciadorSQLiteWAL(os.path.join(tmpdir, "policy_adr034_03.db"))
+                try:
+                    pe_ok = PolicyEngine(gw_pol)
+                    pe_ok.criar_regra(
+                        nome=f"allow_loopback_adr034_{srv_app.porta}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(srv_app.porta,),
+                        ferramentas=("validador_ofensivo",),
+                    )
+                    val = ValidadorControlado(policy_engine=pe_ok)
+                    res1 = val.executar_verificacao(
+                        "127.0.0.1",
+                        srv_app.porta,
+                        rota_status="",
+                        rota_config_js="",
+                        contexto_dossie=ctx_alvo,
+                        executar_sondas_declarativas=True,
+                        diretorio_sondas=dir_sondas_tmp,
+                        sintetizador_llm=sint,
+                        persistir_sintetizadas=True,
+                    )
+                    self.assertTrue(res1.permitido_politica)
+                    self.assertFalse(res1.sintetizador_indisponivel)
+                    self.assertEqual(res1.modelo_sintetizador, "qwen2.5-coder:3b")
+                    self.assertEqual(res1.sondas_sintetizadas_geradas, 1)
+                    self.assertIn("versao_aplicacao_exposta", res1.sondas_sintetizadas_aprovadas)
+                    self.assertIn("versao_aplicacao_exposta", res1.sondas_sintetizadas_salvas)
+                    self.assertGreaterEqual(res1.total_provas_verificadas, 3)
 
-                arqs_sint = list((dir_sondas_tmp / "sintetizadas").glob("*.json"))
-                self.assertEqual(len(arqs_sint), 1)
+                    arqs_sint = list((dir_sondas_tmp / "sintetizadas").glob("*.json"))
+                    self.assertEqual(len(arqs_sint), 1)
 
-                # Segunda rodada: receita já está persistida e carregada no catálogo, não duplica arquivo
-                res2 = val.executar_verificacao(
-                    "127.0.0.1",
-                    srv_app.porta,
-                    rota_status="",
-                    rota_config_js="",
-                    contexto_dossie=ctx_alvo,
-                    executar_sondas_declarativas=True,
-                    diretorio_sondas=dir_sondas_tmp,
-                    sintetizador_llm=sint,
-                    persistir_sintetizadas=True,
-                )
-                self.assertEqual(res2.sondas_sintetizadas_salvas, ())
-                self.assertEqual(len(list((dir_sondas_tmp / "sintetizadas").glob("*.json"))), 1)
+                    # Segunda rodada: receita já está persistida e carregada no catálogo, não duplica arquivo
+                    res2 = val.executar_verificacao(
+                        "127.0.0.1",
+                        srv_app.porta,
+                        rota_status="",
+                        rota_config_js="",
+                        contexto_dossie=ctx_alvo,
+                        executar_sondas_declarativas=True,
+                        diretorio_sondas=dir_sondas_tmp,
+                        sintetizador_llm=sint,
+                        persistir_sintetizadas=True,
+                    )
+                    self.assertEqual(res2.sondas_sintetizadas_salvas, ())
+                    self.assertEqual(len(list((dir_sondas_tmp / "sintetizadas").glob("*.json"))), 1)
+                finally:
+                    gw_pol.fechar()
 
                 # Verifica promoção das 3 provas em fichas sequenciais V01, V02, V03 no relatório Red Team
                 ep_web = EndpointExterno(
@@ -458,17 +472,29 @@ class TestADR034SintetizadorLeveEExecucaoImediata(unittest.TestCase):
                         ollama_porta=porta_off,
                         modelo="qwen2.5-coder:3b",
                     )
-                    val = ValidadorControlado()
-                    res_off = val.executar_verificacao(
-                        "127.0.0.1",
-                        srv_app.porta,
-                        rota_status="",
-                        rota_config_js="",
-                        contexto_dossie={"endpoints_js": ["/api/Feedbacks"]},
-                        executar_sondas_declarativas=True,
-                        sintetizador_llm=sint_off,
-                        persistir_sintetizadas=False,
-                    )
+                    gw_pol_off = GerenciadorSQLiteWAL(os.path.join(tmpdir, "policy_adr034_04.db"))
+                    try:
+                        pe_off = PolicyEngine(gw_pol_off)
+                        pe_off.criar_regra(
+                            nome=f"allow_loopback_adr034_off_{srv_app.porta}",
+                            efeito=EfeitoPolitica.ALLOW,
+                            escopo_alvos=("127.0.0.1",),
+                            portas=(srv_app.porta,),
+                            ferramentas=("validador_ofensivo",),
+                        )
+                        val = ValidadorControlado(policy_engine=pe_off)
+                        res_off = val.executar_verificacao(
+                            "127.0.0.1",
+                            srv_app.porta,
+                            rota_status="",
+                            rota_config_js="",
+                            contexto_dossie={"endpoints_js": ["/api/Feedbacks"]},
+                            executar_sondas_declarativas=True,
+                            sintetizador_llm=sint_off,
+                            persistir_sintetizadas=False,
+                        )
+                    finally:
+                        gw_pol_off.fechar()
                     self.assertTrue(res_off.sintetizador_indisponivel)
                     self.assertEqual(res_off.esquemas_invalidos, 0)
                     self.assertGreaterEqual(res_off.total_provas_verificadas, 2)

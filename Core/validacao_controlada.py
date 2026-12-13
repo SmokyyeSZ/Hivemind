@@ -47,6 +47,8 @@ METODOS_HTTP_PERMITIDOS: Tuple[str, ...] = ("GET", "POST", "PUT", "DELETE", "PAT
 CATEGORIAS_EVIDENCIA_PERMITIDAS: Tuple[str, ...] = ("POC_VALIDADA", "IMPACTO_CONFIRMADO")
 MODOS_DIFF_PERMITIDOS: Tuple[str, ...] = ("DIFERENTE", "IGUAL", "STATUS_DIFERENTE")
 FONTES_EXTRACAO_PERMITIDAS: Tuple[str, ...] = ("json", "header", "cookie", "regex")
+MOTIVO_POLICY_ENGINE_AUSENTE: str = "POLICY_ENGINE_AUSENTE_FAIL_CLOSED"
+MOTIVO_ERRO_AVALIACAO_POLITICA: str = "ERRO_AVALIACAO_POLITICA_FAIL_CLOSED"
 
 _RE_ID_SONDA = re.compile(r"^[a-zA-Z0-9._:-]{3,64}$")
 _RE_NOME_VAR_SESSAO = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,39}$")
@@ -2417,6 +2419,8 @@ class ProbeRunner:
     """
     Motor genérico e determinístico de execução de sondas declarativas JSON (Regra 5).
     Executa HTTP/sessão, calibragem Soft-404, Response Diff e grava evidências SHA-256 redigidas.
+    Opera estritamente em modo fail-closed (ADR-040): sem `PolicyEngine` ativo e autorização
+    explícita, aborta antes de qualquer operação de rede ou I/O de catálogo.
     """
 
     def __init__(
@@ -2432,23 +2436,69 @@ class ProbeRunner:
         self.nome_ferramenta = str(nome_ferramenta or "validador_ofensivo").strip()
         self.timeout_padrao_s = max(1.0, float(timeout_padrao_s))
 
-    def _avaliar_politica(self, alvo: str, porta: int) -> Tuple[bool, str, float]:
+    def _avaliar_politica(
+        self,
+        alvo: str,
+        porta: int,
+        *,
+        consumir_cota: bool = True,
+        auditar_negacao: bool = True,
+    ) -> Tuple[bool, str, float]:
         if self.policy_engine is None:
-            return True, "SEM_POLICY_ENGINE", self.timeout_padrao_s
-        dec = self.policy_engine.avaliar(
-            alvo_recurso=alvo,
-            ferramenta=self.nome_ferramenta,
-            porta=int(porta),
-            modo="validacao",
-        )
-        timeout_eff = min(
-            self.timeout_padrao_s,
-            float(getattr(dec, "timeout_efetivo_s", self.timeout_padrao_s) or self.timeout_padrao_s),
-        )
-        if not bool(getattr(dec, "permitido", False)):
-            motivo = str(getattr(dec, "motivo", "NEGADO_POR_POLITICA"))
+            return False, MOTIVO_POLICY_ENGINE_AUSENTE, self.timeout_padrao_s
+        avaliar_fn = getattr(self.policy_engine, "avaliar", None)
+        if not callable(avaliar_fn):
+            return False, MOTIVO_POLICY_ENGINE_AUSENTE, self.timeout_padrao_s
+        try:
+            if isinstance(porta, bool):
+                raise ValueError(f"Porta inválida: {porta!r}")
+            porta_int = int(porta)
+            dec = avaliar_fn(
+                alvo_recurso=alvo,
+                ferramenta=self.nome_ferramenta,
+                porta=porta_int,
+                modo="validacao",
+                consumir_cota=bool(consumir_cota),
+            )
+        except Exception as exc:
+            logger.warning(
+                "[VALIDACAO] Falha ao avaliar PolicyEngine no ProbeRunner (fail-closed): %s",
+                exc,
+            )
+            return False, f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc).__name__}", self.timeout_padrao_s
+
+        if dec is None:
+            return False, "NEGADO_POR_POLITICA", self.timeout_padrao_s
+
+        raw_to = getattr(dec, "timeout_efetivo_s", self.timeout_padrao_s)
+        try:
+            to_dec = float(raw_to) if raw_to is not None else self.timeout_padrao_s
+        except (TypeError, ValueError):
+            to_dec = self.timeout_padrao_s
+        timeout_eff = min(self.timeout_padrao_s, to_dec) if to_dec > 0.0 else self.timeout_padrao_s
+
+        efeito_raw = getattr(dec, "efeito_aplicado", None)
+        efeito_str = str(getattr(efeito_raw, "value", efeito_raw or "")).strip().upper()
+        permitido = getattr(dec, "permitido", False) is True and efeito_str != "DENY"
+        if not permitido:
+            motivo = str(getattr(dec, "motivo", "") or "NEGADO_POR_POLITICA")
+            if auditar_negacao and hasattr(self.policy_engine, "registrar_evento_auditoria"):
+                try:
+                    self.policy_engine.registrar_evento_auditoria(
+                        "VALIDACAO_CONTROLADA_BLOQUEADA",
+                        {
+                            "alvo": alvo,
+                            "porta": porta_int,
+                            "ferramenta": self.nome_ferramenta,
+                            "motivo": motivo,
+                            "regra": getattr(dec, "regra_aplicada", None),
+                            "origem": "ProbeRunner",
+                        },
+                    )
+                except Exception as exc_aud:
+                    logger.debug("[VALIDACAO] Falha ao gravar auditoria de bloqueio no ProbeRunner: %s", exc_aud)
             return False, motivo, timeout_eff
-        return True, str(getattr(dec, "motivo", "PERMITIDO")), timeout_eff
+        return True, str(getattr(dec, "motivo", "") or "PERMITIDO"), timeout_eff
 
     def _executar_etapa_unica(
         self,
@@ -2502,23 +2552,38 @@ class ProbeRunner:
             confirmada_tr: bool,
             motivo_tr: str,
             ct_tr: str = "",
+            motivo_politica_tr: str = "",
         ) -> None:
             if trace_execucoes is None or len(trace_execucoes) >= 60:
                 return
             path_limpo = redigir_texto_com_segredos(path_tr, sess.segredos_em_memoria())
-            trace_execucoes.append(
-                {
-                    "sonda_id": str(spec_id),
-                    "origem": str(origem_sonda or "catalogo"),
-                    "metodo": str(metodo or "GET").upper(),
-                    "path": redigir_amostra_evidencia(path_limpo, limite=120),
-                    "status_http": int(status_tr),
-                    "etapa_ok": bool(etapa_ok_tr),
-                    "confirmada": bool(confirmada_tr),
-                    "motivo": str(motivo_tr),
-                    "content_type": str(ct_tr or "").split(";", 1)[0].strip()[:60],
-                }
+            item_tr: Dict[str, Any] = {
+                "sonda_id": str(spec_id),
+                "origem": str(origem_sonda or "catalogo"),
+                "metodo": str(metodo or "GET").upper(),
+                "path": redigir_amostra_evidencia(path_limpo, limite=120),
+                "status_http": int(status_tr),
+                "etapa_ok": bool(etapa_ok_tr),
+                "confirmada": bool(confirmada_tr),
+                "motivo": str(motivo_tr),
+                "content_type": str(ct_tr or "").split(";", 1)[0].strip()[:60],
+            }
+            if motivo_politica_tr:
+                item_tr["motivo_politica"] = str(motivo_politica_tr)
+            trace_execucoes.append(item_tr)
+
+        perm_pre, mot_pre, _ = self._avaliar_politica(alvo, porta, consumir_cota=False)
+        if not perm_pre:
+            erros.append(f"sonda {spec_id} bloqueada: {mot_pre}")
+            _reg_trace(
+                path_tr=caminho_tpl,
+                status_tr=0,
+                etapa_ok_tr=False,
+                confirmada_tr=False,
+                motivo_tr="politica_negada",
+                motivo_politica_tr=mot_pre,
             )
+            return False, None, 0, ""
 
         caminho_interp, falt_p = _interpolar_variaveis_texto(caminho_tpl, sess.variaveis)
         if falt_p or not caminho_interp.startswith("/") or ".." in caminho_interp or "://" in caminho_interp:
@@ -2557,10 +2622,17 @@ class ProbeRunner:
                 return False, None, 0, ""
             body_raw_interp = br_i
 
-        perm, mot_p, to_eff = self._avaliar_politica(alvo, int(porta))
+        perm, mot_p, to_eff = self._avaliar_politica(alvo, porta)
         if not perm:
             erros.append(f"sonda {spec_id} bloqueada: {mot_p}")
-            _reg_trace(path_tr=caminho_interp, status_tr=0, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="politica_negada")
+            _reg_trace(
+                path_tr=caminho_interp,
+                status_tr=0,
+                etapa_ok_tr=False,
+                confirmada_tr=False,
+                motivo_tr="politica_negada",
+                motivo_politica_tr=mot_p,
+            )
             return False, None, 0, ""
         if pausa > 0.0 and reqs_previos > 0:
             time.sleep(pausa)
@@ -2690,9 +2762,18 @@ class ProbeRunner:
             if falt_cmp or not caminho_b or not caminho_b.startswith("/"):
                 _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_path_invalido", ct_tr=ct_resp)
                 return False, None, reqs_et, ""
-            perm_b, _, to_b = self._avaliar_politica(alvo, int(porta))
+            perm_b, mot_b, to_b = self._avaliar_politica(alvo, porta)
             if not perm_b:
-                _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="diff_politica_negada", ct_tr=ct_resp)
+                erros.append(f"sonda {spec_id} bloqueada: {mot_b}")
+                _reg_trace(
+                    path_tr=caminho_interp,
+                    status_tr=st,
+                    etapa_ok_tr=False,
+                    confirmada_tr=False,
+                    motivo_tr="diff_politica_negada",
+                    ct_tr=ct_resp,
+                    motivo_politica_tr=mot_b,
+                )
                 return False, None, reqs_et, ""
             if pausa > 0.0:
                 time.sleep(pausa)
@@ -2800,6 +2881,28 @@ class ProbeRunner:
         provas: List[ProvaValidacaoVerificada] = []
         erros: List[str] = []
         reqs = 0
+
+        perm_ms, mot_ms, _ = self._avaliar_politica(alvo, porta, consumir_cota=False)
+        if not perm_ms:
+            erro_blq = f"sonda {spec.id} bloqueada: {mot_ms}"
+            if trace_execucoes is not None and len(trace_execucoes) < 60:
+                path_ref = spec.etapas[0].path_template if spec.etapas else spec.path_template
+                met_ref = spec.etapas[0].metodo if spec.etapas else spec.metodo
+                trace_execucoes.append(
+                    {
+                        "sonda_id": str(spec.id),
+                        "origem": str(origem_sonda or "catalogo"),
+                        "metodo": str(met_ref or "GET").upper(),
+                        "path": redigir_amostra_evidencia(str(path_ref or "/"), limite=120),
+                        "status_http": 0,
+                        "etapa_ok": False,
+                        "confirmada": False,
+                        "motivo": "politica_negada",
+                        "motivo_politica": str(mot_ms),
+                        "content_type": "",
+                    }
+                )
+            return (), 0, sinais_tot, (erro_blq,)
 
         templates_str = " ".join(
             f"{et.path_template} {et.comparar_com_path}" for et in spec.etapas
@@ -2912,6 +3015,11 @@ class ProbeRunner:
                             break
 
                 if not ok_et_algum:
+                    perm_cont, _, _ = self._avaliar_politica(
+                        alvo, porta, consumir_cota=False, auditar_negacao=False
+                    )
+                    if not perm_cont:
+                        break
                     if getattr(et, "continuar_ao_falhar", False) or getattr(et, "opcional", False):
                         continue
                     break
@@ -2937,6 +3045,34 @@ class ProbeRunner:
         origem_sonda: str = "catalogo",
     ) -> Tuple[Tuple[ProvaValidacaoVerificada, ...], int, Dict[str, Any], Tuple[str, ...]]:
         """Executa uma sonda declarativa JSON validada (simples ou multi-step) contra o alvo autorizado."""
+        sinais_tot: Dict[str, Any] = {
+            "http_429": 0,
+            "http_403": 0,
+            "waf_detectado": False,
+            "armadilha_detectada": False,
+        }
+        perm_s, mot_s, _ = self._avaliar_politica(alvo, porta, consumir_cota=False)
+        if not perm_s:
+            erro_blq = f"sonda {spec.id} bloqueada: {mot_s}"
+            if trace_execucoes is not None and len(trace_execucoes) < 60:
+                path_ref = spec.etapas[0].path_template if spec.etapas else spec.path_template
+                met_ref = spec.etapas[0].metodo if spec.etapas else spec.metodo
+                trace_execucoes.append(
+                    {
+                        "sonda_id": str(spec.id),
+                        "origem": str(origem_sonda or "catalogo"),
+                        "metodo": str(met_ref or "GET").upper(),
+                        "path": redigir_amostra_evidencia(str(path_ref or "/"), limite=120),
+                        "status_http": 0,
+                        "etapa_ok": False,
+                        "confirmada": False,
+                        "motivo": "politica_negada",
+                        "motivo_politica": str(mot_s),
+                        "content_type": "",
+                    }
+                )
+            return (), 0, sinais_tot, (erro_blq,)
+
         sess = sessao if sessao is not None else SessaoHTTPVerificacao(manter_cookies=bool(getattr(spec, "manter_cookies", True)))
         pausa = max(0.0, min(1.0, float(delay_s or 0.0)))
         if spec.etapas:
@@ -2954,12 +3090,6 @@ class ProbeRunner:
             )
 
         caminhos = _expandir_caminhos_sonda(spec.path_template, contexto_alvo, max_candidatos=4)
-        sinais_tot: Dict[str, Any] = {
-            "http_429": 0,
-            "http_403": 0,
-            "waf_detectado": False,
-            "armadilha_detectada": False,
-        }
         if not caminhos:
             return (), 0, sinais_tot, ()
 
@@ -3009,6 +3139,12 @@ class ProbeRunner:
                 provas.append(pv)
             if len(provas) >= 2:
                 break
+            if n_req == 0:
+                perm_seg, _, _ = self._avaliar_politica(
+                    alvo, porta, consumir_cota=False, auditar_negacao=False
+                )
+                if not perm_seg:
+                    break
 
         return tuple(provas), reqs, sinais_tot, tuple(erros)
 
@@ -3027,11 +3163,15 @@ class ProbeRunner:
     ) -> ResultadoValidacaoControlada:
         """Carrega o catálogo declarativo JSON e executa cada receita em sessão isolada sob `PolicyEngine`."""
         t0 = time.perf_counter()
-        perm, mot_p, to_eff = self._avaliar_politica(alvo, int(porta))
+        perm, mot_p, to_eff = self._avaliar_politica(alvo, porta, consumir_cota=False)
         if not perm:
+            try:
+                porta_out = int(porta)
+            except (TypeError, ValueError):
+                porta_out = 0
             return ResultadoValidacaoControlada(
                 alvo=alvo,
-                porta=int(porta),
+                porta=porta_out,
                 permitido_politica=False,
                 motivo_politica=mot_p,
                 provas=(),
@@ -3052,7 +3192,23 @@ class ProbeRunner:
 
         base_s404 = baseline_soft404
         if base_s404 is None and any(s.exigir_diferenca_soft404 for s in specs_eff):
-            base_s404 = calibrar_baseline_soft404(alvo, int(porta), usar_tls=usar_tls, timeout_s=min(2.0, to_eff))
+            perm_s404, mot_s404, to_s404 = self._avaliar_politica(alvo, porta, consumir_cota=False)
+            if not perm_s404:
+                return ResultadoValidacaoControlada(
+                    alvo=alvo,
+                    porta=int(porta),
+                    permitido_politica=False,
+                    motivo_politica=mot_s404,
+                    provas=(),
+                    requisicoes_realizadas=0,
+                    http_429=0,
+                    http_403=0,
+                    waf_detectado=False,
+                    armadilha_detectada=False,
+                    duracao_ms=(time.perf_counter() - t0) * 1000.0,
+                    erros=tuple(erros_tot[:10]),
+                )
+            base_s404 = calibrar_baseline_soft404(alvo, int(porta), usar_tls=usar_tls, timeout_s=min(2.0, to_s404))
 
         sess_base = sessao if sessao is not None else SessaoHTTPVerificacao()
         segredos_tot: set[str] = set(sess_base.segredos_em_memoria())
@@ -4281,9 +4437,14 @@ class ValidadorControlado:
             if pv is not None:
                 provas.append(pv)
 
-        # 2) Motor Declarativo Genérico (`ProbeRunner` — Regra 5)
+        # 2) Motor Declarativo Genérico (`ProbeRunner` — Regra 5 + Fail-Closed ADR-040)
         rodar_decl = bool(executar_sondas_declarativas) and (not provas or contexto_dossie is not None)
         trace_sint_final: Optional[Dict[str, Any]] = None
+        tentativas_autocorr = 0
+        sint_geradas = 0
+        sint_aprovadas: List[str] = []
+        sint_indisp = False
+        modelo_sint_usado = ""
         if rodar_decl:
             dir_s = Path(diretorio_sondas) if diretorio_sondas is not None else DIRETORIO_SONDAS_PADRAO
             runner = ProbeRunner(
@@ -4292,6 +4453,26 @@ class ValidadorControlado:
                 nome_ferramenta=self.nome_ferramenta,
                 timeout_padrao_s=timeout_eff,
             )
+            perm_decl, mot_decl, _ = runner._avaliar_politica(alvo, int(porta), consumir_cota=False)
+            if not perm_decl:
+                if reqs == 0 and not provas:
+                    return ResultadoValidacaoControlada(
+                        alvo=alvo,
+                        porta=int(porta),
+                        permitido_politica=False,
+                        motivo_politica=mot_decl,
+                        provas=(),
+                        requisicoes_realizadas=0,
+                        http_429=c429,
+                        http_403=c403,
+                        waf_detectado=waf,
+                        armadilha_detectada=armadilha,
+                        duracao_ms=(time.perf_counter() - t0) * 1000.0,
+                        erros=tuple(erros[:10]),
+                    )
+                erros.append(f"ProbeRunner bloqueado: {mot_decl}")
+                rodar_decl = False
+        if rodar_decl:
             sess_eff = sessao if sessao is not None else SessaoHTTPVerificacao()
             specs_cat, errs_cat = carregar_catalogo_sondas(dir_s)
             erros.extend(errs_cat)
@@ -4323,11 +4504,6 @@ class ValidadorControlado:
             erros.extend(res_cat.erros)
 
             # 3) Síntese divergente via Ollama local + Gate Conselho (Nythral + Murphy) + execução imediata
-            tentativas_autocorr = 0
-            sint_geradas = 0
-            sint_aprovadas: List[str] = []
-            sint_indisp = False
-            modelo_sint_usado = ""
             ja_falhou_base: List[str] = list(memoria_negativa or ())
             if isinstance(contexto_dossie, Mapping):
                 for cm_k in ("ja_falhou", "memoria_negativa"):

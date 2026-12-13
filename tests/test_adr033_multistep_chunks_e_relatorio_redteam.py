@@ -36,6 +36,8 @@ from Core.analisador_servidor import (
 )
 from Core.analise_web_superficie import MODO_WEB_RAPIDA, analisar_superficie_web_alvo
 from Core.console_soberano import ProcessadorSoberanoMotherMind
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
     DIRETORIO_SONDAS_PADRAO,
     ProbeRunner,
@@ -381,48 +383,61 @@ class TestADR033MultiStepChunksERelatorioRedTeam(unittest.TestCase):
             self.assertEqual(errs_ms, ())
             self.assertIsNotNone(spec_ms)
 
-            runner = ProbeRunner(diretorio_sondas=DIRETORIO_SONDAS_PADRAO)
-            sess = SessaoHTTPVerificacao()
-            provas, reqs, _, errs_exec = runner.executar_sonda(
-                spec_ms,
-                "127.0.0.1",
-                srv.porta,
-                sessao=sess,
-            )
-            self.assertEqual(errs_exec, ())
-            self.assertEqual(reqs, 2)
-            self.assertEqual(len(provas), 1)
-            pv = provas[0]
-            self.assertTrue(pv.verificada)
-            self.assertEqual(pv.metodo_http, "POST")
-            self.assertEqual(len(pv.etapas_executadas), 2)
-            # Regra 4 OPSEC: nenhum segredo cru pode vazar na prova nem na visão redigida da sessão
-            serializado = json.dumps(pv.to_dict(), ensure_ascii=False)
-            self.assertNotIn(srv.jwt_sessao, serializado)
-            self.assertNotIn("cookie_secreto_xyz987", serializado)
-            vars_red = sess.obter_variaveis_redigidas()
-            self.assertIn("REDIGIDO", vars_red["session_token"])
-            self.assertIn("REDIGIDO", vars_red["sid_cookie"])
-            self.assertEqual(vars_red["trace_id"], "trace-adr033-ok")
+            with tempfile.TemporaryDirectory() as tmpdir_pe:
+                gw_pe = GerenciadorSQLiteWAL(os.path.join(tmpdir_pe, "policy_adr033.db"))
+                try:
+                    pe_ok = PolicyEngine(gw_pe)
+                    pe_ok.criar_regra(
+                        nome=f"allow_loopback_adr033_{srv.porta}",
+                        efeito=EfeitoPolitica.ALLOW,
+                        escopo_alvos=("127.0.0.1",),
+                        portas=(srv.porta,),
+                        ferramentas=("validador_ofensivo",),
+                    )
+                    runner = ProbeRunner(policy_engine=pe_ok, diretorio_sondas=DIRETORIO_SONDAS_PADRAO)
+                    sess = SessaoHTTPVerificacao()
+                    provas, reqs, _, errs_exec = runner.executar_sonda(
+                        spec_ms,
+                        "127.0.0.1",
+                        srv.porta,
+                        sessao=sess,
+                    )
+                    self.assertEqual(errs_exec, ())
+                    self.assertEqual(reqs, 2)
+                    self.assertEqual(len(provas), 1)
+                    pv = provas[0]
+                    self.assertTrue(pv.verificada)
+                    self.assertEqual(pv.metodo_http, "POST")
+                    self.assertEqual(len(pv.etapas_executadas), 2)
+                    # Regra 4 OPSEC: nenhum segredo cru pode vazar na prova nem na visão redigida da sessão
+                    serializado = json.dumps(pv.to_dict(), ensure_ascii=False)
+                    self.assertNotIn(srv.jwt_sessao, serializado)
+                    self.assertNotIn("cookie_secreto_xyz987", serializado)
+                    vars_red = sess.obter_variaveis_redigidas()
+                    self.assertIn("REDIGIDO", vars_red["session_token"])
+                    self.assertIn("REDIGIDO", vars_red["sid_cookie"])
+                    self.assertEqual(vars_red["trace_id"], "trace-adr033-ok")
 
-            # 2) Executa receitas neutras do catálogo base (incluindo 05 e 06 multi-step)
-            res_cat = runner.executar_catalogo(
-                "127.0.0.1",
-                srv.porta,
-                contexto_alvo={
-                    "endpoints_js": ["/api/records"],
-                    "variaveis": {
-                        "session_init_endpoint": "/api/session/init",
-                        "auth_check_endpoint": "/api/private/profile",
-                    },
-                },
-            )
-            self.assertIn("sessao_token_verificacao_autenticada", res_cat.sondas_aprovadas)
-            self.assertIn("comparacao_diferencial_recursos_api", res_cat.sondas_aprovadas)
-            for p_cat in res_cat.provas:
-                dump_p = json.dumps(p_cat.to_dict(), ensure_ascii=False)
-                self.assertNotIn(srv.jwt_sessao, dump_p)
-                self.assertNotIn("alice@example.org", dump_p)
+                    # 2) Executa receitas neutras do catálogo base (incluindo 05 e 06 multi-step)
+                    res_cat = runner.executar_catalogo(
+                        "127.0.0.1",
+                        srv.porta,
+                        contexto_alvo={
+                            "endpoints_js": ["/api/records"],
+                            "variaveis": {
+                                "session_init_endpoint": "/api/session/init",
+                                "auth_check_endpoint": "/api/private/profile",
+                            },
+                        },
+                    )
+                    self.assertIn("sessao_token_verificacao_autenticada", res_cat.sondas_aprovadas)
+                    self.assertIn("comparacao_diferencial_recursos_api", res_cat.sondas_aprovadas)
+                    for p_cat in res_cat.provas:
+                        dump_p = json.dumps(p_cat.to_dict(), ensure_ascii=False)
+                        self.assertNotIn(srv.jwt_sessao, dump_p)
+                        self.assertNotIn("alice@example.org", dump_p)
+                finally:
+                    gw_pe.fechar()
 
     def test_03_sintetizador_ollama_fewshot_retry_schema_e_deduplicacao_canonica(self) -> None:
         # Verifica presença dos 2 exemplos few-shot no prompt do sintetizador
