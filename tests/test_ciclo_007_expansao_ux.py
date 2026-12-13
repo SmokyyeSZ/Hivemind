@@ -54,7 +54,8 @@ from Core.console_soberano import (
 from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
 from Core.escudo_simplex import DominioOperacional
 from Core.ollama_adapter import OllamaAdapter
-from Core.policy_engine import EfeitoPolitica
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.terminal_harness import CausaErroTerminal, ResultadoExecucaoTerminal
 from Core.tui_colonia import CockpitColoniaTUI
 from Spores.rede_micelial_tcp import NoServidorTCP
@@ -656,7 +657,21 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
         th.start()
         try:
             porta_http = srv.server_address[1]
-            ep = inspecionar_http_cabecalhos_alvo("127.0.0.1", porta=porta_http, timeout_s=3.0)
+            gw_h = GerenciadorSQLiteWAL(os.path.join(self._tmp_dir.name, "pol_http_007.db"))
+            try:
+                pe_h = PolicyEngine(gw_h)
+                pe_h.criar_regra(
+                    nome="allow_http_sonda_007",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    portas=(porta_http,),
+                    ferramentas=("http_sonda",),
+                )
+                ep = inspecionar_http_cabecalhos_alvo(
+                    "127.0.0.1", porta=porta_http, timeout_s=3.0, policy_engine=pe_h
+                )
+            finally:
+                gw_h.fechar()
             self.assertIsNotNone(ep)
             assert ep is not None
             txt_ach = "\n".join(ep.achados_seguranca)
@@ -734,14 +749,30 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
 
         try:
             porta_tls = srv_https.server_address[1]
-            ep_tls = inspecionar_tls_alvo("127.0.0.1", porta=porta_tls, timeout_s=3.0)
-            self.assertIsNotNone(ep_tls)
-            assert ep_tls is not None
-            self.assertTrue(any("[TLS-CADEIA-NAO-CONFIAVEL]" in a for a in ep_tls.achados_seguranca))
-            self.assertTrue(any("protocolo=TLS" in d for d in ep_tls.detalhes_tls))
-            self.assertTrue(any("cert_sha256_prefix=" in d for d in ep_tls.detalhes_tls))
+            gw_tls = GerenciadorSQLiteWAL(os.path.join(self._tmp_dir.name, "pol_tls_007.db"))
+            try:
+                pe_tls = PolicyEngine(gw_tls)
+                pe_tls.criar_regra(
+                    nome="allow_tls_http_007",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    portas=(porta_tls,),
+                    ferramentas=("tls_sonda", "http_sonda"),
+                )
+                ep_tls = inspecionar_tls_alvo(
+                    "127.0.0.1", porta=porta_tls, timeout_s=3.0, policy_engine=pe_tls
+                )
+                self.assertIsNotNone(ep_tls)
+                assert ep_tls is not None
+                self.assertTrue(any("[TLS-CADEIA-NAO-CONFIAVEL]" in a for a in ep_tls.achados_seguranca))
+                self.assertTrue(any("protocolo=TLS" in d for d in ep_tls.detalhes_tls))
+                self.assertTrue(any("cert_sha256_prefix=" in d for d in ep_tls.detalhes_tls))
 
-            ep_https_hdr = inspecionar_http_cabecalhos_alvo("127.0.0.1", porta=porta_tls, usar_tls=True)
+                ep_https_hdr = inspecionar_http_cabecalhos_alvo(
+                    "127.0.0.1", porta=porta_tls, usar_tls=True, policy_engine=pe_tls
+                )
+            finally:
+                gw_tls.fechar()
             self.assertIsNotNone(ep_https_hdr)
             assert ep_https_hdr is not None
             self.assertTrue(any("[HTTP-HSTS-AUSENTE]" in a for a in ep_https_hdr.achados_seguranca))
@@ -1227,7 +1258,21 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
         th_p = threading.Thread(target=_plain_loop, daemon=True)
         th_p.start()
         try:
-            self.assertIsNone(inspecionar_tls_alvo("127.0.0.1", porta=p_plain, timeout_s=1.0))
+            gw_p = GerenciadorSQLiteWAL(os.path.join(self._tmp_dir.name, "pol_plain_007.db"))
+            try:
+                pe_p = PolicyEngine(gw_p)
+                pe_p.criar_regra(
+                    nome="allow_tls_plain_007",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    portas=(p_plain,),
+                    ferramentas=("tls_sonda",),
+                )
+                self.assertIsNone(
+                    inspecionar_tls_alvo("127.0.0.1", porta=p_plain, timeout_s=1.0, policy_engine=pe_p)
+                )
+            finally:
+                gw_p.fechar()
         finally:
             parar_p.set()
             srv_plain.close()
@@ -1272,7 +1317,21 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
         th_exp = threading.Thread(target=_srv_exp, daemon=True)
         th_exp.start()
         try:
-            ep_exp = inspecionar_tls_alvo("127.0.0.1", porta=p_exp, timeout_s=3.0)
+            gw_exp = GerenciadorSQLiteWAL(os.path.join(self._tmp_dir.name, "pol_exp_007.db"))
+            try:
+                pe_exp = PolicyEngine(gw_exp)
+                pe_exp.criar_regra(
+                    nome="allow_tls_exp_007",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    portas=(p_exp,),
+                    ferramentas=("tls_sonda",),
+                )
+                ep_exp = inspecionar_tls_alvo(
+                    "127.0.0.1", porta=p_exp, timeout_s=3.0, policy_engine=pe_exp
+                )
+            finally:
+                gw_exp.fechar()
             self.assertIsNotNone(ep_exp)
             assert ep_exp is not None
             self.assertTrue(any("[TLS-CERT-EXPIRADO]" in a for a in ep_exp.achados_seguranca))
@@ -1312,9 +1371,25 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
         th_mis = threading.Thread(target=_srv_mis, daemon=True)
         th_mis.start()
         try:
-            ep_mis = inspecionar_tls_alvo(
-                "127.0.0.1", porta=p_mis, timeout_s=3.0, hostname_sni="alvo.interno"
-            )
+            gw_mis = GerenciadorSQLiteWAL(os.path.join(self._tmp_dir.name, "pol_mis_007.db"))
+            try:
+                pe_mis = PolicyEngine(gw_mis)
+                pe_mis.criar_regra(
+                    nome="allow_tls_mis_007",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    portas=(p_mis,),
+                    ferramentas=("tls_sonda",),
+                )
+                ep_mis = inspecionar_tls_alvo(
+                    "127.0.0.1",
+                    porta=p_mis,
+                    timeout_s=3.0,
+                    hostname_sni="alvo.interno",
+                    policy_engine=pe_mis,
+                )
+            finally:
+                gw_mis.fechar()
             self.assertIsNotNone(ep_mis)
             assert ep_mis is not None
             self.assertTrue(any("[TLS-HOSTNAME-DIVERGENTE]" in a for a in ep_mis.achados_seguranca))
@@ -1347,7 +1422,21 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
         th_pfs = threading.Thread(target=_srv_pfs, daemon=True)
         th_pfs.start()
         try:
-            ep_pfs = inspecionar_tls_alvo("127.0.0.1", porta=p_pfs, timeout_s=3.0)
+            gw_pfs = GerenciadorSQLiteWAL(os.path.join(self._tmp_dir.name, "pol_pfs_007.db"))
+            try:
+                pe_pfs = PolicyEngine(gw_pfs)
+                pe_pfs.criar_regra(
+                    nome="allow_tls_pfs_007",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    portas=(p_pfs,),
+                    ferramentas=("tls_sonda",),
+                )
+                ep_pfs = inspecionar_tls_alvo(
+                    "127.0.0.1", porta=p_pfs, timeout_s=3.0, policy_engine=pe_pfs
+                )
+            finally:
+                gw_pfs.fechar()
             self.assertIsNotNone(ep_pfs)
             assert ep_pfs is not None
             self.assertTrue(any("[TLS-SEM-PFS]" in a for a in ep_pfs.achados_seguranca))

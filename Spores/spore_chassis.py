@@ -263,10 +263,14 @@ class SporeChassis(SporeBase):
         host: str,
         porta: int,
         timeout_s: float = 2.0,
+        *,
+        policy_engine: Optional[Any] = None,
+        consumir_cota: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
         Fallback seguro IPv4 para alvos TCP não-miceliais (SSH/SMTP/FTP/HTTP/TLS):
-        lê banner passivo ou cabeçalhos HTTP/TLS sem enviar payloads ofensivos.
+        lê banner passivo ou cabeçalhos HTTP/TLS sem enviar payloads ofensivos,
+        propagando `policy_engine` em modo estritamente fail-closed (ADR-041).
         """
         import socket
 
@@ -276,18 +280,29 @@ class SporeChassis(SporeBase):
             inspecionar_tls_alvo,
         )
 
+        if isinstance(porta, bool):
+            raise PermissionError("Sondagem passiva IPv4 vetada: porta booleana inválida.")
         p_int = int(porta)
         if not (1 <= p_int <= 65535):
             return None
 
         banner_bruto = b""
         try:
-            with _criar_conexao_tcp_explicita(host, p_int, timeout_s=min(float(timeout_s), 1.5)) as conn:
+            with _criar_conexao_tcp_explicita(
+                host,
+                p_int,
+                timeout_s=min(float(timeout_s), 1.5),
+                policy_engine=policy_engine,
+                consumir_cota=consumir_cota,
+                ferramenta="tcp_sonda",
+            ) as conn:
                 conn.settimeout(min(float(timeout_s), 0.25))
                 try:
                     banner_bruto = conn.recv(512)
                 except (socket.timeout, TimeoutError):
                     banner_bruto = b""
+        except PermissionError:
+            raise
         except (OSError, TimeoutError, ValueError):
             return None
 
@@ -324,15 +339,63 @@ class SporeChassis(SporeBase):
         ep_tls = None
         ep_http = None
         if p_int in portas_tls:
-            ep_tls = inspecionar_tls_alvo(host, p_int, timeout_s=timeout_s)
+            try:
+                ep_tls = inspecionar_tls_alvo(
+                    host,
+                    p_int,
+                    timeout_s=timeout_s,
+                    policy_engine=policy_engine,
+                    consumir_cota=False,
+                )
+            except PermissionError:
+                ep_tls = None
             if ep_tls is not None:
-                ep_http = inspecionar_http_cabecalhos_alvo(host, p_int, timeout_s=timeout_s, usar_tls=True)
+                try:
+                    ep_http = inspecionar_http_cabecalhos_alvo(
+                        host,
+                        p_int,
+                        timeout_s=timeout_s,
+                        usar_tls=True,
+                        policy_engine=policy_engine,
+                        consumir_cota=False,
+                    )
+                except PermissionError:
+                    ep_http = None
         else:
-            ep_http = inspecionar_http_cabecalhos_alvo(host, p_int, timeout_s=timeout_s, usar_tls=False)
+            try:
+                ep_http = inspecionar_http_cabecalhos_alvo(
+                    host,
+                    p_int,
+                    timeout_s=timeout_s,
+                    usar_tls=False,
+                    policy_engine=policy_engine,
+                    consumir_cota=False,
+                )
+            except PermissionError:
+                ep_http = None
             if ep_http is None:
-                ep_tls = inspecionar_tls_alvo(host, p_int, timeout_s=timeout_s)
+                try:
+                    ep_tls = inspecionar_tls_alvo(
+                        host,
+                        p_int,
+                        timeout_s=timeout_s,
+                        policy_engine=policy_engine,
+                        consumir_cota=False,
+                    )
+                except PermissionError:
+                    ep_tls = None
                 if ep_tls is not None:
-                    ep_http = inspecionar_http_cabecalhos_alvo(host, p_int, timeout_s=timeout_s, usar_tls=True)
+                    try:
+                        ep_http = inspecionar_http_cabecalhos_alvo(
+                            host,
+                            p_int,
+                            timeout_s=timeout_s,
+                            usar_tls=True,
+                            policy_engine=policy_engine,
+                            consumir_cota=False,
+                        )
+                    except PermissionError:
+                        ep_http = None
 
         if ep_http is not None or ep_tls is not None:
             achados: List[str] = []
@@ -486,12 +549,22 @@ class SporeChassis(SporeBase):
                 erro_sonda = f"{type(exc).__name__}: {exc}"
                 tentar_passivo = True
 
+            bloqueado_passivo_pol = False
             if not ok_sonda and tentar_passivo:
-                resp_passiva = self._sondar_banner_passivo_ipv4(
-                    host=str(host_sonda),
-                    porta=int(porta_sonda),
-                    timeout_s=min(max(0.5, float(timeout_eff)), 2.5),
-                )
+                policy_sp = getattr(harness, "policy_engine", None)
+                try:
+                    resp_passiva = self._sondar_banner_passivo_ipv4(
+                        host=str(host_sonda),
+                        porta=int(porta_sonda),
+                        timeout_s=min(max(0.5, float(timeout_eff)), 2.5),
+                        policy_engine=policy_sp,
+                        consumir_cota=False,
+                    )
+                except PermissionError as exc_pol_sp:
+                    resp_passiva = None
+                    bloqueado_passivo_pol = True
+                    timed_out_sonda = False
+                    erro_sonda = str(exc_pol_sp)
                 if resp_passiva is not None:
                     resp_sonda = resp_passiva
                     ok_sonda = True
@@ -505,14 +578,18 @@ class SporeChassis(SporeBase):
                 CausaErroTerminal.SUCESSO
                 if ok_sonda
                 else (
-                    CausaErroTerminal.TIMEOUT_OR_STALL
-                    if timed_out_sonda
-                    else CausaErroTerminal.NET_REFUSED_OR_DROP
+                    CausaErroTerminal.PERMISSION_DENIED
+                    if bloqueado_passivo_pol
+                    else (
+                        CausaErroTerminal.TIMEOUT_OR_STALL
+                        if timed_out_sonda
+                        else CausaErroTerminal.NET_REFUSED_OR_DROP
+                    )
                 )
             )
             classe = (
                 ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL
-                if ok_sonda
+                if (ok_sonda or bloqueado_passivo_pol)
                 else ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE
             )
             res = ResultadoExecucaoTerminal(
@@ -527,13 +604,23 @@ class SporeChassis(SporeBase):
                 classe_epigenetica=classe,
                 flags_invalidas_detectadas=(),
                 arvore_encerrada_limpa=True,
+                bloqueado_por_politica=bloqueado_passivo_pol,
+                motivo_politica=erro_sonda if bloqueado_passivo_pol else "",
             )
         else:
+            from Core.policy_engine import PolicyEngine as _PolicyEngineSp
+
+            host_cmd, porta_cmd = _PolicyEngineSp._extrair_host_e_porta_alvo(alvo_eff)
+            ferr_tok = str(getattr(token, "ferramenta_alvo", "") or "").strip() or None
+            modo_tok = "rede" if dom_token == DominioOperacional.REDE_SONDA else "cli"
             res = harness.executar_comando(
                 argv=cmd_tupla,
                 timeout_s=timeout_eff,
-                alvo_recurso=alvo_eff,
-                verificar_politica=False,
+                alvo_recurso=host_cmd or alvo_eff,
+                porta=porta_cmd,
+                consumir_cota=True,
+                ferramenta_politica=ferr_tok,
+                modo_politica=modo_tok,
             )
 
         resumo_payload = json.dumps(

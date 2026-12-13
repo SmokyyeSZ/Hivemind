@@ -2818,12 +2818,13 @@ class MotherMind:
         acao_dom = "REDE_SONDAR" if dominio == DominioOperacional.REDE_SONDA else "CLI_EXECUTAR"
         alvo_epi = f"{alvo_recurso}:{int(porta)}" if porta is not None else alvo_recurso
 
-        # 1. Plano Lento: Avaliação PDP + Leitura WAL Epigenética (?mode=ro) + Reconhecimento Portátil
+        # 1. Plano Lento: Avaliação PDP (pré-cheque sem dupla contagem) + Leitura WAL Epigenética (?mode=ro) + Reconhecimento Portátil
         dec_pol = self.policy_engine.avaliar(
             alvo_recurso=alvo_recurso,
             ferramenta=ferr_nome or "*",
             porta=porta,
             modo="rede" if dominio == DominioOperacional.REDE_SONDA else "cli",
+            consumir_cota=False,
         )
 
         def _carregar_epi_ferramenta(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
@@ -3038,6 +3039,14 @@ class MotherMind:
             timeout_s=timeout_eff,
             pedir_sonda_rede=pedir_sonda_rede,
         )
+        if dominio == DominioOperacional.REDE_SONDA and pedir_sonda_rede is not None:
+            self.policy_engine.avaliar(
+                alvo_recurso=alvo_recurso,
+                ferramenta=ferr_nome or "*",
+                porta=porta,
+                modo="rede",
+                consumir_cota=True,
+            )
 
         # Ciclo opcional de aprendizado/correção sintática fora do Plano Rápido
         if (

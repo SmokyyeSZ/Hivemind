@@ -436,7 +436,9 @@ class TestADR026MurphyOpsecELabN4Correlacao(unittest.TestCase):
                     portas_lb = {int(a.porta) for a in corr.loopback_ocultos}
                     self.assertIn(porta_redis, portas_lb)
 
-                    banner = ConectorInternoServidor._sondar_banner_loopback_passivo(porta_redis, timeout_s=0.4)
+                    banner = ConectorInternoServidor._sondar_banner_loopback_passivo(
+                        porta_redis, timeout_s=0.4, policy_engine=pe
+                    )
                     self.assertIn("REDIS-LAB-N4-INTERNO", banner)
 
                     # Valida correção de `sockets` em avaliar_rodada_contra_gabarito()

@@ -28,6 +28,8 @@ import time
 import unittest
 
 from Core.analisador_servidor import (
+    _SONDAS_INTERNAS_ALLOWLIST,
+    _SONDAS_PADRAO_POSIX,
     ConectorInternoServidor,
     ConfigConexaoSSH,
     CorrelatorExternoInterno,
@@ -96,35 +98,49 @@ class TestAnaliseServidorE2E(unittest.TestCase):
         # Parsear help real OpenSSH quando binário presente no host
         ssh_bin = shutil.which("ssh")
         if ssh_bin is not None:
-            harness = TerminalToolHarness()
-            ficha_ssh = harness.registrar_ferramenta("ssh", ssh_bin, usar_help=True)
-            self.assertFalse(ficha_ssh.aceita_alvo_posicional)
-            for req in ("-4", "-6", "-T", "-n", "-q", "-p", "-i", "-o", "-l"):
-                self.assertIn(req, ficha_ssh.flags_descobertas)
+            tmp_ssh_dir = tempfile.mkdtemp(prefix="e2e_inv1_ssh_")
+            gw_ssh = GerenciadorSQLiteWAL(os.path.join(tmp_ssh_dir, "ssh_pol.db"))
+            try:
+                porta_f = _porta_loopback_fechada()
+                pe_ssh = PolicyEngine(gw_ssh)
+                pe_ssh.criar_regra(
+                    nome="allow_ssh_loopback_e2e_inv1",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("local", "127.0.0.1"),
+                    ferramentas=(os.path.basename(ssh_bin),),
+                )
+                harness = TerminalToolHarness(db_gateway=gw_ssh, policy_engine=pe_ssh)
+                ficha_ssh = harness.registrar_ferramenta("ssh", ssh_bin, usar_help=True)
+                self.assertFalse(ficha_ssh.aceita_alvo_posicional)
+                for req in ("-4", "-6", "-T", "-n", "-q", "-p", "-i", "-o", "-l"):
+                    self.assertIn(req, ficha_ssh.flags_descobertas)
 
-            porta_f = _porta_loopback_fechada()
-            res_ssh = harness.executar_comando(
-                [
-                    ssh_bin,
-                    "-n",
-                    "-T",
-                    "-o",
-                    "LogLevel=ERROR",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=1",
-                    "-o",
-                    "StrictHostKeyChecking=no",
-                    "-p",
-                    str(porta_f),
-                    "nobody@127.0.0.1",
-                    "id",
-                ],
-                timeout_s=4.5,
-            )
-            self.assertLess(res_ssh.duracao_ms, 5000.0)
-            self.assertNotEqual(res_ssh.causa, CausaErroTerminal.PROCESS_CRASH_SIGNAL)
+                res_ssh = harness.executar_comando(
+                    [
+                        ssh_bin,
+                        "-n",
+                        "-T",
+                        "-o",
+                        "LogLevel=ERROR",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ConnectTimeout=1",
+                        "-o",
+                        "StrictHostKeyChecking=no",
+                        "-p",
+                        str(porta_f),
+                        "nobody@127.0.0.1",
+                        "id",
+                    ],
+                    timeout_s=4.5,
+                    alvo_recurso="127.0.0.1",
+                )
+                self.assertLess(res_ssh.duracao_ms, 5000.0)
+                self.assertNotEqual(res_ssh.causa, CausaErroTerminal.PROCESS_CRASH_SIGNAL)
+            finally:
+                gw_ssh.fechar()
+                shutil.rmtree(tmp_ssh_dir, ignore_errors=True)
 
         # PolicyEngine normalizando credenciais user@host e [IPv6]:porta
         tmp_dir = tempfile.mkdtemp(prefix="e2e_inv1_")
@@ -657,54 +673,80 @@ class TestAnaliseServidorE2E(unittest.TestCase):
     )
     def test_inv4_linux_bancada_ss_ip_sudo_controlmaster_e_ssh_autenticado(self) -> None:
         """Invariante 4 [LINUX-BANCADA]: Execução POSIX completa em Arch Linux."""
-        harness = TerminalToolHarness()
-        con = ConectorInternoServidor(harness)
-        snap = con.coletar_postura_interna("127.0.0.1")
-        self.assertEqual(snap.modo_coleta, "LOCAL_OS")
-        self.assertIn(snap.status_coleta, ("OK", "PARCIAL"))
-        self.assertTrue(snap.kernel)
-        self.assertTrue(snap.usuario_atual)
-        self.assertTrue(snap.interfaces_resumo)
-
-        # Validar caminho ControlMaster < 100 bytes sem /tmp fixo (0700 com teardown)
-        base_sock = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        if not (base_sock and os.path.isdir(base_sock)):
-            base_sock = tempfile.gettempdir()
-        ctrl_dir = tempfile.mkdtemp(prefix="hm_ssh_", dir=base_sock)
+        tmp_dir_inv4 = tempfile.mkdtemp(prefix="e2e_inv4_pol_")
+        gw_inv4 = GerenciadorSQLiteWAL(os.path.join(tmp_dir_inv4, "inv4_pol.db"))
         try:
-            os.chmod(ctrl_dir, 0o700)
-            ctrl_sock = os.path.join(ctrl_dir, "cm.sock")
-            self.assertLess(len(ctrl_sock.encode("utf-8")), 100)
-            argv_ssh = con.montar_argv_ssh(
-                ConfigConexaoSSH(host="127.0.0.1", usuario="sec", usar_control_master=True),
-                "uname",
-                control_path=ctrl_sock,
+            pe_inv4 = PolicyEngine(gw_inv4)
+            ferramentas_posix = tuple(
+                sorted(
+                    {"conector_interno"}
+                    | {_SONDAS_INTERNAS_ALLOWLIST[pid].argv[0] for pid in _SONDAS_PADRAO_POSIX}
+                )
             )
-            self.assertTrue(any("ControlMaster=auto" in t for t in argv_ssh))
-            self.assertTrue(any(f"ControlPath={ctrl_sock}" == t for t in argv_ssh))
-        finally:
-            shutil.rmtree(ctrl_dir)
+            pe_inv4.criar_regra(
+                nome="allow_local_postura_inv4",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=("127.0.0.1",),
+                ferramentas=ferramentas_posix,
+            )
+            harness = TerminalToolHarness(db_gateway=gw_inv4, policy_engine=pe_inv4)
+            con = ConectorInternoServidor(harness, policy_engine=pe_inv4)
+            snap = con.coletar_postura_interna("127.0.0.1")
+            self.assertEqual(snap.modo_coleta, "LOCAL_OS")
+            self.assertIn(snap.status_coleta, ("OK", "PARCIAL"))
+            self.assertTrue(snap.kernel)
+            self.assertTrue(snap.usuario_atual)
+            self.assertTrue(snap.interfaces_resumo)
 
-        alvo_ssh_env = os.environ.get("HIVEMIND_SSH_TEST_TARGET", "").strip()
-        if alvo_ssh_env:
-            if "@" in alvo_ssh_env:
-                usr_env, host_env = alvo_ssh_env.split("@", 1)
-            else:
-                usr_env, host_env = "", alvo_ssh_env
-            porta_env = int(os.environ.get("HIVEMIND_SSH_TEST_PORT", "22"))
-            chave_env = os.environ.get("HIVEMIND_SSH_TEST_KEY") or None
-            snap_rem = con.coletar_postura_interna(
-                host_env,
-                ssh_config=ConfigConexaoSSH(
-                    host=host_env,
-                    usuario=usr_env,
-                    porta=porta_env,
-                    chave_privada=chave_env,
-                    usar_control_master=True,
-                ),
-            )
-            self.assertEqual(snap_rem.modo_coleta, "SSH_BATCHMODE")
-            self.assertIn(snap_rem.status_coleta, ("OK", "PARCIAL"))
+            # Validar caminho ControlMaster < 100 bytes sem /tmp fixo (0700 com teardown)
+            base_sock = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+            if not (base_sock and os.path.isdir(base_sock)):
+                base_sock = tempfile.gettempdir()
+            ctrl_dir = tempfile.mkdtemp(prefix="hm_ssh_", dir=base_sock)
+            try:
+                os.chmod(ctrl_dir, 0o700)
+                ctrl_sock = os.path.join(ctrl_dir, "cm.sock")
+                self.assertLess(len(ctrl_sock.encode("utf-8")), 100)
+                argv_ssh = con.montar_argv_ssh(
+                    ConfigConexaoSSH(host="127.0.0.1", usuario="sec", usar_control_master=True),
+                    "uname",
+                    control_path=ctrl_sock,
+                )
+                self.assertTrue(any("ControlMaster=auto" in t for t in argv_ssh))
+                self.assertTrue(any(f"ControlPath={ctrl_sock}" == t for t in argv_ssh))
+            finally:
+                shutil.rmtree(ctrl_dir)
+
+            alvo_ssh_env = os.environ.get("HIVEMIND_SSH_TEST_TARGET", "").strip()
+            if alvo_ssh_env:
+                if "@" in alvo_ssh_env:
+                    usr_env, host_env = alvo_ssh_env.split("@", 1)
+                else:
+                    usr_env, host_env = "", alvo_ssh_env
+                porta_env = int(os.environ.get("HIVEMIND_SSH_TEST_PORT", "22"))
+                chave_env = os.environ.get("HIVEMIND_SSH_TEST_KEY") or None
+                pe_inv4.criar_regra(
+                    nome="allow_ssh_env_inv4",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=(host_env,),
+                    portas=(porta_env,),
+                    ferramentas=tuple(sorted(set(ferramentas_posix) | {"ssh"})),
+                )
+                snap_rem = con.coletar_postura_interna(
+                    host_env,
+                    ssh_config=ConfigConexaoSSH(
+                        host=host_env,
+                        usuario=usr_env,
+                        porta=porta_env,
+                        chave_privada=chave_env,
+                        usar_control_master=True,
+                    ),
+                )
+                self.assertEqual(snap_rem.modo_coleta, "SSH_BATCHMODE")
+                self.assertIn(snap_rem.status_coleta, ("OK", "PARCIAL"))
+        finally:
+            gw_inv4.fechar()
+            shutil.rmtree(tmp_dir_inv4, ignore_errors=True)
 
 
 if __name__ == "__main__":

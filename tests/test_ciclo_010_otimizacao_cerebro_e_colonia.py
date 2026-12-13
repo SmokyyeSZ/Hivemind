@@ -849,7 +849,6 @@ class TestCiclo010OtimizacaoCerebroEColonia(unittest.TestCase):
                         caminho="../fora.sh",
                         conteudo="x",
                         alvo_recurso="local",
-                        verificar_politica=True,
                     )
                     self.assertEqual(res_trav_dir.causa, CausaErroTerminal.PERMISSION_DENIED)
                     self.assertIn("[SCOPE-VETO]", res_trav_dir.stderr)
@@ -857,7 +856,6 @@ class TestCiclo010OtimizacaoCerebroEColonia(unittest.TestCase):
                         caminho="dentro.txt",
                         conteudo="ok",
                         alvo_recurso="local",
-                        verificar_politica=True,
                     )
                     self.assertEqual(res_valido_dir.causa, CausaErroTerminal.SUCESSO)
 

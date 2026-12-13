@@ -36,7 +36,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from Core.policy_engine import EfeitoPolitica, PolicyEngine
+from Core.policy_engine import (
+    EfeitoPolitica,
+    MOTIVO_ERRO_AVALIACAO_POLITICA,
+    MOTIVO_POLICY_ENGINE_AUSENTE,
+    PolicyEngine,
+    avaliar_politica_fail_closed,
+)
 from Core.terminal_harness import CausaErroTerminal, ResultadoExecucaoTerminal, TerminalToolHarness
 
 logger = logging.getLogger("hivemind.analisador_servidor")
@@ -2186,8 +2192,8 @@ def _resolver_endpoints_ip_explicito(host: str, porta: int) -> List[Tuple[int, i
     return [(af, stype, proto, sa) for af, stype, proto, _, sa in infos]
 
 
-def _criar_conexao_tcp_explicita(host: str, porta: int, timeout_s: float = 3.0) -> socket.socket:
-    """Abre socket TCP explícito IPv4 (ou IPv6 literal) sem vazar descritor em erro."""
+def _abrir_socket_tcp_ja_autorizado(host: str, porta: int, timeout_s: float = 3.0) -> socket.socket:
+    """Primitiva interna de abertura TCP IPv4/IPv6 literal, invocável apenas após validação fail-closed no PDP."""
     ultimo_erro: Optional[OSError] = None
     for af, stype, proto, sa in _resolver_endpoints_ip_explicito(host, int(porta)):
         sock = socket.socket(af, stype, proto)
@@ -2201,6 +2207,45 @@ def _criar_conexao_tcp_explicita(host: str, porta: int, timeout_s: float = 3.0) 
     if ultimo_erro is not None:
         raise ultimo_erro
     raise OSError(f"Nenhum endereço resolvido para {host}:{porta}")
+
+
+def _criar_conexao_tcp_explicita(
+    host: str,
+    porta: int,
+    timeout_s: float = 3.0,
+    *,
+    policy_engine: Optional[PolicyEngine] = None,
+    consumir_cota: bool = True,
+    ferramenta: str = "tcp_sonda",
+) -> socket.socket:
+    """Abre socket TCP explícito IPv4 (ou IPv6 literal) após validação fail-closed no `PolicyEngine` (ADR-041)."""
+    if policy_engine is None or not callable(getattr(policy_engine, "avaliar", None)):
+        raise PermissionError(f"Conexão TCP vetada pelo PolicyEngine: {MOTIVO_POLICY_ENGINE_AUSENTE}")
+    if isinstance(porta, bool):
+        raise PermissionError(
+            f"Conexão TCP vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:ValueError"
+        )
+    try:
+        porta_int = int(porta)
+    except (TypeError, ValueError) as exc_p:
+        raise PermissionError(
+            f"Conexão TCP vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc_p).__name__}"
+        ) from exc_p
+    host_limpo = str(host or "").strip().strip("[]")
+    permitido, motivo_pol, _ = avaliar_politica_fail_closed(
+        policy_engine,
+        alvo_recurso=host_limpo or str(host or ""),
+        ferramenta=str(ferramenta or "tcp_sonda").strip() or "tcp_sonda",
+        porta=porta_int,
+        modo="rede",
+        consumir_cota=bool(consumir_cota),
+        auditar_negacao=True,
+        acao_auditoria="CONEXAO_TCP_BLOQUEADA",
+        origem="analisador_servidor._criar_conexao_tcp_explicita",
+    )
+    if not permitido:
+        raise PermissionError(f"Conexão TCP vetada pelo PolicyEngine: {motivo_pol}")
+    return _abrir_socket_tcp_ja_autorizado(host, porta_int, timeout_s=timeout_s)
 
 
 def _ler_cabecalhos_http_socket(conn: socket.socket, max_bytes: int = 16384) -> str:
@@ -2425,14 +2470,47 @@ def inspecionar_tls_alvo(
     porta: int = 443,
     timeout_s: float = 3.0,
     hostname_sni: Optional[str] = None,
+    *,
+    policy_engine: Optional[PolicyEngine] = None,
+    consumir_cota: bool = True,
+    ferramenta: str = "tls_sonda",
 ) -> Optional[EndpointExterno]:
     """
     Inspeciona handshake TLS, versão negociada, cifra/PFS e validade/hostname/confiança X.509
-    usando apenas stdlib `ssl` + socket IPv4 explícito (*Attacking Network Protocols* / WAHH).
+    usando apenas stdlib `ssl` + socket IPv4 explícito (*Attacking Network Protocols* / WAHH),
+    com validação estritamente fail-closed no `PolicyEngine` antes de abrir qualquer socket (ADR-041).
     """
+    if policy_engine is None or not callable(getattr(policy_engine, "avaliar", None)):
+        raise PermissionError(f"Inspeção TLS vetada pelo PolicyEngine: {MOTIVO_POLICY_ENGINE_AUSENTE}")
+    if isinstance(porta, bool):
+        raise PermissionError(
+            f"Inspeção TLS vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:ValueError"
+        )
+    try:
+        porta_int = int(porta)
+    except (TypeError, ValueError) as exc_p:
+        raise PermissionError(
+            f"Inspeção TLS vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc_p).__name__}"
+        ) from exc_p
+
     host_limpo = str(host or "").strip().strip("[]")
-    if not host_limpo or not (1 <= int(porta) <= 65535):
+    if not host_limpo or not (1 <= porta_int <= 65535):
         return None
+
+    permitido, motivo_pol, _ = avaliar_politica_fail_closed(
+        policy_engine,
+        alvo_recurso=host_limpo,
+        ferramenta=str(ferramenta or "tls_sonda").strip() or "tls_sonda",
+        porta=porta_int,
+        modo="rede",
+        consumir_cota=bool(consumir_cota),
+        auditar_negacao=True,
+        acao_auditoria="INSPECAO_TLS_BLOQUEADA",
+        origem="analisador_servidor.inspecionar_tls_alvo",
+    )
+    if not permitido:
+        raise PermissionError(f"Inspeção TLS vetada pelo PolicyEngine: {motivo_pol}")
+
     sni = (hostname_sni or host_limpo).strip() or None
 
     achados: List[str] = []
@@ -2450,7 +2528,7 @@ def inspecionar_tls_alvo(
     ctx_verif.verify_mode = ssl.CERT_REQUIRED
 
     try:
-        with _criar_conexao_tcp_explicita(host_limpo, int(porta), timeout_s=timeout_s) as raw_sock:
+        with _abrir_socket_tcp_ja_autorizado(host_limpo, porta_int, timeout_s=timeout_s) as raw_sock:
             with ctx_verif.wrap_socket(raw_sock, server_hostname=sni) as ssock:
                 verificado = True
                 versao_tls = str(ssock.version() or "")
@@ -2466,7 +2544,7 @@ def inspecionar_tls_alvo(
         ctx_noverif.check_hostname = False
         ctx_noverif.verify_mode = ssl.CERT_NONE
         try:
-            with _criar_conexao_tcp_explicita(host_limpo, int(porta), timeout_s=timeout_s) as raw_sock2:
+            with _abrir_socket_tcp_ja_autorizado(host_limpo, porta_int, timeout_s=timeout_s) as raw_sock2:
                 with ctx_noverif.wrap_socket(raw_sock2, server_hostname=sni) as ssock2:
                     versao_tls = str(ssock2.version() or "")
                     c_info2 = ssock2.cipher()
@@ -2495,7 +2573,7 @@ def inspecionar_tls_alvo(
             except (ValueError, ssl.SSLError) as exc_mv:
                 logger.debug("[TLS-SONDA] Sem suporte a minimum_version reduzido: %s", exc_mv)
         try:
-            with _criar_conexao_tcp_explicita(host_limpo, int(porta), timeout_s=timeout_s) as raw_sock3:
+            with _abrir_socket_tcp_ja_autorizado(host_limpo, porta_int, timeout_s=timeout_s) as raw_sock3:
                 with ctx_leg.wrap_socket(raw_sock3, server_hostname=sni) as ssock3:
                     versao_tls = str(ssock3.version() or "")
                     c_info3 = ssock3.cipher()
@@ -2624,7 +2702,7 @@ def inspecionar_tls_alvo(
     )
 
 
-def _executar_requisicao_http_direta(
+def _executar_requisicao_http_direta_autorizada(
     host: str,
     porta: int,
     metodo: str,
@@ -2632,6 +2710,7 @@ def _executar_requisicao_http_direta(
     usar_tls: bool,
     hostname_sni: Optional[str] = None,
 ) -> str:
+    """Primitiva interna de requisição HTTP passiva direta, invocável apenas após validação fail-closed no PDP."""
     host_hdr = (hostname_sni or host).strip()
     if ":" in host_hdr and not host_hdr.startswith("["):
         host_hdr = f"[{host_hdr}]"
@@ -2646,7 +2725,7 @@ def _executar_requisicao_http_direta(
     ).encode("ascii", errors="ignore")
 
     if not usar_tls:
-        with _criar_conexao_tcp_explicita(host, int(porta), timeout_s=timeout_s) as conn:
+        with _abrir_socket_tcp_ja_autorizado(host, int(porta), timeout_s=timeout_s) as conn:
             conn.sendall(req_bytes)
             return _ler_cabecalhos_http_socket(conn)
 
@@ -2654,10 +2733,59 @@ def _executar_requisicao_http_direta(
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    with _criar_conexao_tcp_explicita(host, int(porta), timeout_s=timeout_s) as raw_sock:
+    with _abrir_socket_tcp_ja_autorizado(host, int(porta), timeout_s=timeout_s) as raw_sock:
         with ctx.wrap_socket(raw_sock, server_hostname=sni) as sconn:
             sconn.sendall(req_bytes)
             return _ler_cabecalhos_http_socket(sconn)
+
+
+def _executar_requisicao_http_direta(
+    host: str,
+    porta: int,
+    metodo: str,
+    timeout_s: float,
+    usar_tls: bool,
+    hostname_sni: Optional[str] = None,
+    *,
+    policy_engine: Optional[PolicyEngine] = None,
+    consumir_cota: bool = True,
+    ferramenta: str = "http_sonda",
+) -> str:
+    """Executa requisição HTTP direta após validação estritamente fail-closed no `PolicyEngine` (ADR-041)."""
+    if policy_engine is None or not callable(getattr(policy_engine, "avaliar", None)):
+        raise PermissionError(f"Requisição HTTP vetada pelo PolicyEngine: {MOTIVO_POLICY_ENGINE_AUSENTE}")
+    if isinstance(porta, bool):
+        raise PermissionError(
+            f"Requisição HTTP vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:ValueError"
+        )
+    try:
+        porta_int = int(porta)
+    except (TypeError, ValueError) as exc_p:
+        raise PermissionError(
+            f"Requisição HTTP vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc_p).__name__}"
+        ) from exc_p
+    host_limpo = str(host or "").strip().strip("[]")
+    permitido, motivo_pol, _ = avaliar_politica_fail_closed(
+        policy_engine,
+        alvo_recurso=host_limpo or str(host or ""),
+        ferramenta=str(ferramenta or "http_sonda").strip() or "http_sonda",
+        porta=porta_int,
+        modo="rede",
+        consumir_cota=bool(consumir_cota),
+        auditar_negacao=True,
+        acao_auditoria="INSPECAO_HTTP_BLOQUEADA",
+        origem="analisador_servidor._executar_requisicao_http_direta",
+    )
+    if not permitido:
+        raise PermissionError(f"Requisição HTTP vetada pelo PolicyEngine: {motivo_pol}")
+    return _executar_requisicao_http_direta_autorizada(
+        host=host,
+        porta=porta_int,
+        metodo=metodo,
+        timeout_s=timeout_s,
+        usar_tls=usar_tls,
+        hostname_sni=hostname_sni,
+    )
 
 
 def inspecionar_http_cabecalhos_alvo(
@@ -2666,25 +2794,58 @@ def inspecionar_http_cabecalhos_alvo(
     timeout_s: float = 3.0,
     usar_tls: bool = False,
     hostname_sni: Optional[str] = None,
+    *,
+    policy_engine: Optional[PolicyEngine] = None,
+    consumir_cota: bool = True,
+    ferramenta: str = "http_sonda",
 ) -> Optional[EndpointExterno]:
     """
     Executa sonda HTTP passiva direta (`HEAD /` e `OPTIONS /` quando suportado) sobre socket
-    IPv4 explícito para coletar cabeçalhos de segurança, cookies, CORS e métodos (WAHH 2e).
+    IPv4 explícito para coletar cabeçalhos de segurança, cookies, CORS e métodos (WAHH 2e),
+    com validação estritamente fail-closed no `PolicyEngine` antes de abrir qualquer socket (ADR-041).
     """
-    host_limpo = str(host or "").strip().strip("[]")
-    if not host_limpo or not (1 <= int(porta) <= 65535):
-        return None
+    if policy_engine is None or not callable(getattr(policy_engine, "avaliar", None)):
+        raise PermissionError(f"Inspeção HTTP vetada pelo PolicyEngine: {MOTIVO_POLICY_ENGINE_AUSENTE}")
+    if isinstance(porta, bool):
+        raise PermissionError(
+            f"Inspeção HTTP vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:ValueError"
+        )
     try:
-        raw_head = _executar_requisicao_http_direta(
+        porta_int = int(porta)
+    except (TypeError, ValueError) as exc_p:
+        raise PermissionError(
+            f"Inspeção HTTP vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc_p).__name__}"
+        ) from exc_p
+
+    host_limpo = str(host or "").strip().strip("[]")
+    if not host_limpo or not (1 <= porta_int <= 65535):
+        return None
+
+    permitido, motivo_pol, _ = avaliar_politica_fail_closed(
+        policy_engine,
+        alvo_recurso=host_limpo,
+        ferramenta=str(ferramenta or "http_sonda").strip() or "http_sonda",
+        porta=porta_int,
+        modo="rede",
+        consumir_cota=bool(consumir_cota),
+        auditar_negacao=True,
+        acao_auditoria="INSPECAO_HTTP_BLOQUEADA",
+        origem="analisador_servidor.inspecionar_http_cabecalhos_alvo",
+    )
+    if not permitido:
+        raise PermissionError(f"Inspeção HTTP vetada pelo PolicyEngine: {motivo_pol}")
+
+    try:
+        raw_head = _executar_requisicao_http_direta_autorizada(
             host_limpo,
-            int(porta),
+            porta_int,
             "HEAD",
             timeout_s=timeout_s,
             usar_tls=usar_tls,
             hostname_sni=hostname_sni,
         )
     except (OSError, ssl.SSLError, TimeoutError) as exc_h:
-        logger.debug("[HTTP-SONDA] Falha HEAD %s:%s (tls=%s): %s", host_limpo, porta, usar_tls, exc_h)
+        logger.debug("[HTTP-SONDA] Falha HEAD %s:%s (tls=%s): %s", host_limpo, porta_int, usar_tls, exc_h)
         return None
 
     if not re.search(r"(?im)^HTTP/[0-9.]+\s+\d{3}", raw_head):
@@ -2693,9 +2854,9 @@ def inspecionar_http_cabecalhos_alvo(
     combinado = raw_head
     if not re.search(r"(?im)^allow:", raw_head):
         try:
-            raw_opt = _executar_requisicao_http_direta(
+            raw_opt = _executar_requisicao_http_direta_autorizada(
                 host_limpo,
-                int(porta),
+                porta_int,
                 "OPTIONS",
                 timeout_s=min(float(timeout_s), 2.0),
                 usar_tls=usar_tls,
@@ -2705,11 +2866,11 @@ def inspecionar_http_cabecalhos_alvo(
             if allows_opt:
                 combinado = raw_head.rstrip() + "\r\n" + "\r\n".join(allows_opt) + "\r\n"
         except (OSError, ssl.SSLError, TimeoutError) as exc_opt:
-            logger.debug("[HTTP-SONDA] OPTIONS indisponível em %s:%s: %s", host_limpo, porta, exc_opt)
+            logger.debug("[HTTP-SONDA] OPTIONS indisponível em %s:%s: %s", host_limpo, porta_int, exc_opt)
 
     parsed = parsear_saida_http_cabecalhos(
         combinado,
-        porta=int(porta),
+        porta=porta_int,
         tls_ativo=usar_tls,
         origem_ferramenta="http_sonda",
     )
@@ -3301,14 +3462,48 @@ class ConectorInternoServidor:
             return False
 
     @staticmethod
-    def _sondar_banner_loopback_passivo(porta: int, timeout_s: float = 0.4) -> str:
+    def _sondar_banner_loopback_passivo(
+        porta: int,
+        timeout_s: float = 0.4,
+        *,
+        policy_engine: Optional[PolicyEngine] = None,
+        consumir_cota: bool = True,
+        ferramenta: str = "tcp_sonda",
+    ) -> str:
         """
         Leitura TCP estritamente passiva em `127.0.0.1:<porta>` (connect + recv(256),
-        zero bytes enviados, fechamento garantido em `finally`, zero ResourceWarning).
+        zero bytes enviados, fechamento garantido em `finally`, zero ResourceWarning),
+        governada em modo estritamente fail-closed pelo `PolicyEngine` (ADR-041).
         """
-        p_int = int(porta)
+        if policy_engine is None or not callable(getattr(policy_engine, "avaliar", None)):
+            raise PermissionError(
+                f"Sondagem passiva loopback vetada pelo PolicyEngine: {MOTIVO_POLICY_ENGINE_AUSENTE}"
+            )
+        if isinstance(porta, bool):
+            raise PermissionError(
+                f"Sondagem passiva loopback vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:ValueError"
+            )
+        try:
+            p_int = int(porta)
+        except (TypeError, ValueError) as exc_p:
+            raise PermissionError(
+                f"Sondagem passiva loopback vetada pelo PolicyEngine: {MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc_p).__name__}"
+            ) from exc_p
         if not (1 <= p_int <= 65535):
             return ""
+        permitido, motivo_pol, _ = avaliar_politica_fail_closed(
+            policy_engine,
+            alvo_recurso="127.0.0.1",
+            ferramenta=str(ferramenta or "tcp_sonda").strip() or "tcp_sonda",
+            porta=p_int,
+            modo="rede",
+            consumir_cota=bool(consumir_cota),
+            auditar_negacao=True,
+            acao_auditoria="SONDA_LOOPBACK_BLOQUEADA",
+            origem="ConectorInternoServidor._sondar_banner_loopback_passivo",
+        )
+        if not permitido:
+            raise PermissionError(f"Sondagem passiva loopback vetada pelo PolicyEngine: {motivo_pol}")
         to_eff = max(0.05, min(2.0, float(timeout_s)))
         sock: Optional[socket.socket] = None
         try:
@@ -3923,27 +4118,35 @@ class ConectorInternoServidor:
             ferr_sessao = "conector_interno"
             porta_sessao = None
 
-        if self.policy_engine is not None:
-            dec_sessao = self.policy_engine.avaliar(
-                alvo_recurso=alvo_sessao,
+        ok_sessao, motivo_sessao, _ = avaliar_politica_fail_closed(
+            self.policy_engine,
+            alvo_recurso=alvo_sessao,
+            ferramenta=ferr_sessao,
+            porta=porta_sessao,
+            modo="cli",
+            consumir_cota=False,
+            auditar_negacao=True,
+            acao_auditoria="COLETA_INTERNA_BLOQUEADA",
+            origem="ConectorInternoServidor.coletar_postura_interna",
+        )
+        if not ok_sessao:
+            raise PermissionError(f"Coleta interna vetada pelo PolicyEngine: {motivo_sessao}")
+        if cfg_validada is not None and alvo_canonico and alvo_canonico.strip() != cfg_validada.host:
+            ok_alvo, motivo_alvo, _ = avaliar_politica_fail_closed(
+                self.policy_engine,
+                alvo_recurso=alvo_canonico,
                 ferramenta=ferr_sessao,
                 porta=porta_sessao,
                 modo="cli",
-                consumir_cota=consumir_cota_sessao,
+                consumir_cota=False,
+                auditar_negacao=True,
+                acao_auditoria="COLETA_INTERNA_BLOQUEADA",
+                origem="ConectorInternoServidor.coletar_postura_interna:alvo",
             )
-            if not dec_sessao.permitido:
-                raise PermissionError(f"Coleta interna vetada pelo PolicyEngine: {dec_sessao.motivo}")
-            if cfg_validada is not None and alvo_canonico and alvo_canonico.strip() != cfg_validada.host:
-                dec_alvo = self.policy_engine.avaliar(
-                    alvo_recurso=alvo_canonico,
-                    ferramenta=ferr_sessao,
-                    modo="cli",
-                    consumir_cota=False,
+            if not ok_alvo:
+                raise PermissionError(
+                    f"Alvo '{alvo_canonico}' vetado pelo PolicyEngine: {motivo_alvo}"
                 )
-                if not dec_alvo.permitido:
-                    raise PermissionError(
-                        f"Alvo '{alvo_canonico}' vetado pelo PolicyEngine: {dec_alvo.motivo}"
-                    )
 
         eh_loopback_opt_in = bool(
             cfg_validada is None
@@ -3983,9 +4186,14 @@ class ConectorInternoServidor:
         erros_nao_fatais: List[str] = []
         status_curto: Optional[str] = None
         sucessos = 0
+        sondas_autorizadas_executadas = 0
+        sondas_bloqueadas_politica = 0
         ssh_perms_locais: List[str] = []
         ask_dir: Optional[str] = None
         env_ssh: Optional[Dict[str, str]] = None
+
+        if self.harness is None:
+            raise RuntimeError("TerminalToolHarness não inicializado no ConectorInternoServidor.")
 
         try:
             if cfg_validada is not None:
@@ -4044,24 +4252,32 @@ class ConectorInternoServidor:
                     "win32" if sys.platform == "win32" else "posix",
                 ):
                     continue
+                ok_sonda, motivo_sonda, dec_sonda = avaliar_politica_fail_closed(
+                    self.policy_engine,
+                    alvo_recurso=alvo_sessao,
+                    ferramenta=spec.argv[0],
+                    porta=porta_sessao,
+                    modo="cli",
+                    consumir_cota=False,
+                    auditar_negacao=True,
+                    acao_auditoria="SONDA_INTERNA_BLOQUEADA",
+                    origem=f"ConectorInternoServidor.coletar_postura_interna:{probe_id}",
+                )
+                if not ok_sonda:
+                    sondas_bloqueadas_politica += 1
+                    regra_txt = getattr(dec_sonda, "regra_aplicada", None) or motivo_sonda
+                    erros_nao_fatais.append(
+                        f"[POLICY-DENY] Sonda '{probe_id}' ({spec.argv[0]}) vetada pelo PolicyEngine "
+                        f"({regra_txt}): {motivo_sonda}."
+                    )
+                    continue
+
                 if cfg_validada is None and probe_id == "ssh_user_perms":
+                    sondas_autorizadas_executadas += 1
                     ssh_perms_locais = self._inspecionar_dir_ssh_local()
                     if ssh_perms_locais:
                         sucessos += 1
                     continue
-
-                if self.policy_engine is not None:
-                    dec_sonda = self.policy_engine.avaliar(
-                        alvo_recurso=alvo_sessao,
-                        ferramenta=spec.argv[0],
-                        modo="cli",
-                        consumir_cota=False,
-                    )
-                    if (not dec_sonda.permitido) and dec_sonda.efeito_aplicado == EfeitoPolitica.DENY:
-                        erros_nao_fatais.append(
-                            f"[POLICY-DENY] Sonda '{probe_id}' ({spec.argv[0]}) vetada por regra '{dec_sonda.regra_aplicada}'."
-                        )
-                        continue
 
                 if cfg_validada is not None:
                     argv_exec: Tuple[str, ...] = self.montar_argv_ssh(
@@ -4079,8 +4295,17 @@ class ConectorInternoServidor:
                     timeout_s=timeout_exec,
                     env_extra=env_ssh if cfg_validada is not None else None,
                     alvo_recurso=alvo_sessao,
-                    verificar_politica=False,
+                    porta=porta_sessao,
+                    consumir_cota=False,
                 )
+                if getattr(res, "bloqueado_por_politica", False):
+                    sondas_bloqueadas_politica += 1
+                    motivo_h = str(getattr(res, "motivo_politica", "") or res.stderr or "NEGADO_POR_POLITICA")
+                    erros_nao_fatais.append(
+                        f"[POLICY-DENY] Sonda '{probe_id}' ({argv_exec[0]}) vetada pelo harness: {motivo_h}."
+                    )
+                    continue
+                sondas_autorizadas_executadas += 1
                 saidas[probe_id] = res
 
                 if res.causa == CausaErroTerminal.SUCESSO and res.returncode == 0:
@@ -4161,10 +4386,22 @@ class ConectorInternoServidor:
                         cmd_exit,
                         timeout_s=2.0,
                         alvo_recurso=alvo_sessao,
-                        verificar_politica=False,
+                        porta=porta_sessao,
+                        consumir_cota=False,
                     )
                 except OSError as exc_exit:
                     logger.warning("[SSH-CTRL] Erro ao encerrar ControlMaster '%s': %s", ctrl_path, exc_exit)
+            if consumir_cota_sessao and sondas_autorizadas_executadas > 0:
+                avaliar_politica_fail_closed(
+                    self.policy_engine,
+                    alvo_recurso=alvo_sessao,
+                    ferramenta=ferr_sessao,
+                    porta=porta_sessao,
+                    modo="cli",
+                    consumir_cota=True,
+                    auditar_negacao=False,
+                    origem="ConectorInternoServidor.coletar_postura_interna:cota",
+                )
             if ctrl_dir is not None:
                 try:
                     shutil.rmtree(ctrl_dir)
@@ -4343,6 +4580,10 @@ class ConectorInternoServidor:
 
         if status_curto is not None:
             status_coleta = status_curto
+        elif sucessos == 0 and sondas_bloqueadas_politica > 0 and sondas_autorizadas_executadas == 0:
+            status_coleta = "PERMISSION_DENIED"
+        elif sucessos == 0 and sondas_bloqueadas_politica > 0 and not saidas:
+            status_coleta = "PERMISSION_DENIED"
         elif sucessos == 0:
             status_coleta = "INDISPONIVEL"
         elif erros_nao_fatais:

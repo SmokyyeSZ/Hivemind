@@ -92,7 +92,14 @@ try:
     )
     from Core.intelligence_gatherer import IntelligenceGatherer, SinaisCampoAlvo
     from Core.logger_operacional import LoggerOperacionalSessao
-    from Core.policy_engine import DecisaoPolitica, EfeitoPolitica, PolicyEngine
+    from Core.policy_engine import (
+        DecisaoPolitica,
+        EfeitoPolitica,
+        MOTIVO_ERRO_AVALIACAO_POLITICA,
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+        PolicyEngine,
+        avaliar_politica_fail_closed,
+    )
     from Core.telemetria_stream import NivelTelemetria
     from Core.terminal_harness import (
         CausaErroTerminal,
@@ -124,7 +131,14 @@ except ImportError:
     )
     from intelligence_gatherer import IntelligenceGatherer, SinaisCampoAlvo  # type: ignore
     from logger_operacional import LoggerOperacionalSessao  # type: ignore
-    from policy_engine import DecisaoPolitica, EfeitoPolitica, PolicyEngine  # type: ignore
+    from policy_engine import (  # type: ignore
+        DecisaoPolitica,
+        EfeitoPolitica,
+        MOTIVO_ERRO_AVALIACAO_POLITICA,
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+        PolicyEngine,
+        avaliar_politica_fail_closed,
+    )
     from telemetria_stream import NivelTelemetria  # type: ignore
     from terminal_harness import (  # type: ignore
         CausaErroTerminal,
@@ -4868,7 +4882,6 @@ class ProcessadorSoberanoMotherMind:
                             conteudo=conteudo_escritor,
                             modo=modo_escritor,
                             alvo_recurso=alvo_recurso,
-                            verificar_politica=True,
                         )
                         ok_lab = res_lab.causa == CausaErroTerminal.SUCESSO
                         return {
@@ -4912,7 +4925,6 @@ class ProcessadorSoberanoMotherMind:
                 conteudo=conteudo_escritor,
                 modo=modo_escritor,
                 alvo_recurso=alvo_recurso,
-                verificar_politica=True,
             )
 
         colonia_exec, colonia_temp = self._obter_colonia_para_execucao()
@@ -5988,16 +6000,35 @@ class ProcessadorSoberanoMotherMind:
             return ()
 
         policy = getattr(self.mother, "policy_engine", None)
+        self._ultimo_motivo_bloqueio_superficie = ""
+        if policy is None or not callable(getattr(policy, "avaliar", None)):
+            self._ultimo_motivo_bloqueio_superficie = MOTIVO_POLICY_ENGINE_AUSENTE
+            logger.warning(
+                "[CONSOLE-SOBERANO] Enriquecimento TLS/HTTP bloqueado (fail-closed): %s",
+                MOTIVO_POLICY_ENGINE_AUSENTE,
+            )
+            return (
+                f"[FASE EXTERNA] Enriquecimento TLS/HTTP bloqueado (fail-closed): {MOTIVO_POLICY_ENGINE_AUSENTE}",
+            )
+
         modo_web_norm = str(modo_web or MODO_WEB_COMPLETA).strip().upper()
         linhas_comp: List[str] = []
         inspecionados = 0
-        colonia_exec, colonia_temp = self._obter_colonia_para_execucao()
+        colonia_exec: Optional[OrquestradorColoniaViva] = None
+        colonia_temp = False
         try:
             for chave in sorted(mapa_endpoints_ext):
                 if inspecionados >= 8:
                     break
                 proto, porta = chave
                 if proto != "tcp":
+                    continue
+                if isinstance(porta, bool):
+                    mot_bool = f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:ValueError"
+                    self._ultimo_motivo_bloqueio_superficie = mot_bool
+                    linhas_comp.append(
+                        f"[FASE EXTERNA] Enriquecimento TLS/HTTP bloqueado tcp/{porta!r} (fail-closed): {mot_bool}"
+                    )
                     continue
                 ep = mapa_endpoints_ext[chave]
                 if str(getattr(ep, "estado_porta", "open") or "open").lower() == "filtered":
@@ -6017,16 +6048,26 @@ class ProcessadorSoberanoMotherMind:
                 if not eh_tls and not eh_http:
                     continue
 
-                permitido_tls = True
-                if eh_tls and not ep.detalhes_tls and policy is not None:
-                    dec_t = policy.avaliar(
+                permitido_tls = False
+                if eh_tls and not ep.detalhes_tls:
+                    ok_t, mot_t, _ = avaliar_politica_fail_closed(
+                        policy,
                         alvo_recurso=alvo_limpo,
                         ferramenta="tls_sonda",
                         porta=porta,
                         modo="rede",
                         consumir_cota=False,
+                        auditar_negacao=True,
+                        acao_auditoria="SUPERFICIE_TLS_BLOQUEADA",
+                        origem="console_soberano._enriquecer_superficie_externa_tls_http",
                     )
-                    permitido_tls = bool(dec_t.permitido)
+                    permitido_tls = ok_t
+                    if not ok_t:
+                        self._ultimo_motivo_bloqueio_superficie = mot_t
+                        if mot_t.startswith((MOTIVO_POLICY_ENGINE_AUSENTE, MOTIVO_ERRO_AVALIACAO_POLITICA)):
+                            linhas_comp.append(
+                                f"[FASE EXTERNA] Enriquecimento TLS bloqueado tcp/{porta} (fail-closed): {mot_t}"
+                            )
 
                 ja_tem_http_auditado = ep.origem_ferramenta in ("curl", "http_sonda") or (
                     ep.origem_ferramenta == "tcp_sonda"
@@ -6035,16 +6076,32 @@ class ProcessadorSoberanoMotherMind:
                         or "http/" in ban_low
                     )
                 )
-                permitido_http = True
-                if eh_http and policy is not None:
-                    dec_h = policy.avaliar(
+                permitido_http = False
+                if eh_http:
+                    ok_h, mot_h, _ = avaliar_politica_fail_closed(
+                        policy,
                         alvo_recurso=alvo_limpo,
                         ferramenta="http_sonda",
                         porta=porta,
                         modo="rede",
                         consumir_cota=False,
+                        auditar_negacao=True,
+                        acao_auditoria="SUPERFICIE_HTTP_BLOQUEADA",
+                        origem="console_soberano._enriquecer_superficie_externa_tls_http",
                     )
-                    permitido_http = bool(dec_h.permitido)
+                    permitido_http = ok_h
+                    if not ok_h:
+                        self._ultimo_motivo_bloqueio_superficie = mot_h
+                        if mot_h.startswith((MOTIVO_POLICY_ENGINE_AUSENTE, MOTIVO_ERRO_AVALIACAO_POLITICA)):
+                            linhas_comp.append(
+                                f"[FASE EXTERNA] Enriquecimento HTTP bloqueado tcp/{porta} (fail-closed): {mot_h}"
+                            )
+
+                if not permitido_tls and not permitido_http:
+                    continue
+
+                if colonia_exec is None:
+                    colonia_exec, colonia_temp = self._obter_colonia_para_execucao()
 
                 chave_web = f"{alvo_limpo}:{int(porta)}"
                 coord_web = getattr(self.mother, "coordenador_triade", None)
@@ -6077,7 +6134,23 @@ class ProcessadorSoberanoMotherMind:
                     tentou_tls = False
                     if eh_tls and not ep_corrente.detalhes_tls and permitido_tls:
                         tentou_tls = True
-                        ep_tls_l = inspecionar_tls_alvo(alvo_limpo, porta=porta, timeout_s=1.5)
+                        try:
+                            ep_tls_l = inspecionar_tls_alvo(
+                                alvo_limpo,
+                                porta=porta,
+                                timeout_s=1.5,
+                                policy_engine=policy,
+                                consumir_cota=True,
+                            )
+                        except PermissionError as exc_tls_pol:
+                            self._ultimo_motivo_bloqueio_superficie = str(exc_tls_pol)
+                            logger.debug(
+                                "[CONSOLE-SOBERANO] Inspeção TLS vetada em %s:%s: %s",
+                                alvo_limpo,
+                                porta,
+                                exc_tls_pol,
+                            )
+                            ep_tls_l = None
                         if ep_tls_l is not None:
                             ep_corrente = self._mesclar_endpoint_externo(ep_corrente, ep_tls_l)
 
@@ -6088,12 +6161,24 @@ class ProcessadorSoberanoMotherMind:
                     )
 
                     if eh_http and permitido_http and not ja_tem_http_auditado:
-                        ep_http_l = inspecionar_http_cabecalhos_alvo(
-                            alvo_limpo,
-                            porta=porta,
-                            timeout_s=1.5,
-                            usar_tls=usar_tls_eff,
-                        )
+                        try:
+                            ep_http_l = inspecionar_http_cabecalhos_alvo(
+                                alvo_limpo,
+                                porta=porta,
+                                timeout_s=1.5,
+                                usar_tls=usar_tls_eff,
+                                policy_engine=policy,
+                                consumir_cota=True,
+                            )
+                        except PermissionError as exc_http_pol:
+                            self._ultimo_motivo_bloqueio_superficie = str(exc_http_pol)
+                            logger.debug(
+                                "[CONSOLE-SOBERANO] Inspeção HTTP vetada em %s:%s: %s",
+                                alvo_limpo,
+                                porta,
+                                exc_http_pol,
+                            )
+                            ep_http_l = None
                         if ep_http_l is not None:
                             ep_corrente = self._mesclar_endpoint_externo(ep_corrente, ep_http_l)
 
@@ -6703,7 +6788,6 @@ class ProcessadorSoberanoMotherMind:
                             conteudo=_txt,
                             modo=_m,
                             alvo_recurso=_al,
-                            verificar_politica=True,
                         )
                         ok_l = res_l.causa == CausaErroTerminal.SUCESSO
                         return {
@@ -9758,18 +9842,22 @@ class ProcessadorSoberanoMotherMind:
                     if str(getattr(ach_lb, "proto", "tcp") or "tcp").lower() != "tcp" or p_lb < 1024 or p_lb in portas_lb_vistas:
                         continue
                     portas_lb_vistas.add(p_lb)
-                    if pe_lb is not None:
-                        dec_lb = pe_lb.avaliar(
-                            alvo_recurso="127.0.0.1",
-                            ferramenta="tcp_sonda",
-                            porta=p_lb,
-                            modo="rede",
-                            consumir_cota=False,
+                    if pe_lb is None or not callable(getattr(pe_lb, "avaliar", None)):
+                        evidencias_linhas.append(
+                            f"[LOOPBACK-BANNER] Sondagem passiva bloqueada (fail-closed): {MOTIVO_POLICY_ENGINE_AUSENTE}"
                         )
-                        if not dec_lb.permitido:
-                            continue
+                        break
+                    try:
+                        banner_lb = ConectorInternoServidor._sondar_banner_loopback_passivo(
+                            p_lb,
+                            timeout_s=0.25,
+                            policy_engine=pe_lb,
+                            consumir_cota=True,
+                        )
+                    except PermissionError as exc_lb_pol:
+                        logger.debug("[LOOPBACK-BANNER] Sondagem em 127.0.0.1:%d vetada: %s", p_lb, exc_lb_pol)
+                        continue
                     sondados_lb += 1
-                    banner_lb = ConectorInternoServidor._sondar_banner_loopback_passivo(p_lb, timeout_s=0.25)
                     if banner_lb:
                         banners_lb_capturados[p_lb] = banner_lb
                         evidencias_linhas.append(f"[LOOPBACK-BANNER] 127.0.0.1:{p_lb} -> {banner_lb}")

@@ -31,7 +31,7 @@ from Core.context_builder import ContextBuilder  # noqa: E402
 from Core.escudo_simplex import DominioOperacional  # noqa: E402
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM  # noqa: E402
 from Core.ollama_adapter import OllamaAdapter  # noqa: E402
-from Core.policy_engine import EfeitoPolitica  # noqa: E402
+from Core.policy_engine import EfeitoPolitica, PolicyEngine  # noqa: E402
 from Core.skill_registry import SkillRegistry  # noqa: E402
 from Core.sqlite_gateway import GerenciadorSQLiteWAL  # noqa: E402
 from Core.telemetria_stream import TelemetriaStream  # noqa: E402
@@ -902,7 +902,14 @@ class TestAuditoriaFixesCicloAtual(unittest.TestCase):
 
             # 5. TerminalToolHarness POSIX respeita timeout_s após EOF dos pipes sem falso timeout de 1s
             if sys.platform != "win32":
-                harness = TerminalToolHarness(db_gateway=gw)
+                pe_eof = PolicyEngine(gw)
+                pe_eof.criar_regra(
+                    nome="allow_python_eof_local",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("local",),
+                    ferramentas=(os.path.basename(sys.executable),),
+                )
+                harness = TerminalToolHarness(db_gateway=gw, policy_engine=pe_eof)
                 res_ok_eof = harness.executar_comando(
                     [
                         sys.executable,
@@ -911,7 +918,6 @@ class TestAuditoriaFixesCicloAtual(unittest.TestCase):
                     ],
                     timeout_s=4.0,
                     alvo_recurso="local",
-                    verificar_politica=False,
                 )
                 self.assertFalse(res_ok_eof.timed_out)
                 self.assertEqual(res_ok_eof.causa, CausaErroTerminal.SUCESSO)
@@ -925,7 +931,6 @@ class TestAuditoriaFixesCicloAtual(unittest.TestCase):
                     ],
                     timeout_s=0.5,
                     alvo_recurso="local",
-                    verificar_politica=False,
                 )
                 self.assertTrue(res_to.timed_out)
                 self.assertEqual(res_to.causa, CausaErroTerminal.TIMEOUT_OR_STALL)

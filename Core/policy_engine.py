@@ -881,6 +881,8 @@ class PolicyEngine:
         - Havendo `ALLOW` ativo sem match -> default-deny (`FORA_DO_ESCOPO_ALLOW_ATIVO`);
         - Com `consumir_cota=False` executa dry-run sem debitar janelas de rate limit.
         """
+        if isinstance(porta, bool):
+            raise ValueError(f"Porta inválida (bool não aceito como porta): {porta!r}")
         cfg, regras_ativas = self._carregar_estado_pdp()
         agora_ts = time.monotonic() if agora_monotonic is None else float(agora_monotonic)
         total_ativas = len(regras_ativas)
@@ -1046,3 +1048,86 @@ class PolicyEngine:
             politica_hash=p_hash,
             total_regras_ativas=total_ativas,
         )
+
+
+def avaliar_politica_fail_closed(
+    policy_engine: Optional[Any],
+    *,
+    alvo_recurso: str,
+    ferramenta: str = "*",
+    porta: Optional[int] = None,
+    modo: str = "cli",
+    consumir_cota: bool = True,
+    auditar_negacao: bool = True,
+    acao_auditoria: str = "POLITICA_EXECUCAO_BLOQUEADA",
+    origem: str = "",
+) -> Tuple[bool, str, Optional[Any]]:
+    """
+    Avaliador PDP estritamente fail-closed compartilhado entre fronteiras de execução (ADR-040/ADR-041).
+
+    Contrato:
+    - Nega imediatamente com `MOTIVO_POLICY_ENGINE_AUSENTE` se `policy_engine is None` ou sem `.avaliar` chamável.
+    - Rejeita `isinstance(porta, bool)` e exceções reais do PDP com `MOTIVO_ERRO_AVALIACAO_POLITICA:<TipoExcecao>`.
+    - Exige `getattr(dec, "permitido", False) is True` e `efeito_aplicado != "DENY"`.
+    - Audita bloqueios em `policy_audit_log` quando houver `PolicyEngine` ativo e `auditar_negacao=True`.
+    """
+    if policy_engine is None:
+        return False, MOTIVO_POLICY_ENGINE_AUSENTE, None
+    avaliar_fn = getattr(policy_engine, "avaliar", None)
+    if not callable(avaliar_fn):
+        return False, MOTIVO_POLICY_ENGINE_AUSENTE, None
+
+    alvo_norm = str(alvo_recurso or "").strip() or "local"
+    ferr_norm = str(ferramenta or "*").strip() or "*"
+    try:
+        if isinstance(porta, bool):
+            raise ValueError(f"Porta inválida (bool): {porta!r}")
+        porta_eff: Optional[int] = int(porta) if porta is not None else None
+        dec = avaliar_fn(
+            alvo_recurso=alvo_norm,
+            ferramenta=ferr_norm,
+            porta=porta_eff,
+            modo=str(modo or "cli").strip() or "cli",
+            consumir_cota=bool(consumir_cota),
+        )
+    except Exception as exc:
+        logger.warning(
+            "[POLICY-FAIL-CLOSED] Falha ao avaliar PolicyEngine em %s: %s",
+            origem or "fronteira",
+            exc,
+        )
+        return False, f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:{type(exc).__name__}", None
+
+    if dec is None:
+        return False, "NEGADO_POR_POLITICA", None
+
+    efeito_raw = getattr(dec, "efeito_aplicado", getattr(dec, "efeito", None))
+    efeito_str = str(getattr(efeito_raw, "value", efeito_raw or "")).strip().upper()
+    permitido = getattr(dec, "permitido", False) is True and efeito_str != "DENY"
+    if not permitido:
+        motivo = str(getattr(dec, "motivo", "") or "NEGADO_POR_POLITICA")
+        reg_aud = getattr(policy_engine, "registrar_evento_auditoria", None)
+        if auditar_negacao and callable(reg_aud):
+            try:
+                reg_aud(
+                    str(acao_auditoria or "POLITICA_EXECUCAO_BLOQUEADA"),
+                    {
+                        "alvo": alvo_norm,
+                        "porta": porta_eff,
+                        "ferramenta": ferr_norm,
+                        "modo": str(modo or "cli").strip() or "cli",
+                        "motivo": motivo,
+                        "regra": getattr(dec, "regra_aplicada", None),
+                        "origem": str(origem or ""),
+                    },
+                )
+            except Exception as exc_aud:
+                logger.debug(
+                    "[POLICY-FAIL-CLOSED] Falha ao gravar auditoria de bloqueio em %s: %s",
+                    origem or "fronteira",
+                    exc_aud,
+                )
+        return False, motivo, dec
+
+    return True, str(getattr(dec, "motivo", "") or "PERMITIDO"), dec
+

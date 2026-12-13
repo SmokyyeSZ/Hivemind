@@ -9,8 +9,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from .rede_micelial_tcp import ClienteSporeTCP
 
 try:
+    from Core.policy_engine import avaliar_politica_fail_closed
     from Core.terminal_harness import TerminalToolHarness
 except ImportError:
+    from policy_engine import avaliar_politica_fail_closed  # type: ignore
     from terminal_harness import TerminalToolHarness  # type: ignore
 
 
@@ -71,28 +73,55 @@ class OrquestradorAprendizadoCLI:
         self.policy_engine = policy_engine
         self.harness = harness or TerminalToolHarness(policy_engine=policy_engine)
 
-    def validar_escopo_seguranca(self, host_alvo: str, ferramenta: str = "*") -> None:
+    def validar_escopo_seguranca(
+        self,
+        host_alvo: str,
+        ferramenta: str = "*",
+        porta: Optional[int] = None,
+        consumir_cota: bool = False,
+    ) -> None:
         """
-        Avalia escopo exclusivamente via `PolicyEngine` configurável quando acoplado.
-        Sem `PolicyEngine` ou com 0 regras ativas, nenhuma trava hardcoded bloqueia o operador.
+        Avalia escopo de forma estritamente fail-closed via `PolicyEngine` (ADR-041).
         """
         if not host_alvo or any(c in str(host_alvo) for c in ("\x00", "\n", "\r")):
             raise ValueError(f"Alvo inválido: {host_alvo!r}")
-        if self.policy_engine is not None:
-            dec = self.policy_engine.avaliar(alvo_recurso=host_alvo, ferramenta=ferramenta, modo="cli")
-            if not dec.permitido:
-                raise PermissionError(
-                    f"Escopo bloqueado pelo PolicyEngine ({dec.regra_aplicada or 'PDP'}): {dec.motivo}"
-                )
+        permitido, motivo, dec = avaliar_politica_fail_closed(
+            self.policy_engine,
+            alvo_recurso=host_alvo,
+            ferramenta=ferramenta,
+            porta=porta,
+            modo="cli",
+            consumir_cota=bool(consumir_cota),
+            auditar_negacao=True,
+            acao_auditoria="APRENDIZADO_CLI_BLOQUEADO",
+            origem="OrquestradorAprendizadoCLI.validar_escopo_seguranca",
+        )
+        if not permitido:
+            regra_txt = getattr(dec, "regra_aplicada", None) or "PDP"
+            raise PermissionError(
+                f"Escopo bloqueado pelo PolicyEngine ({regra_txt}): {motivo}"
+            )
 
-    def _executar_subprocesso_real(self, cmd: List[str], timeout: float = 5.0) -> Tuple[int, str, str]:
+    def _executar_subprocesso_real(
+        self,
+        cmd: List[str],
+        timeout: float = 5.0,
+        *,
+        alvo_recurso: str = "local",
+        porta: Optional[int] = None,
+        consumir_cota: bool = False,
+    ) -> Tuple[int, str, str]:
         raiz_projeto = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         res = self.harness.executar_comando(
             cmd,
             timeout_s=timeout,
             cwd=raiz_projeto,
-            verificar_politica=False,
+            alvo_recurso=alvo_recurso,
+            porta=porta,
+            consumir_cota=bool(consumir_cota),
         )
+        if getattr(res, "bloqueado_por_politica", False):
+            raise PermissionError(res.stderr or f"Execução vetada pelo PolicyEngine: {res.motivo_politica}")
         rc = res.returncode if res.returncode is not None else -1
         return rc, res.stdout.strip(), res.stderr.strip()
 
@@ -145,7 +174,13 @@ class OrquestradorAprendizadoCLI:
         Executa o ciclo fechado (Action -> Terminal Output -> Error Parsing -> Help Introspection -> Retry).
         Inclui a Trava Epistêmica da Regra 4 e valida políticas de saída (`exigir_json` opcional).
         """
-        self.validar_escopo_seguranca(host_alvo, ferramenta=os.path.basename(comando_base[0]) if comando_base else "*")
+        ferr_base = os.path.basename(comando_base[0]) if comando_base else "*"
+        self.validar_escopo_seguranca(
+            host_alvo,
+            ferramenta=ferr_base,
+            porta=porta_alvo,
+            consumir_cota=False,
+        )
         chave_ferramenta = " ".join(comando_base)
         memoria = ConhecimentoFerramentaCLI(nome_binario=chave_ferramenta)
         self.base_conhecimento[chave_ferramenta] = memoria
@@ -155,7 +190,12 @@ class OrquestradorAprendizadoCLI:
 
         for tentativa in range(1, max_tentativas + 1):
             cmd_completo = comando_base + argumentos_atuais
-            retcode, out, err = self._executar_subprocesso_real(cmd_completo)
+            retcode, out, err = self._executar_subprocesso_real(
+                cmd_completo,
+                alvo_recurso=host_alvo,
+                porta=porta_alvo,
+                consumir_cota=False,
+            )
 
             if retcode == 0:
                 if exigir_json:
@@ -195,7 +235,12 @@ class OrquestradorAprendizadoCLI:
 
             # 2. Se a Yuki ainda não conhece a gramática da ferramenta, ela mesma roda `--help`!
             if not memoria.flags_descobertas:
-                _, help_out, help_err = self._executar_subprocesso_real(comando_base + ["--help"])
+                _, help_out, help_err = self._executar_subprocesso_real(
+                    comando_base + ["--help"],
+                    alvo_recurso=host_alvo,
+                    porta=porta_alvo,
+                    consumir_cota=False,
+                )
                 texto_manual = help_out or help_err
                 flags_ok, escolhas_ok = self._parsear_gramatica_help(texto_manual)
                 memoria.flags_descobertas = flags_ok
@@ -277,6 +322,16 @@ class OrquestradorAprendizadoCLI:
                 acao_humana_requerida="Revisar binário CLI ou fornecer documentação complementar à Yuki.",
             )
 
+        avaliar_politica_fail_closed(
+            self.policy_engine,
+            alvo_recurso=host_alvo,
+            ferramenta=ferr_base,
+            porta=porta_alvo,
+            modo="cli",
+            consumir_cota=True,
+            auditar_negacao=False,
+            origem="OrquestradorAprendizadoCLI.aprender_ferramenta_por_tentativa_e_erro:cota",
+        )
         return memoria, historico
 
     def executar_pipeline_encadeado_cli(

@@ -1,7 +1,12 @@
+import os
 import random
+import shutil
 import sys
+import tempfile
 import unittest
 
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from mother import MotherMind
 from Spores import (
     CategoriaIntel,
@@ -412,8 +417,18 @@ class TestHivemindColonia(unittest.TestCase):
         import sys
 
         srv = NoServidorTCP(hostname="SRV-CLI-TEST")
+        tmp_pol = tempfile.mkdtemp(prefix="hm_cli_pol_")
+        gw_pol = GerenciadorSQLiteWAL(os.path.join(tmp_pol, "pol.db"))
         try:
-            orq = OrquestradorAprendizadoCLI()
+            pe_pol = PolicyEngine(gw_pol)
+            pe_pol.criar_regra(
+                nome="allow_python_cli_learn_loopback",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=(srv.host,),
+                portas=(srv.porta,),
+                ferramentas=(os.path.basename(sys.executable),),
+            )
+            orq = OrquestradorAprendizadoCLI(policy_engine=pe_pol)
             cmd_base = [sys.executable, "-m", "Spores.motor_aprendizado_cli"]
             memoria, historico = orq.aprender_ferramenta_por_tentativa_e_erro(
                 comando_base=cmd_base,
@@ -429,6 +444,8 @@ class TestHivemindColonia(unittest.TestCase):
             self.assertIsNotNone(memoria.sintaxe_dominada)
             self.assertIn("SRV-CLI-TEST", historico[-1].stdout)
         finally:
+            gw_pol.fechar()
+            shutil.rmtree(tmp_pol, ignore_errors=True)
             srv.encerrar()
 
     @unittest.skipUnless(sys.platform == "win32", "Requer Windows x64 e validação W^X R-X na MMU Win32")
@@ -441,8 +458,18 @@ class TestHivemindColonia(unittest.TestCase):
            a Yuki recusa-se a inventar um falso sucesso, interrompe o processo e emite `RelatorioImpasseRegra4`.
         """
         srv = NoServidorTCP(hostname="SRV-PIPELINE-R4", protocolo_nativo="HTTPS-TLS1.3")
+        tmp_pol = tempfile.mkdtemp(prefix="hm_pipe_pol_")
+        gw_pol = GerenciadorSQLiteWAL(os.path.join(tmp_pol, "pol.db"))
         try:
-            orq = OrquestradorAprendizadoCLI()
+            pe_pol = PolicyEngine(gw_pol)
+            pe_pol.criar_regra(
+                nome="allow_python_pipeline_loopback",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=(srv.host,),
+                portas=(srv.porta,),
+                ferramentas=(os.path.basename(sys.executable),),
+            )
+            orq = OrquestradorAprendizadoCLI(policy_engine=pe_pol)
             # 1. Pipeline válido (Etapa 1 -> Etapa 2)
             res_ok = orq.executar_pipeline_encadeado_cli(srv.host, srv.porta)
             self.assertTrue(res_ok["sucesso_pipeline"])
@@ -463,6 +490,8 @@ class TestHivemindColonia(unittest.TestCase):
             self.assertIn("QUANTUM-TLS-99", relatorio_r4.causa_raiz)
             self.assertIn("Kauan", relatorio_r4.acao_humana_requerida)
         finally:
+            gw_pol.fechar()
+            shutil.rmtree(tmp_pol, ignore_errors=True)
             srv.encerrar()
 
     def test_mothermind_soberana_autorecodificacao_ast_cura_yuki_e_multicolumn(self) -> None:
@@ -503,8 +532,18 @@ class TestHivemindColonia(unittest.TestCase):
 
         # 3. Resolução autônoma de Impasse da Regra 4 via AST
         srv = NoServidorTCP(hostname="SRV-MOTHER-AST", protocolo_nativo="QUANTUM-TLS-99")
+        tmp_pol_ast = tempfile.mkdtemp(prefix="hm_ast_pol_")
+        gw_pol_ast = GerenciadorSQLiteWAL(os.path.join(tmp_pol_ast, "pol.db"))
         try:
-            orq = OrquestradorAprendizadoCLI()
+            pe_ast = PolicyEngine(gw_pol_ast)
+            pe_ast.criar_regra(
+                nome="allow_python_ast_loopback",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=(srv.host,),
+                portas=(srv.porta,),
+                ferramentas=(os.path.basename(sys.executable),),
+            )
+            orq = OrquestradorAprendizadoCLI(policy_engine=pe_ast)
             impasse = orq.executar_pipeline_encadeado_cli(srv.host, srv.porta)
             self.assertFalse(impasse["sucesso_pipeline"])
             rel_r4 = impasse["relatorio_regra_4"]
@@ -528,6 +567,8 @@ class TestHivemindColonia(unittest.TestCase):
                 self.assertEqual(aud_dest["status_compliance"], "REPROVADO")
         finally:
             os.environ.pop("HIVEMIND_MOTHER_AST_CHOICES", None)
+            gw_pol_ast.fechar()
+            shutil.rmtree(tmp_pol_ast, ignore_errors=True)
             srv.encerrar()
 
         # 4. Rede Multi-Colônias sincronizada pela MotherMind

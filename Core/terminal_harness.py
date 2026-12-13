@@ -41,16 +41,36 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
-    from Core.policy_engine import PolicyEngine
+    from Core.policy_engine import (
+        MOTIVO_ERRO_AVALIACAO_POLITICA,
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+        PolicyEngine,
+        avaliar_politica_fail_closed,
+    )
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
 except ImportError:
     from epigenetica_updater import ClassificacaoCausaEpigenetica  # type: ignore
-    from policy_engine import PolicyEngine  # type: ignore
+    from policy_engine import (  # type: ignore
+        MOTIVO_ERRO_AVALIACAO_POLITICA,
+        MOTIVO_POLICY_ENGINE_AUSENTE,
+        PolicyEngine,
+        avaliar_politica_fail_closed,
+    )
     from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
 
 logger = logging.getLogger("Hivemind.TerminalHarness")
 
 _METACARACTERES_INJECTION = ("\x00", "\r", "\n", ";", "&&", "||", "|", "`", "$(", ">", "<")
+
+_FLAGS_INTROSPECCAO_LOCAL_PERMITIDAS: frozenset[Tuple[str, ...]] = frozenset({
+    ("--help",),
+    ("-h",),
+    ("--help", "all"),
+    ("--version",),
+    ("-V",),
+})
+_RE_SUBCOMANDO_INTROSPECCAO = re.compile(r"^[a-z][a-z0-9_-]{1,20}$")
+_RE_MODULO_PYTHON_SEGURO = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
 if sys.version_info >= (3, 11):
     _RE_SUFIXO_CURTO_NUMERICO = re.compile(
@@ -106,6 +126,8 @@ class ResultadoExecucaoTerminal:
     classe_epigenetica: ClassificacaoCausaEpigenetica
     flags_invalidas_detectadas: Tuple[str, ...]
     arvore_encerrada_limpa: bool
+    bloqueado_por_politica: bool = False
+    motivo_politica: str = ""
 
 
 @dataclass(frozen=True)
@@ -1033,38 +1055,15 @@ class TerminalToolHarness:
                     except OSError as exc:
                         logger.debug("Falha ao fechar pipe POSIX do processo filho: %s", exc)
 
-    def executar_comando(
+    def _executar_subprocesso_controlado(
         self,
-        argv: Sequence[str],
-        timeout_s: float = 15.0,
-        cwd: Optional[str] = None,
-        env_extra: Optional[Mapping[str, str]] = None,
-        alvo_recurso: str = "local",
-        verificar_politica: bool = True,
+        binario_orig: str,
+        argv_str: Sequence[str],
+        timeout_s: float,
+        cwd: Optional[str],
+        env_sanitizado: Optional[Mapping[str, str]],
     ) -> ResultadoExecucaoTerminal:
-        """
-        Executa `argv` de forma segura (`shell=False`) sob JobObject (Win32) ou
-        sessão + `os.killpg` + `EpollSelector` (Linux/POSIX), avaliando Política antes.
-        """
-        if not isinstance(argv, (list, tuple)) or not argv:
-            raise ValueError("argv deve ser lista ou tupla não-vazia.")
-
-        env_sanitizado = self._sanitizar_env_extra(env_extra)
-        argv_str = [str(a) for a in argv]
-        binario_orig = argv_str[0]
-
-        if verificar_politica and self.policy_engine is not None:
-            nome_tool = os.path.basename(binario_orig)
-            dec = self.policy_engine.avaliar(
-                alvo_recurso=alvo_recurso,
-                ferramenta=nome_tool,
-                modo="cli",
-            )
-            if not dec.permitido:
-                raise PermissionError(f"Execução vetada pelo PolicyEngine: {dec.motivo}")
-            if getattr(dec, "regra_aplicada", None) is not None and dec.timeout_efetivo_s > 0:
-                timeout_s = min(float(timeout_s), float(dec.timeout_efetivo_s))
-
+        """Executa processo filho com resolução de binário, JobObject/killpg e classificação causal."""
         bin_resolvido = self._resolver_executavel(binario_orig)
         if bin_resolvido is None:
             causa, classe, flags_inv = self.classificar_resultado(
@@ -1084,7 +1083,7 @@ class TerminalToolHarness:
                 arvore_encerrada_limpa=True,
             )
 
-        argv_efetivo = [bin_resolvido] + argv_str[1:]
+        argv_efetivo = [bin_resolvido] + list(argv_str[1:])
         t0 = time.perf_counter()
         exc_capturada: Optional[BaseException] = None
         rc: Optional[int] = None
@@ -1123,6 +1122,166 @@ class TerminalToolHarness:
             classe_epigenetica=classe,
             flags_invalidas_detectadas=flags_inv,
             arvore_encerrada_limpa=arvore_limpa,
+        )
+
+    def _executar_introspeccao_local_segura(
+        self,
+        binario: str,
+        flags_ajuda: Sequence[str] = ("--help",),
+        *,
+        subcomando: Optional[str] = None,
+        prefixo_args: Sequence[str] = (),
+        timeout_s: float = 5.0,
+        cwd: Optional[str] = None,
+    ) -> ResultadoExecucaoTerminal:
+        """
+        Introspecção estritamente local de documentação/versão de binário (`--help`, `-h`,
+        `--help all`, `--version`, `-V`), isolada da execução operacional.
+
+        Invariantes de segurança (ADR-041):
+        - Nunca aceita argumentos arbitrários, alvos de rede, redirecionamentos ou escrita em disco;
+        - Rejeita qualquer flag fora de `_FLAGS_INTROSPECCAO_LOCAL_PERMITIDAS`;
+        - Rejeita subcomandos fora de `^[a-z][a-z0-9_-]{1,20}$`;
+        - Aceita `prefixo_args` apenas para entrypoints locais Python (`-m <modulo>` ou `<script_local>`),
+          nunca `-c` nem alvos operacionais.
+        """
+        bin_limpo = str(binario or "").strip()
+        if not bin_limpo or any(m in bin_limpo for m in _METACARACTERES_INJECTION):
+            raise ValueError(f"Binário inválido para introspecção local segura: {binario!r}")
+
+        if isinstance(flags_ajuda, (str, bytes)):
+            raise ValueError("flags_ajuda deve ser uma sequência de flags de ajuda permitidas.")
+        flags_norm = tuple(str(f).strip() for f in flags_ajuda if str(f).strip())
+        if flags_norm not in _FLAGS_INTROSPECCAO_LOCAL_PERMITIDAS:
+            raise ValueError(
+                f"Flags de introspecção não permitidas ({flags_norm!r}); "
+                f"permitidas: {sorted(_FLAGS_INTROSPECCAO_LOCAL_PERMITIDAS)}."
+            )
+
+        subcmd_args: List[str] = []
+        if subcomando is not None:
+            sc_limpo = str(subcomando).strip()
+            if (
+                not sc_limpo
+                or any(m in sc_limpo for m in _METACARACTERES_INJECTION)
+                or _RE_SUBCOMANDO_INTROSPECCAO.fullmatch(sc_limpo) is None
+            ):
+                raise ValueError(f"Subcomando inválido para introspecção local segura: {subcomando!r}")
+            if flags_norm not in (("--help",), ("-h",)):
+                raise ValueError(
+                    f"Introspecção de subcomando '{sc_limpo}' aceita apenas --help ou -h (recebido {flags_norm!r})."
+                )
+            subcmd_args.append(sc_limpo)
+
+        pref_norm: List[str] = []
+        if prefixo_args:
+            if isinstance(prefixo_args, (str, bytes)):
+                raise ValueError("prefixo_args deve ser sequência de argumentos locais seguros.")
+            pref_bruto = [str(x).strip() for x in prefixo_args if str(x).strip()]
+            for item in pref_bruto:
+                if any(m in item for m in _METACARACTERES_INJECTION):
+                    raise ValueError(f"Metacaractere proibido em prefixo_args de introspecção: {item!r}")
+            stem_bin = Path(bin_limpo).stem.lower()
+            eh_python = stem_bin.startswith("python") or stem_bin.startswith("pypy")
+            if (
+                eh_python
+                and len(pref_bruto) == 2
+                and pref_bruto[0] == "-m"
+                and _RE_MODULO_PYTHON_SEGURO.fullmatch(pref_bruto[1]) is not None
+            ):
+                pref_norm = pref_bruto
+            elif (
+                eh_python
+                and len(pref_bruto) == 1
+                and not pref_bruto[0].startswith("-")
+                and "://" not in pref_bruto[0]
+                and os.path.isfile(pref_bruto[0])
+            ):
+                pref_norm = pref_bruto
+            else:
+                raise ValueError(
+                    f"prefixo_args não permitido em introspecção local segura para '{bin_limpo}': {pref_bruto!r}"
+                )
+
+        argv_intro = [bin_limpo] + pref_norm + subcmd_args + list(flags_norm)
+        timeout_eff = max(0.2, min(10.0, float(timeout_s)))
+        return self._executar_subprocesso_controlado(
+            binario_orig=bin_limpo,
+            argv_str=argv_intro,
+            timeout_s=timeout_eff,
+            cwd=cwd,
+            env_sanitizado=None,
+        )
+
+    def executar_comando(
+        self,
+        argv: Sequence[str],
+        timeout_s: float = 15.0,
+        cwd: Optional[str] = None,
+        env_extra: Optional[Mapping[str, str]] = None,
+        alvo_recurso: str = "local",
+        porta: Optional[int] = None,
+        consumir_cota: bool = True,
+        ferramenta_politica: Optional[str] = None,
+        modo_politica: str = "cli",
+    ) -> ResultadoExecucaoTerminal:
+        """
+        Executa `argv` de forma segura (`shell=False`) sob JobObject (Win32) ou
+        sessão + `os.killpg` + `EpollSelector` (Linux/POSIX), aplicando governança
+        estritamente fail-closed via `PolicyEngine` antes de qualquer spawn (ADR-041).
+        """
+        if not isinstance(argv, (list, tuple)) or not argv:
+            raise ValueError("argv deve ser lista ou tupla não-vazia.")
+
+        env_sanitizado = self._sanitizar_env_extra(env_extra)
+        argv_str = [str(a) for a in argv]
+        binario_orig = argv_str[0]
+        nome_tool = str(ferramenta_politica or "").strip() or os.path.basename(binario_orig)
+        alvo_norm = str(alvo_recurso or "local").strip() or "local"
+
+        permitido, motivo_pol, dec = avaliar_politica_fail_closed(
+            self.policy_engine,
+            alvo_recurso=alvo_norm,
+            ferramenta=nome_tool,
+            porta=porta,
+            modo=str(modo_politica or "cli").strip() or "cli",
+            consumir_cota=bool(consumir_cota),
+            auditar_negacao=True,
+            acao_auditoria="TERMINAL_HARNESS_BLOQUEADO",
+            origem="TerminalToolHarness.executar_comando",
+        )
+        if not permitido:
+            return ResultadoExecucaoTerminal(
+                comando=tuple(argv_str),
+                binario=binario_orig,
+                returncode=1,
+                stdout="",
+                stderr=f"[POLICY-VETO] Execução de '{nome_tool}' vetada pelo PolicyEngine: {motivo_pol}",
+                duracao_ms=0.0,
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+                bloqueado_por_politica=True,
+                motivo_politica=motivo_pol,
+            )
+
+        if dec is not None and getattr(dec, "regra_aplicada", None) is not None:
+            raw_to = getattr(dec, "timeout_efetivo_s", 0.0)
+            try:
+                to_dec = float(raw_to) if raw_to is not None else 0.0
+            except (TypeError, ValueError):
+                to_dec = 0.0
+            if to_dec > 0.0:
+                timeout_s = min(float(timeout_s), to_dec)
+
+        return self._executar_subprocesso_controlado(
+            binario_orig=binario_orig,
+            argv_str=argv_str,
+            timeout_s=timeout_s,
+            cwd=cwd,
+            env_sanitizado=env_sanitizado,
         )
 
     @staticmethod
@@ -1283,8 +1442,17 @@ class TerminalToolHarness:
         to_sub = max(0.5, min(2.0, float(timeout_s)))
 
         for sc in subcmds:
-            cmd_sc = [binario_exec] + list(prefixo_args) + [sc, "--help"]
-            res_sc = self.executar_comando(cmd_sc, timeout_s=to_sub, verificar_politica=False)
+            try:
+                res_sc = self._executar_introspeccao_local_segura(
+                    binario=binario_exec,
+                    flags_ajuda=("--help",),
+                    subcomando=sc,
+                    prefixo_args=prefixo_args,
+                    timeout_s=to_sub,
+                )
+            except ValueError as exc_sc:
+                logger.debug("[TOOL-HELP] Subcomando '%s' ignorado em introspecção segura: %s", sc, exc_sc)
+                continue
             txt_sc = f"{res_sc.stdout or ''}\n{res_sc.stderr or ''}".strip()
             if not txt_sc:
                 continue
@@ -1332,16 +1500,24 @@ class TerminalToolHarness:
         help_txt = ""
 
         if usar_help and caminho_res:
-            cmd_help = [bin_limpo] + list(prefixo_args) + list(flags_help)
-            res_h = self.executar_comando(cmd_help, timeout_s=timeout_s, verificar_politica=False)
+            res_h = self._executar_introspeccao_local_segura(
+                binario=bin_limpo,
+                flags_ajuda=flags_help,
+                prefixo_args=prefixo_args,
+                timeout_s=timeout_s,
+            )
             help_txt = f"{res_h.stdout or ''}\n{res_h.stderr or ''}".strip()
             flags_desc, escolhas = self.parsear_help(help_txt)
             if (
                 tuple(flags_help) == ("--help",)
                 and "--help all" in help_txt.lower()
             ):
-                cmd_all = [bin_limpo] + list(prefixo_args) + ["--help", "all"]
-                res_all = self.executar_comando(cmd_all, timeout_s=timeout_s, verificar_politica=False)
+                res_all = self._executar_introspeccao_local_segura(
+                    binario=bin_limpo,
+                    flags_ajuda=("--help", "all"),
+                    prefixo_args=prefixo_args,
+                    timeout_s=timeout_s,
+                )
                 help_txt_all = f"{res_all.stdout or ''}\n{res_all.stderr or ''}".strip()
                 flags_all, esc_all = self.parsear_help(help_txt_all)
                 if len(flags_all) > len(flags_desc):
@@ -1377,8 +1553,12 @@ class TerminalToolHarness:
                 and (res_h.returncode != 0 or not help_txt.strip())
                 and tuple(flags_help) == ("--help",)
             ):
-                cmd_h2 = [bin_limpo] + list(prefixo_args) + ["-h"]
-                res_h2 = self.executar_comando(cmd_h2, timeout_s=timeout_s, verificar_politica=False)
+                res_h2 = self._executar_introspeccao_local_segura(
+                    binario=bin_limpo,
+                    flags_ajuda=("-h",),
+                    prefixo_args=prefixo_args,
+                    timeout_s=timeout_s,
+                )
                 help_txt_2 = f"{res_h2.stdout or ''}\n{res_h2.stderr or ''}".strip()
                 flags_2, esc_2 = self.parsear_help(help_txt_2)
                 if flags_2 and not (res_h2.returncode != 0 and flags_2 == ("-h",)):
@@ -1585,10 +1765,11 @@ class TerminalToolHarness:
                     pref_args = [str(x) for x in json.loads(prefixo_json or "[]")]
                 except (json.JSONDecodeError, TypeError):
                     pref_args = []
-                res_all = self.executar_comando(
-                    [binario_r or caminho_r] + pref_args + ["--help", "all"],
+                res_all = self._executar_introspeccao_local_segura(
+                    binario=binario_r or caminho_r,
+                    flags_ajuda=("--help", "all"),
+                    prefixo_args=pref_args,
                     timeout_s=2.0,
-                    verificar_politica=False,
                 )
                 help_all_txt = f"{res_all.stdout or ''}\n{res_all.stderr or ''}".strip()
                 flags_all_t, esc_all = self.parsear_help(help_all_txt)
@@ -2170,7 +2351,7 @@ class TerminalToolHarness:
                 cmd,
                 timeout_s=timeout_s,
                 alvo_recurso=alvo_recurso,
-                verificar_politica=True,
+                ferramenta_politica=nome_tool,
             )
             ultimo_res = res
 
@@ -2518,11 +2699,13 @@ class TerminalToolHarness:
         conteudo: str,
         modo: str = "sobrescrever",
         alvo_recurso: str = "local",
-        verificar_politica: bool = True,
+        porta: Optional[int] = None,
+        consumir_cota: bool = True,
     ) -> ResultadoExecucaoTerminal:
         """
         Escreve arquivo real no laboratório (`Artefatos_Lab/`) em Python puro após validar
-        o `PolicyEngine`, confinamento de diretório e integridade por SHA-256.
+        o `PolicyEngine` (estritamente fail-closed — ADR-041), confinamento de diretório
+        e integridade por SHA-256.
         """
         t0 = time.perf_counter()
         modo_norm = str(modo or "sobrescrever").strip().lower()
@@ -2538,6 +2721,23 @@ class TerminalToolHarness:
         }
         modo_efetivo = alias_modo.get(modo_norm)
         cmd_log = ("escritor_lab", "--caminho", str(caminho or ""), "--modo", modo_norm or "sobrescrever")
+
+        if self.policy_engine is None or not callable(getattr(self.policy_engine, "avaliar", None)):
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=1,
+                stdout="",
+                stderr=f"[POLICY-VETO] Execução de escritor_lab vetada pelo PolicyEngine: {MOTIVO_POLICY_ENGINE_AUSENTE}",
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+                bloqueado_por_politica=True,
+                motivo_politica=MOTIVO_POLICY_ENGINE_AUSENTE,
+            )
 
         if modo_efetivo is None:
             return ResultadoExecucaoTerminal(
@@ -2585,27 +2785,34 @@ class TerminalToolHarness:
                 arvore_encerrada_limpa=True,
             )
 
-        if verificar_politica and self.policy_engine is not None:
-            dec = self.policy_engine.avaliar(
-                alvo_recurso=str(alvo_recurso or "local").strip() or "local",
-                ferramenta="escritor_lab",
-                modo="cli",
-                consumir_cota=True,
+        alvo_norm = str(alvo_recurso or "local").strip() or "local"
+        permitido, motivo_pol, _ = avaliar_politica_fail_closed(
+            self.policy_engine,
+            alvo_recurso=alvo_norm,
+            ferramenta="escritor_lab",
+            porta=porta,
+            modo="cli",
+            consumir_cota=bool(consumir_cota),
+            auditar_negacao=True,
+            acao_auditoria="ESCRITOR_LAB_BLOQUEADO",
+            origem="TerminalToolHarness.executar_escritor_lab",
+        )
+        if not permitido:
+            return ResultadoExecucaoTerminal(
+                comando=cmd_log,
+                binario="escritor_lab",
+                returncode=1,
+                stdout="",
+                stderr=f"[POLICY-VETO] Execução de escritor_lab vetada pelo PolicyEngine: {motivo_pol}",
+                duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                timed_out=False,
+                causa=CausaErroTerminal.PERMISSION_DENIED,
+                classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
+                flags_invalidas_detectadas=(),
+                arvore_encerrada_limpa=True,
+                bloqueado_por_politica=True,
+                motivo_politica=motivo_pol,
             )
-            if not dec.permitido:
-                return ResultadoExecucaoTerminal(
-                    comando=cmd_log,
-                    binario="escritor_lab",
-                    returncode=1,
-                    stdout="",
-                    stderr=f"[POLICY-VETO] Execução de escritor_lab vetada pelo PolicyEngine: {dec.motivo}",
-                    duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    timed_out=False,
-                    causa=CausaErroTerminal.PERMISSION_DENIED,
-                    classe_epigenetica=ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL,
-                    flags_invalidas_detectadas=(),
-                    arvore_encerrada_limpa=True,
-                )
 
         try:
             destino = self.resolver_destino_artefatos_lab(caminho)

@@ -208,7 +208,10 @@ class TestReconLabSSHeOndas(unittest.TestCase):
         Executa coleta local real com as 21 sondas POSIX/Linux no host, verificando
         que os novos campos de posture interna são populados sem ResourceWarnings.
         """
-        conector = ConectorInternoServidor(harness=self.mother.terminal_harness)
+        conector = ConectorInternoServidor(
+            harness=self.mother.terminal_harness,
+            policy_engine=self.mother.policy_engine,
+        )
         snap = conector.coletar_postura_interna(alvo_canonico="127.0.0.1", ssh_config=None, probe_ids=None)
 
         self.assertIn(snap.status_coleta, ("OK", "PARCIAL"))
@@ -235,7 +238,10 @@ class TestReconLabSSHeOndas(unittest.TestCase):
         Valida que a correlação externa x interna detecta listeners loopback,
         compara com superfícies de borda e gera relatório Obsidian com wikilinks.
         """
-        conector = ConectorInternoServidor(harness=self.mother.terminal_harness)
+        conector = ConectorInternoServidor(
+            harness=self.mother.terminal_harness,
+            policy_engine=self.mother.policy_engine,
+        )
         snap = conector.coletar_postura_interna(alvo_canonico="127.0.0.1", ssh_config=None, probe_ids=("ss_listen", "ip_addr"))
 
         # Superfície externa simulada via probes
@@ -667,7 +673,10 @@ class TestReconLabSSHeOndas(unittest.TestCase):
                 path_ant = os.environ.get("PATH", "")
                 os.environ["PATH"] = f"{bin_tmp}:{path_ant}"
                 try:
-                    con_px = ConectorInternoServidor(harness=mother_onda.terminal_harness)
+                    con_px = ConectorInternoServidor(
+                        harness=mother_onda.terminal_harness,
+                        policy_engine=mother_onda.policy_engine,
+                    )
                     snap_px = con_px.coletar_postura_interna("127.0.0.1", probe_ids=("uname", "suid_bins"))
                     self.assertIn("[suid] /usr/bin/sudo", snap_px.suid_e_caps)
                     self.assertIn("[suid] /usr/bin/passwd", snap_px.suid_e_caps)

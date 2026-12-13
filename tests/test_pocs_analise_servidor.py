@@ -24,6 +24,7 @@ import unittest
 
 from Core.analisador_servidor import (
     _SONDAS_INTERNAS_ALLOWLIST,
+    _SONDAS_PADRAO_POSIX,
     ConectorInternoServidor,
     ConfigConexaoSSH,
     CorrelatorExternoInterno,
@@ -123,51 +124,19 @@ class TestPoCsAnaliseServidor(unittest.TestCase):
         # 2. Execução real de `ssh` em BatchMode contra porta fechada e handshake stalled (< 5.0 s)
         ssh_bin = shutil.which("ssh")
         if ssh_bin is not None:
-            harness = TerminalToolHarness()
-            porta_fechada = _reservar_e_liberar_porta_loopback()
-            res_ref = harness.executar_comando(
-                [
-                    ssh_bin,
-                    "-n",
-                    "-T",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "NumberOfPasswordPrompts=0",
-                    "-o",
-                    "ConnectTimeout=2",
-                    "-o",
-                    "StrictHostKeyChecking=no",
-                    "-p",
-                    str(porta_fechada),
-                    "nobody@127.0.0.1",
-                    "uname -a",
-                ],
-                timeout_s=4.5,
-            )
-            self.assertLess(res_ref.duracao_ms, 5000.0)
-            self.assertNotEqual(res_ref.causa, CausaErroTerminal.PROCESS_CRASH_SIGNAL)
-
-            # Socket TCP que aceita conexão e silencia o banner (testa ConnectTimeout sem hang de stdin)
-            srv_mudo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv_mudo.bind(("127.0.0.1", 0))
-            srv_mudo.listen(2)
-            srv_mudo.settimeout(3.0)
-            porta_muda = int(srv_mudo.getsockname()[1])
-            aceitos: list[socket.socket] = []
-
-            def _aceitar_e_segurar() -> None:
-                try:
-                    conn, _ = srv_mudo.accept()
-                    aceitos.append(conn)
-                    time.sleep(0.5)
-                except OSError as exc:
-                    _ = str(exc)
-
-            th = threading.Thread(target=_aceitar_e_segurar, daemon=True)
-            th.start()
+            tmp_ssh_dir = tempfile.mkdtemp(prefix="poc1_ssh_pol_")
+            gw_ssh = GerenciadorSQLiteWAL(os.path.join(tmp_ssh_dir, "ssh_pol.db"))
             try:
-                res_stall = harness.executar_comando(
+                pe_ssh = PolicyEngine(gw_ssh)
+                pe_ssh.criar_regra(
+                    nome="allow_ssh_loopback_poc1",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=("127.0.0.1",),
+                    ferramentas=(os.path.basename(ssh_bin),),
+                )
+                harness = TerminalToolHarness(db_gateway=gw_ssh, policy_engine=pe_ssh)
+                porta_fechada = _reservar_e_liberar_porta_loopback()
+                res_ref = harness.executar_comando(
                     [
                         ssh_bin,
                         "-n",
@@ -175,23 +144,70 @@ class TestPoCsAnaliseServidor(unittest.TestCase):
                         "-o",
                         "BatchMode=yes",
                         "-o",
-                        "ConnectTimeout=1",
+                        "NumberOfPasswordPrompts=0",
+                        "-o",
+                        "ConnectTimeout=2",
                         "-o",
                         "StrictHostKeyChecking=no",
                         "-p",
-                        str(porta_muda),
+                        str(porta_fechada),
                         "nobody@127.0.0.1",
-                        "id",
+                        "uname -a",
                     ],
-                    timeout_s=3.0,
+                    timeout_s=4.5,
+                    alvo_recurso="127.0.0.1",
                 )
-                self.assertLess(res_stall.duracao_ms, 5000.0)
-                self.assertNotEqual(res_stall.causa, CausaErroTerminal.PROCESS_CRASH_SIGNAL)
+                self.assertLess(res_ref.duracao_ms, 5000.0)
+                self.assertNotEqual(res_ref.causa, CausaErroTerminal.PROCESS_CRASH_SIGNAL)
+
+                # Socket TCP que aceita conexão e silencia o banner (testa ConnectTimeout sem hang de stdin)
+                srv_mudo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv_mudo.bind(("127.0.0.1", 0))
+                srv_mudo.listen(2)
+                srv_mudo.settimeout(3.0)
+                porta_muda = int(srv_mudo.getsockname()[1])
+                aceitos: list[socket.socket] = []
+
+                def _aceitar_e_segurar() -> None:
+                    try:
+                        conn, _ = srv_mudo.accept()
+                        aceitos.append(conn)
+                        time.sleep(0.5)
+                    except OSError as exc:
+                        _ = str(exc)
+
+                th = threading.Thread(target=_aceitar_e_segurar, daemon=True)
+                th.start()
+                try:
+                    res_stall = harness.executar_comando(
+                        [
+                            ssh_bin,
+                            "-n",
+                            "-T",
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            "ConnectTimeout=1",
+                            "-o",
+                            "StrictHostKeyChecking=no",
+                            "-p",
+                            str(porta_muda),
+                            "nobody@127.0.0.1",
+                            "id",
+                        ],
+                        timeout_s=3.0,
+                        alvo_recurso="127.0.0.1",
+                    )
+                    self.assertLess(res_stall.duracao_ms, 5000.0)
+                    self.assertNotEqual(res_stall.causa, CausaErroTerminal.PROCESS_CRASH_SIGNAL)
+                finally:
+                    for c in aceitos:
+                        c.close()
+                    srv_mudo.close()
+                    th.join(timeout=2.0)
             finally:
-                for c in aceitos:
-                    c.close()
-                srv_mudo.close()
-                th.join(timeout=2.0)
+                gw_ssh.fechar()
+                shutil.rmtree(tmp_ssh_dir, ignore_errors=True)
 
         # 3. parsear_help com agrupamento getopt de usage: ssh sem quebrar 31+ flags do nmap
         flags_ssh, _ = TerminalToolHarness.parsear_help(_TRECHO_REAL_SSH_HELP)
@@ -270,7 +286,6 @@ class TestPoCsAnaliseServidor(unittest.TestCase):
                 validar_argv_ssh_seguro(argv_bad)
 
         # Allowlist + ConectorInternoServidor
-        harness = TerminalToolHarness()
         tmp_dir = tempfile.mkdtemp(prefix="poc2_pol_")
         db_path = os.path.join(tmp_dir, "pol.db")
         gw = GerenciadorSQLiteWAL(db_path)
@@ -278,6 +293,7 @@ class TestPoCsAnaliseServidor(unittest.TestCase):
             pol = PolicyEngine(gw)
             # Configura rate limit global = 5/min; coleta local executa múltiplas sondas sem esgotar na sessão 1
             pol.atualizar_config_colonia(max_spores=4, rate_limit_global_por_min=5)
+            harness = TerminalToolHarness(db_gateway=gw, policy_engine=pol)
             con = ConectorInternoServidor(harness, pol)
 
             with self.assertRaises(ValueError):
@@ -725,35 +741,61 @@ class TestPoCsAnaliseServidor(unittest.TestCase):
     )
     def test_poc4_linux_bancada_ss_ip_sudo_controlmaster_e_ssh_real(self) -> None:
         """PoC 4 [LINUX-BANCADA]: Execução POSIX real em Arch Linux/host Linux."""
-        harness = TerminalToolHarness()
-        con = ConectorInternoServidor(harness)
-        snap = con.coletar_postura_interna("127.0.0.1")
-        self.assertEqual(snap.modo_coleta, "LOCAL_OS")
-        self.assertIn(snap.status_coleta, ("OK", "PARCIAL"))
-        self.assertTrue(snap.kernel)
-        self.assertTrue(snap.usuario_atual)
-        self.assertLess(snap.latencia_total_ms, 8000.0)
-
-        alvo_ssh_env = os.environ.get("HIVEMIND_SSH_TEST_TARGET", "").strip()
-        if alvo_ssh_env:
-            if "@" in alvo_ssh_env:
-                usr_env, host_env = alvo_ssh_env.split("@", 1)
-            else:
-                usr_env, host_env = "", alvo_ssh_env
-            porta_env = int(os.environ.get("HIVEMIND_SSH_TEST_PORT", "22"))
-            chave_env = os.environ.get("HIVEMIND_SSH_TEST_KEY") or None
-            snap_rem = con.coletar_postura_interna(
-                host_env,
-                ssh_config=ConfigConexaoSSH(
-                    host=host_env,
-                    usuario=usr_env,
-                    porta=porta_env,
-                    chave_privada=chave_env,
-                    usar_control_master=True,
-                ),
+        tmp_dir_p4 = tempfile.mkdtemp(prefix="poc4_pol_")
+        gw_p4 = GerenciadorSQLiteWAL(os.path.join(tmp_dir_p4, "poc4_pol.db"))
+        try:
+            pol_p4 = PolicyEngine(gw_p4)
+            ferramentas_posix = tuple(
+                sorted(
+                    {"conector_interno"}
+                    | {_SONDAS_INTERNAS_ALLOWLIST[pid].argv[0] for pid in _SONDAS_PADRAO_POSIX}
+                )
             )
-            self.assertEqual(snap_rem.modo_coleta, "SSH_BATCHMODE")
-            self.assertIn(snap_rem.status_coleta, ("OK", "PARCIAL"))
+            pol_p4.criar_regra(
+                nome="allow_local_postura_poc4",
+                efeito=EfeitoPolitica.ALLOW,
+                escopo_alvos=("127.0.0.1",),
+                ferramentas=ferramentas_posix,
+            )
+            harness = TerminalToolHarness(db_gateway=gw_p4, policy_engine=pol_p4)
+            con = ConectorInternoServidor(harness, policy_engine=pol_p4)
+            snap = con.coletar_postura_interna("127.0.0.1")
+            self.assertEqual(snap.modo_coleta, "LOCAL_OS")
+            self.assertIn(snap.status_coleta, ("OK", "PARCIAL"))
+            self.assertTrue(snap.kernel)
+            self.assertTrue(snap.usuario_atual)
+            self.assertLess(snap.latencia_total_ms, 8000.0)
+
+            alvo_ssh_env = os.environ.get("HIVEMIND_SSH_TEST_TARGET", "").strip()
+            if alvo_ssh_env:
+                if "@" in alvo_ssh_env:
+                    usr_env, host_env = alvo_ssh_env.split("@", 1)
+                else:
+                    usr_env, host_env = "", alvo_ssh_env
+                porta_env = int(os.environ.get("HIVEMIND_SSH_TEST_PORT", "22"))
+                chave_env = os.environ.get("HIVEMIND_SSH_TEST_KEY") or None
+                pol_p4.criar_regra(
+                    nome="allow_ssh_env_poc4",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=(host_env,),
+                    portas=(porta_env,),
+                    ferramentas=tuple(sorted(set(ferramentas_posix) | {"ssh"})),
+                )
+                snap_rem = con.coletar_postura_interna(
+                    host_env,
+                    ssh_config=ConfigConexaoSSH(
+                        host=host_env,
+                        usuario=usr_env,
+                        porta=porta_env,
+                        chave_privada=chave_env,
+                        usar_control_master=True,
+                    ),
+                )
+                self.assertEqual(snap_rem.modo_coleta, "SSH_BATCHMODE")
+                self.assertIn(snap_rem.status_coleta, ("OK", "PARCIAL"))
+        finally:
+            gw_p4.fechar()
+            shutil.rmtree(tmp_dir_p4, ignore_errors=True)
 
 
 if __name__ == "__main__":
