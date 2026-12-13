@@ -916,15 +916,30 @@ class TerminalToolHarness:
         timeout_s: float,
         cwd: Optional[str],
         env_extra: Optional[Mapping[str, str]],
+        preservar_argv_sudo: bool = False,
     ) -> Tuple[Optional[int], str, str, bool, bool]:
         env_limpo = self._sanitizar_env_extra(env_extra)
         cmd_posix = list(argv_efetivo)
-        if os.path.basename(cmd_posix[0]) == "sudo" and "-n" not in cmd_posix and "--non-interactive" not in cmd_posix:
+        eh_sudo_legado_ro = (
+            bool(preservar_argv_sudo)
+            and os.path.basename(cmd_posix[0]) == "sudo"
+            and tuple(cmd_posix[1:]) == ("-l",)
+        )
+        if (
+            os.path.basename(cmd_posix[0]) == "sudo"
+            and not eh_sudo_legado_ro
+            and "-n" not in cmd_posix
+            and "--non-interactive" not in cmd_posix
+        ):
             cmd_posix.insert(1, "-n")
 
         env_map = dict(os.environ)
         env_map.setdefault("SUDO_ASKPASS", "/bin/false")
         env_map.setdefault("GIT_TERMINAL_PROMPT", "0")
+        if eh_sudo_legado_ro:
+            env_map["SUDO_ASKPASS"] = "/bin/false"
+            env_map.pop("SSH_ASKPASS", None)
+            env_map.pop("SSH_ASKPASS_REQUIRE", None)
         lc_all_atual = env_map.get("LC_ALL", "")
         if lc_all_atual and lc_all_atual not in ("C", "POSIX", "C.UTF-8", "C.utf8"):
             env_map.setdefault("LANG", lc_all_atual)
@@ -1062,6 +1077,7 @@ class TerminalToolHarness:
         timeout_s: float,
         cwd: Optional[str],
         env_sanitizado: Optional[Mapping[str, str]],
+        preservar_argv_sudo: bool = False,
     ) -> ResultadoExecucaoTerminal:
         """Executa processo filho com resolução de binário, JobObject/killpg e classificação causal."""
         bin_resolvido = self._resolver_executavel(binario_orig)
@@ -1099,7 +1115,11 @@ class TerminalToolHarness:
                 )
             else:
                 rc, stdout_txt, stderr_txt, timed_out, arvore_limpa = self._executar_posix_selector(
-                    argv_efetivo, timeout_s, cwd, env_sanitizado
+                    argv_efetivo,
+                    timeout_s,
+                    cwd,
+                    env_sanitizado,
+                    preservar_argv_sudo=preservar_argv_sudo,
                 )
         except Exception as exc:
             exc_capturada = exc
@@ -1224,6 +1244,7 @@ class TerminalToolHarness:
         consumir_cota: bool = True,
         ferramenta_politica: Optional[str] = None,
         modo_politica: str = "cli",
+        preservar_argv_sudo: bool = False,
     ) -> ResultadoExecucaoTerminal:
         """
         Executa `argv` de forma segura (`shell=False`) sob JobObject (Win32) ou
@@ -1282,6 +1303,7 @@ class TerminalToolHarness:
             timeout_s=timeout_s,
             cwd=cwd,
             env_sanitizado=env_sanitizado,
+            preservar_argv_sudo=bool(preservar_argv_sudo),
         )
 
     @staticmethod

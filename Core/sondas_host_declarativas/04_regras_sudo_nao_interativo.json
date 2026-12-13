@@ -9,7 +9,7 @@
   "argv": ["sudo", "-n", "-l"],
   "timeout_s": 3.0,
   "criterios": {
-    "regex_evidencia": "(?:NOPASSWD|SETENV|LD_PRELOAD|env_keep|\\(ALL\\s*:\\s*ALL\\)\\s*(?:NOPASSWD:\\s*)?ALL|\\(ALL\\)\\s*(?:NOPASSWD:\\s*)?ALL|\\(root\\))",
+    "regex_evidencia": "(?:NOPASSWD|SETENV|LD_PRELOAD|LD_LIBRARY_PATH|env_keep|\\(ALL\\s*:\\s*ALL\\)\\s*(?:NOPASSWD:\\s*)?ALL|\\(ALL\\)\\s*(?:NOPASSWD:\\s*)?ALL|\\(root\\))",
     "ignorar_caixa": true,
     "codigos_saida_aceitos": [0],
     "min_linhas_match": 1

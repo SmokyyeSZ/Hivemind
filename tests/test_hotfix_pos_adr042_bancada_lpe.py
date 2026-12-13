@@ -375,12 +375,13 @@ class TestHotfixPosADR042BinarioAusenteEFallbackGetcapSSH(unittest.TestCase):
 
                 with open(log_127, "r", encoding="utf-8") as f_log2:
                     chamadas_127 = [ln.strip() for ln in f_log2 if ln.strip()]
-                # `getcap` fez 1 retry controlado (`/usr/sbin/getcap`); `id` não faz retry `/usr/sbin/id`
+                # `getcap` faz retries controlados (`/usr/sbin/getcap` -> `/sbin/getcap`); `id` não faz retry
                 self.assertEqual(
                     chamadas_127,
                     [
                         "getcap -r /usr/local/bin",
                         "/usr/sbin/getcap -r /usr/local/bin",
+                        "/sbin/getcap -r /usr/local/bin",
                         "id",
                     ],
                 )

@@ -35,7 +35,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from Core.policy_engine import (
@@ -112,13 +112,58 @@ BINARIOS_HOST_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
-# Allowlist interna estrita de utilitários de administração instalados em `/usr/sbin`
-# em Debian/Ubuntu (ausentes do PATH padrão de sessões SSH não-login). Nunca relaxa
+# Allowlist interna estrita de utilitários de administração instalados em `/usr/sbin` ou `/sbin`
+# (ausentes do PATH padrão de sessões SSH não-login ou distros pré-usr-merge). Nunca relaxa
 # `validar_argv_sonda_host()` para receitas JSON.
 _BINARIOS_FALLBACK_SBIN_SSH: frozenset[str] = frozenset({"getcap"})
-_MAPA_FALLBACK_SBIN_SSH: Dict[str, str] = {
-    "getcap": "/usr/sbin/getcap",
+_MAPA_FALLBACKS_SBIN_SSH: Dict[str, Tuple[str, ...]] = {
+    "getcap": ("/usr/sbin/getcap", "/sbin/getcap"),
 }
+_MAPA_FALLBACK_SBIN_SSH: Dict[str, str] = {
+    k: v[0] for k, v in _MAPA_FALLBACKS_SBIN_SSH.items()
+}
+
+_MARCADORES_ERRO_TRANSPORTE_SSH: Tuple[str, ...] = (
+    "no matching host key type",
+    "no matching key exchange",
+    "no matching cipher",
+    "no matching mac",
+    "unable to negotiate",
+    "permission denied (publickey",
+    "permission denied (password",
+    "permission denied (keyboard-interactive",
+    "permission denied, please",
+    "too many authentication failures",
+    "host key verification failed",
+    "connection refused",
+    "connection timed out",
+    "connection closed by",
+    "connection reset by peer",
+    "kex_exchange_identification",
+    "no route to host",
+    "network is unreachable",
+    "could not resolve hostname",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "ssh_askpass",
+    "authentication failed",
+)
+
+_MARCADORES_ALGORITMO_SSH_LEGADO: Tuple[str, ...] = (
+    "no matching host key type",
+    "unable to negotiate",
+    "no matching key exchange",
+    "no matching cipher",
+    "no matching mac",
+)
+
+_MARCADORES_REJEICAO_FLAG_SUDO_LEGADO: Tuple[str, ...] = (
+    "usage: sudo",
+    "illegal option",
+    "invalid option",
+    "unrecognized option",
+    "unknown option",
+)
 
 _METACARACTERES_SHELL_PROIBIDOS: Tuple[str, ...] = (
     "\x00",
@@ -633,22 +678,99 @@ def validar_argv_sonda_host(argv: Any) -> Tuple[Optional[Tuple[str, ...]], Tuple
     return tuple(tokens), ()
 
 
+def resolver_caminhos_fallback_sbin_ssh(argv_canonico: Sequence[str]) -> Tuple[Tuple[str, ...], ...]:
+    """
+    Resolve, de forma estritamente fail-closed, os caminhos ordenados de fallback
+    (`/usr/sbin/<bin>`, `/sbin/<bin>`) para utilitários na allowlist interna
+    `_BINARIOS_FALLBACK_SBIN_SSH` (ex.: `getcap` em SSH não-login ou distros pré-usr-merge),
+    revalidando primeiro `argv_canonico` por `validar_argv_sonda_host`.
+    """
+    argv_ok, _ = validar_argv_sonda_host(argv_canonico)
+    if argv_ok is None:
+        return ()
+    bin_base = argv_ok[0]
+    if bin_base not in _BINARIOS_FALLBACK_SBIN_SSH:
+        return ()
+    caminhos = _MAPA_FALLBACKS_SBIN_SSH.get(bin_base, ())
+    return tuple((c_fixo, *argv_ok[1:]) for c_fixo in caminhos if c_fixo)
+
+
 def resolver_caminho_fallback_sbin_ssh(argv_canonico: Sequence[str]) -> Optional[Tuple[str, ...]]:
     """
-    Resolve, de forma estritamente fail-closed, o par de fallback `/usr/sbin/<bin>` para
-    utilitários na allowlist interna `_BINARIOS_FALLBACK_SBIN_SSH` (ex.: `getcap` em SSH
-    não-login Debian/Ubuntu), revalidando primeiro o `argv_canonico` por `validar_argv_sonda_host`.
+    Resolve, de forma estritamente fail-closed, o primeiro fallback `/usr/sbin/<bin>` para
+    utilitários na allowlist interna `_BINARIOS_FALLBACK_SBIN_SSH` (retrocompatível ADR-042).
+    """
+    cands = resolver_caminhos_fallback_sbin_ssh(argv_canonico)
+    return cands[0] if cands else None
+
+
+def resolver_argv_fallback_sudo_legado(argv_canonico: Sequence[str]) -> Optional[Tuple[str, ...]]:
+    """
+    Resolve, de forma fail-closed, o fallback `('sudo', '-l')` exclusivamente a partir da
+    receita validada `sudo -n -l` (ou `sudo -l -n`) para suporte a Sudo legado (1.7.x).
     """
     argv_ok, _ = validar_argv_sonda_host(argv_canonico)
     if argv_ok is None:
         return None
-    bin_base = argv_ok[0]
-    if bin_base not in _BINARIOS_FALLBACK_SBIN_SSH:
-        return None
-    caminho_fixo = _MAPA_FALLBACK_SBIN_SSH.get(bin_base)
-    if not caminho_fixo:
-        return None
-    return (caminho_fixo, *argv_ok[1:])
+    if argv_ok in (("sudo", "-n", "-l"), ("sudo", "-l", "-n")):
+        return ("sudo", "-l")
+    return None
+
+
+def _eh_rejeicao_flag_sudo_legado(
+    spec: "SondaHostSpec",
+    res_term: ResultadoExecucaoTerminal,
+) -> bool:
+    """Identifica rejeição de flag `-n` por Sudo legado (ex.: Sudo 1.7.4p4 em Debian 6)."""
+    if spec.argv not in (("sudo", "-n", "-l"), ("sudo", "-l", "-n")):
+        return False
+    if getattr(res_term, "bloqueado_por_politica", False) or res_term.timed_out:
+        return False
+    if res_term.returncode in (None, 0, 127, 255):
+        return False
+    combinado = f"{res_term.stderr or ''}\n{res_term.stdout or ''}".lower()
+    return any(m in combinado for m in _MARCADORES_REJEICAO_FLAG_SUDO_LEGADO)
+
+
+def _classificar_erro_transporte_ssh(
+    res_term: ResultadoExecucaoTerminal,
+    *,
+    ssh_legado: bool = False,
+) -> Tuple[bool, bool, str]:
+    """
+    Classifica falhas de transporte/handshake/autenticação OpenSSH (`rc=255` ou erro explícito
+    do cliente `ssh`), redigindo a saída sob Regra 4 OPSEC e anexando dica acionável de
+    `--ssh-legado` quando houver incompatibilidade de algoritmo legado.
+    """
+    err_raw = (res_term.stderr or "").strip()
+    out_raw = (res_term.stdout or "").strip()
+    err_low = err_raw.lower()
+    comb_low = f"{err_low}\n{out_raw.lower()}"
+
+    eh_ssh_local_ausente = (
+        res_term.causa == CausaErroTerminal.BINARY_NOT_FOUND
+        and "não localizado no path" in err_low
+        and "ssh" in err_low
+    )
+    eh_marcador_ssh = any(m in comb_low for m in _MARCADORES_ERRO_TRANSPORTE_SSH)
+    eh_erro_transporte = (
+        res_term.returncode == 255
+        or res_term.causa == CausaErroTerminal.NET_REFUSED_OR_DROP
+        or eh_ssh_local_ausente
+        or eh_marcador_ssh
+    )
+    if not eh_erro_transporte:
+        return False, False, ""
+
+    eh_algoritmo_legado = any(m in comb_low for m in _MARCADORES_ALGORITMO_SSH_LEGADO) or (
+        "ssh-rsa" in comb_low and (res_term.returncode == 255 or "offer" in comb_low)
+    )
+    diag = redigir_evidencia_host_opsec(err_raw or out_raw, limite=180, colapsar_linhas=True)
+    if not diag:
+        diag = f"Falha de transporte/autenticacao SSH (rc={res_term.returncode})"
+    if eh_algoritmo_legado and not ssh_legado:
+        diag = f"{diag} | Dica: alvo SSH legado detectado; reexecute com --ssh-legado."
+    return True, eh_algoritmo_legado, diag
 
 
 @dataclass(frozen=True)
@@ -1092,7 +1214,7 @@ class ResultadoExecucaoSondaHost:
     motivo_politica: str
     executada: bool
     confirmada: bool
-    status: str  # CONFIRMADA | SEM_ACHADO | BLOQUEADA_POLITICA | ESQUEMA_INVALIDO | BINARIO_AUSENTE | ERRO_EXECUCAO
+    status: str  # CONFIRMADA | SEM_ACHADO | BLOQUEADA_POLITICA | ESQUEMA_INVALIDO | BINARIO_AUSENTE | ERRO_CONEXAO_SSH | ERRO_EXECUCAO
     returncode: Optional[int]
     duracao_ms: float
     prova: Optional[ProvaHostVerificada]
@@ -1133,6 +1255,7 @@ class ResultadoMotorHostDeclarativo:
     esquemas_invalidos: int
     erros: Tuple[str, ...]
     duracao_ms: float
+    sondas_erro_conexao: int = 0
 
     @property
     def total_provas_verificadas(self) -> int:
@@ -1152,6 +1275,7 @@ class ResultadoMotorHostDeclarativo:
             "processos_executados": int(self.processos_executados),
             "sondas_bloqueadas_politica": int(self.sondas_bloqueadas_politica),
             "sondas_binario_ausente": int(self.sondas_binario_ausente),
+            "sondas_erro_conexao": int(self.sondas_erro_conexao),
             "esquemas_invalidos": int(self.esquemas_invalidos),
             "erros": list(self.erros),
             "duracao_ms": round(float(self.duracao_ms), 2),
@@ -1170,6 +1294,7 @@ class ResultadoMotorHostDeclarativo:
             "total_provas_verificadas": self.total_provas_verificadas,
             "sondas_bloqueadas_politica": int(self.sondas_bloqueadas_politica),
             "sondas_binario_ausente": int(self.sondas_binario_ausente),
+            "sondas_erro_conexao": int(self.sondas_erro_conexao),
             "esquemas_invalidos": int(self.esquemas_invalidos),
             "erros": list(self.erros[:16]),
             "duracao_ms": round(float(self.duracao_ms), 2),
@@ -1633,21 +1758,31 @@ class HostProbeRunner:
             montar_sbin_fn = getattr(
                 conector_fb, "montar_argv_ssh_fallback_sbin_validado", None
             )
-            argv_remoto_fb = (
-                resolver_caminho_fallback_sbin_ssh(spec.argv)
-                if (ssh_config is not None and spec.argv[0] in _BINARIOS_FALLBACK_SBIN_SSH)
-                else None
+            montar_sudo_fn = getattr(
+                conector_fb, "montar_argv_ssh_fallback_sudo_legado_validado", None
             )
+            fallbacks_sbin = (
+                resolver_caminhos_fallback_sbin_ssh(spec.argv)
+                if spec.argv[0] in _BINARIOS_FALLBACK_SBIN_SSH
+                else ()
+            )
+            argv_sudo_fb = resolver_argv_fallback_sudo_legado(spec.argv)
+
             elegivel_retry_sbin_ssh = bool(
                 ssh_config is not None
                 and callable(montar_sbin_fn)
-                and argv_remoto_fb is not None
+                and bool(fallbacks_sbin)
             )
+            elegivel_retry_sudo = bool(
+                argv_sudo_fb is not None
+                and (ssh_config is None or callable(montar_sudo_fn))
+            )
+            elegivel_retry_controlado = elegivel_retry_sbin_ssh or elegivel_retry_sudo
 
-            # Quando elegível ao retry controlado `/usr/sbin/<bin>` em SSH, adia o débito único
-            # da cota para o desfecho final da sonda (evita falso `RATE_LIMIT_EXCEDIDO` no retry
-            # interno sob `rate_limit_por_min=1` sem jamais enfraquecer a avaliação fail-closed).
-            consumir_tentativa_1 = False if elegivel_retry_sbin_ssh else consumir_no_harness
+            # Quando elegível a retry controlado (`/usr/sbin` -> `/sbin` em SSH ou `sudo -l` legado),
+            # adia o débito único da cota para o desfecho final da sonda (evita falso
+            # `RATE_LIMIT_EXCEDIDO` sob `rate_limit_por_min=1` sem relaxar o PDP fail-closed).
+            consumir_tentativa_1 = False if elegivel_retry_controlado else consumir_no_harness
             res_term: ResultadoExecucaoTerminal = harness.executar_comando(
                 argv_exec,
                 timeout_s=timeout_exec,
@@ -1658,41 +1793,107 @@ class HostProbeRunner:
                 ferramenta_politica=ferr_exec,
                 modo_politica="cli",
             )
-            if elegivel_retry_sbin_ssh and not getattr(res_term, "bloqueado_por_politica", False):
+            eh_err_ssh_t1 = (
+                ssh_config is not None
+                and _classificar_erro_transporte_ssh(
+                    res_term,
+                    ssh_legado=bool(getattr(ssh_config, "ssh_legado", False)),
+                )[0]
+            )
+            if (
+                elegivel_retry_controlado
+                and not getattr(res_term, "bloqueado_por_politica", False)
+                and not eh_err_ssh_t1
+            ):
                 precisa_retry_sbin = (
-                    (
+                    elegivel_retry_sbin_ssh
+                    and (
                         res_term.causa == CausaErroTerminal.BINARY_NOT_FOUND
                         or res_term.returncode == 127
                     )
                     and "não localizado no path" not in (res_term.stderr or "").lower()
                 )
-                if precisa_retry_sbin and callable(montar_sbin_fn) and argv_remoto_fb is not None:
-                    argv_fallback_ssh = tuple(montar_sbin_fn(ssh_config, spec.argv))
-                    res_retry: ResultadoExecucaoTerminal = harness.executar_comando(
-                        argv_fallback_ssh,
-                        timeout_s=timeout_exec,
-                        env_extra=env_exec,
-                        alvo_recurso=alvo_eff,
-                        porta=porta_eff,
-                        consumir_cota=consumir_no_harness,
-                        ferramenta_politica=ferr_exec,
-                        modo_politica="cli",
-                    )
-                    res_term = res_retry
+                if precisa_retry_sbin and callable(montar_sbin_fn):
+                    for idx_fb, argv_fb in enumerate(fallbacks_sbin):
+                        argv_tent = tuple(
+                            montar_sbin_fn(ssh_config, spec.argv, indice_fallback=idx_fb)
+                        )
+                        res_retry = harness.executar_comando(
+                            argv_tent,
+                            timeout_s=timeout_exec,
+                            env_extra=env_exec,
+                            alvo_recurso=alvo_eff,
+                            porta=porta_eff,
+                            consumir_cota=False,
+                            ferramenta_politica=ferr_exec,
+                            modo_politica="cli",
+                        )
+                        res_term = res_retry
+                        if getattr(res_term, "bloqueado_por_politica", False):
+                            break
+                        if _classificar_erro_transporte_ssh(
+                            res_term,
+                            ssh_legado=bool(getattr(ssh_config, "ssh_legado", False)),
+                        )[0]:
+                            break
+                        if (
+                            res_term.causa != CausaErroTerminal.BINARY_NOT_FOUND
+                            and res_term.returncode != 127
+                        ):
+                            argv_remoto_efetivo = argv_fb
+                            break
+                elif elegivel_retry_sudo and argv_sudo_fb is not None and _eh_rejeicao_flag_sudo_legado(spec, res_term):
+                    if ssh_config is not None and callable(montar_sudo_fn):
+                        argv_sudo_exec = tuple(montar_sudo_fn(ssh_config, spec.argv))
+                        res_sudo_fb = harness.executar_comando(
+                            argv_sudo_exec,
+                            timeout_s=timeout_exec,
+                            env_extra=env_exec,
+                            alvo_recurso=alvo_eff,
+                            porta=porta_eff,
+                            consumir_cota=False,
+                            ferramenta_politica=ferr_exec,
+                            modo_politica="cli",
+                        )
+                    else:
+                        res_sudo_fb = harness.executar_comando(
+                            argv_sudo_fb,
+                            timeout_s=timeout_exec,
+                            env_extra=None,
+                            alvo_recurso=alvo_eff,
+                            porta=porta_eff,
+                            consumir_cota=False,
+                            ferramenta_politica=ferr_exec,
+                            modo_politica="cli",
+                            preservar_argv_sudo=True,
+                        )
+                    res_term = res_sudo_fb
                     if (
                         not getattr(res_term, "bloqueado_por_politica", False)
-                        and res_term.causa != CausaErroTerminal.BINARY_NOT_FOUND
+                        and not res_term.timed_out
+                        and (
+                            ssh_config is None
+                            or not _classificar_erro_transporte_ssh(
+                                res_term,
+                                ssh_legado=bool(getattr(ssh_config, "ssh_legado", False)),
+                            )[0]
+                        )
                     ):
-                        argv_remoto_efetivo = argv_remoto_fb
-                elif consumir_no_harness:
-                    self._avaliar_politica(
-                        alvo_recurso=alvo_eff,
-                        ferramenta=ferr_exec,
-                        porta=porta_eff,
-                        consumir_cota=True,
-                        acao_auditoria="SONDA_HOST_DECLARATIVA_BLOQUEADA",
-                        origem=f"HostProbeRunner.executar_sonda:{spec.id}:cota_binario",
-                    )
+                        argv_remoto_efetivo = argv_sudo_fb
+
+            if (
+                elegivel_retry_controlado
+                and consumir_no_harness
+                and not getattr(res_term, "bloqueado_por_politica", False)
+            ):
+                self._avaliar_politica(
+                    alvo_recurso=alvo_eff,
+                    ferramenta=ferr_exec,
+                    porta=porta_eff,
+                    consumir_cota=True,
+                    acao_auditoria="SONDA_HOST_DECLARATIVA_BLOQUEADA",
+                    origem=f"HostProbeRunner.executar_sonda:{spec.id}:cota_binario",
+                )
         except ValueError as exc_val:
             return ResultadoExecucaoSondaHost(
                 sonda_id=spec.id,
@@ -1738,6 +1939,27 @@ class HostProbeRunner:
                 prova=None,
                 detalhe=f"Bloqueada pelo TerminalToolHarness: {mot_h}",
             )
+
+        if ssh_config is not None:
+            eh_err_ssh, _, diag_ssh = _classificar_erro_transporte_ssh(
+                res_term,
+                ssh_legado=bool(getattr(ssh_config, "ssh_legado", False)),
+            )
+            if eh_err_ssh:
+                return ResultadoExecucaoSondaHost(
+                    sonda_id=spec.id,
+                    alvo=alvo_eff,
+                    modo_execucao=modo_exec,
+                    permitido_politica=True,
+                    motivo_politica=mot_bin,
+                    executada=False,
+                    confirmada=False,
+                    status="ERRO_CONEXAO_SSH",
+                    returncode=res_term.returncode,
+                    duracao_ms=lat_ms,
+                    prova=None,
+                    detalhe=diag_ssh,
+                )
 
         if res_term.causa == CausaErroTerminal.BINARY_NOT_FOUND:
             return ResultadoExecucaoSondaHost(
@@ -1859,6 +2081,7 @@ class HostProbeRunner:
         sonda_ids: Optional[Sequence[str]] = None,
         specs_explicitas: Optional[Sequence[Any]] = None,
         nythral_ml: Optional[Any] = None,
+        callback_progresso: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> ResultadoMotorHostDeclarativo:
         """
         Executa um catálogo de sondas declarativas de host sob governança estritamente fail-closed.
@@ -1931,8 +2154,31 @@ class HostProbeRunner:
         processos_executados = 0
         sondas_bloqueadas = 0
         sondas_bin_ausente = 0
+        sondas_erro_conexao = 0
+        total_itens = len(itens_exec)
 
-        for item in itens_exec:
+        def _emitir_prog(payload_p: Dict[str, Any]) -> None:
+            if callback_progresso is None:
+                return
+            try:
+                callback_progresso(payload_p)
+            except Exception as exc_cb:
+                logger.debug("[HOST-DECLARATIVO] Callback de progresso ignorado: %s", exc_cb)
+
+        for idx_item, item in enumerate(itens_exec, start=1):
+            sid_item = (
+                item.id
+                if isinstance(item, SondaHostSpec)
+                else (str(item.get("id", f"sonda_{idx_item}")) if isinstance(item, Mapping) else f"sonda_{idx_item}")
+            )
+            _emitir_prog({
+                "evento": "inicio",
+                "indice": idx_item,
+                "total": total_itens,
+                "sonda_id": sid_item,
+                "alvo": alvo_eff,
+                "modo": modo_exec,
+            })
             res_s = self.executar_sonda(
                 item,
                 alvo_recurso=alvo_recurso,
@@ -1942,12 +2188,36 @@ class HostProbeRunner:
                 nythral_ml=ny_eff,
             )
             resultados.append(res_s)
+            _emitir_prog({
+                "evento": "fim",
+                "indice": idx_item,
+                "total": total_itens,
+                "sonda_id": res_s.sonda_id,
+                "status": res_s.status,
+                "confirmada": bool(res_s.confirmada),
+                "returncode": res_s.returncode,
+                "duracao_ms": res_s.duracao_ms,
+                "alvo": alvo_eff,
+                "modo": modo_exec,
+            })
             if res_s.status == "ESQUEMA_INVALIDO":
                 esquemas_invalidos += 1
                 erros_gerais.append(f"[{res_s.sonda_id}] esquema invalido: {res_s.detalhe}")
             elif res_s.status == "BLOQUEADA_POLITICA":
                 sondas_bloqueadas += 1
                 erros_gerais.append(f"[{res_s.sonda_id}] bloqueada: {res_s.motivo_politica}")
+            elif res_s.status == "ERRO_CONEXAO_SSH":
+                sondas_erro_conexao += 1
+                processos_executados += 1
+                erros_gerais.append(f"[{res_s.sonda_id}] erro conexao SSH: {res_s.detalhe}")
+                # Fail-fast de transporte: aborta o lote se nenhuma sonda conseguiu conectar
+                if ssh_config is not None and sondas_executadas == 0 and idx_item < total_itens:
+                    restantes = total_itens - idx_item
+                    erros_gerais.append(
+                        f"Fail-fast transporte SSH: lote interrompido apos erro na sonda "
+                        f"'{res_s.sonda_id}' ({restantes} sonda(s) restantes nao executadas)."
+                    )
+                    break
             elif res_s.status == "BINARIO_AUSENTE":
                 sondas_bin_ausente += 1
             elif res_s.executada:
@@ -1968,6 +2238,7 @@ class HostProbeRunner:
             processos_executados=processos_executados,
             sondas_bloqueadas_politica=sondas_bloqueadas,
             sondas_binario_ausente=sondas_bin_ausente,
+            sondas_erro_conexao=sondas_erro_conexao,
             esquemas_invalidos=esquemas_invalidos,
             erros=tuple(erros_gerais),
             duracao_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1994,7 +2265,9 @@ __all__ = [
     "carregar_catalogo_sondas_host",
     "construir_assinatura_nythral_host",
     "redigir_evidencia_host_opsec",
+    "resolver_argv_fallback_sudo_legado",
     "resolver_caminho_fallback_sbin_ssh",
+    "resolver_caminhos_fallback_sbin_ssh",
     "validar_argv_sonda_host",
     "validar_esquema_sonda_host",
 ]

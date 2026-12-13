@@ -7260,7 +7260,10 @@ class ProcessadorSoberanoMotherMind:
                         "k_max": int(passo.passo_idx),
                         "ferramenta": f"onda_spores({len(tarefas_colonia)})",
                         "argv": [" ".join(t.argv) for t in tarefas_colonia],
-                        "alvo": alvo_missao,
+                        "alvo": str(
+                            passo.alvo_recurso
+                            or (tarefas_colonia[0].alvo_recurso if tarefas_colonia else "")
+                        ).strip() or "alvo",
                         "porta": None,
                         "tatica_yuki": "",
                         "timeout_s": round(
@@ -11087,6 +11090,7 @@ class ProcessadorSoberanoMotherMind:
                         chave_privada=ns.chave,
                         senha_ssh=ns.senha,
                         senha_arquivo=ns.senha_arquivo,
+                        ssh_legado=bool(ns.ssh_legado),
                     )
                 )
             except ValueError as exc:
@@ -11163,6 +11167,7 @@ class ProcessadorSoberanoMotherMind:
         parser.add_argument("--chave", default=None)
         parser.add_argument("--senha", default=None)
         parser.add_argument("--senha-arquivo", dest="senha_arquivo", default=None)
+        parser.add_argument("--ssh-legado", dest="ssh_legado", action="store_true", default=False)
         parser.add_argument("--sondas", default=None)
         parser.add_argument("--catalogo-dir", dest="catalogo_dir", default=None)
         parser.add_argument("--salvar-dossie", dest="salvar_dossie", action="store_true")
@@ -11219,6 +11224,7 @@ class ProcessadorSoberanoMotherMind:
                         chave_privada=ns.chave,
                         senha_ssh=ns.senha,
                         senha_arquivo=ns.senha_arquivo,
+                        ssh_legado=bool(ns.ssh_legado),
                     )
                 )
                 alvo_eff = str(ns.alvo or ssh_cfg.host).strip() or ssh_cfg.host
@@ -11246,7 +11252,7 @@ class ProcessadorSoberanoMotherMind:
                 resumo_texto=(
                     f"[HOST-LPE-SINTAXE] {exc_sint}. Uso: /host-lpe [local|ssh [usuario@]host] "
                     "[sondas=id1,id2] [--porta-ssh 22] [--chave p|--senha s|--senha-arquivo f] "
-                    "[--catalogo-dir <dir>] [--salvar-dossie]"
+                    "[--ssh-legado] [--catalogo-dir <dir>] [--salvar-dossie]"
                 ),
                 linhas_detalhe=(),
             )
@@ -11289,6 +11295,36 @@ class ProcessadorSoberanoMotherMind:
                     f"alvo={res.alvo} modo={res.modo_execucao} processos_executados={res.processos_executados} "
                     f"bloqueadas={res.sondas_bloqueadas_politica}",
                     *[redigir_evidencia_host_opsec(e, limite=200, colapsar_linhas=True) for e in res.erros[:6]],
+                ),
+            )
+
+        erro_conexao_total = (
+            int(getattr(res, "sondas_erro_conexao", 0) or 0) > 0
+            and res.sondas_executadas == 0
+            and res.total_provas_verificadas == 0
+        )
+        if erro_conexao_total:
+            diag_ssh = ""
+            for rs in res.resultados_sondas:
+                if rs.status == "ERRO_CONEXAO_SSH" and rs.detalhe:
+                    diag_ssh = rs.detalhe
+                    break
+            if not diag_ssh:
+                diag_ssh = (
+                    redigir_evidencia_host_opsec(res.erros[0], limite=200, colapsar_linhas=True)
+                    if res.erros
+                    else "Falha de transporte/autenticacao SSH."
+                )
+            return RespostaSoberana(
+                rota=TipoRotaInteracao.ACAO_ATIVA,
+                executado_autonomamente=False,
+                requer_escolha_operador=False,
+                modo_motor="ERRO_CONEXAO_SSH",
+                resumo_texto=f"[HOST-LPE-SSH-ERRO] Falha de conexão SSH ({res.alvo}): {diag_ssh}",
+                linhas_detalhe=(
+                    f"alvo={res.alvo} modo={res.modo_execucao} carregadas={res.sondas_carregadas} "
+                    f"executadas={res.sondas_executadas} erro_ssh={res.sondas_erro_conexao}",
+                    *[redigir_evidencia_host_opsec(e, limite=220, colapsar_linhas=True) for e in res.erros[:6]],
                 ),
             )
 

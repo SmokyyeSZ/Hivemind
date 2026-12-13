@@ -102,10 +102,46 @@ _RE_SEV_EXPLICITA_ALERTA = re.compile(
     r"\bSEV(?:ERIDADE)?\s*=\s*(CRITICA|CRITICAL|ALTA|HIGH|MEDIA|MEDIUM|BAIXA|LOW|INFO)\b",
     re.IGNORECASE,
 )
+_RE_SEV_TRECHO_REMOVIVEL = re.compile(
+    r"\s*(?:\||/|,|-)?\s*\bSEV(?:ERIDADE)?\s*=\s*(?:CRITICA|CRITICAL|ALTA|HIGH|MEDIA|MEDIUM|BAIXA|LOW|INFO)\b\s*",
+    re.IGNORECASE,
+)
 _RE_ALERTA_HOST_DECL = re.compile(
     r"^\s*\[HOST-(?:LPE-VERIFICADO|POSTURA-VERIFICADA)\]\s+([^\s(]+)(?:.*?sha256=([0-9a-fA-F]{8,64}))?",
     re.IGNORECASE,
 )
+
+
+def _formatar_rotulo_no_postura_mermaid(desc: str, sev_norm: str, limite: int = 84) -> str:
+    """
+    Formata rótulo de nó `PERMISSAO_POSTURA` preservando o sufixo `sev=<SEV>` intacto
+    (sem jamais truncá-lo para `sev=AL` ou `sev=CRI`) ao compactar a descrição intermediária
+    antes de anexar a severidade.
+    """
+    bruto = " ".join(str(desc or "").split()).strip()
+    if not bruto:
+        return "item"
+    m_sev = _RE_SEV_EXPLICITA_ALERTA.search(bruto)
+    eh_host_decl = bool(_RE_ALERTA_HOST_DECL.match(bruto))
+    if m_sev is None and not eh_host_decl:
+        return _sanitizar_rotulo_mermaid(bruto, limite)
+
+    sev_txt = str(m_sev.group(1)).strip().upper() if m_sev is not None else str(sev_norm or "INFO").strip().upper()
+    mapa_canon = {
+        "CRITICAL": "CRITICA",
+        "HIGH": "ALTA",
+        "MEDIUM": "MEDIA",
+        "LOW": "BAIXA",
+    }
+    sev_canon = mapa_canon.get(sev_txt, sev_txt)
+    sufixo_sev = f" / sev={sev_canon}"
+    corpo_sem_sev = _RE_SEV_TRECHO_REMOVIVEL.sub(" | ", bruto)
+    corpo_sem_sev = re.sub(r"\(\s*\|\s*", "(", corpo_sem_sev)
+    corpo_sem_sev = re.sub(r"\s*\|\s*\)", ")", corpo_sem_sev)
+    corpo_sem_sev = re.sub(r"\s*\|\s*\|+\s*", " | ", corpo_sem_sev).strip(" |-")
+    max_corpo = max(12, int(limite) - len(sufixo_sev))
+    corpo_limpo = _sanitizar_rotulo_mermaid(corpo_sem_sev, max_corpo).rstrip(" /-,")
+    return f"{corpo_limpo}{sufixo_sev}"
 
 
 def _classificar_severidade_alerta_hardening(texto: str) -> str:
@@ -694,7 +730,7 @@ def construir_grafo_superficie(
             "perm",
             f"{idx_p}_{desc_p}",
             "PERMISSAO_POSTURA",
-            desc_p[:84],
+            _formatar_rotulo_no_postura_mermaid(desc_p, sev_p, limite=84),
             severidade=sev_p,
             metadados={
                 "tag": tag_al,

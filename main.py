@@ -147,6 +147,50 @@ def _emitir_erro_estruturado(
     return int(codigo)
 
 
+def _validar_db_cli(args: argparse.Namespace, subcomando: str = "cli") -> Optional[int]:
+    """
+    Valida estritamente `--db` antes de abrir qualquer conexão SQLite (ADR-044).
+    Retorna `CodigoSaidaCLI.ERRO_USO` (`2`) se `--db` for string vazia ou apenas espaços;
+    retorna `None` quando válido ou não aplicável (`None` em subcomandos opcionais como `web`).
+    """
+    if not hasattr(args, "db"):
+        return None
+    db_val = getattr(args, "db", None)
+    if db_val is None:
+        return None
+    if not isinstance(db_val, str) or not db_val.strip():
+        usar_json = bool(getattr(args, "json", False))
+        msg_err = "[ERRO-CLI] Caminho --db vazio ou inválido."
+        if usar_json:
+            return _emitir_erro_estruturado(
+                subcomando or "cli",
+                msg_err,
+                True,
+                CodigoSaidaCLI.ERRO_USO,
+            )
+        _emitir_saida(msg_err, usar_json=False, erro=True)
+        return int(CodigoSaidaCLI.ERRO_USO)
+    return None
+
+
+def _emitir_progresso_stderr(
+    linha: str,
+    *,
+    segredos: Sequence[str] = (),
+) -> None:
+    """Emite linha enxuta de progresso em `sys.stderr` (`flush=True`) sob Regra 4 OPSEC."""
+    from Core.motor_host_declarativo import redigir_evidencia_host_opsec
+
+    txt = str(linha or "")
+    for seg in segredos:
+        s_val = str(seg or "")
+        if s_val and len(s_val) >= 2 and s_val in txt:
+            txt = txt.replace(s_val, "[REDIGIDO_OPSEC]")
+    txt_seg = redigir_evidencia_host_opsec(txt, limite=220, colapsar_linhas=True)
+    if txt_seg:
+        print(txt_seg, file=sys.stderr, flush=True)
+
+
 def _verificar_pid_ativo(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -266,6 +310,9 @@ def _instanciar_mothermind_cli(
     silencioso: bool,
 ) -> tuple[Optional[MotherMind], int]:
     """Instancia `MotherMind` para comandos CLI mapeando falhas para `CodigoSaidaCLI`."""
+    cod_db_inv = _validar_db_cli(args, subcomando)
+    if cod_db_inv is not None:
+        return None, cod_db_inv
     usar_json = bool(getattr(args, "json", False))
     try:
         cfg_llm = _construir_config_llm(args)
@@ -1597,6 +1644,7 @@ def _parsear_ssh_cli(
     chave: Optional[str],
     senha_ssh: Optional[str] = None,
     senha_arquivo: Optional[str] = None,
+    ssh_legado: bool = False,
 ) -> Optional[ConfigConexaoSSH]:
     if chave and (senha_ssh is not None or senha_arquivo is not None):
         raise ValueError("Informe --chave OU --senha/--senha-arquivo, não ambos.")
@@ -1623,6 +1671,7 @@ def _parsear_ssh_cli(
             chave_privada=chave,
             senha_ssh=senha_ssh,
             senha_arquivo=senha_arquivo,
+            ssh_legado=bool(ssh_legado),
         )
     )
 
@@ -2040,6 +2089,7 @@ def _executar_dossie_acao(
                 getattr(args, "chave", None),
                 senha_ssh=getattr(args, "senha", None),
                 senha_arquivo=getattr(args, "senha_arquivo", None),
+                ssh_legado=bool(getattr(args, "ssh_legado", False)),
             )
         except ValueError as exc:
             return _emitir_erro_estruturado(
@@ -2076,10 +2126,49 @@ def _executar_dossie_acao(
                 itens_sh = tuple(s.strip() for s in str(raw_sondas_h).split(",") if s.strip())
                 if itens_sh:
                     sondas_host_cli = itens_sh
+
+            segs_prog_dos: Tuple[str, ...] = (
+                (str(getattr(args, "senha", "")),) if getattr(args, "senha", None) else ()
+            )
+
+            def _cb_progresso_dossie(ev: Any) -> None:
+                meta = getattr(ev, "metadados_react", None) or {}
+                fase = str(meta.get("fase") or "").strip().upper()
+                if fase in ("THOUGHT", "STREAM"):
+                    return
+                if fase == "ACTION":
+                    p_n = meta.get("passo", "?")
+                    k_n = meta.get("k_max", "?")
+                    ferr_p = str(meta.get("ferramenta") or "passo").strip()
+                    alvo_p = str(meta.get("alvo") or alvo).strip()
+                    _emitir_progresso_stderr(
+                        f"[dossie:run] [PASSO {p_n}/{k_n}] iniciando {ferr_p} -> {alvo_p}...",
+                        segredos=segs_prog_dos,
+                    )
+                    return
+                if fase == "OBSERVATION":
+                    p_n = meta.get("passo", "?")
+                    k_n = meta.get("k_max", "?")
+                    ferr_p = str(meta.get("ferramenta") or "passo").strip()
+                    rc_p = meta.get("rc", "?")
+                    causa_p = str(meta.get("causa") or "OK").strip()
+                    dur_p = float(meta.get("duracao_ms", 0.0) or 0.0)
+                    _emitir_progresso_stderr(
+                        f"[dossie:run] [PASSO {p_n}/{k_n}] {ferr_p} -> rc={rc_p} status={causa_p} ({dur_p:.1f}ms)",
+                        segredos=segs_prog_dos,
+                    )
+                    return
+                resumo_ev = str(getattr(ev, "resumo_texto", "") or "").strip()
+                if resumo_ev and any(
+                    tag in resumo_ev for tag in ("[FASE EXTERNA]", "[FASE INTERNA]", "[ONDA", "[VALIDACAO")
+                ):
+                    _emitir_progresso_stderr(f"[dossie:run] {resumo_ev}", segredos=segs_prog_dos)
+
             resp = mother_run.executar_analise_completa_servidor(
                 alvo=alvo,
                 ssh_config=ssh_cfg,
                 k_max=int(getattr(args, "passos", 10)),
+                callback_progresso=_cb_progresso_dossie,
                 modo_web=modo_web_cli,
                 rotas_web_extras=rotas_extras,
                 executar_host_declarativo=bool(getattr(args, "host_declarativo", False)),
@@ -2248,6 +2337,7 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
                 getattr(args, "chave", None),
                 senha_ssh=getattr(args, "senha", None),
                 senha_arquivo=getattr(args, "senha_arquivo", None),
+                ssh_legado=bool(getattr(args, "ssh_legado", False)),
             )
         except ValueError as exc_ssh:
             return _emitir_erro_estruturado(
@@ -2278,6 +2368,29 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
             )
         cat_dir = cat_cand
 
+    segs_prog_host: Tuple[str, ...] = (
+        (str(getattr(args, "senha", "")),) if getattr(args, "senha", None) else ()
+    )
+
+    def _cb_progresso_host(ev: Dict[str, Any]) -> None:
+        tipo_ev = str(ev.get("evento") or "").strip().lower()
+        idx_ev = ev.get("indice", "?")
+        tot_ev = ev.get("total", "?")
+        sid_ev = str(ev.get("sonda_id") or "?").strip()
+        modo_ev = str(ev.get("modo") or modo_raw).strip()
+        if tipo_ev == "inicio":
+            _emitir_progresso_stderr(
+                f"[host-lpe] [{idx_ev}/{tot_ev}] iniciando {sid_ev} ({modo_ev})...",
+                segredos=segs_prog_host,
+            )
+        elif tipo_ev == "fim":
+            st_ev = str(ev.get("status") or "?").strip()
+            dur_ev = float(ev.get("duracao_ms", 0.0) or 0.0)
+            _emitir_progresso_stderr(
+                f"[host-lpe] [{idx_ev}/{tot_ev}] {sid_ev} -> {st_ev} ({dur_ev:.1f}ms)",
+                segredos=segs_prog_host,
+            )
+
     pe = getattr(mother, "policy_engine", None)
     harness = getattr(mother, "terminal_harness", None)
     if harness is None:
@@ -2289,6 +2402,7 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
         diretorio_sondas=cat_dir,
         sonda_ids=sondas_filtro,
         nythral_ml=getattr(getattr(mother, "nythral", None), "ml_ferramentas", None),
+        callback_progresso=_cb_progresso_host,
     )
 
     bloqueado_total = (not res.permitido_politica) or (
@@ -2316,6 +2430,42 @@ def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) 
             processos_executados=int(res.processos_executados),
             resultado=res.to_dict(),
         )
+
+    erro_conexao_total = (
+        int(getattr(res, "sondas_erro_conexao", 0) or 0) > 0
+        and res.sondas_executadas == 0
+        and res.total_provas_verificadas == 0
+    )
+    if erro_conexao_total:
+        diag_ssh = ""
+        for rs in res.resultados_sondas:
+            if rs.status == "ERRO_CONEXAO_SSH" and rs.detalhe:
+                diag_ssh = rs.detalhe
+                break
+        if not diag_ssh:
+            diag_ssh = (
+                redigir_evidencia_host_opsec(res.erros[0], limite=220, colapsar_linhas=True)
+                if res.erros
+                else "Falha de transporte/autenticacao SSH."
+            )
+        msg_ssh_err = f"Falha de conexão SSH em {res.alvo}: {diag_ssh}"
+        if usar_json:
+            payload_ssh_err: Dict[str, Any] = {
+                "ok": False,
+                "erro": msg_ssh_err,
+                "subcomando": "host-lpe",
+                "codigo_saida": int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA),
+                "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
+                "bloqueado_por_politica": False,
+                "erro_conexao_ssh": True,
+                "dossie_id": None,
+                "resultado": res.to_dict(),
+            }
+            _emitir_saida(payload_ssh_err, usar_json=True, erro=False)
+            _emitir_progresso_stderr(f"[HOST-LPE-ERRO] {msg_ssh_err}", segredos=segs_prog_host)
+        else:
+            _emitir_saida(f"[HOST-LPE-ERRO] {msg_ssh_err}", usar_json=False, erro=True)
+        return int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA)
 
     dossie_id_salvo: Optional[int] = None
     risco_score_salvo: Optional[float] = None
@@ -3120,6 +3270,13 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     p_drun.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
     p_drun.add_argument("--senha", default=None, help="Senha SSH para SSH_ASKPASS (temporária, não persistida).")
     p_drun.add_argument("--senha-arquivo", dest="senha_arquivo", default=None, help="Arquivo com senha SSH (permissão 0600).")
+    p_drun.add_argument(
+        "--ssh-legado",
+        dest="ssh_legado",
+        action="store_true",
+        default=False,
+        help="Opt-in: habilita algoritmos ssh-rsa legados para alvos OpenSSH antigos (desativado por padrão).",
+    )
     p_drun.add_argument("--passos", type=int, default=10, help="Limite de passos ReAct (<= 12).")
     p_drun.add_argument("--web-rapido", action="store_true", help="Executa apenas rotas críticas prioritárias na superfície web.")
     p_drun.add_argument("--sem-web", action="store_true", help="Desativa mapeamento de superfície web WAHH 2e.")
@@ -4207,6 +4364,13 @@ def construir_parser() -> argparse.ArgumentParser:
     p_host.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
     p_host.add_argument("--senha", default=None, help="Senha SSH para SSH_ASKPASS (temporária, não persistida).")
     p_host.add_argument("--senha-arquivo", dest="senha_arquivo", default=None, help="Arquivo com senha SSH (0600).")
+    p_host.add_argument(
+        "--ssh-legado",
+        dest="ssh_legado",
+        action="store_true",
+        default=False,
+        help="Opt-in: habilita algoritmos ssh-rsa legados para alvos OpenSSH antigos (desativado por padrão).",
+    )
     p_host.add_argument("--sondas", default=None, help="Filtro CSV opcional de IDs de receitas (ex.: id1,id2).")
     p_host.add_argument(
         "--catalogo-dir",
@@ -4390,6 +4554,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if exc.code in (None, 0):
             return int(CodigoSaidaCLI.SUCESSO)
         return int(CodigoSaidaCLI.ERRO_USO)
+
+    cod_db_inv = _validar_db_cli(args, str(getattr(args, "subcomando", "") or "cli"))
+    if cod_db_inv is not None:
+        return cod_db_inv
 
     despacho = {
         "recon": _cmd_recon,

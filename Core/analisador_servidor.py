@@ -34,7 +34,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from Core.policy_engine import (
     EfeitoPolitica,
@@ -917,6 +917,7 @@ class ConfigConexaoSSH:
     known_hosts_file: Optional[str] = None
     senha_ssh: Optional[str] = field(default=None, repr=False, compare=False)
     senha_arquivo: Optional[str] = None
+    ssh_legado: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         """Serializa metadados não-sensíveis da conexão, omitindo integralmente `senha_ssh`."""
@@ -931,6 +932,7 @@ class ConfigConexaoSSH:
             "known_hosts_file": self.known_hosts_file,
             "senha_arquivo": self.senha_arquivo,
             "usa_autenticacao_senha": bool(self.senha_ssh is not None or self.senha_arquivo is not None),
+            "ssh_legado": bool(self.ssh_legado),
         }
 
 
@@ -1663,6 +1665,9 @@ def validar_spec_conexao_ssh(cfg: ConfigConexaoSSH) -> ConfigConexaoSSH:
         if any(ch in senha_limpa for ch in ("\x00", "\r", "\n")):
             raise ValueError("senha_ssh contém caractere de controle proibido (NUL/CR/LF).")
 
+    if not isinstance(cfg.ssh_legado, bool):
+        raise ValueError(f"ssh_legado deve ser booleano: {cfg.ssh_legado!r}")
+
     return ConfigConexaoSSH(
         host=host_limpo,
         usuario=usuario_limpo,
@@ -1674,6 +1679,7 @@ def validar_spec_conexao_ssh(cfg: ConfigConexaoSSH) -> ConfigConexaoSSH:
         known_hosts_file=kh_limpo,
         senha_ssh=senha_limpa,
         senha_arquivo=senha_arq_limpo,
+        ssh_legado=bool(cfg.ssh_legado),
     )
 
 
@@ -3328,6 +3334,13 @@ class ConectorInternoServidor:
             argv.extend(["-o", f"UserKnownHostsFile={cfg_v.known_hosts_file}"])
         if cfg_v.chave_privada:
             argv.extend(["-o", "IdentitiesOnly=yes", "-i", cfg_v.chave_privada])
+        if cfg_v.ssh_legado:
+            argv.extend([
+                "-o",
+                "HostKeyAlgorithms=+ssh-rsa",
+                "-o",
+                "PubkeyAcceptedAlgorithms=+ssh-rsa",
+            ])
 
         if control_path and sys.platform != "win32":
             ctrl_bytes = len(control_path.encode("utf-8"))
@@ -3397,6 +3410,13 @@ class ConectorInternoServidor:
             argv.extend(["-o", f"UserKnownHostsFile={cfg_v.known_hosts_file}"])
         if cfg_v.chave_privada:
             argv.extend(["-o", "IdentitiesOnly=yes", "-i", cfg_v.chave_privada])
+        if cfg_v.ssh_legado:
+            argv.extend([
+                "-o",
+                "HostKeyAlgorithms=+ssh-rsa",
+                "-o",
+                "PubkeyAcceptedAlgorithms=+ssh-rsa",
+            ])
         if control_path and sys.platform != "win32":
             ctrl_bytes = len(control_path.encode("utf-8"))
             if ctrl_bytes < 100 and _conter_metacaractere_caminho_proibido(control_path) is None:
@@ -3455,26 +3475,64 @@ class ConectorInternoServidor:
         argv_canonico: Sequence[str],
         control_path: Optional[str] = None,
         ssh_bin: str = "ssh",
+        indice_fallback: int = 0,
     ) -> Tuple[str, ...]:
         """
         Monta `argv` OpenSSH endurecido exclusivamente para o retry interno controlado em
-        `/usr/sbin/<bin>` de utilitários na allowlist `_BINARIOS_FALLBACK_SBIN_SSH` (ex.: `getcap`),
-        revalidando o `argv_canonico` por `validar_argv_sonda_host` e `validar_argv_ssh_seguro`.
+        `/usr/sbin/<bin>` (índice 0) e `/sbin/<bin>` (índice 1) de utilitários na allowlist
+        `_BINARIOS_FALLBACK_SBIN_SSH` (ex.: `getcap`), revalidando `argv_canonico` por
+        `validar_argv_sonda_host` e `validar_argv_ssh_seguro`.
         """
         try:
-            from Core.motor_host_declarativo import resolver_caminho_fallback_sbin_ssh
+            from Core.motor_host_declarativo import resolver_caminhos_fallback_sbin_ssh
         except ImportError:
-            from motor_host_declarativo import resolver_caminho_fallback_sbin_ssh  # type: ignore
+            from motor_host_declarativo import resolver_caminhos_fallback_sbin_ssh  # type: ignore
 
-        argv_fb = resolver_caminho_fallback_sbin_ssh(argv_canonico)
-        if argv_fb is None:
+        cands_fb = resolver_caminhos_fallback_sbin_ssh(argv_canonico)
+        if (
+            not cands_fb
+            or isinstance(indice_fallback, bool)
+            or not isinstance(indice_fallback, int)
+            or not (0 <= indice_fallback < len(cands_fb))
+        ):
             raise ValueError(
-                f"Fallback /usr/sbin SSH rejeitado (fora da allowlist controlada): {argv_canonico!r}"
+                f"Fallback /usr/sbin|/sbin SSH rejeitado (fora da allowlist controlada): {argv_canonico!r}"
             )
+        argv_fb = cands_fb[indice_fallback]
         for tok in argv_fb:
             if any(ch.isspace() for ch in tok) or _conter_metacaractere_proibido(tok) is not None:
-                raise ValueError(f"Token remoto inseguro no fallback /usr/sbin SSH: {tok!r}")
+                raise ValueError(f"Token remoto inseguro no fallback sbin SSH: {tok!r}")
 
+        return self._montar_argv_ssh_para_comando_remoto(
+            cfg,
+            " ".join(argv_fb),
+            control_path=control_path,
+            ssh_bin=ssh_bin,
+        )
+
+    def montar_argv_ssh_fallback_sudo_legado_validado(
+        self,
+        cfg: ConfigConexaoSSH,
+        argv_canonico: Sequence[str],
+        control_path: Optional[str] = None,
+        ssh_bin: str = "ssh",
+    ) -> Tuple[str, ...]:
+        """
+        Monta `argv` OpenSSH endurecido (`ssh -n -T ... "sudo -l"`) exclusivamente para o
+        fallback não-interativo de Sudo legado (1.7.x) quando `sudo -n -l` falha por flag
+        não suportada. Como `ssh` usa `-n` (stdin `/dev/null` -> EOF) e `-T` (sem PTY),
+        o processo remoto nunca bloqueia aguardando senha nem recebe a senha SSH.
+        """
+        try:
+            from Core.motor_host_declarativo import resolver_argv_fallback_sudo_legado
+        except ImportError:
+            from motor_host_declarativo import resolver_argv_fallback_sudo_legado  # type: ignore
+
+        argv_fb = resolver_argv_fallback_sudo_legado(argv_canonico)
+        if argv_fb is None:
+            raise ValueError(
+                f"Fallback sudo legado rejeitado (permitido apenas para sudo -n -l): {argv_canonico!r}"
+            )
         return self._montar_argv_ssh_para_comando_remoto(
             cfg,
             " ".join(argv_fb),
@@ -3491,6 +3549,7 @@ class ConectorInternoServidor:
         sonda_ids: Optional[Sequence[str]] = None,
         specs_explicitas: Optional[Sequence[Any]] = None,
         nythral_ml: Optional[Any] = None,
+        callback_progresso: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Any:
         """
         Executa o Motor Declarativo de Host (`HostProbeRunner`) sob o mesmo `PolicyEngine` e
@@ -3515,6 +3574,7 @@ class ConectorInternoServidor:
             sonda_ids=sonda_ids,
             specs_explicitas=specs_explicitas,
             nythral_ml=nythral_ml,
+            callback_progresso=callback_progresso,
         )
 
     @staticmethod
