@@ -1,0 +1,604 @@
+"""
+========================================================================================
+HIVEMIND — CONSOLIDADOR DE MISSÃO & GUARDA ANTI-CONTRADIÇÃO (ADR-049)
+Arquivo: Core/consolidador_missao.py
+Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
+
+Responsabilidades:
+- Consolidar provas criptográficas `SHA-256` confirmadas (Web, Host, CLI), bloqueios
+  de `PolicyEngine`, falhas de conexão/transporte e resultados negativos de um
+  `ResultadoDespachoMissao`;
+- Aplicar guarda determinística anti-contradição no nível da missão inteira
+  (`detectar_contradicao_conclusao_missao` / `reconciliar_conclusao_com_evidencias_missao`),
+  impedindo que a conclusão final:
+    1. negue ou contradiga provas `SHA-256` confirmadas; ou
+    2. declare "alvo limpo / seguro" quando tarefas críticas falharam por bloqueio de
+       política, erro de conexão ou aborto cooperativo;
+- Finalizar formalmente a FSM (`DESPACHO_SPORES` -> `CONSOLIDACAO_EVIDENCIAS` ->
+  `CONCLUIDA`, ou `DESPACHO_SPORES` -> `ABORTADA` em cancelamento cooperativo);
+- Registrar feedback limpo e deduplicado na Tríade ML (sem recompensar tarefas bloqueadas,
+  falhas de conexão ou passos sem evidência nova);
+- Opcionalmente persistir resumo consolidado em `dossie_servidores_alvo` preservando
+  estritamente as `15` colunas existentes e redação OPSEC (Regra 4).
+========================================================================================
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import logging
+import re
+import sqlite3
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+import unicodedata
+
+try:
+    from Core.coordenador_triade_ml import (
+        ContextoFerramentaML,
+        EstadoSituacionalAlvo,
+    )
+    from Core.despachante_spores_missao import (
+        ProvaMissaoConsolidada,
+        ResultadoDespachoMissao,
+        ResultadoTarefaSpore,
+        STATUS_TAREFA_ABORTADA,
+        STATUS_TAREFA_BLOQUEADA_POLITICA,
+        STATUS_TAREFA_CONCLUIDA,
+        STATUS_TAREFA_DESABILITADA,
+        STATUS_TAREFA_ERRO_CONEXAO,
+    )
+    from Core.motor_host_declarativo import redigir_evidencia_host_opsec
+    from Core.motor_missao_fsm import (
+        ErroTransicaoFSMInvalida,
+        EstadoMissaoFSM,
+        MotorMissaoFSM,
+    )
+except ImportError:
+    from coordenador_triade_ml import (  # type: ignore
+        ContextoFerramentaML,
+        EstadoSituacionalAlvo,
+    )
+    from despachante_spores_missao import (  # type: ignore
+        ProvaMissaoConsolidada,
+        ResultadoDespachoMissao,
+        ResultadoTarefaSpore,
+        STATUS_TAREFA_ABORTADA,
+        STATUS_TAREFA_BLOQUEADA_POLITICA,
+        STATUS_TAREFA_CONCLUIDA,
+        STATUS_TAREFA_DESABILITADA,
+        STATUS_TAREFA_ERRO_CONEXAO,
+    )
+    from motor_host_declarativo import redigir_evidencia_host_opsec  # type: ignore
+    from motor_missao_fsm import (  # type: ignore
+        ErroTransicaoFSMInvalida,
+        EstadoMissaoFSM,
+        MotorMissaoFSM,
+    )
+
+logger = logging.getLogger("Hivemind.ConsolidadorMissao")
+
+_PESO_SEVERIDADE_MISSAO: Dict[str, float] = {
+    "CRITICA": 0.35,
+    "ALTA": 0.25,
+    "MEDIA": 0.14,
+    "BAIXA": 0.06,
+    "INFO": 0.0,
+}
+
+_RE_EXPRESSOES_POSITIVAS_SEGURAS = re.compile(
+    r"\b(?:sem\s+senha|sem\s+autenticacao|sem\s+restric[a-z]+|sem\s+protecao|"
+    r"nao[- ]?interativ[oa]|without\s+password|nopasswd)\b",
+    re.IGNORECASE,
+)
+
+_RE_NEGACAO_GLOBAL_MISSAO = re.compile(
+    r"\b(?:"
+    r"nenhum(?:a)?\s+(?:vulnerabilidade|achado|falha|prova|vetor|risco|exposicao|evidencia)|"
+    r"nao\s+(?:foram\s+)?(?:encontrad[oa]s?|identificad[oa]s?|detectad[oa]s?|confirmad[oa]s?|houve|ha|existem?)\s+"
+    r"(?:nenhum(?:a)?\s+)?(?:vulnerabilidade|achado|falha|prova|vetor|risco|evidencia)|"
+    r"sem\s+(?:vulnerabilidades?|achados?|falhas?|riscos?|vetores?|provas?|evidencias?)|"
+    r"alvo\s+(?:esta\s+)?(?:completamente\s+)?(?:limpo|seguro)|"
+    r"sistema\s+(?:esta\s+)?(?:completamente\s+)?(?:limpo|seguro)|"
+    r"auditoria\s+(?:esta\s+)?limpa|"
+    r"no\s+(?:vulnerabilities|findings|issues|risks|exploitable\s+vectors?)\s+(?:found|detected|confirmed)|"
+    r"target\s+is\s+(?:clean|secure)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_RE_NEGACAO_CLAUSULA = re.compile(
+    r"\b(?:nao\s+(?:possui|tem|ha|existe|existem|foram\s+encontrad[oa]s?|apresenta|contem|foi\s+confirmad[oa])|"
+    r"nenhum(?:a)?|ausencia\s+de|inexistencia\s+de|sem\s+|no\s+|does\s+not\s+have|without\s+any)\b",
+    re.IGNORECASE,
+)
+
+_TERMOS_CATEGORIA_MISSAO: Dict[str, Tuple[str, ...]] = {
+    "IDOR": ("idor", "bola", "isolamento", "controle de acesso", "basket"),
+    "MASS_ASSIGNMENT": ("mass assignment", "atribuicao em massa", "privilegio"),
+    "AUTENTICACAO": ("autenticacao", "sessao", "login", "token", "auth"),
+    "EXPOSICAO": ("prometheus", "metrics", "telemetria", "exposicao", "api"),
+    "SUID": ("suid", "sgid", "binario"),
+    "SUDO": ("sudo", "nopasswd", "ld_preload"),
+    "PERMISSOES": ("/etc/passwd", "/etc/shadow", "permissao", "gravavel", "socket"),
+    "CRON": ("cron", "systemd", "agendamento"),
+    "CAPABILITY": ("cap_setuid", "capability", "capabilities", "getcap"),
+}
+
+
+def _agora_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _normalizar_ascii_lower(texto: str) -> str:
+    norm = unicodedata.normalize("NFKD", str(texto or ""))
+    sem_acento = "".join(ch for ch in norm if not unicodedata.combining(ch))
+    return sem_acento.lower()
+
+
+@dataclass(frozen=True)
+class ResultadoConsolidacaoMissao:
+    """Relatório final consolidado da missão, ancorado em provas SHA-256 e OPSEC Regra 4."""
+
+    missao_id: str
+    estado_final_fsm: str
+    status_consolidado: str  # PROVAS_CONFIRMADAS | PARCIAL_COM_BLOQUEIOS | SEM_ACHADOS_CONFIRMADOS | ABORTADA
+    provas_confirmadas: Tuple[ProvaMissaoConsolidada, ...]
+    total_provas_confirmadas: int
+    total_bloqueios_politica: int
+    total_falhas_conexao: int
+    total_tarefas_concluidas: int
+    total_tarefas_falhas: int
+    risco_estimado: float
+    conclusao_final: str
+    foi_reconciliada_anti_contradicao: bool
+    motivo_reconciliacao: str
+    feedback_ml_registrado: int
+    dossie_id: Optional[int]
+    criado_em: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "missao_id": self.missao_id,
+            "estado_final_fsm": self.estado_final_fsm,
+            "status_consolidado": self.status_consolidado,
+            "provas_confirmadas": [p.to_dict() for p in self.provas_confirmadas],
+            "total_provas_confirmadas": int(self.total_provas_confirmadas),
+            "total_bloqueios_politica": int(self.total_bloqueios_politica),
+            "total_falhas_conexao": int(self.total_falhas_conexao),
+            "total_tarefas_concluidas": int(self.total_tarefas_concluidas),
+            "total_tarefas_falhas": int(self.total_tarefas_falhas),
+            "risco_estimado": round(float(self.risco_estimado), 4),
+            "conclusao_final": self.conclusao_final,
+            "foi_reconciliada_anti_contradicao": bool(self.foi_reconciliada_anti_contradicao),
+            "motivo_reconciliacao": self.motivo_reconciliacao,
+            "feedback_ml_registrado": int(self.feedback_ml_registrado),
+            "dossie_id": self.dossie_id,
+            "criado_em": self.criado_em,
+        }
+
+
+def _extrair_termos_provas_confirmadas(
+    provas_confirmadas: Sequence[ProvaMissaoConsolidada],
+) -> List[Tuple[str, str]]:
+    termos: List[Tuple[str, str]] = []
+    vistos: Set[Tuple[str, str]] = set()
+    for pv in provas_confirmadas:
+        if not pv.verificada or not pv.evidencia_sha256:
+            continue
+        bloco = _normalizar_ascii_lower(
+            f"{pv.categoria} {pv.origem} {pv.endpoint_ou_sonda} {pv.amostra_redigida}"
+        )
+        for cat_chave, palavras in _TERMOS_CATEGORIA_MISSAO.items():
+            if any(pal in bloco for pal in palavras):
+                for pal in palavras:
+                    par = (cat_chave, pal)
+                    if par not in vistos:
+                        vistos.add(par)
+                        termos.append(par)
+        cat_raw = _normalizar_ascii_lower(pv.categoria).strip()
+        if len(cat_raw) >= 4:
+            par_c = (pv.categoria, cat_raw)
+            if par_c not in vistos:
+                vistos.add(par_c)
+                termos.append(par_c)
+    return termos
+
+
+def detectar_contradicao_conclusao_missao(
+    conclusao_proposta: str,
+    *,
+    provas_confirmadas: Sequence[ProvaMissaoConsolidada] = (),
+    bloqueios_politica: Sequence[Mapping[str, Any]] = (),
+    falhas_conexao: Sequence[Mapping[str, Any]] = (),
+    abortada: bool = False,
+) -> Tuple[bool, str]:
+    """
+    Detector determinístico anti-contradição no nível da missão (ADR-049):
+    1. Com provas SHA-256 confirmadas: bloqueia negações globais ou negações de categorias
+       específicas já confirmadas;
+    2. Sem provas, mas com bloqueios de política, falhas de conexão ou aborto cooperativo:
+       bloqueia afirmações enganosas de "alvo limpo / sistema seguro / sem vulnerabilidades".
+    """
+    txt_norm = _normalizar_ascii_lower(conclusao_proposta)
+    if not txt_norm.strip():
+        return False, ""
+
+    txt_limpo = _RE_EXPRESSOES_POSITIVAS_SEGURAS.sub(" ", txt_norm)
+    clausulas = [
+        cl.strip()
+        for cl in re.split(r"[.;!\n]+|,\s*(?:mas|porem|contudo|entretanto|todavia|however|but)\b", txt_limpo)
+        if cl.strip()
+    ]
+
+    provas_ok = [p for p in provas_confirmadas if p.verificada and bool(p.evidencia_sha256)]
+    if provas_ok:
+        for cl in clausulas:
+            if _RE_NEGACAO_GLOBAL_MISSAO.search(cl):
+                return True, "negacao_global_com_provas_confirmadas"
+
+        termos_conf = _extrair_termos_provas_confirmadas(provas_ok)
+        for cl in clausulas:
+            if not _RE_NEGACAO_CLAUSULA.search(cl):
+                continue
+            for cat_ref, termo in termos_conf:
+                if termo in cl:
+                    return True, f"negacao_categoria_confirmada:{cat_ref}:{termo}"
+        return False, ""
+
+    if bloqueios_politica or falhas_conexao or abortada:
+        for cl in clausulas:
+            if _RE_NEGACAO_GLOBAL_MISSAO.search(cl):
+                return True, "falso_cenario_limpo_com_bloqueios_ou_falhas"
+
+    return False, ""
+
+
+def _resumir_evidencias_missao_factual(
+    *,
+    provas_confirmadas: Sequence[ProvaMissaoConsolidada],
+    bloqueios_politica: Sequence[Mapping[str, Any]],
+    falhas_conexao: Sequence[Mapping[str, Any]],
+    total_concluidas: int,
+    abortada: bool,
+    motivo_aborto: str,
+) -> str:
+    partes: List[str] = []
+    provas_ok = [p for p in provas_confirmadas if p.verificada and bool(p.evidencia_sha256)]
+    if provas_ok:
+        itens = [
+            f"[{p.origem}/{p.severidade}] {p.categoria} em {p.alvo}"
+            f"{f':{p.porta}' if p.porta is not None else ''} ({p.endpoint_ou_sonda}, sha256={p.evidencia_sha256[:12]})"
+            for p in provas_ok[:6]
+        ]
+        extra = f" (+{len(provas_ok) - 6} prova(s))" if len(provas_ok) > 6 else ""
+        partes.append(f"{len(provas_ok)} prova(s) SHA-256 confirmada(s): " + "; ".join(itens) + extra)
+    if bloqueios_politica:
+        tids_b = ", ".join(str(b.get("tarefa_id") or "?") for b in bloqueios_politica[:5])
+        partes.append(f"{len(bloqueios_politica)} tarefa(s) bloqueada(s) pelo PolicyEngine ({tids_b})")
+    if falhas_conexao:
+        tids_c = ", ".join(str(f.get("tarefa_id") or "?") for f in falhas_conexao[:5])
+        partes.append(f"{len(falhas_conexao)} falha(s) de conexao/transporte ({tids_c})")
+    if abortada:
+        partes.append(f"execucao interrompida cooperativamente ({motivo_aborto or 'aborto operador'})")
+    if not partes:
+        partes.append(
+            f"Missao executada com {total_concluidas} tarefa(s) concluida(s) e 0 provas criticas confirmadas no escopo avaliado."
+        )
+    return redigir_evidencia_host_opsec(" | ".join(partes), limite=600, colapsar_linhas=True)
+
+
+def reconciliar_conclusao_com_evidencias_missao(
+    conclusao_proposta: str,
+    *,
+    provas_confirmadas: Sequence[ProvaMissaoConsolidada] = (),
+    bloqueios_politica: Sequence[Mapping[str, Any]] = (),
+    falhas_conexao: Sequence[Mapping[str, Any]] = (),
+    total_concluidas: int = 0,
+    abortada: bool = False,
+    motivo_aborto: str = "",
+) -> Tuple[str, bool, str]:
+    """
+    Garante fidelidade factual da conclusão final da missão sob OPSEC (Regra 4):
+    se a conclusão proposta contradisser provas SHA-256 confirmadas ou mascarar bloqueios/falhas
+    como "alvo limpo", reconcilia deterministicamente com o resumo factual das evidências.
+    """
+    proposta_red = redigir_evidencia_host_opsec(conclusao_proposta or "", limite=600, colapsar_linhas=True)
+    contradiz, motivo_c = detectar_contradicao_conclusao_missao(
+        proposta_red,
+        provas_confirmadas=provas_confirmadas,
+        bloqueios_politica=bloqueios_politica,
+        falhas_conexao=falhas_conexao,
+        abortada=abortada,
+    )
+    resumo_factual = _resumir_evidencias_missao_factual(
+        provas_confirmadas=provas_confirmadas,
+        bloqueios_politica=bloqueios_politica,
+        falhas_conexao=falhas_conexao,
+        total_concluidas=total_concluidas,
+        abortada=abortada,
+        motivo_aborto=motivo_aborto,
+    )
+    if contradiz:
+        return (
+            f"Conclusao reconciliada com evidencias reais (descartada sintese contraditoria [{motivo_c}]): {resumo_factual}",
+            True,
+            motivo_c,
+        )
+    if not proposta_red:
+        return resumo_factual, False, ""
+    return proposta_red, False, ""
+
+
+class ConsolidadorMissao:
+    """
+    Consolidador oficial de missões estratégicas (ADR-049):
+    - Aplica guarda anti-contradição sobre sínteses propostas;
+    - Atualiza a FSM (`CONSOLIDACAO_EVIDENCIAS -> CONCLUIDA` ou `ABORTADA`);
+    - Registra feedback limpo e deduplicado na Tríade ML;
+    - Opcionalmente persiste dossiê preservando exatamente as 15 colunas de `dossie_servidores_alvo`.
+    """
+
+    def __init__(
+        self,
+        *,
+        coordenador_ml: Optional[Any] = None,
+    ) -> None:
+        self.coordenador_ml = coordenador_ml
+        self._chaves_ml_registradas: Set[Tuple[Any, ...]] = set()
+
+    @staticmethod
+    def _calcular_risco_estimado(provas: Sequence[ProvaMissaoConsolidada]) -> float:
+        score = 0.0
+        vistos: Set[Tuple[str, str]] = set()
+        for pv in provas:
+            if not pv.verificada or not pv.evidencia_sha256:
+                continue
+            chave = (pv.endpoint_ou_sonda, pv.evidencia_sha256)
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            score += _PESO_SEVERIDADE_MISSAO.get(str(pv.severidade or "MEDIA").upper(), 0.14)
+        return round(min(1.0, score), 4)
+
+    def _registrar_feedback_ml_deduplicado(
+        self,
+        despacho: ResultadoDespachoMissao,
+    ) -> int:
+        if self.coordenador_ml is None or not callable(
+            getattr(self.coordenador_ml, "registrar_feedback_execucao", None)
+        ):
+            return 0
+        registrados = 0
+        for res in despacho.resultados_tarefas:
+            # Jamais recompensar ou poluir ML com tarefas não executadas ou bloqueadas por política/conexão
+            if res.status_execucao in (
+                STATUS_TAREFA_BLOQUEADA_POLITICA,
+                STATUS_TAREFA_ERRO_CONEXAO,
+                STATUS_TAREFA_DESABILITADA,
+                STATUS_TAREFA_ABORTADA,
+            ):
+                continue
+            hashes_provas = tuple(sorted(p.evidencia_sha256 for p in res.provas_confirmadas if p.verificada))
+            chave_dedup = (
+                despacho.missao_id,
+                res.tarefa_id,
+                res.alvo_recurso,
+                res.porta,
+                res.ferramenta,
+                res.status_execucao,
+                hashes_provas,
+            )
+            if chave_dedup in self._chaves_ml_registradas:
+                continue
+            self._chaves_ml_registradas.add(chave_dedup)
+
+            eh_web = res.casta_spore in ("SPORE_WEB_SUPERFICIE", "SPORE_WEB_VALIDACAO")
+            eh_host = res.casta_spore == "SPORE_HOST_LPE"
+            eh_local = res.alvo_recurso in ("127.0.0.1", "localhost", "::1", "local")
+            estado_sit = EstadoSituacionalAlvo(
+                tem_ip_alvo=1.0 if res.alvo_recurso else 0.0,
+                alvo_local=1.0 if eh_local else 0.0,
+                portas_abertas_norm=0.2 if res.porta is not None else 0.0,
+                tem_http=1.0 if eh_web else 0.0,
+                tem_ssh=1.0 if eh_host else 0.0,
+                tem_superficie_web_mapeada=(len(res.rotas_descobertas) > 0) if eh_web else None,
+            )
+            ctx_ml = ContextoFerramentaML(
+                alvo_local=1.0 if eh_local else 0.0,
+                tem_http=1.0 if eh_web else 0.0,
+                tem_ssh=1.0 if eh_host else 0.0,
+                portas_conhecidas=1 if res.porta is not None else 0,
+                porta_http_alvo=res.porta if eh_web else None,
+            )
+            causa_str = "SUCESSO" if res.sucesso else res.status_execucao
+            try:
+                self.coordenador_ml.registrar_feedback_execucao(
+                    estado=estado_sit,
+                    ctx=ctx_ml,
+                    ferramenta=res.ferramenta or res.casta_spore.lower(),
+                    args_usados=(res.casta_spore.lower(),),
+                    rc=res.returncode,
+                    causa=causa_str,
+                    duracao_ms=float(res.duracao_ms),
+                    novos_banners_ou_rotas=len(res.rotas_descobertas) + len(res.endpoints_js_descobertos),
+                    provas_validacao_verificadas=len(res.provas_confirmadas),
+                )
+                registrados += 1
+            except Exception as exc_ml:
+                logger.debug("[CONSOLIDADOR-MISSAO] Feedback ML ignorado em %s: %s", res.tarefa_id, exc_ml)
+        return registrados
+
+    @staticmethod
+    def _persistir_dossie_15_colunas(
+        fsm: MotorMissaoFSM,
+        despacho: ResultadoDespachoMissao,
+        *,
+        conclusao_final: str,
+        risco_estimado: float,
+    ) -> Optional[int]:
+        """
+        Persiste dossiê consolidado em `dossie_servidores_alvo` usando estritamente as
+        15 colunas existentes (sem `ALTER TABLE`, sem alterar schema) quando a tabela existe
+        e houve execução útil (proteção ADR-044 contra dossiê falso).
+        """
+        concluidas = [r for r in despacho.resultados_tarefas if r.status_execucao == STATUS_TAREFA_CONCLUIDA]
+        if not concluidas and (despacho.falhas_conexao or despacho.abortada):
+            return None
+
+        alvo_principal = ""
+        if fsm.estrategia is not None and fsm.estrategia.tarefas:
+            t0 = fsm.estrategia.tarefas[0]
+            alvo_principal = f"{t0.alvo_recurso}:{t0.porta}" if t0.porta is not None else t0.alvo_recurso
+        alvo_principal = redigir_evidencia_host_opsec(alvo_principal or fsm.missao_id, limite=180, colapsar_linhas=True)
+
+        provas_web = [p.to_dict() for p in despacho.provas_confirmadas if p.origem == "WEB"]
+        provas_host = [p.to_dict() for p in despacho.provas_confirmadas if p.origem == "HOST"]
+        correlacao_obj = {
+            "missao_id": fsm.missao_id,
+            "estrategia_sha256_aprovado": despacho.estrategia_sha256_aprovado,
+            "validacoes_ofensivas": provas_web,
+            "bloqueios_politica": list(despacho.bloqueios_politica),
+            "falhas_conexao": list(despacho.falhas_conexao),
+        }
+        postura_obj = {
+            "provas_host_declarativas": provas_host,
+            "snapshot_quadro": despacho.snapshot_quadro,
+        }
+        superficie_obj = [
+            {"tarefa_id": r.tarefa_id, "alvo": r.alvo_recurso, "porta": r.porta, "rotas": list(r.rotas_descobertas)}
+            for r in despacho.resultados_tarefas
+            if r.rotas_descobertas
+        ]
+        modelo_llm = fsm.estrategia.modelo_llm if fsm.estrategia is not None else ""
+        agora = _agora_iso()
+
+        with fsm.db_gateway.transacao_escrita() as conn:
+            existe = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dossie_servidores_alvo'"
+            ).fetchone()
+            if not existe:
+                return None
+            cur = conn.execute(
+                """
+                INSERT INTO dossie_servidores_alvo (
+                    alvo_canonico, modo_interno, host_ssh, status_externo, status_interno,
+                    superficie_externa_json, postura_interna_json, correlacao_json,
+                    sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados,
+                    criado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    alvo_principal,
+                    "MISSAO_SPORES",
+                    "",
+                    "OK" if concluidas else "PARCIAL",
+                    "OK" if provas_host else "N/A",
+                    json.dumps(superficie_obj, ensure_ascii=False),
+                    json.dumps(postura_obj, ensure_ascii=False),
+                    json.dumps(correlacao_obj, ensure_ascii=False),
+                    redigir_evidencia_host_opsec(conclusao_final, limite=4000),
+                    str(modelo_llm or "missao_control_plane"),
+                    float(risco_estimado),
+                    0.0,
+                    len(despacho.resultados_tarefas),
+                    agora,
+                ),
+            )
+            return int(cur.lastrowid) if cur.lastrowid is not None else None
+
+    def consolidar(
+        self,
+        fsm: MotorMissaoFSM,
+        despacho: ResultadoDespachoMissao,
+        *,
+        conclusao_proposta_llm: str = "",
+        salvar_dossie: bool = False,
+    ) -> ResultadoConsolidacaoMissao:
+        """
+        Executa a consolidação final da missão com guarda anti-contradição, atualiza a FSM
+        (`CONSOLIDACAO_EVIDENCIAS -> CONCLUIDA` ou `ABORTADA`) e registra feedback ML deduplicado.
+        """
+        if fsm.estado not in (EstadoMissaoFSM.DESPACHO_SPORES, EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS):
+            raise ErroTransicaoFSMInvalida(
+                f"consolidar exige estado DESPACHO_SPORES ou CONSOLIDACAO_EVIDENCIAS (atual: {fsm.estado.value})."
+            )
+
+        provas_ok = tuple(p for p in despacho.provas_confirmadas if p.verificada and bool(p.evidencia_sha256))
+        total_concl = sum(1 for r in despacho.resultados_tarefas if r.status_execucao == STATUS_TAREFA_CONCLUIDA)
+        total_falhas = sum(
+            1
+            for r in despacho.resultados_tarefas
+            if r.status_execucao not in (STATUS_TAREFA_CONCLUIDA, STATUS_TAREFA_DESABILITADA)
+        )
+        risco = self._calcular_risco_estimado(provas_ok)
+
+        conclusao_final, foi_reconc, motivo_reconc = reconciliar_conclusao_com_evidencias_missao(
+            conclusao_proposta_llm,
+            provas_confirmadas=provas_ok,
+            bloqueios_politica=despacho.bloqueios_politica,
+            falhas_conexao=despacho.falhas_conexao,
+            total_concluidas=total_concl,
+            abortada=despacho.abortada,
+            motivo_aborto=despacho.motivo_aborto,
+        )
+
+        if despacho.abortada:
+            status_cons = "ABORTADA"
+        elif provas_ok:
+            status_cons = "PROVAS_CONFIRMADAS"
+        elif despacho.bloqueios_politica or despacho.falhas_conexao:
+            status_cons = "PARCIAL_COM_BLOQUEIOS"
+        else:
+            status_cons = "SEM_ACHADOS_CONFIRMADOS"
+
+        n_ml = self._registrar_feedback_ml_deduplicado(despacho)
+
+        dossie_id_salvo: Optional[int] = fsm.dossie_id
+        if salvar_dossie:
+            try:
+                novo_did = self._persistir_dossie_15_colunas(
+                    fsm,
+                    despacho,
+                    conclusao_final=conclusao_final,
+                    risco_estimado=risco,
+                )
+                if novo_did is not None:
+                    dossie_id_salvo = novo_did
+                    fsm.dossie_id = novo_did
+            except sqlite3.Error as exc_dos:
+                logger.warning("[CONSOLIDADOR-MISSAO] Falha ao salvar dossiê da missão %s: %s", fsm.missao_id, exc_dos)
+
+        if despacho.abortada:
+            fsm.abortar(despacho.motivo_aborto or "Missao abortada cooperativamente durante despacho.")
+        else:
+            if fsm.estado == EstadoMissaoFSM.DESPACHO_SPORES:
+                fsm.transitar_para(
+                    EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS,
+                    f"despacho_finalizado:provas={len(provas_ok)},bloqueios={len(despacho.bloqueios_politica)}",
+                )
+            fsm.ultimo_erro = ""
+            fsm.transitar_para(
+                EstadoMissaoFSM.CONCLUIDA,
+                f"consolidacao_concluida:{status_cons}:reconciliada={int(foi_reconc)}",
+            )
+
+        return ResultadoConsolidacaoMissao(
+            missao_id=fsm.missao_id,
+            estado_final_fsm=fsm.estado.value,
+            status_consolidado=status_cons,
+            provas_confirmadas=provas_ok,
+            total_provas_confirmadas=len(provas_ok),
+            total_bloqueios_politica=len(despacho.bloqueios_politica),
+            total_falhas_conexao=len(despacho.falhas_conexao),
+            total_tarefas_concluidas=total_concl,
+            total_tarefas_falhas=total_falhas,
+            risco_estimado=risco,
+            conclusao_final=conclusao_final,
+            foi_reconciliada_anti_contradicao=foi_reconc,
+            motivo_reconciliacao=motivo_reconc,
+            feedback_ml_registrado=n_ml,
+            dossie_id=dossie_id_salvo,
+            criado_em=_agora_iso(),
+        )

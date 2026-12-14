@@ -1290,6 +1290,122 @@ class OrquestradorColoniaViva:
                 resultados.append(env.resultado)
         return resultados
 
+    def executar_lote_campo(
+        self,
+        tarefas: Sequence[TarefaColonia],
+        timeout_lote_s: float = 60.0,
+        stop_event: Optional[threading.Event] = None,
+    ) -> List[Tuple[ResultadoExecucaoTerminal, Dict[str, Any]]]:
+        """
+        Executa um lote de tarefas de campo pelo pool bounded `max_spores` da Colônia Viva
+        com suporte a cancelamento cooperativo (`stop_event`), retornando
+        `(ResultadoExecucaoTerminal, extra_campo)` na ordem das tarefas submetidas (ADR-049).
+        """
+        if not tarefas:
+            return []
+        self._sincronizar_config_runtime()
+        if self._estado == EstadoColonia.PARADA:
+            self.iniciar()
+
+        prazo = time.monotonic() + max(0.5, float(timeout_lote_s))
+        envelopes: List[Tuple[TarefaColonia, Optional[_EnvelopeTarefa]]] = []
+        for t in tarefas:
+            if stop_event is not None and stop_event.is_set():
+                env_ab = _EnvelopeTarefa(
+                    tarefa=t,
+                    evento_fim=threading.Event(),
+                    resultado=self._resultado_abortado(
+                        t,
+                        "ABORTADO_OPERADOR: cancelamento cooperativo antes do enfileiramento.",
+                        causa=CausaErroTerminal.TIMEOUT_OR_STALL,
+                    ),
+                )
+                env_ab.evento_fim.set()
+                envelopes.append((t, env_ab))
+                continue
+
+            ok, env = self._enfileirar_envelope(t, propagar_full=False)
+            if not ok and env is None:
+                submetido = False
+                while time.monotonic() < prazo:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    ok2, env2 = self._enfileirar_envelope(t, propagar_full=False)
+                    if ok2 or env2 is not None:
+                        envelopes.append((t, env2))
+                        submetido = True
+                        break
+                    time.sleep(0.01)
+                if not submetido:
+                    motivo_rej = (
+                        "ABORTADO_OPERADOR: cancelamento cooperativo na fila."
+                        if (stop_event is not None and stop_event.is_set())
+                        else "FILA_COLONIA_SATURADA: limite de backpressure excedido no lote."
+                    )
+                    env_full = _EnvelopeTarefa(
+                        tarefa=t,
+                        evento_fim=threading.Event(),
+                        resultado=self._resultado_abortado(
+                            t,
+                            motivo_rej,
+                            causa=CausaErroTerminal.TIMEOUT_OR_STALL,
+                        ),
+                    )
+                    env_full.evento_fim.set()
+                    envelopes.append((t, env_full))
+            else:
+                envelopes.append((t, env))
+
+        saida: List[Tuple[ResultadoExecucaoTerminal, Dict[str, Any]]] = []
+        aborto_propagado = False
+        for t, env in envelopes:
+            if env is None:
+                saida.append(
+                    (
+                        self._resultado_abortado(t, "FALHA_SUBMISSAO_LOTE", CausaErroTerminal.RUNTIME_ERROR),
+                        {},
+                    )
+                )
+                continue
+            while not env.evento_fim.is_set():
+                if stop_event is not None and stop_event.is_set():
+                    if not aborto_propagado and self._harness is not None:
+                        aborto_propagado = True
+                        self._harness.abortar_execucoes_ativas()
+                    break
+                if self._stop_event.is_set():
+                    break
+                restante = prazo - time.monotonic()
+                if restante <= 0.0:
+                    break
+                env.evento_fim.wait(timeout=min(0.05, max(0.01, restante)))
+
+            if env.evento_fim.is_set() and env.resultado is not None:
+                saida.append((env.resultado, dict(env.extra_campo)))
+            elif stop_event is not None and stop_event.is_set():
+                saida.append(
+                    (
+                        self._resultado_abortado(
+                            t,
+                            "ABORTADO_OPERADOR: cancelamento cooperativo em curso.",
+                            causa=CausaErroTerminal.TIMEOUT_OR_STALL,
+                        ),
+                        dict(env.extra_campo),
+                    )
+                )
+            else:
+                saida.append(
+                    (
+                        self._resultado_abortado(
+                            t,
+                            "TIMEOUT_OR_STALL: onda atingiu prazo máximo.",
+                            causa=CausaErroTerminal.TIMEOUT_OR_STALL,
+                        ),
+                        dict(env.extra_campo),
+                    )
+                )
+        return saida
+
     def executar_tarefa_campo(
         self,
         tarefa: TarefaColonia,
