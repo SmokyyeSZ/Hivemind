@@ -1,0 +1,1087 @@
+"""
+========================================================================================
+HIVEMIND — MÁQUINA DE ESTADOS FINITOS (FSM) DO CONTROL PLANE DE MISSÕES (ADR-048)
+Arquivo: Core/motor_missao_fsm.py
+Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
+
+Responsabilidades:
+- Orquestração determinística e auditável do ciclo de vida de uma missão estratégica:
+  `INGESTAO_CONTEXTO` -> `AGUARDANDO_ENUNCIADO_MANUAL` -> `INTERPRETACAO_LLM` ->
+  `PLANEJAMENTO_ESTRATEGIA` -> `PRE_FLIGHT_POLICY` -> `REVISAO_OPERADOR` ->
+  `DESPACHO_SPORES` -> `CONSOLIDACAO_EVIDENCIAS` -> `CONCLUIDA` / `ABORTADA`;
+- Tabela explícita de transições válidas (`TRANSICOES_VALIDAS_FSM`) com bloqueio
+  mecânico de saltos irregulares (impossível alcançar `DESPACHO_SPORES` sem passar por
+  `PRE_FLIGHT_POLICY` + `REVISAO_OPERADOR` + aprovação SHA-256);
+- Persistência atômica a cada transição em SQLite WAL (`missoes_estrategicas` e
+  `missao_tarefas_spores` via `GerenciadorSQLiteWAL`), garantindo preservação integral
+  do enunciado/interpretação em caso de timeout ou queda do LLM em CPU;
+- `PRE_FLIGHT_POLICY` avaliando cada tarefa via `avaliar_politica_fail_closed(...,
+  consumir_cota=False)` sem queimar cota de `rate_limit_por_min`;
+- Porta de revisão humana obrigatória para estratégias novas (`aprovar_estrategia`,
+  `editar_estrategia`, `reexecutar_preflight`, `replanejar_estrategia`, `abortar`) e
+  verificação determinística `carregar_e_validar_plano_aprovado(caminho, sha256)` para
+  modo não-interativo (proibida qualquer flag `--auto-aprovar`).
+========================================================================================
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime
+from enum import Enum
+import hashlib
+import hmac
+import json
+import logging
+from pathlib import Path
+import re
+import secrets
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from Core.leitor_contexto_missao import (
+        AcaoRecomendadaLeitura,
+        CodigoFalhaLeitura,
+        DiagnosticoFalhaLeitura,
+        FonteContextoMissao,
+        LeitorContextoMissao,
+        NivelConfiancaContexto,
+        OrigemFalhaLeitura,
+        PacoteContextoMissao,
+        ResultadoLeituraContexto,
+        TipoFonteContexto,
+    )
+    from Core.motor_host_declarativo import redigir_evidencia_host_opsec
+    from Core.planejador_estrategia_missao import (
+        ErroLLMPlanejadorIndisponivel,
+        ErroValidacaoEstrategia,
+        EstrategiaMissao,
+        InterpretacaoEnunciado,
+        MAX_SPORES_LIMITE,
+        OrcamentoGlobalMissao,
+        PlanejadorEstrategiaMissao,
+        ResultadoPreFlightTarefa,
+        TIMEOUT_GLOBAL_MAX_S,
+        TIMEOUT_GLOBAL_MIN_S,
+        TarefaSporePlanejada,
+        calcular_sha256_estrategia,
+        validar_e_ordenar_dag_estrategia,
+        validar_esquema_estrategia_bruta,
+    )
+    from Core.policy_engine import avaliar_politica_fail_closed
+    from Core.sqlite_gateway import GerenciadorSQLiteWAL
+except ImportError:
+    from leitor_contexto_missao import (  # type: ignore
+        AcaoRecomendadaLeitura,
+        CodigoFalhaLeitura,
+        DiagnosticoFalhaLeitura,
+        FonteContextoMissao,
+        LeitorContextoMissao,
+        NivelConfiancaContexto,
+        OrigemFalhaLeitura,
+        PacoteContextoMissao,
+        ResultadoLeituraContexto,
+        TipoFonteContexto,
+    )
+    from motor_host_declarativo import redigir_evidencia_host_opsec  # type: ignore
+    from planejador_estrategia_missao import (  # type: ignore
+        ErroLLMPlanejadorIndisponivel,
+        ErroValidacaoEstrategia,
+        EstrategiaMissao,
+        InterpretacaoEnunciado,
+        MAX_SPORES_LIMITE,
+        OrcamentoGlobalMissao,
+        PlanejadorEstrategiaMissao,
+        ResultadoPreFlightTarefa,
+        TIMEOUT_GLOBAL_MAX_S,
+        TIMEOUT_GLOBAL_MIN_S,
+        TarefaSporePlanejada,
+        calcular_sha256_estrategia,
+        validar_e_ordenar_dag_estrategia,
+        validar_esquema_estrategia_bruta,
+    )
+    from policy_engine import avaliar_politica_fail_closed  # type: ignore
+    from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
+
+logger = logging.getLogger("Hivemind.MotorMissaoFSM")
+
+MAX_BYTES_PLANO_ARQUIVO: int = 512 * 1024
+_RE_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+class EstadoMissaoFSM(str, Enum):
+    """Estados formais do Control Plane de Missões Estratégicas (ADR-048)."""
+
+    INGESTAO_CONTEXTO = "INGESTAO_CONTEXTO"
+    AGUARDANDO_ENUNCIADO_MANUAL = "AGUARDANDO_ENUNCIADO_MANUAL"
+    INTERPRETACAO_LLM = "INTERPRETACAO_LLM"
+    PLANEJAMENTO_ESTRATEGIA = "PLANEJAMENTO_ESTRATEGIA"
+    PRE_FLIGHT_POLICY = "PRE_FLIGHT_POLICY"
+    REVISAO_OPERADOR = "REVISAO_OPERADOR"
+    DESPACHO_SPORES = "DESPACHO_SPORES"
+    CONSOLIDACAO_EVIDENCIAS = "CONSOLIDACAO_EVIDENCIAS"
+    CONCLUIDA = "CONCLUIDA"
+    ABORTADA = "ABORTADA"
+
+
+TRANSICOES_VALIDAS_FSM: Dict[EstadoMissaoFSM, frozenset[EstadoMissaoFSM]] = {
+    EstadoMissaoFSM.INGESTAO_CONTEXTO: frozenset(
+        {
+            EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL,
+            EstadoMissaoFSM.INTERPRETACAO_LLM,
+            EstadoMissaoFSM.ABORTADA,
+        }
+    ),
+    EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL: frozenset(
+        {
+            EstadoMissaoFSM.INTERPRETACAO_LLM,
+            EstadoMissaoFSM.INGESTAO_CONTEXTO,
+            EstadoMissaoFSM.ABORTADA,
+        }
+    ),
+    EstadoMissaoFSM.INTERPRETACAO_LLM: frozenset(
+        {
+            EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA,
+            EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL,
+            EstadoMissaoFSM.ABORTADA,
+        }
+    ),
+    EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA: frozenset(
+        {
+            EstadoMissaoFSM.PRE_FLIGHT_POLICY,
+            EstadoMissaoFSM.REVISAO_OPERADOR,
+            EstadoMissaoFSM.ABORTADA,
+        }
+    ),
+    EstadoMissaoFSM.PRE_FLIGHT_POLICY: frozenset(
+        {
+            EstadoMissaoFSM.REVISAO_OPERADOR,
+            EstadoMissaoFSM.ABORTADA,
+        }
+    ),
+    EstadoMissaoFSM.REVISAO_OPERADOR: frozenset(
+        {
+            EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA,
+            EstadoMissaoFSM.PRE_FLIGHT_POLICY,
+            EstadoMissaoFSM.DESPACHO_SPORES,
+            EstadoMissaoFSM.ABORTADA,
+        }
+    ),
+    EstadoMissaoFSM.DESPACHO_SPORES: frozenset(
+        {
+            EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS,
+            EstadoMissaoFSM.REVISAO_OPERADOR,
+            EstadoMissaoFSM.ABORTADA,
+        }
+    ),
+    EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS: frozenset(
+        {
+            EstadoMissaoFSM.CONCLUIDA,
+            EstadoMissaoFSM.ABORTADA,
+        }
+    ),
+    EstadoMissaoFSM.CONCLUIDA: frozenset(),
+    EstadoMissaoFSM.ABORTADA: frozenset(),
+}
+
+
+class ErroTransicaoFSMInvalida(RuntimeError):
+    """Lançado quando se tenta executar uma transição de estado proibida pela FSM."""
+
+
+class ErroAprovacaoEstrategia(PermissionError):
+    """Lançado quando há tentativa de aprovação ou despacho sem hash/revisão/policy válidos."""
+
+
+@dataclass(frozen=True)
+class SnapshotMissaoFSM:
+    """Instantâneo imutável e serializável do estado atual da missão no Control Plane."""
+
+    missao_id: str
+    estado: EstadoMissaoFSM
+    versao_estrategia: int
+    postura: str
+    estrategia_sha256_atual: str
+    estrategia_sha256_aprovado: str
+    aprovado_em: str
+    pacote_contexto: Optional[PacoteContextoMissao]
+    diagnostico_leitura: Optional[DiagnosticoFalhaLeitura]
+    interpretacao: Optional[InterpretacaoEnunciado]
+    estrategia: Optional[EstrategiaMissao]
+    historico_transicoes: Tuple[Dict[str, str], ...]
+    ultimo_erro: str
+    dossie_id: Optional[int]
+    criado_em: str
+    atualizado_em: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "missao_id": self.missao_id,
+            "estado_fsm": self.estado.value,
+            "versao_estrategia": int(self.versao_estrategia),
+            "postura": self.postura,
+            "estrategia_sha256_atual": self.estrategia_sha256_atual,
+            "estrategia_sha256_aprovado": self.estrategia_sha256_aprovado,
+            "aprovado_em": self.aprovado_em,
+            "pacote_contexto": self.pacote_contexto.to_dict() if self.pacote_contexto else {},
+            "diagnostico_leitura": self.diagnostico_leitura.to_dict() if self.diagnostico_leitura else {},
+            "interpretacao": self.interpretacao.to_dict() if self.interpretacao else {},
+            "estrategia": self.estrategia.to_dict() if self.estrategia else {},
+            "historico_transicoes": [dict(h) for h in self.historico_transicoes],
+            "ultimo_erro": self.ultimo_erro,
+            "dossie_id": self.dossie_id,
+            "criado_em": self.criado_em,
+            "atualizado_em": self.atualizado_em,
+        }
+
+
+def _agora_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _gerar_missao_id() -> str:
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    suf = secrets.token_hex(3).upper()
+    return f"MISSAO-{ts}-{suf}"
+
+
+def _reconstruir_pacote_contexto(raw: Mapping[str, Any]) -> Optional[PacoteContextoMissao]:
+    if not raw or not isinstance(raw, Mapping) or not raw.get("pacote_id"):
+        return None
+    hdrs = tuple((str(p[0]), str(p[1])) for p in (raw.get("cabecalhos_redigidos") or []) if isinstance(p, (list, tuple)) and len(p) >= 2)
+    meta_op = tuple((str(p[0]), str(p[1])) for p in (raw.get("metadados_operador") or []) if isinstance(p, (list, tuple)) and len(p) >= 2)
+    return PacoteContextoMissao(
+        pacote_id=str(raw.get("pacote_id") or ""),
+        tipo_fonte=TipoFonteContexto(str(raw.get("tipo_fonte") or TipoFonteContexto.TEXTO_MANUAL.value)),
+        origem_confianca=NivelConfiancaContexto(
+            str(raw.get("origem_confianca") or NivelConfiancaContexto.OPERADOR_MANUAL.value)
+        ),
+        referencia_canonica=str(raw.get("referencia_canonica") or ""),
+        titulo=str(raw.get("titulo") or ""),
+        texto_limpo=str(raw.get("texto_limpo") or ""),
+        bloco_isolado_llm=str(raw.get("bloco_isolado_llm") or ""),
+        conteudo_sha256=str(raw.get("conteudo_sha256") or ""),
+        status_http=int(raw["status_http"]) if raw.get("status_http") is not None else None,
+        content_type=str(raw.get("content_type") or ""),
+        bytes_lidos=int(raw.get("bytes_lidos", 0) or 0),
+        truncado=bool(raw.get("truncado", False)),
+        headings=tuple(str(x) for x in (raw.get("headings") or ())),
+        links_mesmo_host=tuple(str(x) for x in (raw.get("links_mesmo_host") or ())),
+        blocos_codigo=tuple(str(x) for x in (raw.get("blocos_codigo") or ())),
+        sinais_prompt_injection=tuple(str(x) for x in (raw.get("sinais_prompt_injection") or ())),
+        cabecalhos_redigidos=hdrs,
+        cadeia_redirects=tuple(str(x) for x in (raw.get("cadeia_redirects") or ())),
+        metadados_dossie=dict(raw["metadados_dossie"]) if isinstance(raw.get("metadados_dossie"), Mapping) else None,
+        metadados_operador=meta_op,
+        coletado_em=str(raw.get("coletado_em") or ""),
+        versao_esquema=str(raw.get("versao_esquema") or "adr-047.v1"),
+    )
+
+
+def _reconstruir_diagnostico(raw: Mapping[str, Any]) -> Optional[DiagnosticoFalhaLeitura]:
+    if not raw or not isinstance(raw, Mapping) or not raw.get("codigo_falha"):
+        return None
+    return DiagnosticoFalhaLeitura(
+        origem_falha=OrigemFalhaLeitura(str(raw["origem_falha"])),
+        codigo_falha=CodigoFalhaLeitura(str(raw["codigo_falha"])),
+        eh_possivel_bug_interno=bool(raw.get("eh_possivel_bug_interno", False)),
+        retomavel_manual=bool(raw.get("retomavel_manual", True)),
+        acao_recomendada=AcaoRecomendadaLeitura(str(raw["acao_recomendada"])),
+        mensagem_operador=str(raw.get("mensagem_operador") or ""),
+        evidencia_tecnica=str(raw.get("evidencia_tecnica") or ""),
+        url_ou_referencia=str(raw.get("url_ou_referencia") or ""),
+        status_http=int(raw["status_http"]) if raw.get("status_http") is not None else None,
+        motivo_politica=str(raw.get("motivo_politica") or ""),
+        retry_after_s=int(raw["retry_after_s"]) if raw.get("retry_after_s") is not None else None,
+        cadeia_redirects=tuple(str(x) for x in (raw.get("cadeia_redirects") or ())),
+        pacote_bug_interno=dict(raw["pacote_bug_interno"]) if isinstance(raw.get("pacote_bug_interno"), Mapping) else None,
+        criado_em=str(raw.get("criado_em") or ""),
+    )
+
+
+def _normalizar_sha256_confirmado(valor: Any) -> str:
+    txt = str(valor or "").strip().lower()
+    if not _RE_SHA256_HEX.match(txt):
+        raise ErroAprovacaoEstrategia(
+            f"Hash SHA-256 de confirmação inválido (esperado 64 dígitos hexadecimais): {valor!r}."
+        )
+    return txt
+
+
+def carregar_e_validar_plano_aprovado(
+    caminho_arquivo: str | Path,
+    sha256_confirmado: str,
+) -> Tuple[EstrategiaMissao, str]:
+    """
+    Carrega e valida um plano estratégico previamente revisado para modo não-interativo
+    (`--plano-arquivo <estrategia.json> --confirmar-hash <sha256>`, sem `--auto-aprovar`).
+
+    Rejeita fail-closed:
+    - arquivo inexistente, não regular ou acima do limite seguro (`512 KiB`);
+    - JSON malformado ou fora do esquema/DAG válido (ciclos, casta inválida, `porta=bool`, shell);
+    - hash `sha256_confirmado` ausente, malformado ou divergente do digest canônico calculado.
+    """
+    sha_esperado = _normalizar_sha256_confirmado(sha256_confirmado)
+    caminho = Path(str(caminho_arquivo or "").strip()).expanduser().resolve()
+    if not caminho.is_file():
+        raise ErroAprovacaoEstrategia(f"Arquivo de plano não encontrado: '{caminho}'.")
+    tam = caminho.stat().st_size
+    if tam > MAX_BYTES_PLANO_ARQUIVO:
+        raise ErroAprovacaoEstrategia(
+            f"Arquivo de plano excede o limite seguro ({tam} > {MAX_BYTES_PLANO_ARQUIVO} bytes)."
+        )
+    try:
+        bruto = caminho.read_text(encoding="utf-8")
+        dados = json.loads(bruto)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ErroAprovacaoEstrategia(f"Falha ao ler/decodificar JSON do plano '{caminho.name}': {exc}") from exc
+
+    if not isinstance(dados, Mapping):
+        raise ErroAprovacaoEstrategia("Arquivo de plano deve conter um objeto JSON de EstrategiaMissao.")
+
+    # Aceita tanto o objeto direto de EstrategiaMissao quanto um envelope contendo chave "estrategia"
+    payload_est = dados.get("estrategia") if isinstance(dados.get("estrategia"), Mapping) else dados
+    estrategia = validar_esquema_estrategia_bruta(payload_est)
+    sha_calculado = calcular_sha256_estrategia(estrategia)
+
+    if not hmac.compare_digest(sha_calculado, sha_esperado):
+        raise ErroAprovacaoEstrategia(
+            f"Divergência de integridade SHA-256 no plano '{caminho.name}': "
+            f"esperado={sha_esperado[:16]}... calculado={sha_calculado[:16]}..."
+        )
+    return estrategia, sha_calculado
+
+
+class MotorMissaoFSM:
+    """
+    Control Plane FSM de Missões Estratégicas (ADR-048).
+
+    Invariantes:
+    - Sem flag `--auto-aprovar` ou atalho de bypass de revisão humana;
+    - Toda transição é validada em `TRANSICOES_VALIDAS_FSM` e persistida em SQLite WAL;
+    - `PRE_FLIGHT_POLICY` usa estritamente `consumir_cota=False` no `PolicyEngine`;
+    - Impossível alcançar `DESPACHO_SPORES` sem passar por `REVISAO_OPERADOR` e selar
+      `estrategia_sha256_aprovado == calcular_sha256_estrategia(estrategia)`.
+    """
+
+    def __init__(
+        self,
+        *,
+        db_gateway: GerenciadorSQLiteWAL,
+        policy_engine: Optional[Any],
+        leitor: Optional[LeitorContextoMissao] = None,
+        planejador: Optional[PlanejadorEstrategiaMissao] = None,
+        missao_id: str = "",
+        postura: str = "RED",
+    ) -> None:
+        if db_gateway is None:
+            raise ValueError("db_gateway (GerenciadorSQLiteWAL) é obrigatório em MotorMissaoFSM.")
+        self.db_gateway = db_gateway
+        self.policy_engine = policy_engine
+        self.leitor = leitor or LeitorContextoMissao(policy_engine=policy_engine)
+        self.planejador = planejador or PlanejadorEstrategiaMissao()
+
+        self.db_gateway.inicializar_tabelas_missoes()
+
+        postura_norm = str(postura or "RED").strip().upper()
+        if postura_norm not in ("RED", "BLUE"):
+            raise ValueError(f"Postura inválida: {postura!r} (esperado RED ou BLUE).")
+
+        agora = _agora_iso()
+        self.missao_id: str = str(missao_id or "").strip() or _gerar_missao_id()
+        self.estado: EstadoMissaoFSM = EstadoMissaoFSM.INGESTAO_CONTEXTO
+        self.versao_estrategia: int = 0
+        self.postura: str = postura_norm
+        self.estrategia_sha256_atual: str = ""
+        self.estrategia_sha256_aprovado: str = ""
+        self.aprovado_em: str = ""
+        self.pacote_contexto: Optional[PacoteContextoMissao] = None
+        self.diagnostico_leitura: Optional[DiagnosticoFalhaLeitura] = None
+        self.interpretacao: Optional[InterpretacaoEnunciado] = None
+        self.estrategia: Optional[EstrategiaMissao] = None
+        self.historico_transicoes: List[Dict[str, str]] = []
+        self.ultimo_erro: str = ""
+        self.dossie_id: Optional[int] = None
+        self.criado_em: str = agora
+        self.atualizado_em: str = agora
+        self._persistir()
+
+    @classmethod
+    def carregar(
+        cls,
+        missao_id: str,
+        *,
+        db_gateway: GerenciadorSQLiteWAL,
+        policy_engine: Optional[Any],
+        leitor: Optional[LeitorContextoMissao] = None,
+        planejador: Optional[PlanejadorEstrategiaMissao] = None,
+    ) -> "MotorMissaoFSM":
+        """Rehidrata uma missão previamente persistida em SQLite WAL preservando todo o contexto."""
+        reg = db_gateway.obter_missao_estrategica(missao_id)
+        if reg is None:
+            raise FileNotFoundError(f"Missão '{missao_id}' não encontrada em missoes_estrategicas.")
+
+        inst = cls.__new__(cls)
+        inst.db_gateway = db_gateway
+        inst.policy_engine = policy_engine
+        inst.leitor = leitor or LeitorContextoMissao(policy_engine=policy_engine)
+        inst.planejador = planejador or PlanejadorEstrategiaMissao()
+        inst.missao_id = str(reg["missao_id"])
+        inst.estado = EstadoMissaoFSM(str(reg["estado_fsm"]))
+        inst.versao_estrategia = int(reg.get("versao_estrategia", 0) or 0)
+        inst.postura = str(reg.get("postura") or "RED").upper()
+        inst.estrategia_sha256_atual = str(reg.get("estrategia_sha256_atual") or "")
+        inst.estrategia_sha256_aprovado = str(reg.get("estrategia_sha256_aprovado") or "")
+        inst.aprovado_em = str(reg.get("aprovado_em") or "")
+        inst.pacote_contexto = _reconstruir_pacote_contexto(reg.get("pacote_contexto") or {})
+        inst.diagnostico_leitura = _reconstruir_diagnostico(reg.get("diagnostico_leitura") or {})
+
+        interp_raw = reg.get("interpretacao") or {}
+        inst.interpretacao = InterpretacaoEnunciado.from_dict(interp_raw) if interp_raw.get("resumo_objetivo") else None
+
+        est_raw = reg.get("estrategia") or {}
+        inst.estrategia = EstrategiaMissao.from_dict(est_raw) if est_raw.get("tarefas") else None
+
+        hist_raw = reg.get("historico_transicoes") or []
+        inst.historico_transicoes = [
+            {str(k): str(v) for k, v in h.items()} for h in hist_raw if isinstance(h, Mapping)
+        ]
+        inst.ultimo_erro = str(reg.get("ultimo_erro") or "")
+        inst.dossie_id = reg.get("dossie_id")
+        inst.criado_em = str(reg.get("criado_em") or "")
+        inst.atualizado_em = str(reg.get("atualizado_em") or "")
+        return inst
+
+    def snapshot(self) -> SnapshotMissaoFSM:
+        return SnapshotMissaoFSM(
+            missao_id=self.missao_id,
+            estado=self.estado,
+            versao_estrategia=self.versao_estrategia,
+            postura=self.postura,
+            estrategia_sha256_atual=self.estrategia_sha256_atual,
+            estrategia_sha256_aprovado=self.estrategia_sha256_aprovado,
+            aprovado_em=self.aprovado_em,
+            pacote_contexto=self.pacote_contexto,
+            diagnostico_leitura=self.diagnostico_leitura,
+            interpretacao=self.interpretacao,
+            estrategia=self.estrategia,
+            historico_transicoes=tuple(dict(h) for h in self.historico_transicoes),
+            ultimo_erro=self.ultimo_erro,
+            dossie_id=self.dossie_id,
+            criado_em=self.criado_em,
+            atualizado_em=self.atualizado_em,
+        )
+
+    def _persistir(self) -> None:
+        self.atualizado_em = _agora_iso()
+        snap = self.snapshot()
+        self.db_gateway.salvar_missao_estrategica(snap.to_dict())
+        if self.estrategia is not None and self.versao_estrategia > 0:
+            tarefas_rows = [
+                {
+                    "tarefa_id": t.tarefa_id,
+                    "ordem_topologica": t.ordem_topologica,
+                    "onda": t.onda,
+                    "casta_spore": t.casta_spore.value,
+                    "ferramenta_ou_modo": t.ferramenta_ou_modo,
+                    "alvo_recurso": t.alvo_recurso,
+                    "porta": t.porta,
+                    "habilitada": t.habilitada,
+                    "depende_de": list(t.depende_de),
+                    "parametros": t.parametros,
+                    "orcamento": t.orcamento.to_dict(),
+                    "preflight_status": t.preflight.status,
+                    "preflight_motivo": t.preflight.motivo_policy,
+                    "preflight_regra": t.preflight.regra_aplicada,
+                    "status_execucao": "PLANEJADA",
+                    "resultado": {},
+                    "atualizado_em": self.atualizado_em,
+                }
+                for t in self.estrategia.tarefas
+            ]
+            self.db_gateway.salvar_tarefas_spores_missao(
+                self.missao_id,
+                self.versao_estrategia,
+                tarefas_rows,
+            )
+
+    def _transitar(self, destino: EstadoMissaoFSM, motivo: str) -> None:
+        permitidos = TRANSICOES_VALIDAS_FSM.get(self.estado, frozenset())
+        if destino not in permitidos:
+            raise ErroTransicaoFSMInvalida(
+                f"Transição FSM proibida: {self.estado.value} -> {destino.value} "
+                f"(permitidos: {sorted(e.value for e in permitidos)})."
+            )
+        origem = self.estado
+        self.estado = destino
+        self.historico_transicoes.append(
+            {
+                "de": origem.value,
+                "para": destino.value,
+                "motivo": redigir_evidencia_host_opsec(motivo, limite=220, colapsar_linhas=True),
+                "em": _agora_iso(),
+            }
+        )
+        # Mantém histórico compacto e limitado
+        if len(self.historico_transicoes) > 100:
+            self.historico_transicoes = self.historico_transicoes[-100:]
+        self._persistir()
+
+    def transitar_para(self, destino: EstadoMissaoFSM, motivo: str = "") -> SnapshotMissaoFSM:
+        """
+        Interface controlada de transição explícita; impede bypass da porta de revisão
+        para `DESPACHO_SPORES` e proíbe saltar `PRE_FLIGHT_POLICY` diretamente para revisão.
+        """
+        if destino == EstadoMissaoFSM.DESPACHO_SPORES:
+            raise ErroAprovacaoEstrategia(
+                "Transição direta para DESPACHO_SPORES proibida. Use aprovar_estrategia(sha256) "
+                "ou aprovar_plano_arquivo_verificado(caminho, sha256)."
+            )
+        if self.estado == EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA and destino == EstadoMissaoFSM.REVISAO_OPERADOR:
+            raise ErroTransicaoFSMInvalida(
+                "Transição direta PLANEJAMENTO_ESTRATEGIA -> REVISAO_OPERADOR proibida sem PRE_FLIGHT_POLICY."
+            )
+        self._transitar(destino, motivo or f"transicao_explicita:{destino.value}")
+        return self.snapshot()
+
+    # -------------------------------------------------------------------------
+    # Etapa 1: Ingestão de Contexto e Handoff Manual (integração ADR-047)
+    # -------------------------------------------------------------------------
+
+    def ingerir_fonte(self, fonte: FonteContextoMissao) -> Tuple[ResultadoLeituraContexto, SnapshotMissaoFSM]:
+        """Executa `INGESTAO_CONTEXTO` (ou retentativa a partir de `AGUARDANDO_ENUNCIADO_MANUAL`)."""
+        if self.estado == EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL:
+            self._transitar(EstadoMissaoFSM.INGESTAO_CONTEXTO, "retentativa_leitura_fonte")
+        elif self.estado != EstadoMissaoFSM.INGESTAO_CONTEXTO:
+            raise ErroTransicaoFSMInvalida(
+                f"ingerir_fonte só é permitido em INGESTAO_CONTEXTO ou AGUARDANDO_ENUNCIADO_MANUAL "
+                f"(estado atual: {self.estado.value})."
+            )
+
+        res = self.leitor.ler(fonte)
+        if res.sucesso and res.pacote is not None:
+            self.pacote_contexto = res.pacote
+            self.diagnostico_leitura = None
+            self.ultimo_erro = ""
+            if res.pacote.metadados_dossie and res.pacote.metadados_dossie.get("dossie_id") is not None:
+                self.dossie_id = int(res.pacote.metadados_dossie["dossie_id"])
+            self._transitar(
+                EstadoMissaoFSM.INTERPRETACAO_LLM,
+                f"contexto_ingerido:{res.pacote.tipo_fonte.value}:{res.pacote.pacote_id}",
+            )
+            return res, self.snapshot()
+
+        self.diagnostico_leitura = res.diagnostico
+        self.ultimo_erro = (
+            f"{res.diagnostico.codigo_falha.value}: {res.diagnostico.evidencia_tecnica}"
+            if res.diagnostico is not None
+            else "Falha na leitura da fonte."
+        )
+        if res.diagnostico is not None and res.diagnostico.retomavel_manual:
+            self._transitar(
+                EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL,
+                f"falha_leitura:{res.diagnostico.codigo_falha.value}",
+            )
+        else:
+            self._transitar(
+                EstadoMissaoFSM.ABORTADA,
+                f"falha_fatal_leitura:{res.diagnostico.codigo_falha.value if res.diagnostico else 'DESCONHECIDA'}",
+            )
+        return res, self.snapshot()
+
+    def fornecer_enunciado_manual(
+        self,
+        texto_manual: str,
+        *,
+        metadados_operador: Optional[Mapping[str, str]] = None,
+    ) -> Tuple[ResultadoLeituraContexto, SnapshotMissaoFSM]:
+        """Handoff manual do operador a partir de `AGUARDANDO_ENUNCIADO_MANUAL` ou `INGESTAO_CONTEXTO`."""
+        if self.estado not in (
+            EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL,
+            EstadoMissaoFSM.INGESTAO_CONTEXTO,
+        ):
+            raise ErroTransicaoFSMInvalida(
+                f"fornecer_enunciado_manual exige estado AGUARDANDO_ENUNCIADO_MANUAL ou INGESTAO_CONTEXTO "
+                f"(atual: {self.estado.value})."
+            )
+        fonte = FonteContextoMissao.de_texto_manual(texto_manual, metadados_operador=metadados_operador)
+        res = self.leitor.ler(fonte)
+        if res.sucesso and res.pacote is not None:
+            self.pacote_contexto = res.pacote
+            self.ultimo_erro = ""
+            self._transitar(EstadoMissaoFSM.INTERPRETACAO_LLM, f"enunciado_manual_recebido:{res.pacote.pacote_id}")
+            return res, self.snapshot()
+
+        self.diagnostico_leitura = res.diagnostico
+        self.ultimo_erro = (
+            f"{res.diagnostico.codigo_falha.value}: {res.diagnostico.evidencia_tecnica}"
+            if res.diagnostico is not None
+            else "Enunciado manual inválido."
+        )
+        if self.estado == EstadoMissaoFSM.INGESTAO_CONTEXTO:
+            self._transitar(EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL, "enunciado_manual_invalido")
+        else:
+            self._persistir()
+        return res, self.snapshot()
+
+    # -------------------------------------------------------------------------
+    # Etapa 2: Interpretação LLM & Montagem de Estratégia (Fail-Fast sem LLM)
+    # -------------------------------------------------------------------------
+
+    def interpretar_contexto(self, *, timeout_s: Optional[float] = None) -> SnapshotMissaoFSM:
+        """Executa `INTERPRETACAO_LLM` via motor IA ativo; preserva `pacote_contexto` se LLM falhar."""
+        if self.estado != EstadoMissaoFSM.INTERPRETACAO_LLM:
+            raise ErroTransicaoFSMInvalida(
+                f"interpretar_contexto exige estado INTERPRETACAO_LLM (atual: {self.estado.value})."
+            )
+        if self.pacote_contexto is None:
+            raise ErroTransicaoFSMInvalida("Nenhum PacoteContextoMissao disponível para interpretação.")
+
+        try:
+            interp = self.planejador.interpretar_enunciado(self.pacote_contexto, timeout_s=timeout_s)
+        except ErroLLMPlanejadorIndisponivel as exc_llm:
+            self.diagnostico_leitura = exc_llm.diagnostico
+            self.ultimo_erro = f"{CodigoFalhaLeitura.ERRO_MOTOR_LLM_INDISPONIVEL.value}: {exc_llm}"
+            self._persistir()
+            raise
+        except ErroValidacaoEstrategia as exc_val:
+            self.ultimo_erro = f"ERRO_INTERPRETACAO_ESQUEMA: {exc_val}"
+            self._persistir()
+            raise
+
+        self.interpretacao = interp
+        self.postura = interp.postura_sugerida
+        self.ultimo_erro = ""
+        self._transitar(EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA, f"interpretacao_ok:{interp.modelo_llm}")
+        return self.snapshot()
+
+    def planejar_estrategia(self, *, timeout_s: Optional[float] = None) -> SnapshotMissaoFSM:
+        """
+        Executa `PLANEJAMENTO_ESTRATEGIA` -> `PRE_FLIGHT_POLICY` -> `REVISAO_OPERADOR`.
+        Se o LLM sofrer timeout/indisponibilidade, preserva integralmente `pacote_contexto` e
+        `interpretacao` persistidos em SQLite para retomada sem perda de dados.
+        """
+        if self.estado != EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA:
+            raise ErroTransicaoFSMInvalida(
+                f"planejar_estrategia exige estado PLANEJAMENTO_ESTRATEGIA (atual: {self.estado.value})."
+            )
+        if self.pacote_contexto is None or self.interpretacao is None:
+            raise ErroTransicaoFSMInvalida(
+                "planejar_estrategia requer pacote_contexto e interpretacao previamente persistidos."
+            )
+
+        proxima_versao = max(1, self.versao_estrategia + 1)
+        try:
+            est = self.planejador.montar_estrategia(
+                self.pacote_contexto,
+                self.interpretacao,
+                versao=proxima_versao,
+                estrategia_id=self.estrategia.estrategia_id if self.estrategia else "",
+                timeout_s=timeout_s,
+            )
+        except ErroLLMPlanejadorIndisponivel as exc_llm:
+            self.diagnostico_leitura = exc_llm.diagnostico
+            self.ultimo_erro = f"{CodigoFalhaLeitura.ERRO_MOTOR_LLM_INDISPONIVEL.value}: {exc_llm}"
+            self._persistir()
+            raise
+        except ErroValidacaoEstrategia as exc_val:
+            self.ultimo_erro = f"ERRO_ESTRATEGIA_ESQUEMA: {exc_val}"
+            self._persistir()
+            raise
+
+        self.estrategia = est
+        self.versao_estrategia = est.versao
+        self.postura = est.postura
+        self.estrategia_sha256_atual = calcular_sha256_estrategia(est)
+        self.estrategia_sha256_aprovado = ""
+        self.aprovado_em = ""
+        self.ultimo_erro = ""
+        self._transitar(
+            EstadoMissaoFSM.PRE_FLIGHT_POLICY,
+            f"estrategia_v{est.versao}_gerada:{self.estrategia_sha256_atual[:12]}",
+        )
+        return self.executar_preflight_policy()
+
+    # -------------------------------------------------------------------------
+    # Etapa 3: Pre-Flight PolicyEngine (dry-run com consumir_cota=False)
+    # -------------------------------------------------------------------------
+
+    def executar_preflight_policy(self) -> SnapshotMissaoFSM:
+        """
+        Avalia todas as tarefas da estratégia contra o `PolicyEngine` usando estritamente
+        `consumir_cota=False` (dry-run sem queimar `rate_limit_por_min`) e avança para
+        `REVISAO_OPERADOR`.
+        """
+        if self.estado != EstadoMissaoFSM.PRE_FLIGHT_POLICY:
+            raise ErroTransicaoFSMInvalida(
+                f"executar_preflight_policy exige estado PRE_FLIGHT_POLICY (atual: {self.estado.value})."
+            )
+        if self.estrategia is None:
+            raise ErroTransicaoFSMInvalida("Nenhuma estratégia carregada para Pre-Flight.")
+
+        tarefas_avaliadas: List[TarefaSporePlanejada] = []
+        n_ok = 0
+        n_negadas = 0
+        for tarefa in self.estrategia.tarefas:
+            ferr = tarefa.ferramenta_policy_efetiva()
+            modo = tarefa.modo_policy_efetivo()
+            if not tarefa.habilitada:
+                pf = ResultadoPreFlightTarefa(
+                    status="DESABILITADA",
+                    permitido=False,
+                    motivo_policy="TAREFA_DESABILITADA_OPERADOR",
+                    regra_aplicada="",
+                    ferramenta_avaliada=ferr,
+                    alvo_avaliado=tarefa.alvo_recurso,
+                    porta_avaliada=tarefa.porta,
+                )
+            else:
+                permitido, motivo_pol, dec = avaliar_politica_fail_closed(
+                    self.policy_engine,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    ferramenta=ferr,
+                    porta=tarefa.porta,
+                    modo=modo,
+                    consumir_cota=False,
+                    auditar_negacao=False,
+                    origem="motor_missao_fsm.preflight",
+                )
+                regra_nome = str(getattr(dec, "regra_aplicada", "") or "")
+                if permitido:
+                    n_ok += 1
+                    pf = ResultadoPreFlightTarefa(
+                        status="AUTORIZADA_POLICY",
+                        permitido=True,
+                        motivo_policy=str(getattr(dec, "motivo", "") or motivo_pol or "PERMITIDO"),
+                        regra_aplicada=regra_nome,
+                        ferramenta_avaliada=ferr,
+                        alvo_avaliado=tarefa.alvo_recurso,
+                        porta_avaliada=tarefa.porta,
+                    )
+                else:
+                    n_negadas += 1
+                    pf = ResultadoPreFlightTarefa(
+                        status="NEGADA_POLICY",
+                        permitido=False,
+                        motivo_policy=motivo_pol,
+                        regra_aplicada=regra_nome,
+                        ferramenta_avaliada=ferr,
+                        alvo_avaliado=tarefa.alvo_recurso,
+                        porta_avaliada=tarefa.porta,
+                    )
+            tarefas_avaliadas.append(replace(tarefa, preflight=pf))
+
+        self.estrategia = replace(self.estrategia, tarefas=tuple(tarefas_avaliadas))
+        self.estrategia_sha256_atual = calcular_sha256_estrategia(self.estrategia)
+        self._transitar(
+            EstadoMissaoFSM.REVISAO_OPERADOR,
+            f"preflight_concluido:ok={n_ok},negadas={n_negadas}",
+        )
+        return self.snapshot()
+
+    # -------------------------------------------------------------------------
+    # Etapa 4: Porta de Revisão Obrigatória do Operador (Aprovar / Editar / Replanejar / Abortar)
+    # -------------------------------------------------------------------------
+
+    def aprovar_estrategia(self, sha256_esperado: str) -> SnapshotMissaoFSM:
+        """
+        Sela a estratégia em `REVISAO_OPERADOR` mediante confirmação exata do SHA-256
+        exibido ao operador e libera a transição para `DESPACHO_SPORES`.
+        """
+        if self.estado != EstadoMissaoFSM.REVISAO_OPERADOR:
+            raise ErroAprovacaoEstrategia(
+                f"Aprovação só é permitida no estado REVISAO_OPERADOR (atual: {self.estado.value})."
+            )
+        if self.estrategia is None:
+            raise ErroAprovacaoEstrategia("Nenhuma estratégia disponível para aprovação.")
+
+        sha_confirmado = _normalizar_sha256_confirmado(sha256_esperado)
+        sha_atual = calcular_sha256_estrategia(self.estrategia)
+        if not hmac.compare_digest(sha_atual, sha_confirmado):
+            raise ErroAprovacaoEstrategia(
+                f"SHA-256 de aprovação divergente: esperado={sha_confirmado[:16]}... "
+                f"atual={sha_atual[:16]}... Revise a estratégia atual antes de aprovar."
+            )
+
+        habilitadas = [t for t in self.estrategia.tarefas if t.habilitada]
+        if not habilitadas:
+            raise ErroAprovacaoEstrategia(
+                "Não é possível aprovar estratégia sem nenhuma tarefa habilitada."
+            )
+
+        pendentes = [t.tarefa_id for t in habilitadas if t.preflight.status == "PENDENTE"]
+        if pendentes:
+            raise ErroAprovacaoEstrategia(
+                f"Tarefas habilitadas ainda sem Pre-Flight concluído: {', '.join(pendentes)}."
+            )
+
+        negadas = [f"{t.tarefa_id}({t.preflight.motivo_policy})" for t in habilitadas if t.preflight.status == "NEGADA_POLICY"]
+        if negadas:
+            raise ErroAprovacaoEstrategia(
+                "Existem tarefas habilitadas negadas pelo PolicyEngine no Pre-Flight: "
+                f"{', '.join(negadas)}. Desabilite-as em editar_estrategia() ou ajuste as regras "
+                "do PolicyEngine via CRUD e execute reexecutar_preflight()."
+            )
+
+        self.estrategia_sha256_atual = sha_atual
+        self.estrategia_sha256_aprovado = sha_atual
+        self.aprovado_em = _agora_iso()
+        self.ultimo_erro = ""
+        self._transitar(EstadoMissaoFSM.DESPACHO_SPORES, f"estrategia_aprovada_sha256:{sha_atual[:16]}")
+        return self.snapshot()
+
+    def editar_estrategia(
+        self,
+        *,
+        desabilitar_tarefas: Sequence[str] = (),
+        habilitar_tarefas: Sequence[str] = (),
+        max_spores: Optional[int] = None,
+        timeout_total_s: Optional[float] = None,
+        postura: Optional[str] = None,
+    ) -> SnapshotMissaoFSM:
+        """
+        Aplica ajustes controlados do operador na estratégia durante `REVISAO_OPERADOR`,
+        invalida qualquer aprovação anterior e retorna obrigatoriamente por `PRE_FLIGHT_POLICY`
+        -> `REVISAO_OPERADOR`.
+        """
+        if self.estado != EstadoMissaoFSM.REVISAO_OPERADOR:
+            raise ErroTransicaoFSMInvalida(
+                f"editar_estrategia exige estado REVISAO_OPERADOR (atual: {self.estado.value})."
+            )
+        if self.estrategia is None:
+            raise ErroTransicaoFSMInvalida("Nenhuma estratégia disponível para edição.")
+
+        ids_validos = {t.tarefa_id for t in self.estrategia.tarefas}
+        desab_set = {str(x).strip().upper() for x in desabilitar_tarefas if str(x).strip()}
+        hab_set = {str(x).strip().upper() for x in habilitar_tarefas if str(x).strip()}
+        for tid in desab_set | hab_set:
+            if tid not in ids_validos:
+                raise ErroValidacaoEstrategia(f"Tarefa '{tid}' não existe na estratégia atual.")
+        conflito = desab_set & hab_set
+        if conflito:
+            raise ErroValidacaoEstrategia(f"Conflito ao habilitar e desabilitar simultaneamente: {sorted(conflito)}.")
+
+        novas_tarefas: List[TarefaSporePlanejada] = []
+        estado_hab: Dict[str, bool] = {}
+        for t in self.estrategia.tarefas:
+            hab_novo = t.habilitada
+            if t.tarefa_id in desab_set:
+                hab_novo = False
+            elif t.tarefa_id in hab_set:
+                hab_novo = True
+            estado_hab[t.tarefa_id] = hab_novo
+            novas_tarefas.append(
+                replace(t, habilitada=hab_novo, preflight=ResultadoPreFlightTarefa(status="PENDENTE"))
+            )
+
+        # Garante integridade de pré-requisitos entre tarefas habilitadas
+        for t in novas_tarefas:
+            if t.habilitada:
+                for dep in t.depende_de:
+                    if not estado_hab.get(dep, False):
+                        raise ErroValidacaoEstrategia(
+                            f"Tarefa habilitada '{t.tarefa_id}' depende de '{dep}', que está desabilitada."
+                        )
+
+        orc = self.estrategia.orcamento_global
+        if max_spores is not None:
+            if isinstance(max_spores, bool) or not isinstance(max_spores, int) or not (1 <= max_spores <= MAX_SPORES_LIMITE):
+                raise ErroValidacaoEstrategia(f"max_spores inválido: {max_spores!r}.")
+            orc = replace(orc, max_spores=max_spores)
+        if timeout_total_s is not None:
+            if (
+                isinstance(timeout_total_s, bool)
+                or not isinstance(timeout_total_s, (int, float))
+                or not (TIMEOUT_GLOBAL_MIN_S <= float(timeout_total_s) <= TIMEOUT_GLOBAL_MAX_S)
+            ):
+                raise ErroValidacaoEstrategia(f"timeout_total_s inválido: {timeout_total_s!r}.")
+            orc = replace(orc, timeout_total_s=round(float(timeout_total_s), 3))
+
+        postura_nova = self.estrategia.postura
+        if postura is not None:
+            p_norm = str(postura).strip().upper()
+            if p_norm not in ("RED", "BLUE"):
+                raise ErroValidacaoEstrategia(f"postura inválida: {postura!r}.")
+            postura_nova = p_norm
+
+        ordenadas, _ = validar_e_ordenar_dag_estrategia(novas_tarefas)
+        self.estrategia = replace(
+            self.estrategia,
+            postura=postura_nova,
+            tarefas=ordenadas,
+            orcamento_global=orc,
+        )
+        self.postura = postura_nova
+        self.estrategia_sha256_atual = calcular_sha256_estrategia(self.estrategia)
+        self.estrategia_sha256_aprovado = ""
+        self.aprovado_em = ""
+        self._transitar(EstadoMissaoFSM.PRE_FLIGHT_POLICY, f"estrategia_editada:{self.estrategia_sha256_atual[:12]}")
+        return self.executar_preflight_policy()
+
+    def reexecutar_preflight(self) -> SnapshotMissaoFSM:
+        """Reavalia `PRE_FLIGHT_POLICY` (`consumir_cota=False`) após ajuste de regras CRUD no PolicyEngine."""
+        if self.estado != EstadoMissaoFSM.REVISAO_OPERADOR:
+            raise ErroTransicaoFSMInvalida(
+                f"reexecutar_preflight exige estado REVISAO_OPERADOR (atual: {self.estado.value})."
+            )
+        self._transitar(EstadoMissaoFSM.PRE_FLIGHT_POLICY, "reexecucao_preflight_operador")
+        return self.executar_preflight_policy()
+
+    def replanejar_estrategia(
+        self,
+        feedback_operador: str,
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> SnapshotMissaoFSM:
+        """
+        Solicita ao LLM uma nova versão (`versao + 1`) incorporando `feedback_operador`,
+        invalida aprovação prévia e passa obrigatoriamente por `PRE_FLIGHT_POLICY` -> `REVISAO_OPERADOR`.
+        """
+        if self.estado != EstadoMissaoFSM.REVISAO_OPERADOR:
+            raise ErroTransicaoFSMInvalida(
+                f"replanejar_estrategia exige estado REVISAO_OPERADOR (atual: {self.estado.value})."
+            )
+        fb = str(feedback_operador or "").strip()
+        if len(fb) < 3:
+            raise ErroValidacaoEstrategia("feedback_operador obrigatório para replanejamento.")
+        if self.pacote_contexto is None or self.interpretacao is None:
+            raise ErroTransicaoFSMInvalida("Contexto/interpretação ausentes para replanejamento.")
+
+        est_anterior = self.estrategia
+        versao_nova = max(1, self.versao_estrategia) + 1
+        self._transitar(EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA, f"replanejamento_v{versao_nova}")
+        try:
+            est_nova = self.planejador.montar_estrategia(
+                self.pacote_contexto,
+                self.interpretacao,
+                versao=versao_nova,
+                estrategia_id=est_anterior.estrategia_id if est_anterior else "",
+                feedback_replanejamento=fb,
+                estrategia_anterior=est_anterior,
+                timeout_s=timeout_s,
+            )
+        except (ErroLLMPlanejadorIndisponivel, ErroValidacaoEstrategia) as exc:
+            if isinstance(exc, ErroLLMPlanejadorIndisponivel):
+                self.diagnostico_leitura = exc.diagnostico
+            self.ultimo_erro = f"ERRO_REPLANEJAMENTO_V{versao_nova}: {exc}"
+            # Restaura REVISAO_OPERADOR preservando estratégia anterior intacta
+            self._transitar(EstadoMissaoFSM.REVISAO_OPERADOR, f"falha_replanejamento_v{versao_nova}")
+            raise
+
+        self.estrategia = est_nova
+        self.versao_estrategia = est_nova.versao
+        self.postura = est_nova.postura
+        self.estrategia_sha256_atual = calcular_sha256_estrategia(est_nova)
+        self.estrategia_sha256_aprovado = ""
+        self.aprovado_em = ""
+        self.ultimo_erro = ""
+        self._transitar(
+            EstadoMissaoFSM.PRE_FLIGHT_POLICY,
+            f"replanejamento_v{est_nova.versao}_gerado:{self.estrategia_sha256_atual[:12]}",
+        )
+        return self.executar_preflight_policy()
+
+    def aprovar_plano_arquivo_verificado(
+        self,
+        caminho_arquivo: str | Path,
+        sha256_confirmado: str,
+    ) -> SnapshotMissaoFSM:
+        """
+        Fluxo não-interativo determinístico (`--plano-arquivo <estrategia.json> --confirmar-hash <sha256>`):
+        valida schema/DAG + digest SHA-256, executa `PRE_FLIGHT_POLICY` (`consumir_cota=False`)
+        e libera `DESPACHO_SPORES` somente se tudo passar. Sem `--auto-aprovar`.
+        """
+        if self.estado in (
+            EstadoMissaoFSM.CONCLUIDA,
+            EstadoMissaoFSM.ABORTADA,
+            EstadoMissaoFSM.DESPACHO_SPORES,
+            EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS,
+        ):
+            raise ErroTransicaoFSMInvalida(
+                f"aprovar_plano_arquivo_verificado inválido no estado {self.estado.value}."
+            )
+        estrategia, sha_calc = carregar_e_validar_plano_aprovado(caminho_arquivo, sha256_confirmado)
+        self.estrategia = estrategia
+        self.versao_estrategia = estrategia.versao
+        self.postura = estrategia.postura
+        self.estrategia_sha256_atual = sha_calc
+        self.estrategia_sha256_aprovado = ""
+        self.aprovado_em = ""
+
+        # Caminha estritamente pelos estados intermediários da FSM até PRE_FLIGHT_POLICY -> REVISAO_OPERADOR
+        if self.estado == EstadoMissaoFSM.INGESTAO_CONTEXTO:
+            self._transitar(EstadoMissaoFSM.INTERPRETACAO_LLM, "plano_arquivo_verificado_carregado")
+        if self.estado == EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL:
+            self._transitar(EstadoMissaoFSM.INTERPRETACAO_LLM, "plano_arquivo_verificado_carregado")
+        if self.estado == EstadoMissaoFSM.INTERPRETACAO_LLM:
+            self._transitar(EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA, "plano_arquivo_verificado_carregado")
+        if self.estado in (EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA, EstadoMissaoFSM.REVISAO_OPERADOR):
+            self._transitar(EstadoMissaoFSM.PRE_FLIGHT_POLICY, f"preflight_plano_arquivo:{sha_calc[:12]}")
+
+        self.executar_preflight_policy()
+        return self.aprovar_estrategia(sha_calc)
+
+    def abortar(self, motivo: str = "Cancelado pelo operador") -> SnapshotMissaoFSM:
+        """Encerra a missão limpo em `ABORTADA`, com 0 Spores despachados e estado persistido."""
+        if self.estado in (EstadoMissaoFSM.CONCLUIDA, EstadoMissaoFSM.ABORTADA):
+            return self.snapshot()
+        self.estrategia_sha256_aprovado = ""
+        self.aprovado_em = ""
+        self._transitar(EstadoMissaoFSM.ABORTADA, motivo)
+        return self.snapshot()
+
+    def validar_pronto_para_despacho(self) -> None:
+        """
+        Guarda fail-closed invocada antes de qualquer criação/despacho de Spore (Fase 3):
+        assegura estado `DESPACHO_SPORES` e integridade intacta do SHA-256 aprovado.
+        """
+        if self.estado != EstadoMissaoFSM.DESPACHO_SPORES:
+            raise ErroAprovacaoEstrategia(
+                f"Despacho bloqueado: missão em estado {self.estado.value} (esperado DESPACHO_SPORES)."
+            )
+        if self.estrategia is None:
+            raise ErroAprovacaoEstrategia("Despacho bloqueado: nenhuma estratégia associada.")
+        if not self.estrategia_sha256_aprovado:
+            raise ErroAprovacaoEstrategia("Despacho bloqueado: estrategia_sha256_aprovado ausente.")
+        sha_atual = calcular_sha256_estrategia(self.estrategia)
+        if not hmac.compare_digest(sha_atual, self.estrategia_sha256_aprovado):
+            raise ErroAprovacaoEstrategia(
+                "Despacho bloqueado: estratégia foi alterada após aprovação "
+                f"(aprovado={self.estrategia_sha256_aprovado[:16]}... atual={sha_atual[:16]}...)."
+            )
+
+    def formatar_resumo_revisao_terminal(self) -> str:
+        """Formata painel legível para a etapa `REVISAO_OPERADOR` (CLI/Terminal)."""
+        linhas = [
+            f"=== REVISAO DE ESTRATEGIA — {self.missao_id} ===",
+            f"Estado      : {self.estado.value} | Postura: {self.postura} | Versao: v{self.versao_estrategia}",
+            f"SHA-256     : {self.estrategia_sha256_atual or '(nao gerado)'}",
+        ]
+        if self.estrategia is None:
+            linhas.append("Estrategia  : (nenhuma estrategia gerada)")
+            return "\n".join(linhas)
+
+        orc = self.estrategia.orcamento_global
+        linhas.append(
+            f"Orcamento   : max_spores={orc.max_spores} | max_ondas={orc.max_ondas} | timeout_total={orc.timeout_total_s}s"
+        )
+        if self.estrategia.racional_estrategico:
+            linhas.append(f"Racional    : {self.estrategia.racional_estrategico}")
+        linhas.append("Objetivos   :")
+        for obj in self.estrategia.objetivos:
+            linhas.append(f"  - [{obj.objetivo_id}] (P{obj.prioridade}) {obj.descricao}")
+        linhas.append("DAG de Spores (ordenado por onda):")
+        for t in self.estrategia.tarefas:
+            deps = ",".join(t.depende_de) if t.depende_de else "-"
+            alvo_fmt = f"{t.alvo_recurso}:{t.porta}" if t.porta is not None else t.alvo_recurso
+            estado_hab = "ON" if t.habilitada else "OFF"
+            linhas.append(
+                f"  - Onda {t.onda} | {t.tarefa_id} [{estado_hab}] {t.casta_spore.value} -> {alvo_fmt} "
+                f"(ferr={t.ferramenta_policy_efetiva()}, deps={deps}) | Policy={t.preflight.status}"
+                + (f" ({t.preflight.motivo_policy})" if t.preflight.motivo_policy else "")
+            )
+        linhas.append(
+            f"Acao        : Para aprovar, confirme o hash completo '{self.estrategia_sha256_atual}' "
+            "ou use editar/replanejar/abortar."
+        )
+        return "\n".join(linhas)
