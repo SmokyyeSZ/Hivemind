@@ -544,9 +544,9 @@ class TestPoCsConsolidacaoFabrica(unittest.TestCase):
     def test_poc4_cli_subproc_portatil_e_guarda_ro(self) -> None:
         main_py = os.path.join(_RAIZ_PROJETO, "main.py")
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 4a. Uso inválido -> exit code 2
+            # 4a. Uso inválido e subcomando inexistente -> exit code 2
             res_uso = subprocess.run(
-                [sys.executable, main_py, "recon", "--pid", "-10"],
+                [sys.executable, main_py, "missao", "start"],
                 cwd=_RAIZ_PROJETO,
                 capture_output=True,
                 text=True,
@@ -580,20 +580,13 @@ class TestPoCsConsolidacaoFabrica(unittest.TestCase):
             self.assertFalse(os.path.exists(db_ausente + "-wal"))
             self.assertFalse(os.path.exists(db_ausente + "-shm"))
 
-            # 4c. recon em processo filho vivo -> returncode 0 + JSON válido UTF-8
+            # 4c. IntelligenceGatherer em processo filho vivo -> PID real (migrado de `main.py recon`)
             proc_alvo = _iniciar_subprocesso_python_vivo()
             try:
-                res_recon = subprocess.run(
-                    [sys.executable, main_py, "recon", "--pid", str(proc_alvo.pid), "--json"],
-                    cwd=_RAIZ_PROJETO,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self.assertEqual(res_recon.returncode, 0, f"stderr={res_recon.stderr}")
-                dados = json.loads(res_recon.stdout)
-                self.assertEqual(int(dados["pid"]), proc_alvo.pid)
+                from Core.intelligence_gatherer import IntelligenceGatherer
+
+                intel = IntelligenceGatherer().analisar_alvo(proc_alvo.pid)
+                self.assertEqual(int(intel.pid), proc_alvo.pid)
             finally:
                 _encerrar_subprocesso(proc_alvo)
 

@@ -57,7 +57,6 @@ from Core.ollama_adapter import OllamaAdapter
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.terminal_harness import CausaErroTerminal, ResultadoExecucaoTerminal
-from Core.tui_colonia import CockpitColoniaTUI
 from Spores.rede_micelial_tcp import NoServidorTCP
 from main import construir_parser
 from mother import MotherMind
@@ -378,27 +377,7 @@ class TestCiclo007ExpansaoUX(unittest.TestCase):
             [{"modo": "RESPOSTA_DIRETA", "resposta_final": "ok"}]
         )
         try:
-            m_tui, proc = self._criar_processador(url)
-            worker = MotherMindConsoleWorker(proc)
-            tui = CockpitColoniaTUI(
-                db_path=self.db_path,
-                mother=m_tui,
-                console_worker=worker,
-                somente_observador=False,
-            )
-            hist_txt = "\n".join(msg for _, msg in tui._historico_mother)
-            self.assertIn("--ssh", hist_txt)
-            self.assertIn("127.0.0.1", hist_txt)
-            self.assertIn("/guia", hist_txt)
-            self.assertIn("versoes futuras", hist_txt.lower())
-
-            # Garante que todo o banner inicial cabe visível em 80x24 Q4 sem cortar o topo
-            grid80, _ = tui.renderizar_frame_em_buffer(80, 24)
-            txt_80 = "\n".join(grid80.extrair_linhas_texto())
-            self.assertIn("MotherMind pronta", txt_80)
-            self.assertIn("127.0.0.1", txt_80)
-            self.assertIn("--ssh", txt_80)
-            worker.encerrar()
+            _m_proc, proc = self._criar_processador(url)
 
             for cmd_g in ("/guia", "guia", "/exemplos"):
                 r_guia = proc.processar_entrada(cmd_g)

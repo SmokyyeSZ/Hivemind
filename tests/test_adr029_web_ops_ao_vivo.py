@@ -1046,17 +1046,8 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertIn("mini-term-form", html_txt)
         self.assertIn("mini-term-drawer", html_txt)
 
-        # Invariante congelamento TUI: Core/tui_colonia.py com 0 linhas modificadas
-        proc_diff = subprocess.run(
-            ["git", "diff", "--stat", "Core/tui_colonia.py"],
-            cwd=str(RAIZ_PROJETO),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        self.assertEqual(proc_diff.returncode, 0)
-        self.assertEqual(proc_diff.stdout.strip(), "", f"Core/tui_colonia.py foi modificada: {proc_diff.stdout}")
+        # Invariante ADR-051: Core/tui_colonia.py aposentada em favor do Command Center Web
+        self.assertFalse((RAIZ_PROJETO / "Core" / "tui_colonia.py").exists())
 
     def test_hidratacao_superficie_viva_pre_testes_reais_e_preservacao_thought(self) -> None:
         """Valida hidratação real da LIVE ATTACK SURFACE (ativo + RO), ResultadoPreTestes e THOUGHT."""

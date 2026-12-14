@@ -53,7 +53,6 @@ from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
 from Core.policy_engine import EfeitoPolitica
 from Core.telemetria_stream import NivelTelemetria, TelemetriaStream
 from Core.terminal_harness import CausaErroTerminal, TerminalToolHarness, _CATALOGO_CANDIDATOS_PATH
-from Core.tui_colonia import CockpitColoniaTUI
 from Spores.spore_chassis import SporeChassis
 from mother import MotherMind
 
@@ -428,7 +427,7 @@ class TestCiclo010OtimizacaoCerebroEColonia(unittest.TestCase):
     def test_04_orcamento_seletivo_num_predict_stream_e_flag_cli(self) -> None:
         parser = hm_main.construir_parser()
         args = parser.parse_args(
-            ["ui", "--modo-llm", "ollama", "--num-predict", "1536", "--num-ctx", "8192"]
+            ["web", "--modo-llm", "ollama", "--num-predict", "1536", "--num-ctx", "8192"]
         )
         cfg_cli = hm_main._construir_config_llm(args)
         self.assertEqual(cfg_cli.num_predict, 1536)
@@ -646,24 +645,21 @@ class TestCiclo010OtimizacaoCerebroEColonia(unittest.TestCase):
                 colonia.executar_lote([t2], timeout_lote_s=5.0)
                 self.assertEqual(colonia.obter_telemetria().concluidas, 2)
 
-                # 3) Q3 renderiza ultimos_audits antes de eventos_stream para preservar stream ao vivo embaixo
+                # 3) TelemetriaStream preserva evento ao vivo e policy_audit_log registra os 15 eventos
                 for a_idx in range(15):
                     mother.policy_engine.registrar_evento_auditoria(
                         "AUDIT_ANTIGO",
                         {"seq": a_idx},
                     )
                 tel.emitir(NivelTelemetria.SUCESSO, "[STREAM-AO-VIVO-FINAL] evento_recente_c10")
-                tui = CockpitColoniaTUI(
-                    db_path=mother.db_path,
-                    mother=mother,
-                    colonia=colonia,
-                    telemetria=tel,
-                    somente_observador=True,
+                hist_ev = tel.obter_ultimos_eventos(limite=32)
+                self.assertTrue(any("[STREAM-AO-VIVO-FINAL]" in ev.mensagem for ev in hist_ev))
+                qtd_aud = mother.db_gateway.executar_leitura(
+                    lambda conn: conn.execute(
+                        "SELECT COUNT(*) FROM policy_audit_log WHERE acao = 'AUDIT_ANTIGO'"
+                    ).fetchone()[0]
                 )
-                grid, _ = tui.renderizar_frame_em_buffer(120, 35)
-                texto_tela = "\n".join(grid.extrair_linhas_texto())
-                self.assertIn("Spores_Genoma/", texto_tela)
-                self.assertIn("[STREAM-AO-VIVO-FINAL]", texto_tela)
+                self.assertEqual(int(qtd_aud), 15)
             finally:
                 if colonia is not None:
                     colonia.parar(aguardar_s=2.0)

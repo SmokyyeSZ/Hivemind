@@ -35,7 +35,6 @@ from Core.policy_engine import EfeitoPolitica, PolicyEngine  # noqa: E402
 from Core.skill_registry import SkillRegistry  # noqa: E402
 from Core.sqlite_gateway import GerenciadorSQLiteWAL  # noqa: E402
 from Core.telemetria_stream import TelemetriaStream  # noqa: E402
-from Core.tui_colonia import CockpitColoniaTUI  # noqa: E402
 from llm_adapter import LlamaCppAdapter  # noqa: E402
 import main as hivemind_cli  # noqa: E402
 from mother import MotherMind  # noqa: E402
@@ -361,20 +360,6 @@ class TestAuditoriaFixesCicloAtual(unittest.TestCase):
             srv_vazio.server_close()
             th_v.join(timeout=2.0)
 
-        # CockpitColoniaTUI registra _thread_discovery no objeto para limpeza/join controlado
-        db_tui = os.path.join(self.tmp_dir, "tui_disc.db")
-        mother = MotherMind(db_path=db_tui, silencioso=True)
-        tui = CockpitColoniaTUI(db_path=db_tui, mother=mother, somente_observador=False)
-        try:
-            self.assertIsNone(tui._thread_discovery)
-            tui._iniciar_autodescoberta_path_async()
-            self.assertIsNotNone(tui._thread_discovery)
-            assert tui._thread_discovery is not None
-            tui._thread_discovery.join(timeout=30.0)
-            self.assertFalse(tui._thread_discovery.is_alive())
-        finally:
-            mother.fechar()
-
     def test_auditoria_sem_alvo_bloqueia_conector_interno_e_remoto_cobra_fase_externa(self) -> None:
         sequencia_respostas: List[str] = []
         captura_reqs: List[Any] = []
@@ -477,18 +462,7 @@ class TestAuditoriaFixesCicloAtual(unittest.TestCase):
             th.join(timeout=2.0)
 
     def test_sanitizacao_segredos_tui_llm_e_exclusao_mutua_ssh_natural_e_cli(self) -> None:
-        # 1. TUI mascara senhas entre aspas, passphrase e passwd preservando --senha-arquivo
-        entrada = (
-            '/analisar 10.0.0.5 --ssh root@10.0.0.5 --senha "minha senha 123" '
-            "passphrase='chave secreta' passwd=tok99 --senha-arquivo /seguro/pw.txt"
-        )
-        mascarada = CockpitColoniaTUI._mascarar_segredos_prompt(entrada)
-        self.assertNotIn("minha senha 123", mascarada)
-        self.assertNotIn("chave secreta", mascarada)
-        self.assertNotIn("tok99", mascarada)
-        self.assertIn("--senha-arquivo /seguro/pw.txt", mascarada)
-
-        # 2. LlamaCppAdapter.sanitizar_contexto_llm mascara chaves de senha/password/askpass
+        # 1. LlamaCppAdapter.sanitizar_contexto_llm mascara chaves de senha/password/askpass
         llama = LlamaCppAdapter(caminho_modelo_gguf="nao_existe.gguf")
         try:
             limpo = llama.sanitizar_contexto_llm(
@@ -872,10 +846,9 @@ class TestAuditoriaFixesCicloAtual(unittest.TestCase):
             self.assertGreaterEqual(qtd_sr, 0)
             self.assertTrue(os.path.isfile(out_sr))
 
-            # 4. GerenciadorSQLiteWAL + ObservadorSQLiteHibrido + OrquestradorColoniaViva com URIs file:
+            # 4. GerenciadorSQLiteWAL + OrquestradorColoniaViva com URIs file:
             from pathlib import Path
             from Core.colonia_viva import OrquestradorColoniaViva
-            from Core.tui_colonia import ObservadorSQLiteHibrido
 
             uri_disk = Path(os.path.join(self.tmp_dir, "uri_nested", "uri_wal.db")).as_uri()
             gw_uri = GerenciadorSQLiteWAL(uri_disk)
@@ -883,10 +856,6 @@ class TestAuditoriaFixesCicloAtual(unittest.TestCase):
                 self.assertEqual(gw_uri.executar_leitura(lambda c_ro: c_ro.execute("SELECT 1").fetchone()), (1,))
             finally:
                 gw_uri.fechar()
-
-            obs_mem = ObservadorSQLiteHibrido("file::memory:?cache=shared")
-            self.assertIsNone(obs_mem._ler_assinatura_stat())
-            self.assertEqual(obs_mem._consultar_ro_efemero().estado_banco, "AGUARDANDO_BANCO")
 
             mother_mem_uri = MotherMind(db_path="file::memory:?cache=shared", silencioso=True)
             orq_mem_uri: OrquestradorColoniaViva | None = None

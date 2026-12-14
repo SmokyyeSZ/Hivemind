@@ -51,7 +51,6 @@ from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.telemetria_stream import TelemetriaStream
 from Core.terminal_harness import ResultadoExecucaoTerminal, CausaErroTerminal
-from Core.tui_colonia import CockpitColoniaTUI
 from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
 from mother import MotherMind
 from yuki_e_nythral import HemisferioNythral, HemisferioYuki
@@ -227,13 +226,6 @@ class TestCiclo009ColoniaVivaESSHLab(unittest.TestCase):
             cooldown_reciclagem_s=0.15,
         )
         orq.iniciar()
-        tui = CockpitColoniaTUI(
-            db_path=db_path,
-            mother=mother,
-            colonia=orq,
-            telemetria=stream,
-            somente_observador=True,
-        )
         try:
             chave_rec = f"127.0.0.1:{porta_web}"
             estado_ev = {"callbacks": 0, "cautela": False, "viu_exec": False}
@@ -318,23 +310,10 @@ class TestCiclo009ColoniaVivaESSHLab(unittest.TestCase):
             self.assertEqual(tel_imm.spores_executando, 0)
             self.assertTrue(any(s.fase_viva == "OK" and bool(s.dna_curto) for s in tel_imm.slots_spores))
 
-            grid_imm, _ = tui.renderizar_frame_em_buffer(120, 42)
-            txt_imm = "\n".join(
-                "".join(grid_imm._back[r][c].char for c in range(grid_imm.colunas))
-                for r in range(grid_imm.linhas)
-            )
-            self.assertIn("[OK", txt_imm)
-
             # Após cooldown de 0.15s, o slot recicla automaticamente para OCIOSO sem alvo congelado
             time.sleep(0.22)
             tel_rec = orq.obter_telemetria()
             self.assertTrue(all(s.fase_viva == "OCIOSO" and s.ferramenta == "" for s in tel_rec.slots_spores))
-            grid_rec, _ = tui.renderizar_frame_em_buffer(120, 42)
-            txt_rec = "\n".join(
-                "".join(grid_rec._back[r][c].char for c in range(grid_rec.colunas))
-                for r in range(grid_rec.linhas)
-            )
-            self.assertIn("[OCIOSO]", txt_rec)
         finally:
             orq.parar(aguardar_s=5.0)
             mother.vincular_telemetria_stream(None)
@@ -468,11 +447,7 @@ class TestCiclo009ColoniaVivaESSHLab(unittest.TestCase):
         self.assertGreater(corr.risco_score, 0.30)
         self.assertTrue(any("autoindex" in a.lower() or "alias" in a.lower() for a in corr.alertas_hardening))
 
-        # Redação estrita de segredos em policy_audit_log + TUI
-        self.assertEqual(
-            CockpitColoniaTUI._mascarar_segredos_prompt("analisar 127.0.0.1 --ssh u@127.0.0.1 --senha SEGREDO_SUPER_009"),
-            "analisar 127.0.0.1 --ssh u@127.0.0.1 --senha ***",
-        )
+        # Redação estrita de segredos em policy_audit_log
         db_pw = os.path.join(self.tmpdir.name, "redact.db")
         mother_pw = MotherMind(db_path=db_pw, silencioso=True)
         try:

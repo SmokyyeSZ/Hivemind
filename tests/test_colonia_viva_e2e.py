@@ -353,112 +353,108 @@ class TestColoniaVivaE2E(unittest.TestCase):
             # Remove rule e valida clear-all CLI
             _cli("policy", "--db", db_path, "--json", "clear-all")
 
-    def test_e2e_05_main_shell_actor_repl_eof_e_comandos_reais(self) -> None:
+    def test_e2e_05_main_cli_policy_swarm_db_e_boot_fail_fast(self) -> None:
+        """Migrado da CLI aposentada `shell` (ADR-051) para subcomandos ativos `policy`/`swarm`/`db`/`web`."""
         import json
 
-        class _HandlerTagsShell(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                return
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "cli_colonia_ativo.db")
+            main_py = os.path.join(RAIZ, "main.py")
 
-            def do_GET(self) -> None:
-                if self.path.startswith("/api/tags"):
-                    corpo = json.dumps({"models": [{"name": "mothermind"}]}).encode("utf-8")
-                    ctype = "application/json; charset=utf-8"
-                else:
-                    corpo = b"Ollama is running"
-                    ctype = "text/plain; charset=utf-8"
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(corpo)))
-                self.end_headers()
-                self.wfile.write(corpo)
+            r_pol = subprocess.run(
+                [
+                    sys.executable,
+                    main_py,
+                    "policy",
+                    "create",
+                    "--nome",
+                    "regra_cli_colonia",
+                    "--efeito",
+                    "ALLOW",
+                    "--alvos",
+                    "127.0.0.1",
+                    "--db",
+                    db_path,
+                    "--json",
+                ],
+                cwd=RAIZ,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15.0,
+            )
+            self.assertEqual(r_pol.returncode, 0, r_pol.stderr)
+            self.assertIn('"nome": "regra_cli_colonia"', r_pol.stdout)
 
-        srv_sh = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HandlerTagsShell)
-        porta_sh = srv_sh.server_address[1]
-        t_sh = threading.Thread(target=srv_sh.serve_forever, daemon=True)
-        t_sh.start()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                db_path = os.path.join(tmp, "shell_actor.db")
-                proc = subprocess.Popen(
-                    [
-                        sys.executable,
-                        os.path.join(RAIZ, "main.py"),
-                        "shell",
-                        "--db",
-                        db_path,
-                        "--max-spores",
-                        "5",
-                        "--endpoint",
-                        f"http://127.0.0.1:{porta_sh}",
-                        "--json",
-                    ],
-                    cwd=RAIZ,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                )
-                script_comandos = "\n".join(
-                    [
-                        "help",
-                        "status",
-                        "policy create --nome regra_shell --efeito ALLOW --alvos 127.0.0.1",
-                        "swarm pause",
-                        "swarm scale 9",
-                        "swarm resume",
-                        "db checkpoint",
-                        "status",
-                    ]
-                ) + "\n"
-                stdout_txt, stderr_txt = proc.communicate(input=script_comandos, timeout=25.0)
-                self.assertEqual(proc.returncode, 0, stderr_txt)
-                self.assertIn('"shell": "PRONTO"', stdout_txt)
-                self.assertIn('"max_spores": 9', stdout_txt)
-                self.assertIn('"nome": "regra_shell"', stdout_txt)
-                self.assertIn('"busy": 0', stdout_txt)
-                # Valida saída por JSON integrity pós-EOF confirmando ZERO corrupção no desligamento
-                r_int = subprocess.run(
-                    [sys.executable, os.path.join(RAIZ, "main.py"), "db", "--db", db_path, "--json", "integrity"],
-                    cwd=RAIZ,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=15.0,
-                )
-                self.assertEqual(r_int.returncode, 0, r_int.stderr)
-                self.assertEqual(json.loads(r_int.stdout)["integrity_check"], "ok")
+            r_sc = subprocess.run(
+                [sys.executable, main_py, "policy", "config-set", "--max-spores", "9", "--db", db_path, "--json"],
+                cwd=RAIZ,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15.0,
+            )
+            self.assertEqual(r_sc.returncode, 0, r_sc.stderr)
+            self.assertIn('"max_spores": 9', r_sc.stdout)
 
-                # Valida boot fail-fast (rc == 4) quando porta Ollama está fechada
-                s_closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                try:
-                    s_closed.bind(("127.0.0.1", 0))
-                    porta_off = s_closed.getsockname()[1]
-                finally:
-                    s_closed.close()
-                r_off = subprocess.run(
-                    [
-                        sys.executable,
-                        os.path.join(RAIZ, "main.py"),
-                        "shell",
-                        "--db",
-                        os.path.join(tmp, "shell_off.db"),
-                        "--endpoint",
-                        f"http://127.0.0.1:{porta_off}",
-                    ],
-                    cwd=RAIZ,
-                    input="",
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=15.0,
-                )
-                self.assertEqual(r_off.returncode, 4, r_off.stderr)
-        finally:
-            srv_sh.shutdown()
-            srv_sh.server_close()
-            t_sh.join(timeout=2.0)
+            r_sw = subprocess.run(
+                [sys.executable, main_py, "swarm", "status", "--db", db_path, "--json"],
+                cwd=RAIZ,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15.0,
+            )
+            self.assertEqual(r_sw.returncode, 0, r_sw.stderr)
+            self.assertEqual(int(json.loads(r_sw.stdout)["config_colonia"]["max_spores"]), 9)
+
+            r_chk = subprocess.run(
+                [sys.executable, main_py, "db", "--db", db_path, "--json", "checkpoint"],
+                cwd=RAIZ,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15.0,
+            )
+            self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+            self.assertIn('"busy": 0', r_chk.stdout)
+
+            r_int = subprocess.run(
+                [sys.executable, main_py, "db", "--db", db_path, "--json", "integrity"],
+                cwd=RAIZ,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15.0,
+            )
+            self.assertEqual(r_int.returncode, 0, r_int.stderr)
+            self.assertEqual(json.loads(r_int.stdout)["integrity_check"], "ok")
+
+            # Valida boot fail-fast (rc == 4) quando porta Ollama está fechada em `main.py web`
+            s_closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s_closed.bind(("127.0.0.1", 0))
+                porta_off = s_closed.getsockname()[1]
+            finally:
+                s_closed.close()
+            r_off = subprocess.run(
+                [
+                    sys.executable,
+                    main_py,
+                    "web",
+                    "--db",
+                    db_path,
+                    "--sem-abrir-navegador",
+                    "--endpoint",
+                    f"http://127.0.0.1:{porta_off}",
+                ],
+                cwd=RAIZ,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15.0,
+            )
+            self.assertEqual(r_off.returncode, 4, r_off.stderr)
 
     def test_e2e_06_adversariais_backpressure_injection_ro_db_busy_e_sinal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -945,31 +941,41 @@ class TestColoniaVivaE2E(unittest.TestCase):
                 self.assertEqual(r_sw.returncode, 0, r_sw.stdout + r_sw.stderr)
                 self.assertEqual(json.loads(r_sw.stdout)["sucessos"], 1)
 
-                # 4. shell com policy --json list, swarm run interno e --modo-llm ollama
-                p_sh = subprocess.Popen(
+                # 4. policy --json list e swarm --json run diretos pela CLI ativa (ADR-051: shell aposentado)
+                r_pl = subprocess.run(
+                    [sys.executable, os.path.join(RAIZ, "main.py"), "policy", "--db", dbp, "--json", "list"],
+                    cwd=RAIZ,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=20.0,
+                )
+                self.assertEqual(r_pl.returncode, 0, r_pl.stderr)
+                self.assertEqual(r_pl.stderr.strip(), "", r_pl.stderr)
+
+                r_sw2 = subprocess.run(
                     [
                         sys.executable,
                         os.path.join(RAIZ, "main.py"),
-                        "shell",
-                        "--db", dbp,
-                        "--modo-llm", "ollama",
-                        "--endpoint", f"http://127.0.0.1:{srv_oll.server_address[1]}",
+                        "swarm",
+                        "--db",
+                        dbp,
                         "--json",
+                        "run",
+                        "--alvos",
+                        "127.0.0.1",
+                        "--cmd",
+                        '["-c", "print(777)"]',
                     ],
                     cwd=RAIZ,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    capture_output=True,
                     text=True,
                     encoding="utf-8",
+                    timeout=20.0,
                 )
-                so, se = p_sh.communicate(
-                    'policy --json list\nswarm run --alvos 127.0.0.1 --cmd \'["-c", "print(777)"]\'\n',
-                    timeout=25.0,
-                )
-                self.assertEqual(p_sh.returncode, 0, se)
-                self.assertIn('"sucessos": 1', so)
-                self.assertEqual(se.strip(), "", se)
+                self.assertEqual(r_sw2.returncode, 0, r_sw2.stderr)
+                self.assertIn('"sucessos": 1', r_sw2.stdout)
+                self.assertEqual(r_sw2.stderr.strip(), "", r_sw2.stderr)
 
                 # 5. TerminalToolHarness Win32 concorrência e neto retendo pipe com pai rc=0
                 if sys.platform == "win32":

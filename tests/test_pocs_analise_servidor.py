@@ -45,7 +45,7 @@ from Core.ollama_adapter import OllamaAdapter
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.terminal_harness import CausaErroTerminal, TerminalToolHarness
-from Core.tui_colonia import ObservadorSQLiteHibrido
+from Core.web_api_dados import obter_overview_ro
 from mother import MotherMind
 
 
@@ -689,22 +689,20 @@ class TestPoCsAnaliseServidor(unittest.TestCase):
             )
             self.assertEqual(row_chk, (1, 1, 1))
 
-            # ObservadorSQLiteHibrido RO em banco novo + banco legado real (PolicyEngine sem dossie_servidores_alvo)
-            obs_novo = ObservadorSQLiteHibrido(db_path)
-            snap_obs_novo = obs_novo._consultar_ro_efemero()
-            self.assertEqual(snap_obs_novo.estado_banco, "OK")
-            self.assertEqual(snap_obs_novo.total_dossies, 1)
-            self.assertEqual(snap_obs_novo.ultimo_dossie_alvo, "127.0.0.1")
+            # Leitura ?mode=ro via web_api_dados em banco novo + banco legado real (PolicyEngine sem dossie_servidores_alvo)
+            ov_novo = obter_overview_ro(db_path)
+            self.assertTrue(ov_novo["db_integridade_ok"])
+            self.assertEqual(int(ov_novo["total_dossies"]), 1)
+            self.assertEqual(ov_novo["ultimo_dossie"]["alvo"], "127.0.0.1")
 
             gw_leg = GerenciadorSQLiteWAL(db_legado)
             try:
                 _ = PolicyEngine(gw_leg)
             finally:
                 gw_leg.fechar()
-            obs_leg = ObservadorSQLiteHibrido(db_legado)
-            snap_obs_leg = obs_leg._consultar_ro_efemero()
-            self.assertEqual(snap_obs_leg.estado_banco, "OK")
-            self.assertEqual(snap_obs_leg.total_dossies, 0)
+            ov_leg = obter_overview_ro(db_legado)
+            self.assertTrue(ov_leg["db_integridade_ok"])
+            self.assertEqual(int(ov_leg["total_dossies"]), 0)
 
             # Cenário 2: Indirect Prompt Injection -> [SCOPE-VETO] antes do spawn
             modo_cenario[0] = "INJECTION_REDIRECT"

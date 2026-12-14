@@ -5,19 +5,14 @@ Arquivo: main.py (Raiz do repositório HIVEMIND)
 Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
 
 Subcomandos canônicos:
-  - recon  : Reconhecimento estritamente passivo (somente leitura) de PID vivo.
-  - operar : Orquestração da Tríade (MotherMind + Yuki + Nythral + Escudo Simplex-RTA).
   - status : Inspeção read-only (`?mode=ro`) do banco SQLite WAL sem criar fantasmas.
   - meta   : Gestão do Meta-Córtex (`skills`, `dataset`, `curar`).
-  - demo   : Execução explícita de demonstração laboratorial controlada.
   - policy : CRUD PAP/PDP de regras e configurações da Colônia Viva.
   - tool   : Registro, aprendizado (`--help`/PEP) e execução de ferramentas CLI.
   - swarm  : Orquestração contínua em lote limitada por `max_spores`.
   - db     : Portabilidade SQLite WAL (`checkpoint`, `snapshot`, `integrity`).
   - dossie : Auditoria completa Externa+Interna (`list`, `show`, `run`).
   - missao : Fluxo estratégico estruturado (ingestão -> revisão SHA-256 -> Spores -> relatório).
-  - shell  : REPL Actor interativo contínuo para governo da Colônia Viva.
-  - ui     : Cockpit TUI estilo btop++ (alias `monitor`) + Mini-Terminal Soberano.
   - web    : HIVEMIND Command Center Web Local Air-Gapped em `127.0.0.1` (alias `studio`).
 ========================================================================================
 """
@@ -51,18 +46,15 @@ from Core.analisador_servidor import (
     validar_spec_conexao_ssh,
 )
 from Core.colonia_viva import OrquestradorColoniaViva, TarefaColonia
-from Core.console_soberano import MotherMindConsoleWorker, ProcessadorSoberanoMotherMind
-from Core.escudo_simplex import DominioOperacional, ModoOperacaoSpore
-from Core.intelligence_gatherer import IntelligenceGatherer
+from Core.console_soberano import ProcessadorSoberanoMotherMind
+from Core.escudo_simplex import DominioOperacional
 from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
 from Core.logger_operacional import LoggerOperacionalSessao
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.skill_registry import SkillRegistry
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
-from Core.telemetria_stream import TelemetriaStream
 from Core.terminal_harness import CausaErroTerminal, TerminalToolHarness
 from Core.training_pipeline import TrainingPipeline
-from Core.tui_colonia import CockpitColoniaTUI, ObservadorSQLiteHibrido
 from mother import MotherMind
 from yuki_e_nythral import PERFIS_CASTA_CANONICOS
 
@@ -79,22 +71,6 @@ _TABELAS_STATUS_CANONICAS = (
     "policy_rules",
     "tool_registry",
     "dossie_servidores_alvo",
-)
-
-_TERMOS_VETO_SEGURANCA = (
-    "VETOED_FAIL_CLOSED",
-    "MODO_CONTINGENCIA_HAC",
-    "ACG",
-    "PERFIL_SEM_SKILL_OFENSIVA",
-    "PARANOIA",
-    "NENHUM_HOOK_ATIVO",
-    "DELIRIO_SINAPTICO",
-    "SPRT_POSTERIOR",
-    "HISTERESE_HAC",
-    "CAPACIDADE_INDISPONIVEL",
-    "ASSIMILADOR_NATIVO_INDISPONIVEL",
-    "POLITICA_NEGADA",
-    "POLICY_DENIED",
 )
 
 
@@ -192,20 +168,6 @@ def _emitir_progresso_stderr(
         print(txt_seg, file=sys.stderr, flush=True)
 
 
-def _verificar_pid_ativo(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if sys.platform == "win32":
-        from Skills.assimilador_externo import AssimiladorExterno
-
-        return AssimiladorExterno._processo_esta_vivo(pid)
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
 def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
     modo_str = str(getattr(args, "modo_llm", "legado")).strip().lower()
     gguf_path = getattr(args, "gguf", None)
@@ -260,51 +222,6 @@ def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
     raise ValueError(f"Modo LLM CLI inválido: {modo_str!r}")
 
 
-def _cmd_recon(args: argparse.Namespace) -> int:
-    pid = int(args.pid)
-    usar_json = bool(args.json)
-    if pid <= 0:
-        _emitir_saida(
-            {"erro": f"PID inválido para reconhecimento: {pid}", "codigo": int(CodigoSaidaCLI.ERRO_USO)},
-            usar_json,
-            erro=True,
-        )
-        return int(CodigoSaidaCLI.ERRO_USO)
-
-    if not _verificar_pid_ativo(pid):
-        msg = f"Processo alvo PID={pid} inexistente ou inacessível no sistema operacional."
-        _emitir_saida({"erro": msg, "pid": pid}, usar_json, erro=True)
-        return int(CodigoSaidaCLI.ERRO_OPERACIONAL)
-
-    intel = IntelligenceGatherer().analisar_alvo(pid)
-    dados = asdict(intel)
-    if usar_json:
-        _emitir_saida(dados, usar_json=True)
-    else:
-        resumo = (
-            f"[RECON] PID={intel.pid} Proc={intel.nome_processo} Runtime={intel.tipo_processo} "
-            f"CFG={intel.cfg_ativo} ACG={intel.acg_ativo} Paranoia={intel.nivel_paranoia_inicial:.2f}"
-        )
-        _emitir_saida(resumo, usar_json=False)
-    return int(CodigoSaidaCLI.SUCESSO)
-
-
-def _classificar_codigo_operacao(resultado: Any) -> int:
-    if bool(getattr(resultado, "sucesso", False)):
-        return int(CodigoSaidaCLI.SUCESSO)
-    texto_erro = str(
-        getattr(resultado, "erro_final", "") or getattr(resultado, "erro", "") or ""
-    )
-    upper = texto_erro.upper()
-    if "CIRCUIT_BREAKER_ABERTO" in upper or "OLLAMA INDISPON" in upper:
-        return int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA)
-    if any(termo in upper for termo in _TERMOS_VETO_SEGURANCA) or bool(
-        getattr(resultado, "kill_switch_ativado", False)
-    ):
-        return int(CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA)
-    return int(CodigoSaidaCLI.ERRO_OPERACIONAL)
-
-
 def _instanciar_mothermind_cli(
     args: argparse.Namespace,
     subcomando: str,
@@ -337,70 +254,6 @@ def _instanciar_mothermind_cli(
         return None, _emitir_erro_estruturado(
             subcomando, str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=str(args.db)
         )
-
-
-def _cmd_operar(args: argparse.Namespace) -> int:
-    pid = int(args.pid)
-    usar_json = bool(args.json)
-    if pid <= 0:
-        _emitir_saida({"erro": f"PID inválido para operação: {pid}"}, usar_json, erro=True)
-        return int(CodigoSaidaCLI.ERRO_USO)
-
-    if not _verificar_pid_ativo(pid):
-        _emitir_saida(
-            {"erro": f"PID={pid} inexistente ou encerrado antes do despacho."},
-            usar_json,
-            erro=True,
-        )
-        return int(CodigoSaidaCLI.ERRO_OPERACIONAL)
-
-    mother, cod_boot = _instanciar_mothermind_cli(args, "operar", silencioso=usar_json)
-    if mother is None:
-        return cod_boot
-
-    try:
-        if args.modo == "red":
-            resultado = mother.assimilar_alvo(
-                pid=pid,
-                nome_funcao=args.funcao,
-                valor_assimilado=args.valor,
-                mostrar_telemetria=not usar_json,
-                modo=ModoOperacaoSpore.RED_ASSIMILAR,
-                perfil=args.perfil,
-            )
-        else:
-            resultado = mother.reverter_alvo(
-                pid=pid,
-                nome_funcao=args.funcao,
-                perfil=args.perfil,
-            )
-
-        codigo = _classificar_codigo_operacao(resultado)
-        payload = asdict(resultado) if hasattr(resultado, "__dataclass_fields__") else {"resultado": str(resultado)}
-        payload["codigo_saida"] = codigo
-        if usar_json:
-            _emitir_saida(payload, usar_json=True, erro=False)
-        else:
-            status_txt = "SUCESSO" if codigo == 0 else f"BLOQUEADO/FALHA (codigo={codigo})"
-            detalhe = getattr(resultado, "erro_final", "") or getattr(resultado, "erro", "") or "OK"
-            _emitir_saida(
-                f"[OPERAR:{args.modo.upper()}] PID={pid} Perfil={args.perfil} -> {status_txt} | {detalhe}",
-                usar_json=False,
-                erro=(codigo != 0),
-            )
-        return codigo
-    except ValueError as exc:
-        return _emitir_erro_estruturado("operar", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO)
-    except (RuntimeError, OSError, sqlite3.Error) as exc:
-        msg = str(exc)
-        cod_enum = (
-            CodigoSaidaCLI.FALHA_INFRA_EXTERNA
-            if "CIRCUIT_BREAKER_ABERTO" in msg.upper()
-            else CodigoSaidaCLI.ERRO_OPERACIONAL
-        )
-        return _emitir_erro_estruturado("operar", msg, usar_json, cod_enum)
-    finally:
-        mother.fechar()
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -962,37 +815,6 @@ def _cmd_meta(args: argparse.Namespace) -> int:
     return _emitir_erro_estruturado(
         "meta", f"Subcomando meta desconhecido: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
     )
-
-
-def _cmd_demo(args: argparse.Namespace) -> int:
-    usar_json = bool(args.json)
-    mother, cod_boot = _instanciar_mothermind_cli(args, "demo", silencioso=usar_json)
-    if mother is None:
-        return cod_boot
-    cfg_llm = _construir_config_llm(args)
-
-    try:
-        intel_self = IntelligenceGatherer().analisar_alvo(os.getpid())
-        skills = mother.skill_registry.listar_skills()
-        perfis = {p: len(mother.nythral.montar_skill(p)) for p in PERFIS_CASTA_CANONICOS}
-        payload = {
-            "demo_pid": os.getpid(),
-            "runtime_host": intel_self.tipo_processo,
-            "skills_canonicas": len(skills),
-            "perfis_nythral": perfis,
-            "modo_llm": cfg_llm.modo.value,
-        }
-        if usar_json:
-            _emitir_saida(payload, usar_json=True)
-        else:
-            _emitir_saida(
-                f"[DEMO] Host={intel_self.tipo_processo} Skills={len(skills)} "
-                f"LLM={cfg_llm.modo.value} Perfis={len(perfis)}",
-                usar_json=False,
-            )
-        return int(CodigoSaidaCLI.SUCESSO)
-    finally:
-        mother.fechar()
 
 
 def _parse_csv_tokens(valor: Optional[str]) -> tuple[str, ...]:
@@ -2687,446 +2509,6 @@ def _cmd_db(args: argparse.Namespace) -> int:
     return _executar_db_acao(str(args.db), args, gw_aberto=None)
 
 
-def _executar_warmup_shell(
-    adapter_shell: Any,
-    prefill_sh: Optional[Sequence[Dict[str, str]]],
-    *,
-    drenar_stdin: bool = True,
-) -> tuple[bool, str, float]:
-    """Executa prefill KV cache do shell sincronamente antes de liberar o prompt."""
-    import threading as _threading_sh
-
-    cb_evt_sh = _threading_sh.Event()
-    res_warm_sh: List[tuple[bool, str]] = []
-
-    def _cb_sh(ok: bool, msg: str) -> None:
-        res_warm_sh.append((bool(ok), str(msg)))
-        cb_evt_sh.set()
-
-    if hasattr(adapter_shell, "_resolver_timeout_warmup"):
-        base_warm_sh = float(adapter_shell._resolver_timeout_warmup(bool(prefill_sh)))
-    else:
-        raw_warm_sh = getattr(adapter_shell, "timeout_prefill_s", None)
-        if raw_warm_sh is None:
-            raw_warm_sh = getattr(adapter_shell, "timeout_segundos", 240.0)
-        base_warm_sh = float(raw_warm_sh if raw_warm_sh is not None else 240.0)
-    timeout_espera_sh = (
-        (base_warm_sh + 10.0)
-        if base_warm_sh >= 10.0
-        else max(base_warm_sh + 10.0, 10.0)
-    )
-    iniciado_sh = bool(
-        adapter_shell.aquecer_modelo_async(
-            prefill_messages=prefill_sh,
-            callback_conclusao=_cb_sh,
-        )
-    )
-    aguardou_sh = (
-        bool(adapter_shell.aguardar_warmup(timeout_s=timeout_espera_sh))
-        if hasattr(adapter_shell, "aguardar_warmup")
-        else True
-    )
-    if iniciado_sh and aguardou_sh:
-        cb_evt_sh.wait(timeout=1.0)
-    if drenar_stdin:
-        try:
-            import termios
-            try:
-                termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
-            except (OSError, termios.error, AttributeError, ValueError) as exc_tc:
-                logger.debug("Falha ao drenar buffer de entrada shell: %s", exc_tc)
-        except ImportError as exc_imp:
-            logger.debug("Modulo termios indisponivel nesta plataforma: %s", exc_imp)
-    fechado_sh = bool(getattr(adapter_shell, "_fechado", False))
-    warmup_iniciado_sh = bool(getattr(adapter_shell, "_warmup_iniciado", True))
-    estado_warm_sh = getattr(adapter_shell, "_warmup_sucesso", True)
-    if res_warm_sh:
-        warm_ok_sh = res_warm_sh[0][0] and not fechado_sh
-        info_sh = res_warm_sh[0][1]
-    else:
-        warm_ok_sh = (
-            aguardou_sh
-            and not fechado_sh
-            and warmup_iniciado_sh
-            and (estado_warm_sh is True)
-        )
-        if warm_ok_sh:
-            info_sh = "KV cache aquecido"
-        elif fechado_sh:
-            info_sh = "Adaptador LLM fechado antes do aquecimento."
-        elif not aguardou_sh:
-            info_sh = "Timeout aguardando prefill de KV cache."
-        elif not iniciado_sh and not warmup_iniciado_sh:
-            info_sh = "Aquecimento nao foi iniciado."
-        else:
-            info_sh = "Falha no prefill KV cache."
-    return warm_ok_sh, info_sh, timeout_espera_sh
-
-
-def _cmd_shell(args: argparse.Namespace) -> int:
-    usar_json = bool(args.json)
-    db_path = str(args.db)
-    orq: Optional[OrquestradorColoniaViva] = None
-
-    p_pol_shell = argparse.ArgumentParser(prog="policy", add_help=True)
-    _adicionar_flags_comuns_subparser(p_pol_shell, False)
-    _registrar_subparsers_policy(p_pol_shell, usar_default_global=False)
-
-    p_tool_shell = argparse.ArgumentParser(prog="tool", add_help=True)
-    _adicionar_flags_comuns_subparser(p_tool_shell, False)
-    _registrar_subparsers_tool(p_tool_shell, usar_default_global=False)
-
-    p_swarm_shell = argparse.ArgumentParser(prog="swarm", add_help=True)
-    _adicionar_flags_comuns_subparser(p_swarm_shell, False)
-    _registrar_subparsers_swarm(p_swarm_shell, usar_default_global=False)
-
-    p_db_shell = argparse.ArgumentParser(prog="db", add_help=True)
-    _adicionar_flags_comuns_subparser(p_db_shell, False)
-    _registrar_subparsers_db(p_db_shell, usar_default_global=False)
-
-    p_dossie_shell = argparse.ArgumentParser(prog="dossie", add_help=True)
-    _adicionar_flags_comuns_subparser(p_dossie_shell, False)
-    _registrar_subparsers_dossie(p_dossie_shell, usar_default_global=False)
-
-    mother, cod_boot = _instanciar_mothermind_cli(args, "shell", silencioso=True)
-    if mother is None:
-        return cod_boot
-
-    try:
-        if getattr(mother, "logger_operacional", None) is None:
-            try:
-                mod_sh = str(getattr(getattr(mother, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
-                mod_plan_sh = str(getattr(getattr(mother, "llm_adapter_planejador", None), "modelo", "") or "")
-                if mod_plan_sh and mod_plan_sh != mod_sh:
-                    mod_sh = f"{mod_sh} + plan:{mod_plan_sh}"
-                mother.logger_operacional = LoggerOperacionalSessao(
-                    modo="shell",
-                    db_path=db_path,
-                    modelo_llm=mod_sh,
-                )
-            except OSError as exc_log_sh:
-                logger.debug("[SHELL] Logger operacional desativado por erro de I/O: %s", exc_log_sh)
-        if args.max_spores is not None and mother.policy_engine is not None:
-            mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
-        orq = OrquestradorColoniaViva(mother)
-        orq.iniciar()
-        adapter_shell = getattr(mother, "llm_adapter", None)
-        shell_interativo = bool((not usar_json) and sys.stdin.isatty())
-        if shell_interativo and adapter_shell is not None and hasattr(adapter_shell, "aquecer_modelo_async"):
-            _emitir_saida(
-                "[HIVEMIND-SHELL] Preparando MotherMind (catalogando ferramentas e aquecendo KV cache)...",
-                usar_json=False,
-            )
-            harness_sh = getattr(mother, "terminal_harness", None)
-            if harness_sh is not None and hasattr(harness_sh, "autodescobrir_ferramentas_path"):
-                try:
-                    harness_sh.autodescobrir_ferramentas_path(aprender_help=True, timeout_help_s=1.5)
-                except (sqlite3.Error, OSError, RuntimeError) as exc:
-                    sys.stderr.write(f"[HIVEMIND-SHELL] Aviso na descoberta de PATH: {exc}\n")
-            prefill_sh = None
-            try:
-                proc_sh = ProcessadorSoberanoMotherMind(mother=mother, colonia=orq)
-                sys_sh = proc_sh.obter_system_prompt_react_estatico()
-                if sys_sh:
-                    prefill_sh = [{"role": "system", "content": sys_sh}]
-            except Exception as exc_sh:
-                sys.stderr.write(f"[HIVEMIND-SHELL] Aviso no prefill ReAct: {exc_sh}\n")
-            warm_ok_sh, info_sh, _ = _executar_warmup_shell(
-                adapter_shell,
-                prefill_sh,
-                drenar_stdin=True,
-            )
-            adapter_plan_sh = getattr(mother, "llm_adapter_planejador", None)
-            if adapter_plan_sh is not None and hasattr(adapter_plan_sh, "aquecer_modelo_async"):
-                adapter_plan_sh.aquecer_modelo_async(prefill_messages=prefill_sh)
-            _emitir_saida(
-                (
-                    f"[HIVEMIND-SHELL] Preparo concluido ({info_sh}). Prompt liberado!"
-                    if warm_ok_sh
-                    else f"[HIVEMIND-SHELL][AVISO] {info_sh} Prompt liberado!"
-                ),
-                usar_json=False,
-            )
-        elif adapter_shell is not None and hasattr(adapter_shell, "aquecer_modelo_async"):
-            adapter_shell.aquecer_modelo_async()
-        _emitir_saida(
-            {"shell": "PRONTO", "db": db_path, "max_spores": orq.obter_telemetria().max_spores}
-            if usar_json
-            else f"[HIVEMIND-SHELL] Pronto (db={db_path}, max_spores={orq.obter_telemetria().max_spores}).",
-            usar_json=usar_json,
-        )
-
-        while True:
-            try:
-                linha = sys.stdin.readline()
-            except KeyboardInterrupt:
-                break
-            if linha == "":
-                break
-            cmd_txt = linha.strip()
-            if not cmd_txt or cmd_txt.startswith("#"):
-                continue
-
-            try:
-                tokens = _tokenizar_linha_shell(cmd_txt)
-            except ValueError as exc:
-                _emitir_erro_estruturado("shell", f"Sintaxe inválida: {exc}", usar_json, CodigoSaidaCLI.ERRO_USO)
-                continue
-
-            if not tokens:
-                continue
-            head = tokens[0].lower()
-            rest = tokens[1:]
-
-            if head in ("exit", "quit"):
-                break
-            if head == "help":
-                ajuda = (
-                    "Comandos: help | status | recon <pid> | policy <...> | tool <...> | "
-                    "swarm <start|pause|resume|stop|scale <N>|status|run ...> | "
-                    "db <checkpoint|snapshot|integrity> | dossie <list|show|run|export-md> | exit"
-                )
-                _emitir_saida({"comandos": ajuda} if usar_json else ajuda, usar_json=usar_json)
-                continue
-            if head == "status":
-                resp = orq.enviar_comando_controle("status")
-                _emitir_saida(resp, usar_json=usar_json)
-                continue
-            if head == "recon":
-                if not rest or not rest[0].isdigit():
-                    _emitir_erro_estruturado("shell:recon", "Uso: recon <pid>", usar_json, CodigoSaidaCLI.ERRO_USO)
-                    continue
-                pid_r = int(rest[0])
-                if not _verificar_pid_ativo(pid_r):
-                    _emitir_erro_estruturado("shell:recon", f"PID {pid_r} inativo.", usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL)
-                    continue
-                intel_r = IntelligenceGatherer().analisar_alvo(pid_r)
-                _emitir_saida(asdict(intel_r) if usar_json else f"[RECON] PID={pid_r} {intel_r.nome_processo}", usar_json=usar_json)
-                continue
-            if head == "policy":
-                try:
-                    sub_args = p_pol_shell.parse_args(rest)
-                except SystemExit:
-                    continue
-                if not hasattr(sub_args, "json"):
-                    sub_args.json = usar_json
-                _executar_policy_com_engine(mother.policy_engine, sub_args)  # type: ignore[arg-type]
-                continue
-            if head == "tool":
-                try:
-                    sub_args = p_tool_shell.parse_args(rest)
-                except SystemExit:
-                    continue
-                if not hasattr(sub_args, "json"):
-                    sub_args.json = usar_json
-                _executar_tool_com_mother(mother, sub_args)
-                continue
-            if head == "db":
-                try:
-                    sub_args = p_db_shell.parse_args(rest)
-                except SystemExit:
-                    continue
-                if not hasattr(sub_args, "json"):
-                    sub_args.json = usar_json
-                _executar_db_acao(db_path, sub_args, gw_aberto=mother.db_gateway)
-                continue
-            if head == "dossie":
-                try:
-                    sub_args = p_dossie_shell.parse_args(rest)
-                except SystemExit:
-                    continue
-                if not hasattr(sub_args, "json"):
-                    sub_args.json = usar_json
-                _executar_dossie_acao(db_path, sub_args, mother_aberto=mother)
-                continue
-            if head == "swarm":
-                args_sw = [t for t in rest if t != "--json"]
-                sub_json_sw = usar_json or ("--json" in rest)
-                sub_sw = args_sw[0].lower() if args_sw else "status"
-                if sub_sw == "start":
-                    orq.iniciar()
-                    _emitir_saida(orq.enviar_comando_controle("status"), usar_json=sub_json_sw)
-                elif sub_sw == "pause":
-                    _emitir_saida(orq.enviar_comando_controle("pausar"), usar_json=sub_json_sw)
-                elif sub_sw == "resume":
-                    _emitir_saida(orq.enviar_comando_controle("retomar"), usar_json=sub_json_sw)
-                elif sub_sw == "stop":
-                    _emitir_saida(orq.enviar_comando_controle("parar"), usar_json=sub_json_sw)
-                elif sub_sw == "scale":
-                    if len(args_sw) < 2 or not args_sw[1].isdigit():
-                        _emitir_erro_estruturado(
-                            "shell:swarm", "Uso: swarm scale <N>", sub_json_sw, CodigoSaidaCLI.ERRO_USO
-                        )
-                        continue
-                    _emitir_saida(
-                        orq.enviar_comando_controle("redimensionar", max_spores=int(args_sw[1])),
-                        usar_json=sub_json_sw,
-                    )
-                elif sub_sw == "status":
-                    _emitir_saida(orq.enviar_comando_controle("status"), usar_json=sub_json_sw)
-                elif sub_sw == "run":
-                    try:
-                        sub_args = p_swarm_shell.parse_args(rest)
-                    except SystemExit:
-                        continue
-                    sub_json = bool(getattr(sub_args, "json", sub_json_sw))
-                    if getattr(sub_args, "acao_swarm", "") == "run":
-                        try:
-                            _executar_swarm_run(orq, mother, sub_args, sub_json)
-                        except (ValueError, RuntimeError, OSError, sqlite3.Error, json.JSONDecodeError) as exc:
-                            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, (ValueError, json.JSONDecodeError)) else CodigoSaidaCLI.ERRO_OPERACIONAL
-                            _emitir_erro_estruturado("shell:swarm", str(exc), sub_json, cod)
-                    else:
-                        _emitir_saida(orq.enviar_comando_controle("status"), usar_json=sub_json)
-                else:
-                    _emitir_erro_estruturado(
-                        "shell:swarm", f"Ação swarm desconhecida no shell: {sub_sw}", sub_json_sw, CodigoSaidaCLI.ERRO_USO
-                    )
-                continue
-
-            _emitir_erro_estruturado(
-                "shell", f"Comando desconhecido: {head} (digite 'help').", usar_json, CodigoSaidaCLI.ERRO_USO
-            )
-        return int(CodigoSaidaCLI.SUCESSO)
-    except KeyboardInterrupt:
-        return int(CodigoSaidaCLI.SUCESSO)
-    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
-        return _emitir_erro_estruturado(
-            "shell", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
-        )
-    finally:
-        if orq is not None:
-            orq.parar(aguardar_s=5.0)
-        mother.fechar()
-
-
-def _cmd_ui(args: argparse.Namespace) -> int:
-    """Inicia o Cockpit TUI estilo btop++ (`ui` / `monitor`) em modo completo ou observador."""
-    db_path = str(args.db)
-    fps = max(5.0, min(30.0, float(args.fps)))
-    somente_obs = bool(args.somente_observador)
-    habilitar_mouse = not bool(args.sem_mouse)
-    cols_fixas = int(args.cols) if args.cols is not None else None
-    rows_fixas = int(args.rows) if args.rows is not None else None
-
-    max_frames: Optional[int] = None
-    if bool(args.once):
-        max_frames = 1
-    elif args.headless_frames is not None:
-        max_frames = max(1, int(args.headless_frames))
-
-    if somente_obs:
-        try:
-            obs = ObservadorSQLiteHibrido(db_path=db_path)
-            tui = CockpitColoniaTUI(
-                db_path=db_path,
-                observador_db=obs,
-                somente_observador=True,
-                fps=fps,
-                habilitar_mouse=habilitar_mouse,
-            )
-            tui.executar_loop(
-                max_frames_headless=max_frames,
-                colunas_fixas=cols_fixas,
-                linhas_fixas=rows_fixas,
-            )
-            return int(CodigoSaidaCLI.SUCESSO)
-        except KeyboardInterrupt:
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-            return _emitir_erro_estruturado(
-                "ui", str(exc), False, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
-            )
-
-    # Fail-fast obrigatório: valida motor LLM (GET /api/tags ou --gguf) ANTES de criar
-    # TelemetriaStream, OrquestradorColoniaViva, MotherMindConsoleWorker ou TerminalRawGuard.
-    mother, cod_boot = _instanciar_mothermind_cli(args, "ui", silencioso=True)
-    if mother is None:
-        return cod_boot
-
-    telemetria: Optional[TelemetriaStream] = None
-    orq: Optional[OrquestradorColoniaViva] = None
-    worker: Optional[MotherMindConsoleWorker] = None
-    try:
-        telemetria = TelemetriaStream(mostrar_no_terminal=False, limite_historico=500)
-        telemetria.configurar_modo_tui(True, limite_historico=500)
-        telemetria.iniciar()
-        mother.vincular_telemetria_stream(telemetria)
-        if args.max_spores is not None and mother.policy_engine is not None:
-            mother.policy_engine.atualizar_config_colonia(max_spores=int(args.max_spores))
-
-        if getattr(mother, "logger_operacional", None) is None:
-            try:
-                mod_ui = str(getattr(getattr(mother, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
-                mod_plan_ui = str(getattr(getattr(mother, "llm_adapter_planejador", None), "modelo", "") or "")
-                if mod_plan_ui and mod_plan_ui != mod_ui:
-                    mod_ui = f"{mod_ui} + plan:{mod_plan_ui}"
-                mother.logger_operacional = LoggerOperacionalSessao(
-                    modo="ui",
-                    db_path=db_path,
-                    modelo_llm=mod_ui,
-                )
-            except OSError as exc_log_ui:
-                logger.debug("[UI] Logger operacional desativado por erro de I/O: %s", exc_log_ui)
-
-        orq = OrquestradorColoniaViva(mother, telemetria=telemetria)
-        orq.iniciar()
-
-        proc = ProcessadorSoberanoMotherMind(
-            mother=mother,
-            colonia=orq,
-            logger_operacional=getattr(mother, "logger_operacional", None),
-        )
-        adapter_plan_ui = getattr(mother, "llm_adapter_planejador", None)
-        if (
-            max_frames is None
-            and adapter_plan_ui is not None
-            and hasattr(adapter_plan_ui, "aquecer_modelo_async")
-        ):
-            try:
-                sys_plan_ui = proc.obter_system_prompt_react_estatico()
-                prefill_plan_ui = [{"role": "system", "content": sys_plan_ui}] if sys_plan_ui else None
-                adapter_plan_ui.aquecer_modelo_async(prefill_messages=prefill_plan_ui)
-            except (RuntimeError, ValueError, OSError) as exc_wp:
-                logger.debug("[UI] Warmup Dual-Model planejador ignorado: %s", exc_wp)
-        worker = MotherMindConsoleWorker(proc)
-        worker.iniciar()
-
-        obs = ObservadorSQLiteHibrido(db_path=db_path)
-        tui = CockpitColoniaTUI(
-            db_path=db_path,
-            mother=mother,
-            colonia=orq,
-            telemetria=telemetria,
-            console_worker=worker,
-            observador_db=obs,
-            somente_observador=False,
-            fps=fps,
-            habilitar_mouse=habilitar_mouse,
-        )
-        tui.executar_loop(
-            max_frames_headless=max_frames,
-            colunas_fixas=cols_fixas,
-            linhas_fixas=rows_fixas,
-        )
-        return int(CodigoSaidaCLI.SUCESSO)
-    except KeyboardInterrupt:
-        return int(CodigoSaidaCLI.SUCESSO)
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        return _emitir_erro_estruturado(
-            "ui", str(exc), False, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
-        )
-    finally:
-        if worker is not None:
-            worker.encerrar(timeout_s=3.0)
-        if orq is not None:
-            orq.parar(aguardar_s=5.0)
-        mother.vincular_telemetria_stream(None)
-        if telemetria is not None:
-            telemetria.encerrar()
-        mother.fechar()
-
-
 def _adicionar_flags_comuns_subparser(p: argparse.ArgumentParser, usar_default_global: bool) -> None:
     dflt_db = "hivemind.db" if usar_default_global else argparse.SUPPRESS
     dflt_json = False if usar_default_global else argparse.SUPPRESS
@@ -4758,20 +4140,6 @@ def construir_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="subcomando", required=True)
 
-    p_recon = sub.add_parser("recon", help="Reconhecimento passivo não-destrutivo de PID vivo.")
-    p_recon.add_argument("--pid", type=int, required=True, help="PID alvo para introspecção.")
-    p_recon.add_argument("--json", action="store_true", help="Emite relatório estruturado em JSON.")
-
-    p_operar = sub.add_parser("operar", help="Executa missão Red/Blue governada pelo Escudo Simplex-RTA.")
-    p_operar.add_argument("--pid", type=int, required=True, help="PID do processo alvo.")
-    p_operar.add_argument("--modo", required=True, choices=("red", "blue"), help="Modo operacional.")
-    p_operar.add_argument("--funcao", default="decisao_firewall", help="Símbolo alvo.")
-    p_operar.add_argument("--perfil", default="assimilador", choices=PERFIS_CASTA_CANONICOS, help="Casta Yuki/Nythral.")
-    p_operar.add_argument("--valor", default="ASSIMILADO", help="Valor assimilado no modo red.")
-    p_operar.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
-    _adicionar_flags_llm(p_operar, True)
-    p_operar.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
-
     p_status = sub.add_parser("status", help="Sumariza tabelas do SQLite em modo somente leitura (?mode=ro).")
     p_status.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite existente.")
     p_status.add_argument("--vivo", action="store_true", help="Exibe estado vivo completo (Tríade ML, WAL, último dossiê, Ollama local e Sentinela).")
@@ -4859,11 +4227,6 @@ def construir_parser() -> argparse.ArgumentParser:
             p_acao.add_argument("--saida", default="dataset_recon_chatml.jsonl", help="Caminho do arquivo de saída.")
             p_acao.add_argument("--formato", default="chatml", choices=("chatml", "alpaca", "jsonl"), help="Formato.")
             p_acao.add_argument("--apenas-aprovados", action="store_true", help="Exportar apenas registros aprovados.")
-
-    p_demo = sub.add_parser("demo", help="Harness explícito de demonstração laboratorial.")
-    _adicionar_flags_llm(p_demo, True)
-    p_demo.add_argument("--db", default=":memory:", help="Banco SQLite para demonstração.")
-    p_demo.add_argument("--json", action="store_true", help="Saída JSON.")
 
     p_policy = sub.add_parser("policy", help="Gestão PAP/PDP completa da PolicyEngine.")
     _registrar_subparsers_policy(p_policy, usar_default_global=True)
@@ -5048,32 +4411,6 @@ def construir_parser() -> argparse.ArgumentParser:
     p_lab_tr.add_argument("--portas-dinamicas", action="store_true", help="Usa portas livres dinâmicas do SO.")
     _adicionar_flags_llm(p_lab_tr, True, modo_padrao="ollama")
 
-    p_shell = sub.add_parser("shell", help="Sessão interativa contínua Actor REPL para governo da colônia.")
-    p_shell.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
-    p_shell.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial.")
-    _adicionar_flags_llm(p_shell, True, modo_padrao="ollama")
-    p_shell.add_argument("--json", action="store_true", help="Saída em JSON.")
-
-    p_ui = sub.add_parser(
-        "ui",
-        aliases=("monitor",),
-        help="Cockpit TUI estilo btop++ com monitoramento silencioso e Mini-Terminal Soberano.",
-    )
-    p_ui.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
-    p_ui.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial.")
-    p_ui.add_argument("--fps", type=float, default=20.0, help="Taxa de quadros alvo (5.0 a 30.0 FPS).")
-    p_ui.add_argument(
-        "--somente-observador",
-        action="store_true",
-        help="Modo observador puro (?mode=ro): não inicia workers nem abre escrita no banco.",
-    )
-    p_ui.add_argument("--once", action="store_true", help="Renderiza 1 frame limpo e encerra com código 0.")
-    p_ui.add_argument("--headless-frames", type=int, default=None, help="Renderiza N frames sem raw mode e encerra.")
-    p_ui.add_argument("--cols", type=int, default=None, help="Largura fixa em colunas para renderização.")
-    p_ui.add_argument("--rows", type=int, default=None, help="Altura fixa em linhas para renderização.")
-    p_ui.add_argument("--sem-mouse", action="store_true", help="Desativa captura de cliques SGR do mouse.")
-    _adicionar_flags_llm(p_ui, True, modo_padrao="ollama")
-
     p_web = sub.add_parser(
         "web",
         aliases=("studio",),
@@ -5210,14 +4547,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cod_db_inv
 
     despacho = {
-        "recon": _cmd_recon,
-        "operar": _cmd_operar,
         "status": _cmd_status,
         "explicar": _cmd_explicar,
         "pedir": _cmd_pedir,
         "vigilia": _cmd_vigilia,
         "meta": _cmd_meta,
-        "demo": _cmd_demo,
         "policy": _cmd_policy,
         "tool": _cmd_tool,
         "swarm": _cmd_swarm,
@@ -5229,9 +4563,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "cve": _cmd_cve,
         "logs": _cmd_logs,
         "lab": _cmd_lab,
-        "shell": _cmd_shell,
-        "ui": _cmd_ui,
-        "monitor": _cmd_ui,
         "web": _cmd_web,
         "studio": _cmd_web,
     }

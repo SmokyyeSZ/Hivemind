@@ -903,16 +903,8 @@ class TestADR027MurphyPreditivoEAnaliseProfunda(unittest.TestCase):
             self.assertIn("```mermaid", md_exp)
             self.assertIn("CVE-2022-24735", md_exp)
 
-            # Confirma Core/tui_colonia.py congelada (0 linhas modificadas)
-            diff_tui = subprocess.run(
-                ["git", "diff", "--stat", "Core/tui_colonia.py"],
-                cwd=RAIZ_PROJETO,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            self.assertEqual(diff_tui.stdout.strip(), "")
+            # Confirma Core/tui_colonia.py aposentada (ADR-051)
+            self.assertFalse(os.path.exists(os.path.join(RAIZ_PROJETO, "Core", "tui_colonia.py")))
 
 
 if __name__ == "__main__":

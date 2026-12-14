@@ -46,7 +46,6 @@ from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
 from Core.policy_engine import PolicyEngine
 from Core.python_code_patcher import PythonCodePatcher
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
-from Core.tui_colonia import ObservadorSQLiteHibrido
 from Spores.arena_ctf_defensiva import ServidorCTFDefensivoHTTP
 from Spores.osint_spore import OSINTSpore
 from Spores.rede_micelial_tcp import NoServidorTCP, _criar_diretorio_socket_af_unix
@@ -323,64 +322,6 @@ class TestAuditoriaIntegridadeFixes(unittest.TestCase):
         finally:
             mother.fechar()
 
-    def test_observador_sqlite_preserva_dossie_em_erro_transiente(self) -> None:
-        db_path = os.path.join(self.tmp_dir, "obs_dossie.db")
-        mother = MotherMind(db_path=db_path, silencioso=True)
-        try:
-            postura = PosturaInternaSnapshot(
-                modo_coleta="LOCAL_OS",
-                status_coleta="OK",
-                sistema_operacional="Linux",
-                kernel="6.1",
-                usuario_atual="sec",
-                uid_ou_priv="1000",
-                sudo_nopasswd=False,
-                regras_sudo_resumo=(),
-                sockets=(),
-                processos_resumo=(),
-                interfaces_resumo=("lo",),
-                rotas_resumo=(),
-                erros_nao_fatais=(),
-                latencia_total_ms=1.0,
-            )
-            ep = EndpointExterno(proto="tcp", porta=22, servico="ssh")
-            corr = CorrelatorExternoInterno.correlacionar((ep,), postura)
-            mother.salvar_dossie_servidor(
-                DossieServidorAlvo(
-                    id=None,
-                    alvo_canonico="127.0.0.1",
-                    modo_interno="LOCAL_OS",
-                    host_ssh="",
-                    status_externo="OK",
-                    status_interno="OK",
-                    superficie_externa=(ep,),
-                    postura_interna=postura,
-                    correlacao=corr,
-                    sintese_llm="OK",
-                    modelo_llm="mothermind",
-                    risco_score=0.77,
-                    paranoia_media=0.1,
-                    passos_executados=1,
-                    criado_em="2026-11-23 17:00:00",
-                )
-            )
-            obs = ObservadorSQLiteHibrido(db_path)
-            mudou, snap_ok = obs.poll(forcar=True)
-            self.assertTrue(mudou)
-            self.assertEqual(snap_ok.estado_banco, "OK")
-            self.assertEqual(snap_ok.total_dossies, 1)
-            self.assertEqual(snap_ok.ultimo_dossie_alvo, "127.0.0.1")
-            self.assertAlmostEqual(snap_ok.ultimo_dossie_risco, 0.77, places=2)
-        finally:
-            mother.fechar()
-
-        os.remove(db_path)
-        snap_err = obs._consultar_ro_efemero()
-        self.assertEqual(snap_err.estado_banco, "ERRO_TRANSIENTE")
-        self.assertEqual(snap_err.total_dossies, 1)
-        self.assertEqual(snap_err.ultimo_dossie_alvo, "127.0.0.1")
-        self.assertAlmostEqual(snap_err.ultimo_dossie_risco, 0.77, places=2)
-
     def test_epigenetica_updater_isola_por_alvo_recurso(self) -> None:
         db_path = os.path.join(self.tmp_dir, "epi_iso.db")
         gw = GerenciadorSQLiteWAL(db_path)
@@ -562,38 +503,48 @@ class TestAuditoriaIntegridadeFixes(unittest.TestCase):
         self.assertIn("PARAMETER num_ctx 6144", mf_repo)
         self.assertIn("PARAMETER num_ctx 6144", mf_gen)
 
-        # 3. shell aceita swarm <acao> --json sem erro de argparse
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HandlerOllamaProbeLoopback)
-        endpoint = f"http://127.0.0.1:{int(srv.server_address[1])}"
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-        try:
-            db_sh = os.path.join(self.tmp_dir, "shell_swarm_json.db")
-            res_sh = subprocess.run(
-                [
-                    sys.executable,
-                    os.path.join(RAIZ_REPOSITORIO, "main.py"),
-                    "shell",
-                    "--db",
-                    db_sh,
-                    "--endpoint",
-                    endpoint,
-                    "--modo-llm",
-                    "ollama",
-                ],
-                cwd=RAIZ_REPOSITORIO,
-                input="swarm status --json\nswarm scale 2 --json\nexit\n",
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=20.0,
-            )
-            self.assertEqual(res_sh.returncode, 0, msg=res_sh.stderr)
-            self.assertIn('"max_spores": 2', res_sh.stdout)
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            th.join(timeout=2.0)
+        # 3. policy config-set + swarm status --json funcionam diretamente pela CLI ativa (ADR-051: shell aposentado)
+        db_sw = os.path.join(self.tmp_dir, "swarm_json_cli.db")
+        res_sc = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(RAIZ_REPOSITORIO, "main.py"),
+                "policy",
+                "config-set",
+                "--max-spores",
+                "2",
+                "--db",
+                db_sw,
+                "--json",
+            ],
+            cwd=RAIZ_REPOSITORIO,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20.0,
+        )
+        self.assertEqual(res_sc.returncode, 0, msg=res_sc.stderr)
+        self.assertIn('"max_spores": 2', res_sc.stdout)
+
+        res_st = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(RAIZ_REPOSITORIO, "main.py"),
+                "swarm",
+                "status",
+                "--db",
+                db_sw,
+                "--json",
+            ],
+            cwd=RAIZ_REPOSITORIO,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20.0,
+        )
+        self.assertEqual(res_st.returncode, 0, msg=res_st.stderr)
+        dados_st = json.loads(res_st.stdout)
+        self.assertEqual(int(dados_st["config_colonia"]["max_spores"]), 2)
 
     def test_policy_engine_ipv6_colchetes_sem_bypass_fnmatch(self) -> None:
         db_pol = os.path.join(self.tmp_dir, "policy_ipv6_strict.db")

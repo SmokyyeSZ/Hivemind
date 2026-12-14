@@ -45,7 +45,6 @@ from Core.ollama_adapter import (
     resolver_num_thread_efetivo,
 )
 from Core.terminal_harness import FichaFerramentaCLI, TerminalToolHarness
-from Core.tui_colonia import CockpitColoniaTUI, EventoEntradaTUI, ObservadorSQLiteHibrido
 from mother import MotherMind
 
 
@@ -452,7 +451,7 @@ class TestOtimizacaoLLMeKVCache(unittest.TestCase):
 
         parser = cli_main.construir_parser()
         args_custom = parser.parse_args(
-            ["ui", "--modo-llm", "ollama", "--num-ctx", "4096", "--keep-alive", "15m"]
+            ["web", "--modo-llm", "ollama", "--num-ctx", "4096", "--keep-alive", "15m"]
         )
         cfg_cli = cli_main._construir_config_llm(args_cli := args_custom)
         self.assertEqual(args_cli.num_ctx, 4096)
@@ -467,7 +466,7 @@ class TestOtimizacaoLLMeKVCache(unittest.TestCase):
         self.assertEqual(args_tool_depois.num_ctx, 4096)
         self.assertEqual(args_tool_depois.keep_alive, "10m")
 
-        args_bad_cli = parser.parse_args(["ui", "--modo-llm", "ollama", "--num-ctx", "0"])
+        args_bad_cli = parser.parse_args(["web", "--modo-llm", "ollama", "--num-ctx", "0"])
         with self.assertRaises(ValueError):
             cli_main._construir_config_llm(args_bad_cli)
 
@@ -815,47 +814,23 @@ class TestOtimizacaoLLMeKVCache(unittest.TestCase):
             proc = ProcessadorSoberanoMotherMind(mother=mother)
             worker = MotherMindConsoleWorker(proc)
             worker.iniciar()
-            tui = CockpitColoniaTUI(
-                db_path=db_path,
-                mother=mother,
-                console_worker=worker,
-                somente_observador=False,
-            )
             try:
-                grid_idle, _ = tui.renderizar_frame_em_buffer(120, 40)
-                txt_idle = "\n".join(grid_idle.extrair_linhas_texto())
-                self.assertIn("mother> ", txt_idle)
-
                 self.assertTrue(worker.submeter("qual o status?"))
                 self.assertTrue(evt_chunk1.wait(timeout=3.0))
 
-                # Aguarda o stream atualizar _progresso_ativo para (elapsed, 1)
+                # Aguarda o stream atualizar _progresso_ativo para (elapsed, >= 1)
                 adapter = mother.llm_adapter
                 assert isinstance(adapter, OllamaAdapter)
                 prazo = time.monotonic() + 2.0
+                prog_atual = None
                 while time.monotonic() < prazo:
                     prog_atual = adapter.obter_progresso_ativo()
                     if prog_atual is not None and prog_atual[1] >= 1:
                         break
                     time.sleep(0.01)
-                self.assertIsNotNone(adapter.obter_progresso_ativo())
-
-                grid_proc, _ = tui.renderizar_frame_em_buffer(120, 40)
-                txt_proc = "\n".join(grid_proc.extrair_linhas_texto())
-                self.assertRegex(txt_proc, r"mother\[\d+\.\ds · 1t\]> ")
-
-                # Verifica formatação com eval_tok == 0 e fallback None
-                adapter._atualizar_progresso_ativo((12.4, 28))
-                grid_28, _ = tui.renderizar_frame_em_buffer(120, 40)
-                self.assertIn("mother[12.4s · 28t]> ", "\n".join(grid_28.extrair_linhas_texto()))
-
-                adapter._atualizar_progresso_ativo((2.5, 0))
-                grid_0t, _ = tui.renderizar_frame_em_buffer(120, 40)
-                self.assertIn("mother[2.5s]> ", "\n".join(grid_0t.extrair_linhas_texto()))
-
-                adapter._atualizar_progresso_ativo(None)
-                grid_none, _ = tui.renderizar_frame_em_buffer(120, 40)
-                self.assertIn("mother[...]> ", "\n".join(grid_none.extrair_linhas_texto()))
+                self.assertIsNotNone(prog_atual)
+                assert prog_atual is not None
+                self.assertGreaterEqual(prog_atual[1], 1)
 
                 evt_liberar.set()
                 prazo_fim = time.monotonic() + 3.0
@@ -864,9 +839,7 @@ class TestOtimizacaoLLMeKVCache(unittest.TestCase):
                         break
                     time.sleep(0.02)
                 self.assertFalse(worker.esta_processando())
-
-                grid_fim, _ = tui.renderizar_frame_em_buffer(120, 40)
-                self.assertIn("mother> ", "\n".join(grid_fim.extrair_linhas_texto()))
+                self.assertIsNone(adapter.obter_progresso_ativo())
             finally:
                 evt_liberar.set()
                 worker.encerrar(timeout_s=2.0)
@@ -1148,10 +1121,10 @@ class TestOtimizacaoLLMeKVCache(unittest.TestCase):
                 adp_zero.fechar()
 
             parser = cli_main.construir_parser()
-            args_ui = parser.parse_args(
-                ["ui", "--num-thread", "0", "--timeout-prefill", "300.0"]
+            args_web = parser.parse_args(
+                ["web", "--num-thread", "0", "--timeout-prefill", "300.0"]
             )
-            cfg_cli = cli_main._construir_config_llm(args_ui)
+            cfg_cli = cli_main._construir_config_llm(args_web)
             self.assertEqual(cfg_cli.num_thread, 0)
             self.assertAlmostEqual(float(cfg_cli.timeout_prefill_s or 0.0), 300.0)
         finally:
@@ -1411,143 +1384,6 @@ class TestOtimizacaoLLMeKVCache(unittest.TestCase):
             srv.server_close()
             th.join(timeout=2.0)
 
-    def test_tui_heartbeat_unico_stream_hb_e_trava_boot_com_notificacao_pronto(self) -> None:
-        prefill_reqs: List[Dict[str, Any]] = []
-        evt_prefill_go = threading.Event()
-        evt_prefill_recebido = threading.Event()
-
-        class _HandlerBootTUI(http.server.BaseHTTPRequestHandler):
-            def log_message(self, fmt: str, *args: Any) -> None:
-                return
-
-            def do_POST(self) -> None:
-                tam = int(self.headers.get("Content-Length", "0") or 0)
-                body = json.loads(self.rfile.read(tam).decode("utf-8"))
-                prefill_reqs.append(body)
-                evt_prefill_recebido.set()
-                evt_prefill_go.wait(timeout=3.0)
-                raw = json.dumps(
-                    {
-                        "model": "mothermind",
-                        "message": {"role": "assistant", "content": ""},
-                        "done": True,
-                        "eval_count": 1,
-                    }
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-        srv = http.server.HTTPServer(("127.0.0.1", 0), _HandlerBootTUI)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-        url = f"http://127.0.0.1:{srv.server_address[1]}"
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                dbp = os.path.join(tmp, "tui_boot.db")
-                adp = OllamaAdapter(endpoint_url=url, db_path=dbp, timeout_segundos=5.0)
-                m = MotherMind(db_path=dbp, silencioso=True, llm_adapter=adp)
-                proc = ProcessadorSoberanoMotherMind(mother=m)
-                worker = MotherMindConsoleWorker(proc)
-                obs = ObservadorSQLiteHibrido(db_path=dbp)
-                tui = CockpitColoniaTUI(
-                    db_path=dbp,
-                    mother=m,
-                    console_worker=worker,
-                    observador_db=obs,
-                )
-                try:
-                    # 1. Inicia preparo de boot: bloqueia digitação e envio até prefill terminar
-                    self.assertTrue(tui.iniciar_preparacao_boot_async())
-                    self.assertTrue(tui.esta_preparando_boot())
-                    self.assertTrue(evt_prefill_recebido.wait(timeout=10.0))
-
-                    tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "o"))
-                    tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "i"))
-                    tui.processar_evento_entrada(EventoEntradaTUI("KEY", "ENTER"))
-                    self.assertEqual(tui._buffer_prompt, "")
-                    self.assertFalse(worker.esta_processando())
-                    # Navegação (TAB) continua funcionando durante preparo
-                    foco_antes = tui._quadrante_foco
-                    tui.processar_evento_entrada(EventoEntradaTUI("KEY", "TAB"))
-                    self.assertNotEqual(tui._quadrante_foco, foco_antes)
-
-                    grid_lock, _ = tui.renderizar_frame_em_buffer(120, 40)
-                    self.assertIn(
-                        "mother[preparando KV cache... aguarde]> ",
-                        "\n".join(grid_lock.extrair_linhas_texto()),
-                    )
-
-                    # Libera prefill -> verifica system_prompt + num_predict=1 e desbloqueio com aviso
-                    evt_prefill_go.set()
-                    prazo = time.monotonic() + 3.0
-                    while time.monotonic() < prazo and tui.esta_preparando_boot():
-                        time.sleep(0.01)
-                    self.assertFalse(tui.esta_preparando_boot())
-                    self.assertGreaterEqual(len(prefill_reqs), 1)
-                    self.assertEqual(prefill_reqs[0]["options"]["num_predict"], 1)
-                    self.assertEqual(prefill_reqs[0]["messages"][0]["role"], "system")
-
-                    grid_ok, _ = tui.renderizar_frame_em_buffer(120, 40)
-                    txt_ok = "\n".join(grid_ok.extrair_linhas_texto())
-                    self.assertIn("mother> _", txt_ok)
-                    self.assertTrue(any("[PRONTO]" in msg for _, msg in tui._historico_mother))
-
-                    # Agora digitação volta a funcionar normalmente
-                    tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "o"))
-                    tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "i"))
-                    self.assertEqual(tui._buffer_prompt, "oi")
-
-                    # 2. Múltiplos heartbeats parciais em Q4 colapsam em 1 linha STREAM_HB e somem no fim
-                    for toks in (8, 24, 48):
-                        tui._incorporar_resposta_mother(
-                            RespostaSoberana(
-                                rota=TipoRotaInteracao.ACAO_ATIVA,
-                                executado_autonomamente=True,
-                                requer_escolha_operador=False,
-                                modo_motor="OLLAMA",
-                                resumo_texto=f"[MOTHER · OLLAMA] raciocinando ({toks}t · 1.2s)...",
-                                linhas_detalhe=(),
-                                eh_parcial=True,
-                            )
-                        )
-                    hb_rows = [m_txt for tag, m_txt in tui._historico_mother if tag == "STREAM_HB"]
-                    self.assertEqual(len(hb_rows), 1)
-                    self.assertIn("48t", hb_rows[0])
-
-                    tui._incorporar_resposta_mother(
-                        RespostaSoberana(
-                            rota=TipoRotaInteracao.CONSULTA_READONLY,
-                            executado_autonomamente=True,
-                            requer_escolha_operador=False,
-                            modo_motor="OLLAMA",
-                            resumo_texto="Resposta final pronta.",
-                            linhas_detalhe=(),
-                            eh_parcial=False,
-                        )
-                    )
-                    self.assertEqual(
-                        [t for t, _ in tui._historico_mother if t == "STREAM_HB"],
-                        [],
-                    )
-                    self.assertTrue(
-                        any(t == "MOTHER" and "Resposta final pronta." in m_txt for t, m_txt in tui._historico_mother)
-                    )
-                finally:
-                    evt_prefill_go.set()
-                    if tui._preparacao_boot_thread is not None:
-                        tui._preparacao_boot_thread.join(timeout=2.0)
-                    if tui._thread_discovery is not None:
-                        tui._thread_discovery.join(timeout=2.0)
-                    worker.encerrar(timeout_s=1.0)
-                    m.fechar()
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            th.join(timeout=2.0)
-
     def test_stream_stall_escalona_circuit_breaker_e_http_400_nao_abre_cb(self) -> None:
         modo = {"atual": "stall"}
         contagem = {"reqs": 0}
@@ -1748,156 +1584,63 @@ class TestOtimizacaoLLMeKVCache(unittest.TestCase):
                 adp_custom.fechar()
                 adp_curto.fechar()
 
-            # 2. Falha/timeout do warmup na TUI deve liberar a trava de boot de Q4 rapidamente e isolar CB
+            # 2. Falha/timeout do warmup em OllamaAdapter isola Circuit Breaker (falhas_consecutivas == 0)
             srv = _SrvWarm(("127.0.0.1", 0), _HandlerWarmFail)
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             url = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
-                dbp = os.path.join(tmp, "tui_warm_fail.db")
-                adp_tui = OllamaAdapter(endpoint_url=url, db_path=dbp, timeout_segundos=0.25)
-                m = MotherMind(db_path=dbp, silencioso=True, llm_adapter=adp_tui)
-                proc = ProcessadorSoberanoMotherMind(mother=m)
-                worker = MotherMindConsoleWorker(proc)
-                obs = ObservadorSQLiteHibrido(db_path=dbp)
-                tui = CockpitColoniaTUI(
-                    db_path=dbp,
-                    mother=m,
-                    console_worker=worker,
-                    observador_db=obs,
-                )
+                dbp = os.path.join(tmp, "warm_fail_core.db")
+                adp_to = OllamaAdapter(endpoint_url=url, db_path=dbp, timeout_segundos=0.25)
+                cb_resultados: List[Tuple[bool, str]] = []
                 try:
-                    self.assertTrue(tui.iniciar_preparacao_boot_async())
-                    self.assertTrue(tui.esta_preparando_boot())
+                    iniciado = adp_to.aquecer_modelo_async(
+                        prefill_messages=[{"role": "system", "content": "ok"}],
+                        callback_conclusao=lambda ok, msg: cb_resultados.append((bool(ok), str(msg))),
+                    )
+                    self.assertTrue(iniciado)
                     self.assertTrue(prefill_recebido.wait(timeout=10.0))
-
-                    # Enquanto prepara, Q4 exibe cadeado e bloqueia digitacao
-                    grid_lock, _ = tui.renderizar_frame_em_buffer(120, 40)
-                    self.assertIn(
-                        "mother[preparando KV cache... aguarde]> ",
-                        "\n".join(grid_lock.extrair_linhas_texto()),
-                    )
-                    tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "x"))
-                    self.assertEqual(tui._buffer_prompt, "")
-
-                    deadline = time.monotonic() + 10.0
-                    while tui.esta_preparando_boot() and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    self.assertFalse(tui.esta_preparando_boot())
-                    self.assertEqual(adp_tui.obter_estado_circuit_breaker().falhas_consecutivas, 0)
-
-                    grid_ok, _ = tui.renderizar_frame_em_buffer(120, 40)
-                    texto_tela = "\n".join(grid_ok.extrair_linhas_texto())
-                    self.assertIn("mother> _", texto_tela)
-                    self.assertTrue(
-                        any(
-                            t == "ALERT" and "[BOOT-AVISO]" in txt and "Prompt liberado." in txt
-                            for t, txt in tui._historico_mother
-                        )
-                    )
-                    tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "o"))
-                    tui.processar_evento_entrada(EventoEntradaTUI("CHAR", "k"))
-                    self.assertEqual(tui._buffer_prompt, "ok")
+                    self.assertTrue(adp_to.aguardar_warmup(timeout_s=3.0))
+                    self.assertFalse(bool(adp_to._warmup_sucesso))
+                    self.assertTrue(cb_resultados and cb_resultados[0][0] is False)
+                    self.assertEqual(adp_to.obter_estado_circuit_breaker().falhas_consecutivas, 0)
                 finally:
                     prefill_liberar.set()
-                    if tui._preparacao_boot_thread is not None:
-                        tui._preparacao_boot_thread.join(timeout=2.0)
-                    if tui._thread_discovery is not None:
-                        tui._thread_discovery.join(timeout=2.0)
-                    worker.encerrar(timeout_s=1.0)
-                    m.fechar()
+                    adp_to.fechar()
 
-                # 3. Adaptador ja fechado antes do preparo nao pode sinalizar falso [PRONTO]
-                dbp_closed = os.path.join(tmp, "tui_warm_closed.db")
+                # 3. Adaptador já fechado antes do warmup recusa iniciar e não sinaliza falso sucesso
+                dbp_closed = os.path.join(tmp, "warm_closed_core.db")
                 adp_closed = OllamaAdapter(endpoint_url=url, db_path=dbp_closed, timeout_segundos=30.0)
                 adp_closed.fechar()
-                m_c = MotherMind(db_path=dbp_closed, silencioso=True, llm_adapter=adp_closed)
-                proc_c = ProcessadorSoberanoMotherMind(mother=m_c)
-                worker_c = MotherMindConsoleWorker(proc_c)
-                obs_c = ObservadorSQLiteHibrido(db_path=dbp_closed)
-                tui_c = CockpitColoniaTUI(
-                    db_path=dbp_closed,
-                    mother=m_c,
-                    console_worker=worker_c,
-                    observador_db=obs_c,
+                self.assertFalse(
+                    adp_closed.aquecer_modelo_async(
+                        prefill_messages=[{"role": "system", "content": "ok"}]
+                    )
                 )
-                try:
-                    self.assertTrue(tui_c.iniciar_preparacao_boot_async())
-                    deadline_c = time.monotonic() + 12.0
-                    while tui_c.esta_preparando_boot() and time.monotonic() < deadline_c:
-                        time.sleep(0.05)
-                    self.assertFalse(tui_c.esta_preparando_boot())
-                    grid_c, _ = tui_c.renderizar_frame_em_buffer(120, 40)
-                    self.assertIn("mother> _", "\n".join(grid_c.extrair_linhas_texto()))
-                    self.assertTrue(
-                        any(
-                            t == "ALERT" and "[BOOT-AVISO]" in txt and "fechado" in txt.lower()
-                            for t, txt in tui_c._historico_mother
-                        )
-                    )
-                    self.assertFalse(
-                        any(
-                            "[PRONTO]" in txt
-                            for _, txt in tui_c._historico_mother
-                        )
-                    )
-                    warm_ok_c, info_c, wait_c = cli_main._executar_warmup_shell(
-                        adp_closed,
-                        [{"role": "system", "content": "ok"}],
-                        drenar_stdin=False,
-                    )
-                    self.assertFalse(warm_ok_c)
-                    self.assertIn("fechado", info_c.lower())
-                    self.assertEqual(wait_c, 250.0)
-                finally:
-                    if tui_c._preparacao_boot_thread is not None:
-                        tui_c._preparacao_boot_thread.join(timeout=2.0)
-                    if tui_c._thread_discovery is not None:
-                        tui_c._thread_discovery.join(timeout=2.0)
-                    worker_c.encerrar(timeout_s=1.0)
-                    m_c.fechar()
+                self.assertNotEqual(adp_closed._warmup_sucesso, True)
 
-                # 4. Helper de warmup do shell respeita timeout_prefill_s custom e sinaliza falha/timeout
-                dbp_sh = os.path.join(tmp, "shell_warm_ok.db")
-                adp_sh_ok = OllamaAdapter(
+                # 4. Warmup bem-sucedido respeita timeout_prefill_s custom
+                dbp_ok = os.path.join(tmp, "warm_ok_core.db")
+                adp_ok = OllamaAdapter(
                     endpoint_url=url,
-                    db_path=dbp_sh,
+                    db_path=dbp_ok,
                     timeout_segundos=120.0,
                     timeout_prefill_s=30.0,
                 )
+                cb_ok: List[Tuple[bool, str]] = []
                 try:
                     prefill_liberar.set()
-                    warm_ok_sh, info_sh, wait_sh = cli_main._executar_warmup_shell(
-                        adp_sh_ok,
-                        [{"role": "system", "content": "ok"}],
-                        drenar_stdin=False,
+                    self.assertTrue(
+                        adp_ok.aquecer_modelo_async(
+                            prefill_messages=[{"role": "system", "content": "ok"}],
+                            callback_conclusao=lambda ok, msg: cb_ok.append((bool(ok), str(msg))),
+                        )
                     )
-                    self.assertTrue(warm_ok_sh)
-                    self.assertEqual(wait_sh, 40.0)
-                    self.assertIn("pré-aquecido", info_sh)
+                    self.assertTrue(adp_ok.aguardar_warmup(timeout_s=5.0))
+                    self.assertTrue(adp_ok._warmup_sucesso is True)
+                    self.assertTrue(cb_ok and cb_ok[0][0] is True)
                 finally:
-                    adp_sh_ok.fechar()
-
-                dbp_sh_fail = os.path.join(tmp, "shell_warm_fail.db")
-                adp_sh_fail = OllamaAdapter(
-                    endpoint_url=url,
-                    db_path=dbp_sh_fail,
-                    timeout_segundos=0.25,
-                )
-                try:
-                    prefill_liberar.clear()
-                    warm_ok_fail, info_fail, wait_fail = cli_main._executar_warmup_shell(
-                        adp_sh_fail,
-                        [{"role": "system", "content": "ok"}],
-                        drenar_stdin=False,
-                    )
-                    self.assertFalse(warm_ok_fail)
-                    self.assertEqual(wait_fail, 10.25)
-                    self.assertTrue(bool(info_fail))
-                    self.assertEqual(adp_sh_fail.obter_estado_circuit_breaker().falhas_consecutivas, 0)
-                finally:
-                    prefill_liberar.set()
-                    adp_sh_fail.fechar()
+                    adp_ok.fechar()
             finally:
                 prefill_liberar.set()
                 srv.shutdown()

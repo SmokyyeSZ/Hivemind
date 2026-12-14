@@ -47,7 +47,7 @@ from Core.ollama_adapter import OllamaAdapter
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.terminal_harness import CausaErroTerminal, TerminalToolHarness
-from Core.tui_colonia import CockpitColoniaTUI, ObservadorSQLiteHibrido
+from Core.web_api_dados import obter_overview_ro
 from mother import MotherMind
 
 
@@ -597,7 +597,7 @@ class TestAnaliseServidorE2E(unittest.TestCase):
             self.assertIn("[[00_INDEX_CORTEX]]", txt_md)
             self.assertIn("[[Arch_Linux_Hardened]]", txt_md)
 
-            # 3b. Streaming assíncrono em Worker + Cockpit TUI (80x24 & 120x40 sem `…` no Q4)
+            # 3b. Streaming assíncrono em MotherMindConsoleWorker + leitura ?mode=ro via web_api_dados
             turno[0] = 0
             adapter = OllamaAdapter(
                 endpoint_url=f"http://127.0.0.1:{porta_oll}",
@@ -610,45 +610,29 @@ class TestAnaliseServidorE2E(unittest.TestCase):
 
             proc = ProcessadorSoberanoMotherMind(mother_tui)
             worker = MotherMindConsoleWorker(proc)
-            obs = ObservadorSQLiteHibrido(db_real, intervalo_stat_s=0.02, intervalo_reconciliacao_s=0.05)
-            tui = CockpitColoniaTUI(
-                db_path=db_real,
-                mother=mother_tui,
-                console_worker=worker,
-                observador_db=obs,
-                somente_observador=False,
-                fps=20.0,
-            )
             worker.iniciar()
             self.assertTrue(worker.submeter("/analisar 127.0.0.1 --passos 10"))
 
+            mensagens_worker: List[str] = []
             t_lim = time.monotonic() + 12.0
             while time.monotonic() < t_lim:
-                tui.renderizar_frame_em_buffer(120, 40)
-                hist_txt = "\n".join(msg for _, msg in tui._historico_mother)
+                for resp_w in worker.drenar_respostas():
+                    if resp_w.resumo_texto:
+                        mensagens_worker.append(resp_w.resumo_texto)
+                    mensagens_worker.extend(resp_w.linhas_detalhe)
+                hist_txt = "\n".join(mensagens_worker)
                 if (not worker.esta_processando()) and "[CORRELACAO EXTERNA x INTERNA]" in hist_txt:
                     break
                 time.sleep(0.05)
 
-            hist_completo = "\n".join(msg for _, msg in tui._historico_mother)
+            hist_completo = "\n".join(mensagens_worker)
             self.assertIn("[FASE EXTERNA]", hist_completo)
             self.assertIn("[FASE INTERNA]", hist_completo)
             self.assertIn("[CORRELACAO EXTERNA x INTERNA]", hist_completo)
             self.assertEqual(hist_completo.count("[CORRELACAO EXTERNA x INTERNA] alvo=127.0.0.1"), 1)
 
-            # Verificar renderização Q4 em 80x24 e 120x40 com zero truncamentos `…`
-            for cols, rows in ((80, 24), (120, 40)):
-                grid, _ = tui.renderizar_frame_em_buffer(cols, rows)
-                linhas_grid = grid.extrair_linhas_texto()
-                x4, y4, w4, h4 = CockpitColoniaTUI._geometria_quadrantes(cols, rows, False)[4]
-                conteudo_q4 = "\n".join(
-                    linhas_grid[r][x4 + 1 : x4 + w4 - 1]
-                    for r in range(y4 + 1, y4 + h4 - 2)
-                )
-                self.assertNotIn("…", conteudo_q4, f"Truncamento detectado em Q4 {cols}x{rows}")
-
-                texto_tela = "\n".join(linhas_grid)
-                self.assertIn("Dossiês salvos:", texto_tela)
+            ov_ro = obter_overview_ro(db_real)
+            self.assertGreaterEqual(int(ov_ro.get("total_dossies", 0) or 0), 1)
 
             resp_exp = proc.processar_entrada(f'/dossie export all --vault "{vault_tmp}"')
             self.assertTrue(resp_exp.executado_autonomamente)

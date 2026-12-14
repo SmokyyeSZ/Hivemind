@@ -503,107 +503,51 @@ class TestConsolidacaoFabrica(unittest.TestCase):
             db_real = os.path.join(tmpdir, "cli_e2e.db")
             db_ausente = os.path.join(tmpdir, "inexistente_cli.db")
             try:
-                # 1. recon --json
-                r_recon = subprocess.run(
-                    [sys.executable, main_py, "recon", "--pid", str(proc.pid), "--json"],
-                    cwd=_RAIZ_PROJETO,
-                    env=env_cp1252,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self.assertEqual(r_recon.returncode, 0, r_recon.stderr)
-                self.assertEqual(json.loads(r_recon.stdout)["pid"], proc.pid)
+                # 1-5. Regras de negócio de IntelligenceGatherer e MotherMind assimilação/reversão + fail-fast
+                # (migrado da CLI aposentada recon/operar/demo na ADR-051)
+                intel_r = IntelligenceGatherer().analisar_alvo(proc.pid)
+                self.assertEqual(intel_r.pid, proc.pid)
 
-                # 2. operar --modo red --perfil batedor -> exit code 3 (ALVO_REJEITADO_SEGURANCA)
-                r_bat = subprocess.run(
-                    [
-                        sys.executable,
-                        main_py,
-                        "operar",
-                        "--pid",
-                        str(proc.pid),
-                        "--modo",
-                        "red",
-                        "--perfil",
-                        "batedor",
-                        "--db",
-                        db_real,
-                        "--json",
-                    ],
-                    cwd=_RAIZ_PROJETO,
-                    env=env_cp1252,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self.assertEqual(r_bat.returncode, 3, f"out={r_bat.stdout} err={r_bat.stderr}")
-                self.assertIn("PERFIL_SEM_SKILL_OFENSIVA", r_bat.stdout)
+                mother_op = MotherMind(db_path=db_real, silencioso=True)
+                try:
+                    res_bat = mother_op.assimilar_alvo(
+                        pid=proc.pid,
+                        nome_funcao="decisao_firewall",
+                        valor_assimilado="ASSIMILADO",
+                        mostrar_telemetria=False,
+                        modo=ModoOperacaoSpore.RED_ASSIMILAR,
+                        perfil="batedor",
+                    )
+                    self.assertFalse(res_bat.sucesso)
+                    self.assertIn("PERFIL_SEM_SKILL_OFENSIVA", str(res_bat.erro_final or ""))
 
-                # 3. operar --modo red --perfil assimilador -> exit code 0
-                r_red = subprocess.run(
-                    [
-                        sys.executable,
-                        main_py,
-                        "operar",
-                        "--pid",
-                        str(proc.pid),
-                        "--modo",
-                        "red",
-                        "--perfil",
-                        "assimilador",
-                        "--db",
-                        db_real,
-                        "--json",
-                    ],
-                    cwd=_RAIZ_PROJETO,
-                    env=env_cp1252,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self.assertEqual(r_red.returncode, 0, f"out={r_red.stdout} err={r_red.stderr}")
-                self.assertTrue(json.loads(r_red.stdout)["sucesso"])
+                    res_blue = mother_op.reverter_alvo(
+                        pid=proc.pid,
+                        nome_funcao="decisao_firewall",
+                        perfil="assimilador",
+                    )
+                    self.assertFalse(res_blue.sucesso)
+                    self.assertIn("NENHUM_HOOK_ATIVO_PARA_REVERTER", str(res_blue.erro_final or ""))
 
-                # 4. operar --modo blue em processo CLI limpo (sem hook em RAM) -> exit code 3 fail-closed
-                r_blue = subprocess.run(
-                    [
-                        sys.executable,
-                        main_py,
-                        "operar",
-                        "--pid",
-                        str(proc.pid),
-                        "--modo",
-                        "blue",
-                        "--perfil",
-                        "assimilador",
-                        "--db",
-                        db_real,
-                        "--json",
-                    ],
-                    cwd=_RAIZ_PROJETO,
-                    env=env_cp1252,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self.assertEqual(r_blue.returncode, 3, f"out={r_blue.stdout} err={r_blue.stderr}")
-                self.assertIn("NENHUM_HOOK_ATIVO_PARA_REVERTER", r_blue.stdout)
+                    res_red = mother_op.assimilar_alvo(
+                        pid=proc.pid,
+                        nome_funcao="decisao_firewall",
+                        valor_assimilado="ASSIMILADO",
+                        mostrar_telemetria=False,
+                        modo=ModoOperacaoSpore.RED_ASSIMILAR,
+                        perfil="assimilador",
+                    )
+                    self.assertTrue(res_red.sucesso)
+                finally:
+                    mother_op.fechar()
 
-                # 5. operar --modo-llm ollama contra porta fechada -> exit code 4 (FALHA_INFRA_EXTERNA)
+                # 5. fail-fast contra porta Ollama fechada via CLI ativa `web` -> exit code 4
                 r_infra = subprocess.run(
                     [
                         sys.executable,
                         main_py,
-                        "operar",
-                        "--pid",
-                        str(proc.pid),
-                        "--modo",
-                        "red",
+                        "web",
+                        "--sem-abrir-navegador",
                         "--modo-llm",
                         "ollama",
                         "--endpoint",
@@ -664,7 +608,7 @@ class TestConsolidacaoFabrica(unittest.TestCase):
                 for sk in SKILLS_ASSIMILACAO:
                     self.assertIn(sk["nome"], nomes_meta)
 
-                # 8. meta curar & demo
+                # 8. meta curar
                 r_curar = subprocess.run(
                     [sys.executable, main_py, "meta", "curar", "--db", db_real, "--json"],
                     cwd=_RAIZ_PROJETO,
@@ -675,18 +619,6 @@ class TestConsolidacaoFabrica(unittest.TestCase):
                     errors="replace",
                 )
                 self.assertEqual(r_curar.returncode, 0, r_curar.stderr)
-
-                r_demo = subprocess.run(
-                    [sys.executable, main_py, "demo", "--modo-llm", "legado", "--json"],
-                    cwd=_RAIZ_PROJETO,
-                    env=env_cp1252,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                self.assertEqual(r_demo.returncode, 0, r_demo.stderr)
-                self.assertEqual(json.loads(r_demo.stdout)["skills_canonicas"], 12)
             finally:
                 _encerrar_subprocesso(proc)
 
@@ -769,8 +701,8 @@ class TestConsolidacaoFabrica(unittest.TestCase):
                     ["meta", "skills", "--db", bad_db, "--json"],
                     ["meta", "dataset", "--db", bad_db, "--json"],
                     ["meta", "curar", "--db", bad_db, "--json"],
-                    ["operar", "--pid", str(proc_bad.pid), "--modo", "red", "--db", bad_db, "--json"],
-                    ["demo", "--db", bad_db, "--json"],
+                    ["policy", "list", "--db", bad_db, "--json"],
+                    ["dossie", "list", "--db", bad_db, "--json"],
                 )
                 for args_cli in comandos_bad:
                     res_bad = subprocess.run(

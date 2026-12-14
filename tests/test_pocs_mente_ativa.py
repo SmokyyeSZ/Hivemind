@@ -45,7 +45,6 @@ if RAIZ_REPOSITORIO not in sys.path:
     sys.path.insert(0, RAIZ_REPOSITORIO)
 
 from Core.terminal_harness import _METACARACTERES_INJECTION
-from Core.tui_colonia import CellGrid, PaletaTriade, sanitizar_texto_tui
 
 
 _TRECHO_NMAP_HELP_REAL = """\
@@ -147,26 +146,6 @@ def _parsear_help_l1_l4(texto: str) -> Tuple[Tuple[str, ...], Dict[str, Tuple[st
         _add(m.group(1))
 
     return tuple(flags), escolhas
-
-
-def _quebrar_multilinha_poc(texto: str, largura: int) -> List[str]:
-    w = max(1, int(largura))
-    linhas_out: List[str] = []
-    for bruta in (str(texto or "").splitlines() or [""]):
-        limpa = sanitizar_texto_tui(bruta)
-        if not limpa:
-            linhas_out.append("")
-            continue
-        embrulhadas = textwrap.wrap(
-            limpa,
-            width=w,
-            replace_whitespace=False,
-            drop_whitespace=False,
-            break_long_words=True,
-            break_on_hyphens=False,
-        )
-        linhas_out.extend(embrulhadas if embrulhadas else [""])
-    return linhas_out
 
 
 class TestPoCsMenteAtiva(unittest.TestCase):
@@ -437,39 +416,6 @@ class TestPoCsMenteAtiva(unittest.TestCase):
             self.assertIn(util, _SEM_POSICIONAL)
         self.assertNotIn("nmap", _SEM_POSICIONAL)
 
-    def test_poc5d_tui_word_wrap_scroll_independente_sgr64_65_e_f2_f3(self) -> None:
-        # 1. Word-wrap preservando \n antes da sanitização e sem reticências "…"
-        bloco = "\n".join(
-            f"PORTA_{i}/tcp open http \x1b[31mBannerExtenso-" + ("X" * 130) + "\x1b[0m"
-            for i in range(1, 9)
-        )
-        for cols, rows in ((80, 24), (120, 40), (160, 50)):
-            w_left = max(10, (cols * 48) // 100)
-            w_right = max(10, cols - w_left)
-            iw_q4 = max(1, w_right - 2)
-            quebradas = _quebrar_multilinha_poc(bloco, iw_q4)
-            self.assertGreater(len(quebradas), 8)
-            self.assertTrue(all(len(ln) <= iw_q4 for ln in quebradas))
-            self.assertTrue(all("…" not in ln and "\x1b" not in ln for ln in quebradas))
-
-            grid = CellGrid(cols, rows)
-            for idx, ln in enumerate(quebradas[: rows - 4]):
-                grid.escrever_texto(w_left + 1, 2 + idx, ln, PaletaTriade.YUKI_TEXT, PaletaTriade.VANTABLACK_PANEL, iw_q4)
-            delta = grid.commit_diff()
-            self.assertIn("\033[?2026h", delta)
-            self.assertNotIn((rows - 1, cols - 1), grid._ultimas_coords_escritas)
-
-        # 2. SGR 64/65 hit-test dinâmico sobre geometria real (w_left, body_y + h_top)
-        cols, rows = 120, 40
-        w_left = (cols * 48) // 100
-        h_top = ((rows - 2) * 45) // 100
-        y_q4 = 1 + h_top
-        m_wheel = re.match(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$", f"\x1b[<64;{w_left + 5};{y_q4 + 3}M")
-        self.assertIsNotNone(m_wheel)
-        btn, cx, cy = int(m_wheel.group(1)), int(m_wheel.group(2)) - 1, int(m_wheel.group(3)) - 1
-        self.assertEqual(btn, 64)
-        self.assertTrue(cx >= w_left and cy >= y_q4)
-
     @unittest.skipIf(
         sys.platform == "win32",
         "[LINUX-BANCADA] Requer pty.openpty(), SIGWINCH e binários nativos Linux (nmap/ss/ip).",
@@ -522,18 +468,18 @@ class TestPoCsMenteAtiva(unittest.TestCase):
             ad_padrao.fechar()
 
         parser = cli_main.construir_parser()
-        args_default = parser.parse_args(["ui", "--modelo", "qwen2.5-coder:7b"])
+        args_default = parser.parse_args(["web", "--modelo", "qwen2.5-coder:7b"])
         cfg_default = cli_main._construir_config_llm(args_default)
         self.assertAlmostEqual(cfg_default.timeout_segundos, 120.0, places=2)
         self.assertEqual(cfg_default.modelo, "qwen2.5-coder:7b")
 
         args_custom = parser.parse_args(
-            ["ui", "--modelo", "qwen2.5-coder:7b", "--timeout-llm", "180"]
+            ["web", "--modelo", "qwen2.5-coder:7b", "--timeout-llm", "180"]
         )
         cfg_custom = cli_main._construir_config_llm(args_custom)
         self.assertAlmostEqual(cfg_custom.timeout_segundos, 180.0, places=2)
 
-        args_inval = parser.parse_args(["ui", "--timeout-llm", "0"])
+        args_inval = parser.parse_args(["web", "--timeout-llm", "0"])
         with self.assertRaises(ValueError):
             cli_main._construir_config_llm(args_inval)
 

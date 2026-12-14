@@ -711,17 +711,8 @@ class TestHotfixADR029CommandCenterEGrafo(unittest.TestCase):
         ).hexdigest()
         self.assertEqual(sha_sp, SHA256_SYSTEM_PROMPT_BASELINE)
 
-        # Core/tui_colonia.py com 0 linhas modificadas
-        proc = subprocess.run(
-            ["git", "diff", "--stat", "Core/tui_colonia.py"],
-            cwd=str(RAIZ_PROJETO),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout.strip(), "")
+        # Core/tui_colonia.py aposentada em favor do Command Center Web (ADR-051)
+        self.assertFalse((RAIZ_PROJETO / "Core" / "tui_colonia.py").exists())
 
 
 if __name__ == "__main__":
