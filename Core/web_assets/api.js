@@ -174,6 +174,11 @@ export function conectarSSE(handlers = {}) {
       "telemetry_tick",
       "warmup_status",
       "ops_abort",
+      "mission_state_change",
+      "mission_read_diagnostic",
+      "mission_strategy_ready",
+      "mission_spore_update",
+      "mission_consolidated",
     ]) {
       es.addEventListener(evName, (evt) => {
         let parsed = {};

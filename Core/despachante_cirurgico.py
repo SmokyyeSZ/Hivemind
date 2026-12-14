@@ -32,6 +32,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -1251,6 +1252,52 @@ class DespachanteCirurgico:
         elif classif.intencao == "EXECUTAR_SONDA_PONTUAL":
             res = self._executar_sonda_pontual(
                 classif, ordem, persistir_sintetizadas=persistir_sintetizadas
+            )
+        elif classif.intencao == "AUDITORIA_COMPLETA":
+            ordem_red = redigir_amostra_evidencia(ordem, limite=220)
+            alvo_str = str(classif.alvo or "").strip()
+            if alvo_str.lower().startswith(("http://", "https://")):
+                comando_sugerido = f"python3 main.py missao start --url {shlex.quote(alvo_str)}"
+            else:
+                comando_sugerido = f"python3 main.py missao start --enunciado {shlex.quote(ordem_red)}"
+            res = ResultadoDespachoCirurgico(
+                executado_cirurgicamente=False,
+                intencao=classif.intencao,
+                sucesso=True,
+                bloqueado_politica=False,
+                resumo_texto=(
+                    "[PARCEIRA:MISSAO] Auditoria completa requer estratégia DAG, Pre-Flight PolicyEngine "
+                    "e revisão explícita por SHA-256 antes do despacho de Spores"
+                    + (f" (alvo='{alvo_str}')" if alvo_str else "")
+                    + (" [fallback seguro]" if classif.fallback_aplicado else "")
+                    + " -> utilize o fluxo estruturado 'main.py missao' ou Aba 7 (Missões) no Command Center."
+                ),
+                linhas_detalhe=(
+                    f"Justificativa: {classif.justificativa}",
+                    f"Fluxo recomendado (com revisão SHA-256 obrigatória): {comando_sugerido}",
+                    "Web Command Center: Aba 7 · Missões Estratégicas (#tab-missions).",
+                    *(
+                        (f"Aviso classificador: {classif.erro_classificador}",)
+                        if classif.erro_classificador
+                        else ()
+                    ),
+                ),
+                dados={
+                    "encaminhar_para": "MISSAO_ESTRATEGICA",
+                    "intencao_original": "AUDITORIA_COMPLETA",
+                    "fluxo_recomendado": "missao_estrategica",
+                    "requer_revisao_estrategia": True,
+                    "comando_sugerido": comando_sugerido,
+                    "aba_web_sugerida": "tab-missions",
+                    "alvo": classif.alvo,
+                    **(
+                        {"contexto_vigilia": dict(self._ultimo_contexto_vigilia)}
+                        if self._ultimo_contexto_vigilia.get("disponivel")
+                        else {}
+                    ),
+                },
+                classificacao=classif,
+                duracao_total_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
         else:
             res = ResultadoDespachoCirurgico(

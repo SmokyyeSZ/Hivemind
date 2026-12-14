@@ -2468,3 +2468,148 @@ body {
     max-width: 100%;
   }
 }
+
+/* ==========================================================================
+ * ABA 7: MISSÕES ESTRATÉGICAS (ADR-050)
+ * ========================================================================== */
+.missions-layout {
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+}
+
+.missions-left-col,
+.missions-right-col,
+.missions-detail-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.mission-form,
+.mission-form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mission-textarea {
+  resize: vertical;
+  min-height: 76px;
+  font-family: var(--font-mono);
+}
+
+.mission-list-panel {
+  flex: 1 1 auto;
+  min-height: 220px;
+}
+
+.mission-list-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 520px;
+}
+
+.mission-list-item {
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-panel);
+  background: var(--bg-elev);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mission-list-item:hover,
+.mission-list-item.selected {
+  border-color: var(--accent-purple);
+  background: rgba(157, 78, 221, 0.12);
+}
+
+.mission-item-top,
+.mission-item-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.mission-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mono-break {
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+.mission-diag-box {
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-panel);
+  background: rgba(245, 158, 11, 0.08);
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mission-edit-bar,
+.mission-exec-bar {
+  margin-top: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mission-inline-form {
+  margin-top: 10px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.mission-inline-form .input-field {
+  flex: 1 1 240px;
+}
+
+.mission-review-gate {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-purple);
+  background: rgba(157, 78, 221, 0.08);
+}
+
+.mission-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.mission-sse-feed {
+  max-height: 220px;
+}
+
+@media (max-width: 960px) {
+  .missions-layout,
+  .mission-meta-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

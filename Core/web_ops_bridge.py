@@ -1379,6 +1379,18 @@ class BridgeOperacionalWeb:
                                 logger.debug("[WEB-OPS] Reload ML %s ignorado: %s", getter, exc_m)
         self._publicar_telemetry_tick_agora()
 
+    def obter_contexto_missoes(self) -> Dict[str, Any]:
+        """Fornece endpoint/modelo LLM e coordenador ML ativos para o Control Plane de Missões (ADR-050)."""
+        adapt = getattr(self._mother, "llm_adapter", None)
+        endpoint = str(getattr(adapt, "endpoint", "") or "").strip() or None
+        modelo = str(self._modelos.get("principal") or getattr(adapt, "modelo", "") or "").strip()
+        coord_ml = getattr(self._mother, "coordenador_ml", None)
+        return {
+            "ollama_endpoint": endpoint,
+            "modelo_sessao_ativo": modelo,
+            "coordenador_ml": coord_ml,
+        }
+
     def encerrar(self) -> None:
         """Teardown determinístico em ordem segura com 0 ResourceWarning."""
         with self._ops_lock:

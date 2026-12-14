@@ -118,6 +118,14 @@
             <circle cx="11" cy="17" r="2" fill="currentColor"/>
           </svg>
         </button>
+
+        <button type="button" class="rail-btn" data-tab="tab-missions" title="7 · Missões Estratégicas (Revisão SHA-256 & Spores)">
+          <span class="rail-key">7</span>
+          <svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 4h14v16H5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+            <path d="M9 9h6M9 13h6M9 17h4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
       </nav>
 
       <main class="main-stage" id="main-stage">
@@ -248,12 +256,17 @@
         <section id="tab-gov" class="tab-view" aria-label="Governança PolicyEngine e Logs Forenses">
           <div id="gov-root" class="tab-container"></div>
         </section>
+
+        <!-- ABA 7: Missões Estratégicas (Control Plane + Data Plane — ADR-050) -->
+        <section id="tab-missions" class="tab-view" aria-label="Missões Estratégicas">
+          <div id="missions-root" class="tab-container missions-workspace"></div>
+        </section>
       </main>
     </div>
 
     <!-- Rodapé Global de Atalhos -->
     <footer class="footer-bar" role="contentinfo">
-      <span>1-6:Abas</span>
+      <span>1-7:Abas</span>
       <span class="sep">|</span>
       <span>Ctrl+K:Command Palette</span>
       <span class="sep">|</span>

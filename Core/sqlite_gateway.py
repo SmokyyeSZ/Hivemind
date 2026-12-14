@@ -660,6 +660,12 @@ class GerenciadorSQLiteWAL:
             if row is None:
                 return None
             dados = cls._linha_para_dict_missao(row)
+            est_dict = dados.get("estrategia")
+            if isinstance(est_dict, dict) and "_relatorio_consolidado" in est_dict:
+                rel_raw = est_dict.pop("_relatorio_consolidado", None)
+                dados["relatorio_consolidado"] = rel_raw if isinstance(rel_raw, dict) else None
+            else:
+                dados["relatorio_consolidado"] = None
             versao = int(dados.get("versao_estrategia", 0) or 0)
             existe_t = conn_ro.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='missao_tarefas_spores'"
@@ -683,5 +689,58 @@ class GerenciadorSQLiteWAL:
             else:
                 dados["tarefas_spores"] = []
             return dados
+        finally:
+            conn_ro.close()
+
+    @classmethod
+    def listar_missoes_estrategicas_ro(
+        cls,
+        db_path: str,
+        *,
+        estado_fsm: Optional[str] = None,
+        limite: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Lista missões estratégicas em leitura pura `?mode=ro` (compatível com arquivos `0o444`)."""
+        caminho = str(db_path or "").strip()
+        if not caminho or not os.path.isfile(caminho):
+            return []
+        lim = max(1, min(500, int(limite)))
+        est = str(estado_fsm or "").strip()
+        uri_ro = cls._uri_somente_leitura(caminho)
+        conn_ro = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
+        try:
+            existe = conn_ro.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='missoes_estrategicas'"
+            ).fetchone()
+            if not existe:
+                return []
+            cols = (
+                "missao_id, estado_fsm, versao_estrategia, postura, "
+                "estrategia_sha256_atual, estrategia_sha256_aprovado, aprovado_em, "
+                "pacote_contexto_json, diagnostico_leitura_json, interpretacao_json, "
+                "estrategia_json, historico_transicoes_json, ultimo_erro, dossie_id, "
+                "criado_em, atualizado_em"
+            )
+            if est:
+                rows = conn_ro.execute(
+                    f"SELECT {cols} FROM missoes_estrategicas WHERE estado_fsm = ? ORDER BY atualizado_em DESC LIMIT ?",
+                    (est, lim),
+                ).fetchall()
+            else:
+                rows = conn_ro.execute(
+                    f"SELECT {cols} FROM missoes_estrategicas ORDER BY atualizado_em DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            saida: List[Dict[str, Any]] = []
+            for r in rows:
+                d = cls._linha_para_dict_missao(r)
+                est_dict = d.get("estrategia")
+                if isinstance(est_dict, dict) and "_relatorio_consolidado" in est_dict:
+                    rel_raw = est_dict.pop("_relatorio_consolidado", None)
+                    d["relatorio_consolidado"] = rel_raw if isinstance(rel_raw, dict) else None
+                else:
+                    d["relatorio_consolidado"] = None
+                saida.append(d)
+            return saida
         finally:
             conn_ro.close()

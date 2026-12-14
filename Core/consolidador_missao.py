@@ -570,23 +570,12 @@ class ConsolidadorMissao:
             except sqlite3.Error as exc_dos:
                 logger.warning("[CONSOLIDADOR-MISSAO] Falha ao salvar dossiê da missão %s: %s", fsm.missao_id, exc_dos)
 
-        if despacho.abortada:
-            fsm.abortar(despacho.motivo_aborto or "Missao abortada cooperativamente durante despacho.")
-        else:
-            if fsm.estado == EstadoMissaoFSM.DESPACHO_SPORES:
-                fsm.transitar_para(
-                    EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS,
-                    f"despacho_finalizado:provas={len(provas_ok)},bloqueios={len(despacho.bloqueios_politica)}",
-                )
-            fsm.ultimo_erro = ""
-            fsm.transitar_para(
-                EstadoMissaoFSM.CONCLUIDA,
-                f"consolidacao_concluida:{status_cons}:reconciliada={int(foi_reconc)}",
-            )
-
-        return ResultadoConsolidacaoMissao(
+        estado_final_esperado = (
+            EstadoMissaoFSM.ABORTADA.value if despacho.abortada else EstadoMissaoFSM.CONCLUIDA.value
+        )
+        resultado_final = ResultadoConsolidacaoMissao(
             missao_id=fsm.missao_id,
-            estado_final_fsm=fsm.estado.value,
+            estado_final_fsm=estado_final_esperado,
             status_consolidado=status_cons,
             provas_confirmadas=provas_ok,
             total_provas_confirmadas=len(provas_ok),
@@ -602,3 +591,20 @@ class ConsolidadorMissao:
             dossie_id=dossie_id_salvo,
             criado_em=_agora_iso(),
         )
+        fsm.relatorio_consolidado = resultado_final.to_dict()
+
+        if despacho.abortada:
+            fsm.abortar(despacho.motivo_aborto or "Missao abortada cooperativamente durante despacho.")
+        else:
+            if fsm.estado == EstadoMissaoFSM.DESPACHO_SPORES:
+                fsm.transitar_para(
+                    EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS,
+                    f"despacho_finalizado:provas={len(provas_ok)},bloqueios={len(despacho.bloqueios_politica)}",
+                )
+            fsm.ultimo_erro = ""
+            fsm.transitar_para(
+                EstadoMissaoFSM.CONCLUIDA,
+                f"consolidacao_concluida:{status_cons}:reconciliada={int(foi_reconc)}",
+            )
+
+        return resultado_final

@@ -399,6 +399,7 @@ class MotorMissaoFSM:
         self.diagnostico_leitura: Optional[DiagnosticoFalhaLeitura] = None
         self.interpretacao: Optional[InterpretacaoEnunciado] = None
         self.estrategia: Optional[EstrategiaMissao] = None
+        self.relatorio_consolidado: Optional[Dict[str, Any]] = None
         self.historico_transicoes: List[Dict[str, str]] = []
         self.ultimo_erro: str = ""
         self.dossie_id: Optional[int] = None
@@ -439,7 +440,9 @@ class MotorMissaoFSM:
         interp_raw = reg.get("interpretacao") or {}
         inst.interpretacao = InterpretacaoEnunciado.from_dict(interp_raw) if interp_raw.get("resumo_objetivo") else None
 
-        est_raw = reg.get("estrategia") or {}
+        est_raw = dict(reg.get("estrategia") or {}) if isinstance(reg.get("estrategia"), Mapping) else {}
+        rel_cons_raw = est_raw.pop("_relatorio_consolidado", None)
+        inst.relatorio_consolidado = dict(rel_cons_raw) if isinstance(rel_cons_raw, Mapping) else None
         inst.estrategia = EstrategiaMissao.from_dict(est_raw) if est_raw.get("tarefas") else None
 
         hist_raw = reg.get("historico_transicoes") or []
@@ -475,30 +478,59 @@ class MotorMissaoFSM:
     def _persistir(self) -> None:
         self.atualizado_em = _agora_iso()
         snap = self.snapshot()
-        self.db_gateway.salvar_missao_estrategica(snap.to_dict())
+        payload_db = snap.to_dict()
+        if self.relatorio_consolidado is not None:
+            est_env = dict(payload_db.get("estrategia") or {})
+            est_env["_relatorio_consolidado"] = dict(self.relatorio_consolidado)
+            payload_db["estrategia"] = est_env
+        self.db_gateway.salvar_missao_estrategica(payload_db)
         if self.estrategia is not None and self.versao_estrategia > 0:
-            tarefas_rows = [
-                {
-                    "tarefa_id": t.tarefa_id,
-                    "ordem_topologica": t.ordem_topologica,
-                    "onda": t.onda,
-                    "casta_spore": t.casta_spore.value,
-                    "ferramenta_ou_modo": t.ferramenta_ou_modo,
-                    "alvo_recurso": t.alvo_recurso,
-                    "porta": t.porta,
-                    "habilitada": t.habilitada,
-                    "depende_de": list(t.depende_de),
-                    "parametros": t.parametros,
-                    "orcamento": t.orcamento.to_dict(),
-                    "preflight_status": t.preflight.status,
-                    "preflight_motivo": t.preflight.motivo_policy,
-                    "preflight_regra": t.preflight.regra_aplicada,
-                    "status_execucao": "PLANEJADA",
-                    "resultado": {},
-                    "atualizado_em": self.atualizado_em,
-                }
-                for t in self.estrategia.tarefas
-            ]
+            existentes: Dict[str, Dict[str, Any]] = {}
+            if self.estado in (
+                EstadoMissaoFSM.DESPACHO_SPORES,
+                EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS,
+                EstadoMissaoFSM.CONCLUIDA,
+                EstadoMissaoFSM.ABORTADA,
+            ):
+                for item_ex in self.db_gateway.listar_tarefas_spores_missao(
+                    self.missao_id,
+                    versao_estrategia=self.versao_estrategia,
+                ):
+                    tid_ex = str(item_ex.get("tarefa_id") or "").strip()
+                    if tid_ex:
+                        existentes[tid_ex] = item_ex
+            tarefas_rows = []
+            for t in self.estrategia.tarefas:
+                prev = existentes.get(t.tarefa_id)
+                st_exec = "PLANEJADA"
+                res_exec: Any = {}
+                if prev is not None and (
+                    str(prev.get("status_execucao") or "PLANEJADA") != "PLANEJADA"
+                    or bool(prev.get("resultado"))
+                ):
+                    st_exec = str(prev.get("status_execucao") or "PLANEJADA")
+                    res_exec = prev.get("resultado") if isinstance(prev.get("resultado"), Mapping) else {}
+                tarefas_rows.append(
+                    {
+                        "tarefa_id": t.tarefa_id,
+                        "ordem_topologica": t.ordem_topologica,
+                        "onda": t.onda,
+                        "casta_spore": t.casta_spore.value,
+                        "ferramenta_ou_modo": t.ferramenta_ou_modo,
+                        "alvo_recurso": t.alvo_recurso,
+                        "porta": t.porta,
+                        "habilitada": t.habilitada,
+                        "depende_de": list(t.depende_de),
+                        "parametros": t.parametros,
+                        "orcamento": t.orcamento.to_dict(),
+                        "preflight_status": t.preflight.status,
+                        "preflight_motivo": t.preflight.motivo_policy,
+                        "preflight_regra": t.preflight.regra_aplicada,
+                        "status_execucao": st_exec,
+                        "resultado": res_exec,
+                        "atualizado_em": self.atualizado_em,
+                    }
+                )
             self.db_gateway.salvar_tarefas_spores_missao(
                 self.missao_id,
                 self.versao_estrategia,

@@ -15,6 +15,7 @@ Subcomandos canônicos:
   - swarm  : Orquestração contínua em lote limitada por `max_spores`.
   - db     : Portabilidade SQLite WAL (`checkpoint`, `snapshot`, `integrity`).
   - dossie : Auditoria completa Externa+Interna (`list`, `show`, `run`).
+  - missao : Fluxo estratégico estruturado (ingestão -> revisão SHA-256 -> Spores -> relatório).
   - shell  : REPL Actor interativo contínuo para governo da Colônia Viva.
   - ui     : Cockpit TUI estilo btop++ (alias `monitor`) + Mini-Terminal Soberano.
   - web    : HIVEMIND Command Center Web Local Air-Gapped em `127.0.0.1` (alias `studio`).
@@ -4357,6 +4358,398 @@ def _cmd_web(args: argparse.Namespace) -> int:
     return int(CodigoSaidaCLI.SUCESSO)
 
 
+def _ler_enunciado_multilinha_stdin(max_bytes: int = 256 * 1024) -> str:
+    """Lê enunciado multilinha de `sys.stdin` até EOF ou linha delimitadora isolada `---`."""
+    linhas: List[str] = []
+    total_bytes = 0
+    for linha in sys.stdin:
+        if linha.strip() == "---":
+            break
+        enc = linha.encode("utf-8", errors="replace")
+        if total_bytes + len(enc) > max_bytes:
+            raise ValueError(f"Enunciado via stdin excede o limite de {max_bytes} bytes.")
+        total_bytes += len(enc)
+        linhas.append(linha)
+    return "".join(linhas).strip()
+
+
+def _parsear_csv_ids(valor: Optional[str]) -> Tuple[str, ...]:
+    if not valor:
+        return ()
+    return tuple(item.strip().upper() for item in str(valor).split(",") if item.strip())
+
+
+def _formatar_texto_relatorio_missao(dados: Dict[str, Any]) -> str:
+    rel = dados.get("relatorio") if isinstance(dados.get("relatorio"), dict) else {}
+    linhas = [
+        f"=== RELATORIO DE MISSAO — {dados.get('missao_id', '')} ===",
+        f"Estado FSM  : {dados.get('estado_fsm', '')} | Postura: {dados.get('postura', 'RED')} | Versao: v{dados.get('versao_estrategia', 0)}",
+        f"Status      : {rel.get('status_consolidado', '')} | Risco: {float(rel.get('risco_estimado', 0.0) or 0.0):.4f}",
+        f"Provas OK   : {int(rel.get('total_provas_confirmadas', 0) or 0)} | Bloqueios Policy: {int(rel.get('total_bloqueios_politica', 0) or 0)} | Falhas Conexao: {int(rel.get('total_falhas_conexao', 0) or 0)}",
+        f"Tarefas     : concluidas={int(rel.get('total_tarefas_concluidas', 0) or 0)} falhas={int(rel.get('total_tarefas_falhas', 0) or 0)}",
+    ]
+    if rel.get("dossie_id") is not None:
+        linhas.append(f"Dossie ID   : #{rel.get('dossie_id')}")
+    if rel.get("foi_reconciliada_anti_contradicao"):
+        linhas.append(f"Guarda      : Anti-contradicao aplicada ({rel.get('motivo_reconciliacao', '')})")
+    linhas.append(f"Conclusao   : {rel.get('conclusao_final', '')}")
+    provas = rel.get("provas_confirmadas") if isinstance(rel.get("provas_confirmadas"), list) else []
+    if provas:
+        linhas.append("Provas SHA-256 confirmadas:")
+        for pv in provas:
+            if not isinstance(pv, dict):
+                continue
+            porta = pv.get("porta")
+            alvo_s = f"{pv.get('alvo', '')}:{porta}" if porta is not None else str(pv.get("alvo", ""))
+            linhas.append(
+                f"  - [{pv.get('origem', '')}/{pv.get('severidade', '')}] {pv.get('categoria', '')} "
+                f"em {alvo_s} ({pv.get('endpoint_ou_sonda', '')}) sha256={str(pv.get('evidencia_sha256', ''))[:16]}"
+            )
+    bloqueios = dados.get("bloqueios_politica") if isinstance(dados.get("bloqueios_politica"), list) else []
+    if bloqueios:
+        linhas.append("Bloqueios PolicyEngine:")
+        for bl in bloqueios:
+            if isinstance(bl, dict):
+                linhas.append(
+                    f"  - {bl.get('tarefa_id', '?')} ({bl.get('ferramenta', '')} -> {bl.get('alvo', '')}): {bl.get('motivo', '')}"
+                )
+    falhas_c = dados.get("falhas_conexao") if isinstance(dados.get("falhas_conexao"), list) else []
+    if falhas_c:
+        linhas.append("Falhas de conexao:")
+        for fc in falhas_c:
+            if isinstance(fc, dict):
+                linhas.append(
+                    f"  - {fc.get('tarefa_id', '?')} ({fc.get('alvo', '')}): {fc.get('erro', '')}"
+                )
+    return "\n".join(linhas)
+
+
+def _cmd_missao(args: argparse.Namespace) -> int:
+    """Control Plane CLI unificado de Missões Estratégicas (ADR-050)."""
+    from Core.motor_missao_fsm import ErroAprovacaoEstrategia, ErroTransicaoFSMInvalida
+    from Core.planejador_estrategia_missao import (
+        ErroLLMPlanejadorIndisponivel,
+        ErroValidacaoEstrategia,
+    )
+    from Core.servicos_missao import (
+        abortar_missao,
+        aprovar_missao,
+        editar_missao,
+        executar_missao,
+        fornecer_enunciado_missao,
+        iniciar_missao,
+        listar_missoes_ro,
+        obter_missao_ro,
+        obter_relatorio_missao_ro,
+        replanejar_missao,
+    )
+
+    acao = str(getattr(args, "acao_missao", "") or "").strip()
+    usar_json = bool(getattr(args, "json", False))
+    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db").strip()
+
+    def _prog(linha: str) -> None:
+        _emitir_progresso_stderr(linha)
+
+    def _responder(payload: Dict[str, Any], texto_humano: str, codigo: CodigoSaidaCLI) -> int:
+        if usar_json:
+            out = dict(payload)
+            out["codigo_saida"] = int(codigo)
+            _emitir_saida(out, usar_json=True, erro=False)
+        else:
+            _emitir_saida(texto_humano, usar_json=False, erro=(codigo != CodigoSaidaCLI.SUCESSO))
+        return int(codigo)
+
+    try:
+        if acao == "list":
+            res = listar_missoes_ro(
+                db_path,
+                estado_fsm=getattr(args, "estado", None),
+                limite=int(getattr(args, "limite", 50) or 50),
+            )
+            missoes = res["missoes"]
+            if not missoes:
+                txt = "[MISSAO] Nenhuma missão estratégica registrada neste banco."
+            else:
+                linhas = [f"=== MISSOES ESTRATEGICAS ({len(missoes)}) ==="]
+                for m in missoes:
+                    sha_curto = str(m.get("estrategia_sha256_atual") or "-")[:12]
+                    linhas.append(
+                        f"  {m['missao_id']} | {m['estado_fsm']} | v{m['versao_estrategia']} | "
+                        f"{m['postura']} | tarefas={m['total_tarefas']} | provas={m['total_provas_confirmadas']} | "
+                        f"sha={sha_curto}"
+                    )
+                txt = "\n".join(linhas)
+            return _responder(res, txt, CodigoSaidaCLI.SUCESSO)
+
+        if acao == "status":
+            mid = str(args.missao_id).strip()
+            res = obter_missao_ro(db_path, mid)
+            m = res["missao"]
+            txt = (
+                f"[MISSAO] {m['missao_id']} | Estado={m['estado_fsm']} | v{m['versao_estrategia']} | "
+                f"Postura={m['postura']} | SHA={m['estrategia_sha256_atual'] or '-'} | "
+                f"Aprovado={m['estrategia_sha256_aprovado'] or '-'}"
+            )
+            if m.get("ultimo_erro"):
+                txt += f"\nUltimo erro: {m['ultimo_erro']}"
+            return _responder(res, txt, CodigoSaidaCLI.SUCESSO)
+
+        if acao == "revisar":
+            mid = str(args.missao_id).strip()
+            res = obter_missao_ro(db_path, mid)
+            m = res["missao"]
+            sha_atual = str(m.get("estrategia_sha256_atual") or "")
+            payload = {
+                "ok": True,
+                "missao_id": m["missao_id"],
+                "estado_fsm": m["estado_fsm"],
+                "versao_estrategia": m["versao_estrategia"],
+                "estrategia_sha256_atual": sha_atual,
+                "estrategia_sha256_aprovado": m.get("estrategia_sha256_aprovado", ""),
+                "estrategia": m.get("estrategia", {}),
+                "tarefas_spores": m.get("tarefas_spores", []),
+                "diagnostico_leitura": m.get("diagnostico_leitura", {}),
+                "resumo_revisao_terminal": m.get("resumo_revisao_terminal", ""),
+                "comando_aprovacao": (
+                    f"python3 main.py missao aprovar {m['missao_id']} {sha_atual}"
+                    if sha_atual
+                    else ""
+                ),
+            }
+            return _responder(payload, str(m.get("resumo_revisao_terminal", "")), CodigoSaidaCLI.SUCESSO)
+
+        if acao == "relatorio":
+            mid = str(args.missao_id).strip()
+            res = obter_relatorio_missao_ro(db_path, mid)
+            return _responder(res, _formatar_texto_relatorio_missao(res), CodigoSaidaCLI.SUCESSO)
+
+        if acao == "start":
+            enunc_inline = getattr(args, "enunciado", None)
+            usar_stdin = bool(getattr(args, "stdin", False))
+            if usar_stdin:
+                if enunc_inline is not None:
+                    raise ValueError("Não combine --stdin com --enunciado.")
+                enunc_inline = _ler_enunciado_multilinha_stdin()
+            res = iniciar_missao(
+                db_path,
+                url=getattr(args, "url", None),
+                arquivo=getattr(args, "arquivo", None),
+                enunciado=enunc_inline,
+                enunciado_arquivo=getattr(args, "enunciado_arquivo", None),
+                dossie_id=getattr(args, "dossie_id", None),
+                plano_arquivo=getattr(args, "plano_arquivo", None),
+                confirmar_hash=getattr(args, "confirmar_hash", None),
+                postura=str(getattr(args, "postura", "RED") or "RED"),
+                somente_ingestao=bool(getattr(args, "somente_ingestao", False)),
+                ollama_endpoint=getattr(args, "endpoint", None),
+                modelo=str(getattr(args, "modelo", "") or ""),
+                timeout_s=getattr(args, "timeout", None),
+                callback_progresso=_prog,
+            )
+            if res.get("ok"):
+                return _responder(
+                    res,
+                    str(res.get("resumo_revisao_terminal") or f"[MISSAO] {res['missao_id']} -> {res['estado_fsm']}"),
+                    CodigoSaidaCLI.SUCESSO,
+                )
+            diag = res.get("diagnostico_leitura") if isinstance(res.get("diagnostico_leitura"), dict) else {}
+            cod_saida = (
+                CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA
+                if res.get("bloqueado_politica_local")
+                else (
+                    CodigoSaidaCLI.FALHA_INFRA_EXTERNA
+                    if res.get("aguardando_enunciado_manual")
+                    else CodigoSaidaCLI.ERRO_OPERACIONAL
+                )
+            )
+            linhas_diag = [
+                f"[MISSAO] {res['missao_id']} -> {res['estado_fsm']}",
+                f"Origem     : {diag.get('origem_falha', 'DESCONHECIDA')} | Codigo: {diag.get('codigo_falha', 'DESCONHECIDO')}",
+                f"Bug Interno: {bool(diag.get('eh_possivel_bug_interno', False))} | Retomavel Manual: {bool(diag.get('retomavel_manual', False))}",
+                f"Diagnostico: {diag.get('mensagem_operador', 'Falha na leitura da fonte.')}",
+            ]
+            if diag.get("evidencia_tecnica"):
+                linhas_diag.append(f"Evidencia  : {diag.get('evidencia_tecnica')}")
+            if res.get("proximo_passo"):
+                linhas_diag.append(f"Proximo    : {res['proximo_passo']}")
+            return _responder(res, "\n".join(linhas_diag), cod_saida)
+
+        if acao == "fornecer-enunciado":
+            mid = str(args.missao_id).strip()
+            enunc_inline = getattr(args, "enunciado", None)
+            enunc_arq = getattr(args, "enunciado_arquivo", None)
+            usar_stdin = bool(getattr(args, "stdin", False))
+            fontes_m = sum(
+                1
+                for x in (
+                    enunc_inline is not None,
+                    enunc_arq is not None,
+                    usar_stdin,
+                )
+                if x
+            )
+            if fontes_m > 1:
+                raise ValueError("Use apenas uma origem de enunciado: --enunciado, --enunciado-arquivo ou --stdin.")
+            if enunc_arq is not None:
+                p_en = Path(str(enunc_arq)).expanduser().resolve()
+                if not p_en.is_file():
+                    raise FileNotFoundError(f"Arquivo de enunciado não encontrado: {p_en}")
+                texto_manual = p_en.read_text(encoding="utf-8", errors="replace")
+            elif usar_stdin or (fontes_m == 0 and not sys.stdin.isatty()):
+                texto_manual = _ler_enunciado_multilinha_stdin()
+            elif enunc_inline is not None:
+                texto_manual = str(enunc_inline)
+            else:
+                raise ValueError("Informe --enunciado, --enunciado-arquivo ou --stdin.")
+
+            res = fornecer_enunciado_missao(
+                db_path,
+                mid,
+                texto_manual,
+                somente_ingestao=bool(getattr(args, "somente_ingestao", False)),
+                ollama_endpoint=getattr(args, "endpoint", None),
+                modelo=str(getattr(args, "modelo", "") or ""),
+                timeout_s=getattr(args, "timeout", None),
+                callback_progresso=_prog,
+            )
+            cod = CodigoSaidaCLI.SUCESSO if res.get("ok") else CodigoSaidaCLI.ERRO_USO
+            txt = str(
+                res.get("resumo_revisao_terminal")
+                or f"[MISSAO] {res['missao_id']} -> {res['estado_fsm']}"
+            )
+            return _responder(res, txt, cod)
+
+        if acao == "editar":
+            mid = str(args.missao_id).strip()
+            res = editar_missao(
+                db_path,
+                mid,
+                desabilitar_tarefas=_parsear_csv_ids(getattr(args, "desabilitar", None)),
+                habilitar_tarefas=_parsear_csv_ids(getattr(args, "habilitar", None)),
+                max_spores=getattr(args, "max_spores", None),
+                timeout_total_s=getattr(args, "timeout_total", None),
+                postura=getattr(args, "postura", None),
+                reexecutar_preflight=bool(getattr(args, "reexecutar_preflight", False)),
+            )
+            return _responder(
+                res,
+                str(res.get("resumo_revisao_terminal") or f"[MISSAO] {mid} editada."),
+                CodigoSaidaCLI.SUCESSO,
+            )
+
+        if acao == "replanejar":
+            mid = str(args.missao_id).strip()
+            res = replanejar_missao(
+                db_path,
+                mid,
+                str(args.feedback),
+                ollama_endpoint=getattr(args, "endpoint", None),
+                modelo=str(getattr(args, "modelo", "") or ""),
+                timeout_s=getattr(args, "timeout", None),
+                callback_progresso=_prog,
+            )
+            return _responder(
+                res,
+                str(res.get("resumo_revisao_terminal") or f"[MISSAO] {mid} replanejada."),
+                CodigoSaidaCLI.SUCESSO,
+            )
+
+        if acao == "aprovar":
+            mid = str(args.missao_id).strip()
+            sha = str(args.sha256).strip()
+            res = aprovar_missao(db_path, mid, sha)
+            txt = (
+                f"[MISSAO] Estratégia aprovada para {mid} | Estado={res['estado_fsm']} | "
+                f"SHA-256={res['estrategia_sha256_aprovado']}\n"
+                f"Executar: python3 main.py missao executar {mid}"
+            )
+            return _responder(res, txt, CodigoSaidaCLI.SUCESSO)
+
+        if acao == "executar":
+            mid = str(args.missao_id).strip()
+            dir_web = Path(args.sondas_web_dir).expanduser().resolve() if getattr(args, "sondas_web_dir", None) else None
+            dir_host = Path(args.sondas_host_dir).expanduser().resolve() if getattr(args, "sondas_host_dir", None) else None
+            res = executar_missao(
+                db_path,
+                mid,
+                salvar_dossie=bool(getattr(args, "salvar_dossie", False)),
+                diretorio_sondas_web=dir_web,
+                diretorio_sondas_host=dir_host,
+                callback_progresso=_prog,
+            )
+            cod = (
+                CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA
+                if res.get("bloqueado_total_politica")
+                else (CodigoSaidaCLI.ERRO_OPERACIONAL if res.get("abortada") else CodigoSaidaCLI.SUCESSO)
+            )
+            rel_visao = {
+                "missao_id": res["missao_id"],
+                "estado_fsm": res["estado_fsm"],
+                "postura": res["missao"].get("postura", "RED"),
+                "versao_estrategia": res["missao"].get("versao_estrategia", 0),
+                "relatorio": res["consolidacao"],
+                "bloqueios_politica": res["despacho"].get("bloqueios_politica", []),
+                "falhas_conexao": res["despacho"].get("falhas_conexao", []),
+            }
+            return _responder(res, _formatar_texto_relatorio_missao(rel_visao), cod)
+
+        if acao == "abortar":
+            mid = str(args.missao_id).strip()
+            motivo = str(getattr(args, "motivo", None) or "Cancelado pelo operador")
+            res = abortar_missao(db_path, mid, motivo=motivo)
+            return _responder(
+                res,
+                f"[MISSAO] {mid} encerrada em {res['estado_fsm']} ({motivo}).",
+                CodigoSaidaCLI.SUCESSO,
+            )
+
+        raise ValueError(f"Subação de missão desconhecida: {acao!r}")
+    except ErroAprovacaoEstrategia as exc:
+        return _responder(
+            {"ok": False, "erro": str(exc), "subcomando": "missao", "acao": acao, "codigo_erro": "APROVACAO_OU_POLICY_REJEITADA"},
+            f"[MISSAO-BLOQUEIO] {exc}",
+            CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
+        )
+    except ErroLLMPlanejadorIndisponivel as exc:
+        return _responder(
+            {
+                "ok": False,
+                "erro": str(exc),
+                "subcomando": "missao",
+                "acao": acao,
+                "codigo_erro": "ERRO_MOTOR_LLM_INDISPONIVEL",
+                "diagnostico_leitura": exc.diagnostico.to_dict(),
+            },
+            f"[MISSAO-LLM] {exc}",
+            CodigoSaidaCLI.FALHA_INFRA_EXTERNA,
+        )
+    except LookupError as exc:
+        return _responder(
+            {"ok": False, "erro": str(exc), "subcomando": "missao", "acao": acao, "codigo_erro": "MISSAO_NAO_ENCONTRADA"},
+            f"[MISSAO-ERRO] {exc}",
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+        )
+    except (ValueError, ErroValidacaoEstrategia, FileNotFoundError) as exc:
+        return _responder(
+            {"ok": False, "erro": str(exc), "subcomando": "missao", "acao": acao, "codigo_erro": "VALIDACAO_INVALIDA"},
+            f"[MISSAO-USO] {exc}",
+            CodigoSaidaCLI.ERRO_USO,
+        )
+    except ErroTransicaoFSMInvalida as exc:
+        return _responder(
+            {"ok": False, "erro": str(exc), "subcomando": "missao", "acao": acao, "codigo_erro": "TRANSICAO_FSM_INVALIDA"},
+            f"[MISSAO-FSM] {exc}",
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+        )
+    except (sqlite3.Error, OSError) as exc:
+        return _responder(
+            {"ok": False, "erro": str(exc), "subcomando": "missao", "acao": acao, "codigo_erro": "ERRO_IO_SQLITE"},
+            f"[MISSAO-ERRO] {exc}",
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+        )
+
+
 def construir_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI oficial do HIVEMIND ACM v1.1."""
     parser = argparse.ArgumentParser(
@@ -4706,6 +5099,98 @@ def construir_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--json", action="store_true", help="Emite JSON de inicialização sem abrir o navegador.")
     _adicionar_flags_llm(p_web, True, modo_padrao="ollama")
 
+    p_missao = sub.add_parser(
+        "missao",
+        help="Control Plane de Missões Estratégicas (ingestão -> revisão SHA-256 -> Spores -> relatório — ADR-050).",
+    )
+    _adicionar_flags_comuns_subparser(p_missao, True)
+    sub_missao = p_missao.add_subparsers(dest="acao_missao", required=True)
+
+    p_m_start = sub_missao.add_parser(
+        "start",
+        help="Inicia nova missão (URL, arquivo, enunciado, dossiê ou --plano-arquivo + --confirmar-hash).",
+    )
+    p_m_start.add_argument("--url", default=None, help="URL HTTP/HTTPS do enunciado/contexto alvo.")
+    p_m_start.add_argument("--arquivo", default=None, help="Arquivo local de enunciado/notas.")
+    p_m_start.add_argument("--enunciado", default=None, help="Texto direto do enunciado da missão.")
+    p_m_start.add_argument("--enunciado-arquivo", dest="enunciado_arquivo", default=None, help="Arquivo de texto manual do enunciado.")
+    p_m_start.add_argument("--stdin", action="store_true", help="Lê enunciado multilinha de stdin até EOF ou '---'.")
+    p_m_start.add_argument("--dossie-id", dest="dossie_id", type=int, default=None, help="ID de dossiê existente (?mode=ro).")
+    p_m_start.add_argument("--plano-arquivo", dest="plano_arquivo", default=None, help="Estratégia JSON previamente revisada (exige --confirmar-hash).")
+    p_m_start.add_argument("--confirmar-hash", dest="confirmar_hash", default=None, help="SHA-256 canônico obrigatório junto com --plano-arquivo.")
+    p_m_start.add_argument("--postura", default="RED", choices=("RED", "BLUE"), help="Postura da missão (padrão: RED).")
+    p_m_start.add_argument("--somente-ingestao", dest="somente_ingestao", action="store_true", help="Para após ingestão sem invocar o LLM.")
+    p_m_start.add_argument("--endpoint", default=None, help="Endpoint Ollama loopback (padrão: http://127.0.0.1:11434).")
+    p_m_start.add_argument("--modelo", default="", help="Modelo Ollama explícito (padrão: reutiliza residente em /api/ps).")
+    p_m_start.add_argument("--timeout", type=float, default=None, help="Timeout em segundos para chamadas LLM do planejador.")
+    _adicionar_flags_comuns_subparser(p_m_start, False)
+
+    p_m_status = sub_missao.add_parser("status", help="Exibe estado atual da FSM da missão (?mode=ro).")
+    p_m_status.add_argument("missao_id", help="Identificador da missão (ex.: MISSAO-...).")
+    _adicionar_flags_comuns_subparser(p_m_status, False)
+
+    p_m_manual = sub_missao.add_parser(
+        "fornecer-enunciado",
+        help="Fornece enunciado manual para missão em AGUARDANDO_ENUNCIADO_MANUAL e planeja estratégia.",
+    )
+    p_m_manual.add_argument("missao_id", help="Identificador da missão.")
+    p_m_manual.add_argument("--enunciado", default=None, help="Texto do enunciado manual.")
+    p_m_manual.add_argument("--enunciado-arquivo", dest="enunciado_arquivo", default=None, help="Arquivo contendo o enunciado manual.")
+    p_m_manual.add_argument("--stdin", action="store_true", help="Lê enunciado multilinha de stdin até EOF ou '---'.")
+    p_m_manual.add_argument("--somente-ingestao", dest="somente_ingestao", action="store_true", help="Salva enunciado sem chamar o planejador LLM.")
+    p_m_manual.add_argument("--endpoint", default=None, help="Endpoint Ollama loopback (padrão: http://127.0.0.1:11434).")
+    p_m_manual.add_argument("--modelo", default="", help="Modelo Ollama explícito.")
+    p_m_manual.add_argument("--timeout", type=float, default=None, help="Timeout em segundos para o planejador LLM.")
+    _adicionar_flags_comuns_subparser(p_m_manual, False)
+
+    p_m_rev = sub_missao.add_parser("revisar", help="Exibe estratégia DAG, Pre-Flight PolicyEngine e SHA-256 (?mode=ro).")
+    p_m_rev.add_argument("missao_id", help="Identificador da missão.")
+    _adicionar_flags_comuns_subparser(p_m_rev, False)
+
+    p_m_ed = sub_missao.add_parser("editar", help="Ajusta tarefas/orçamento da estratégia em REVISAO_OPERADOR e reexecuta Pre-Flight.")
+    p_m_ed.add_argument("missao_id", help="Identificador da missão.")
+    p_m_ed.add_argument("--desabilitar", default=None, help="IDs de tarefas CSV a desabilitar (ex.: T02,T03).")
+    p_m_ed.add_argument("--habilitar", default=None, help="IDs de tarefas CSV a habilitar.")
+    p_m_ed.add_argument("--max-spores", dest="max_spores", type=int, default=None, help="Novo limite de max_spores.")
+    p_m_ed.add_argument("--timeout-total", dest="timeout_total", type=float, default=None, help="Novo timeout global em segundos.")
+    p_m_ed.add_argument("--postura", default=None, choices=("RED", "BLUE"), help="Nova postura (RED/BLUE).")
+    p_m_ed.add_argument("--reexecutar-preflight", dest="reexecutar_preflight", action="store_true", help="Reexecuta Pre-Flight PolicyEngine sem alterar tarefas.")
+    _adicionar_flags_comuns_subparser(p_m_ed, False)
+
+    p_m_rep = sub_missao.add_parser("replanejar", help="Solicita nova versão (v+1) da estratégia ao LLM com feedback do operador.")
+    p_m_rep.add_argument("missao_id", help="Identificador da missão.")
+    p_m_rep.add_argument("--feedback", required=True, help="Instrução/ajuste do operador para o replanejamento.")
+    p_m_rep.add_argument("--endpoint", default=None, help="Endpoint Ollama loopback.")
+    p_m_rep.add_argument("--modelo", default="", help="Modelo Ollama explícito.")
+    p_m_rep.add_argument("--timeout", type=float, default=None, help="Timeout em segundos para o planejador LLM.")
+    _adicionar_flags_comuns_subparser(p_m_rep, False)
+
+    p_m_ap = sub_missao.add_parser("aprovar", help="Aprova estratégia em REVISAO_OPERADOR exigindo match exato do SHA-256.")
+    p_m_ap.add_argument("missao_id", help="Identificador da missão.")
+    p_m_ap.add_argument("sha256", help="SHA-256 canônico da estratégia revisada.")
+    _adicionar_flags_comuns_subparser(p_m_ap, False)
+
+    p_m_ex = sub_missao.add_parser("executar", help="Despacha Spores de missão estritamente aprovada e consolida evidências.")
+    p_m_ex.add_argument("missao_id", help="Identificador da missão em DESPACHO_SPORES.")
+    p_m_ex.add_argument("--salvar-dossie", dest="salvar_dossie", action="store_true", help="Persiste resumo em dossie_servidores_alvo (15 colunas preservadas).")
+    p_m_ex.add_argument("--sondas-web-dir", dest="sondas_web_dir", default=None, help="Diretório alternativo de receitas declarativas Web.")
+    p_m_ex.add_argument("--sondas-host-dir", dest="sondas_host_dir", default=None, help="Diretório alternativo de receitas declarativas de Host.")
+    _adicionar_flags_comuns_subparser(p_m_ex, False)
+
+    p_m_rel = sub_missao.add_parser("relatorio", help="Exibe relatório consolidado, provas SHA-256 e bloqueios (?mode=ro).")
+    p_m_rel.add_argument("missao_id", help="Identificador da missão.")
+    _adicionar_flags_comuns_subparser(p_m_rel, False)
+
+    p_m_ab = sub_missao.add_parser("abortar", help="Encerra a missão de forma segura em ABORTADA.")
+    p_m_ab.add_argument("missao_id", help="Identificador da missão.")
+    p_m_ab.add_argument("--motivo", default="Cancelado pelo operador", help="Motivo registrado no histórico da FSM.")
+    _adicionar_flags_comuns_subparser(p_m_ab, False)
+
+    p_m_ls = sub_missao.add_parser("list", help="Lista missões estratégicas persistidas (?mode=ro).")
+    p_m_ls.add_argument("--estado", default=None, help="Filtra por estado FSM (ex.: REVISAO_OPERADOR, CONCLUIDA).")
+    p_m_ls.add_argument("--limite", type=int, default=50, help="Limite máximo de missões exibidas (padrão: 50).")
+    _adicionar_flags_comuns_subparser(p_m_ls, False)
+
     return parser
 
 
@@ -4738,6 +5223,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "swarm": _cmd_swarm,
         "db": _cmd_db,
         "dossie": _cmd_dossie,
+        "missao": _cmd_missao,
         "host-lpe": _cmd_host_lpe,
         "ml": _cmd_ml,
         "cve": _cmd_cve,

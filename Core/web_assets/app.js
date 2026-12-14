@@ -22,6 +22,7 @@ import {
   GovernanceLogsTabController,
   MlAcademyTabController,
 } from "/assets/tab_ml_cve_gov.js";
+import { MissionsTabController } from "/assets/tab_missoes.js";
 
 const TAB_KEYS = {
   "1": "tab-ops",
@@ -30,6 +31,7 @@ const TAB_KEYS = {
   "4": "tab-ml",
   "5": "tab-cve",
   "6": "tab-gov",
+  "7": "tab-missions",
 };
 
 const appState = {
@@ -48,6 +50,7 @@ let dossiersCtrl = null;
 let mlCtrl = null;
 let cveCtrl = null;
 let govCtrl = null;
+let missionsCtrl = null;
 
 function setActiveTab(tabId, { forceReload = false } = {}) {
   appState.activeTab = tabId;
@@ -72,6 +75,7 @@ function setActiveTab(tabId, { forceReload = false } = {}) {
     if (tabId === "tab-ml" && mlCtrl) mlCtrl.load();
     if (tabId === "tab-cve" && cveCtrl) cveCtrl.load();
     if (tabId === "tab-gov" && govCtrl) govCtrl.load();
+    if (tabId === "tab-missions" && missionsCtrl) missionsCtrl.load();
   } else if (
     tabId === "tab-dossiers" &&
     dossiersCtrl &&
@@ -475,6 +479,7 @@ function setupCommandPalette() {
       { label: "Aba 4 · Cérebros ML & Academia", hint: "Tecla 4", run: () => setActiveTab("tab-ml") },
       { label: "Aba 5 · Base CVE Offline & Arsenal", hint: "Tecla 5", run: () => setActiveTab("tab-cve") },
       { label: "Aba 6 · Governança Policy CRUD & Logs", hint: "Tecla 6", run: () => setActiveTab("tab-gov") },
+      { label: "Aba 7 · Missões Estratégicas (SHA-256 & Spores)", hint: "Tecla 7", run: () => setActiveTab("tab-missions") },
       { label: "Abortar operação ativa [× ABORT]", hint: "Kill-Switch", run: () => opsCtrl && opsCtrl.triggerAbort("CMD_PALETTE_ABORT") },
       { label: "Pausar Colônia de Spores", hint: "Colônia", run: () => opsCtrl && opsCtrl.pauseColony() },
       { label: "Retomar Colônia de Spores", hint: "Colônia", run: () => opsCtrl && opsCtrl.resumeColony() },
@@ -787,6 +792,11 @@ async function bootstrap() {
     rootEl: document.getElementById("gov-root"),
     onMutated: () => refreshGlobalData(),
   });
+  missionsCtrl = new MissionsTabController({
+    rootEl: document.getElementById("missions-root"),
+    onOpenDossier: (id) => openDossierInTab3(id),
+    onMutated: () => refreshGlobalData({ reloadGraph: true }),
+  });
 
   const palette = setupCommandPalette();
   bindGlobalUi(palette);
@@ -819,6 +829,7 @@ async function bootstrap() {
     onEvent: (evName, payload) => {
       if (opsCtrl) opsCtrl.handleSseEvent(evName, payload);
       if (mlCtrl) mlCtrl.handleSseEvent(evName, payload);
+      if (missionsCtrl) missionsCtrl.handleSseEvent(evName, payload);
       if (evName === "policy_updated" || evName === "cve_imported" || evName === "ml_updated") {
         refreshGlobalData();
       }

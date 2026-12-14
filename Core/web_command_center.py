@@ -61,8 +61,46 @@ try:
         restaurar_checkpoint_triade,
         testar_banner_ro,
     )
+    from Core.motor_missao_fsm import (
+        ErroAprovacaoEstrategia,
+        ErroTransicaoFSMInvalida,
+    )
+    from Core.planejador_estrategia_missao import (
+        ErroLLMPlanejadorIndisponivel,
+        ErroValidacaoEstrategia,
+    )
+    from Core.servicos_missao import (
+        GerenciadorMissoesWeb,
+        aprovar_missao,
+        editar_missao,
+        fornecer_enunciado_missao,
+        iniciar_missao,
+        listar_missoes_ro,
+        obter_missao_ro,
+        obter_relatorio_missao_ro,
+        replanejar_missao,
+    )
     from Core.web_ops_bridge import ErroConflitoOperacionalWeb
 except ImportError:
+    from motor_missao_fsm import (  # type: ignore
+        ErroAprovacaoEstrategia,
+        ErroTransicaoFSMInvalida,
+    )
+    from planejador_estrategia_missao import (  # type: ignore
+        ErroLLMPlanejadorIndisponivel,
+        ErroValidacaoEstrategia,
+    )
+    from servicos_missao import (  # type: ignore
+        GerenciadorMissoesWeb,
+        aprovar_missao,
+        editar_missao,
+        fornecer_enunciado_missao,
+        iniciar_missao,
+        listar_missoes_ro,
+        obter_missao_ro,
+        obter_relatorio_missao_ro,
+        replanejar_missao,
+    )
     from web_api_dados import (  # type: ignore
         atualizar_config_colonia_policy,
         buscar_cves_ro,
@@ -119,6 +157,7 @@ _ASSETS_PERMITIDOS: Dict[str, str] = {
     "tab_ops.js": "application/javascript; charset=utf-8",
     "tab_dossiers.js": "application/javascript; charset=utf-8",
     "tab_ml_cve_gov.js": "application/javascript; charset=utf-8",
+    "tab_missoes.js": "application/javascript; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
 }
 
@@ -237,6 +276,7 @@ class HivemindCommandCenterServer(ThreadingHTTPServer):
         self._sessoes_lock = threading.Lock()
         self._sessoes: Dict[str, str] = {}
         self.sse = GerenciadorSSE()
+        self.gerenciador_missoes = GerenciadorMissoesWeb(db_path=self.db_path, sse=self.sse)
         self._calibracao_lock = threading.Lock()
         self._estado_calibracao = EstadoCalibracaoMurphy()
         self._thread_calibracao: Optional[threading.Thread] = None
@@ -353,8 +393,22 @@ class HivemindCommandCenterServer(ThreadingHTTPServer):
                 "ultimo_erro": st.ultimo_erro,
             }
 
+    def obter_contexto_missoes(self) -> Dict[str, Any]:
+        if self.bridge_ops is not None and hasattr(self.bridge_ops, "obter_contexto_missoes"):
+            try:
+                ctx = self.bridge_ops.obter_contexto_missoes()
+                if isinstance(ctx, Mapping):
+                    return dict(ctx)
+            except Exception as exc_cm:
+                logger.debug("[WEB-SERVER] Contexto de missões do bridge ignorado: %s", exc_cm)
+        return {"ollama_endpoint": None, "modelo_sessao_ativo": "", "coordenador_ml": None}
+
     def encerrar(self) -> None:
         self._parar_evento.set()
+        try:
+            self.gerenciador_missoes.encerrar(aguardar_s=5.0)
+        except Exception as exc_gm:
+            logger.debug("[WEB-SERVER] Aviso durante gerenciador_missoes.encerrar: %s", exc_gm)
         self.sse.encerrar()
         try:
             self.shutdown()
@@ -888,6 +942,34 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if rota == "/api/missions":
+                estado_f = str((qs.get("estado") or [""])[0]).strip() or None
+                lim = int((qs.get("limit") or ["50"])[0])
+                dados_m = listar_missoes_ro(
+                    self.server.db_path,
+                    estado_fsm=estado_f,
+                    limite=lim,
+                )
+                dados_m["ativas"] = self.server.gerenciador_missoes.listar_ativas()
+                self._enviar_json(HTTPStatus.OK, dados_m)
+                return
+
+            if rota.startswith("/api/missions/"):
+                resto_m = rota[len("/api/missions/") :].strip("/")
+                partes_m = [p for p in resto_m.split("/") if p]
+                if len(partes_m) == 1:
+                    mid = urllib.parse.unquote(partes_m[0])
+                    res_m = obter_missao_ro(self.server.db_path, mid)
+                    res_m["em_execucao"] = self.server.gerenciador_missoes.esta_em_execucao(mid)
+                    self._enviar_json(HTTPStatus.OK, res_m)
+                    return
+                if len(partes_m) == 2 and partes_m[1] == "report":
+                    mid = urllib.parse.unquote(partes_m[0])
+                    res_rep = obter_relatorio_missao_ro(self.server.db_path, mid)
+                    res_rep["em_execucao"] = self.server.gerenciador_missoes.esta_em_execucao(mid)
+                    self._enviar_json(HTTPStatus.OK, res_rep)
+                    return
+
             if rota == "/api/logs/sessions":
                 self._enviar_json(
                     HTTPStatus.OK,
@@ -1074,6 +1156,168 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 self._enviar_json(HTTPStatus.OK, {"ok": True, **res_rb})
                 return
 
+            if rota == "/api/missions":
+                assert isinstance(body, Mapping)
+                if "auto_aprovar" in body and body.get("auto_aprovar"):
+                    self._enviar_erro_json(
+                        HTTPStatus.BAD_REQUEST,
+                        "Parâmetro 'auto_aprovar' é proibido pela governança da HIVEMIND (ADR-048/ADR-050). "
+                        "Use revisão explícita por SHA-256 ou plano_arquivo + confirmar_hash.",
+                        codigo="AUTO_APROVAR_PROIBIDO",
+                    )
+                    return
+                ctx_m = self.server.obter_contexto_missoes()
+                dossie_raw = body.get("dossie_id")
+                if isinstance(dossie_raw, bool):
+                    raise ValueError("dossie_id não pode ser booleano.")
+                dossie_id_val = int(dossie_raw) if dossie_raw is not None and str(dossie_raw).strip() != "" else None
+                timeout_raw = body.get("timeout_s")
+                if isinstance(timeout_raw, bool):
+                    raise ValueError("timeout_s não pode ser booleano.")
+                timeout_val = float(timeout_raw) if timeout_raw is not None and str(timeout_raw).strip() != "" else None
+                res_ini = iniciar_missao(
+                    self.server.db_path,
+                    url=body.get("url"),
+                    arquivo=body.get("arquivo"),
+                    enunciado=body.get("enunciado"),
+                    enunciado_arquivo=body.get("enunciado_arquivo"),
+                    dossie_id=dossie_id_val,
+                    plano_arquivo=body.get("plano_arquivo"),
+                    confirmar_hash=body.get("confirmar_hash"),
+                    postura=str(body.get("postura") or "RED"),
+                    somente_ingestao=bool(body.get("somente_ingestao", False)),
+                    ollama_endpoint=body.get("ollama_endpoint") or ctx_m.get("ollama_endpoint"),
+                    modelo=str(body.get("modelo") or ""),
+                    modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
+                    timeout_s=timeout_val,
+                    publicar_sse=self.server.gerenciador_missoes.publicar_sse,
+                )
+                if res_ini.get("ok"):
+                    self._enviar_json(HTTPStatus.CREATED, res_ini)
+                elif res_ini.get("bloqueado_politica_local"):
+                    self._enviar_json(
+                        HTTPStatus.FORBIDDEN,
+                        {
+                            **res_ini,
+                            "erro": "Leitura bloqueada pela política local do PolicyEngine.",
+                            "codigo": "POLITICA_LOCAL_BLOQUEADA",
+                        },
+                    )
+                else:
+                    self._enviar_json(HTTPStatus.OK, res_ini)
+                return
+
+            if rota.startswith("/api/missions/"):
+                assert isinstance(body, Mapping)
+                resto_mp = rota[len("/api/missions/") :].strip("/")
+                partes_mp = [p for p in resto_mp.split("/") if p]
+                if len(partes_mp) == 2:
+                    mid = urllib.parse.unquote(partes_mp[0])
+                    acao_m = partes_mp[1]
+                    ctx_m = self.server.obter_contexto_missoes()
+
+                    if acao_m == "manual":
+                        timeout_raw = body.get("timeout_s")
+                        if isinstance(timeout_raw, bool):
+                            raise ValueError("timeout_s não pode ser booleano.")
+                        timeout_val = float(timeout_raw) if timeout_raw is not None and str(timeout_raw).strip() != "" else None
+                        res_man = fornecer_enunciado_missao(
+                            self.server.db_path,
+                            mid,
+                            str(body.get("enunciado") or ""),
+                            somente_ingestao=bool(body.get("somente_ingestao", False)),
+                            ollama_endpoint=body.get("ollama_endpoint") or ctx_m.get("ollama_endpoint"),
+                            modelo=str(body.get("modelo") or ""),
+                            modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
+                            timeout_s=timeout_val,
+                            publicar_sse=self.server.gerenciador_missoes.publicar_sse,
+                        )
+                        self._enviar_json(HTTPStatus.OK, res_man)
+                        return
+
+                    if acao_m == "edit":
+                        desab = body.get("desabilitar_tarefas") or ()
+                        hab = body.get("habilitar_tarefas") or ()
+                        if isinstance(desab, str):
+                            desab = [x.strip() for x in desab.split(",") if x.strip()]
+                        if isinstance(hab, str):
+                            hab = [x.strip() for x in hab.split(",") if x.strip()]
+                        ms_raw = body.get("max_spores")
+                        if isinstance(ms_raw, bool):
+                            raise ValueError("max_spores não pode ser booleano.")
+                        tt_raw = body.get("timeout_total_s")
+                        if isinstance(tt_raw, bool):
+                            raise ValueError("timeout_total_s não pode ser booleano.")
+                        res_ed = editar_missao(
+                            self.server.db_path,
+                            mid,
+                            desabilitar_tarefas=list(desab),
+                            habilitar_tarefas=list(hab),
+                            max_spores=int(ms_raw) if ms_raw is not None and str(ms_raw).strip() != "" else None,
+                            timeout_total_s=float(tt_raw) if tt_raw is not None and str(tt_raw).strip() != "" else None,
+                            postura=str(body.get("postura")).strip() if body.get("postura") else None,
+                            reexecutar_preflight=bool(body.get("reexecutar_preflight", False)),
+                            publicar_sse=self.server.gerenciador_missoes.publicar_sse,
+                        )
+                        self._enviar_json(HTTPStatus.OK, res_ed)
+                        return
+
+                    if acao_m == "replan":
+                        timeout_raw = body.get("timeout_s")
+                        if isinstance(timeout_raw, bool):
+                            raise ValueError("timeout_s não pode ser booleano.")
+                        timeout_val = float(timeout_raw) if timeout_raw is not None and str(timeout_raw).strip() != "" else None
+                        res_rep = replanejar_missao(
+                            self.server.db_path,
+                            mid,
+                            str(body.get("feedback") or ""),
+                            ollama_endpoint=body.get("ollama_endpoint") or ctx_m.get("ollama_endpoint"),
+                            modelo=str(body.get("modelo") or ""),
+                            modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
+                            timeout_s=timeout_val,
+                            publicar_sse=self.server.gerenciador_missoes.publicar_sse,
+                        )
+                        self._enviar_json(HTTPStatus.OK, res_rep)
+                        return
+
+                    if acao_m == "approve":
+                        sha_in = str(body.get("sha256") or "").strip()
+                        res_ap = aprovar_missao(
+                            self.server.db_path,
+                            mid,
+                            sha_in,
+                            publicar_sse=self.server.gerenciador_missoes.publicar_sse,
+                        )
+                        self._enviar_json(HTTPStatus.OK, res_ap)
+                        return
+
+                    if acao_m == "execute":
+                        sincrono = bool(body.get("sincrono", False))
+                        salvar_dos = bool(body.get("salvar_dossie", False))
+                        dw_raw = body.get("sondas_web_dir")
+                        dh_raw = body.get("sondas_host_dir")
+                        dw = Path(str(dw_raw)).expanduser().resolve() if dw_raw else None
+                        dh = Path(str(dh_raw)).expanduser().resolve() if dh_raw else None
+                        res_ex = self.server.gerenciador_missoes.iniciar_execucao(
+                            mid,
+                            salvar_dossie=salvar_dos,
+                            sincrono=sincrono,
+                            diretorio_sondas_web=dw,
+                            diretorio_sondas_host=dh,
+                            coordenador_ml=ctx_m.get("coordenador_ml"),
+                        )
+                        self._enviar_json(
+                            HTTPStatus.OK if sincrono else HTTPStatus.ACCEPTED,
+                            res_ex,
+                        )
+                        return
+
+                    if acao_m == "abort":
+                        motivo_ab = str(body.get("motivo") or "Cancelado pelo operador via Web")
+                        res_ab = self.server.gerenciador_missoes.solicitar_aborto(mid, motivo=motivo_ab)
+                        self._enviar_json(HTTPStatus.OK, res_ab)
+                        return
+
             if rota == "/api/ml/calibrar-murphy":
                 assert isinstance(body, Mapping)
                 alvo_s = int(body.get("alvo_sinais", 20) or 20)
@@ -1086,8 +1330,18 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._enviar_erro_json(HTTPStatus.NOT_FOUND, f"Endpoint POST desconhecido: {rota}")
+        except ErroAprovacaoEstrategia as exc:
+            self._enviar_erro_json(HTTPStatus.FORBIDDEN, str(exc), codigo="APPROVAL_OR_POLICY_REJECTED")
+        except ErroLLMPlanejadorIndisponivel as exc:
+            self._enviar_erro_json(HTTPStatus.SERVICE_UNAVAILABLE, str(exc), codigo="LLM_UNAVAILABLE")
+        except ErroTransicaoFSMInvalida as exc:
+            self._enviar_erro_json(HTTPStatus.CONFLICT, str(exc), codigo="INVALID_FSM_TRANSITION")
+        except ErroValidacaoEstrategia as exc:
+            self._enviar_erro_json(HTTPStatus.BAD_REQUEST, str(exc), codigo="STRATEGY_VALIDATION_ERROR")
         except ErroConflitoOperacionalWeb as exc:
             self._enviar_erro_json(HTTPStatus.CONFLICT, str(exc), codigo=exc.codigo)
+        except FileNotFoundError as exc:
+            self._enviar_erro_json(HTTPStatus.NOT_FOUND, str(exc))
         except RuntimeError as exc:
             self._enviar_erro_json(HTTPStatus.CONFLICT, str(exc))
         except LookupError as exc:
