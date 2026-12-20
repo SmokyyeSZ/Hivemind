@@ -53,18 +53,25 @@ try:
     )
     from Core.motor_host_declarativo import redigir_evidencia_host_opsec
     from Core.planejador_estrategia_missao import (
+        CastaSporeMissao,
+        EnvelopeMandatoMissao,
         ErroLLMPlanejadorIndisponivel,
         ErroValidacaoEstrategia,
         EstrategiaMissao,
         InterpretacaoEnunciado,
+        MAX_CICLOS_OODA_LIMITE,
+        MAX_PASSOS_REACT_HOST_LIMITE_ENVELOPE,
         MAX_SPORES_LIMITE,
+        NivelPrivilegioMandato,
         OrcamentoGlobalMissao,
+        OrcamentoTarefa,
         PlanejadorEstrategiaMissao,
         ResultadoPreFlightTarefa,
         TIMEOUT_GLOBAL_MAX_S,
         TIMEOUT_GLOBAL_MIN_S,
         TarefaSporePlanejada,
         calcular_sha256_estrategia,
+        normalizar_alvo_envelope,
         validar_e_ordenar_dag_estrategia,
         validar_esquema_estrategia_bruta,
     )
@@ -85,18 +92,25 @@ except ImportError:
     )
     from motor_host_declarativo import redigir_evidencia_host_opsec  # type: ignore
     from planejador_estrategia_missao import (  # type: ignore
+        CastaSporeMissao,
+        EnvelopeMandatoMissao,
         ErroLLMPlanejadorIndisponivel,
         ErroValidacaoEstrategia,
         EstrategiaMissao,
         InterpretacaoEnunciado,
+        MAX_CICLOS_OODA_LIMITE,
+        MAX_PASSOS_REACT_HOST_LIMITE_ENVELOPE,
         MAX_SPORES_LIMITE,
+        NivelPrivilegioMandato,
         OrcamentoGlobalMissao,
+        OrcamentoTarefa,
         PlanejadorEstrategiaMissao,
         ResultadoPreFlightTarefa,
         TIMEOUT_GLOBAL_MAX_S,
         TIMEOUT_GLOBAL_MIN_S,
         TarefaSporePlanejada,
         calcular_sha256_estrategia,
+        normalizar_alvo_envelope,
         validar_e_ordenar_dag_estrategia,
         validar_esquema_estrategia_bruta,
     )
@@ -194,6 +208,71 @@ class ErroAprovacaoEstrategia(PermissionError):
 
 
 @dataclass(frozen=True)
+class HipotesePendenteEscalacao:
+    """Descoberta/proposta fora do Envelope aprovado mantida fail-closed até decisão do operador."""
+
+    hipotese_id: str
+    ciclo_origem: int
+    hipotese: str
+    casta_spore: str
+    alvo_recurso: str
+    porta: Optional[int]
+    ferramenta_ou_modo: str
+    parametros: Dict[str, Any]
+    nivel_privilegio_requerido: str
+    motivo_fora_envelope: str
+    evidencia_origem_sha256: str = ""
+    registrado_em: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "hipotese_id": self.hipotese_id,
+            "ciclo_origem": int(self.ciclo_origem),
+            "hipotese": self.hipotese,
+            "casta_spore": self.casta_spore,
+            "alvo_recurso": self.alvo_recurso,
+            "porta": self.porta,
+            "ferramenta_ou_modo": self.ferramenta_ou_modo,
+            "parametros": dict(self.parametros),
+            "nivel_privilegio_requerido": self.nivel_privilegio_requerido,
+            "motivo_fora_envelope": self.motivo_fora_envelope,
+            "evidencia_origem_sha256": self.evidencia_origem_sha256,
+            "registrado_em": self.registrado_em,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "HipotesePendenteEscalacao":
+        porta_raw = raw.get("porta")
+        porta_ok: Optional[int] = None
+        if porta_raw is not None and not isinstance(porta_raw, bool):
+            try:
+                p_int = int(porta_raw)
+                if 1 <= p_int <= 65535:
+                    porta_ok = p_int
+            except (TypeError, ValueError):
+                porta_ok = None
+        params_raw = raw.get("parametros")
+        return cls(
+            hipotese_id=str(raw.get("hipotese_id") or "H-ESC-00").strip()[:32],
+            ciclo_origem=max(0, int(raw.get("ciclo_origem", 0) or 0)),
+            hipotese=redigir_evidencia_host_opsec(str(raw.get("hipotese") or ""), limite=320, colapsar_linhas=True),
+            casta_spore=str(raw.get("casta_spore") or CastaSporeMissao.SPORE_WEB_SUPERFICIE.value).strip().upper(),
+            alvo_recurso=redigir_evidencia_host_opsec(str(raw.get("alvo_recurso") or ""), limite=220, colapsar_linhas=True),
+            porta=porta_ok,
+            ferramenta_ou_modo=str(raw.get("ferramenta_ou_modo") or "").strip()[:64],
+            parametros=dict(params_raw) if isinstance(params_raw, Mapping) else {},
+            nivel_privilegio_requerido=str(
+                raw.get("nivel_privilegio_requerido") or NivelPrivilegioMandato.PADRAO.value
+            ).strip().upper(),
+            motivo_fora_envelope=redigir_evidencia_host_opsec(
+                str(raw.get("motivo_fora_envelope") or "FORA_ENVELOPE"), limite=220, colapsar_linhas=True
+            ),
+            evidencia_origem_sha256=str(raw.get("evidencia_origem_sha256") or "")[:64],
+            registrado_em=str(raw.get("registrado_em") or _agora_iso()),
+        )
+
+
+@dataclass(frozen=True)
 class SnapshotMissaoFSM:
     """Instantâneo imutável e serializável do estado atual da missão no Control Plane."""
 
@@ -213,6 +292,9 @@ class SnapshotMissaoFSM:
     dossie_id: Optional[int]
     criado_em: str
     atualizado_em: str
+    hipoteses_pendentes_escalacao: Tuple[HipotesePendenteEscalacao, ...] = ()
+    grafo_hipoteses_resumo: Tuple[Dict[str, Any], ...] = ()
+    trace_ooda: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -232,6 +314,9 @@ class SnapshotMissaoFSM:
             "dossie_id": self.dossie_id,
             "criado_em": self.criado_em,
             "atualizado_em": self.atualizado_em,
+            "hipoteses_pendentes_escalacao": [h.to_dict() for h in self.hipoteses_pendentes_escalacao],
+            "grafo_hipoteses_resumo": [dict(g) for g in self.grafo_hipoteses_resumo],
+            "trace_ooda": [dict(t) for t in self.trace_ooda],
         }
 
 
@@ -400,6 +485,9 @@ class MotorMissaoFSM:
         self.interpretacao: Optional[InterpretacaoEnunciado] = None
         self.estrategia: Optional[EstrategiaMissao] = None
         self.relatorio_consolidado: Optional[Dict[str, Any]] = None
+        self.hipoteses_pendentes_escalacao: List[HipotesePendenteEscalacao] = []
+        self.grafo_hipoteses_resumo: List[Dict[str, Any]] = []
+        self.trace_ooda: List[Dict[str, Any]] = []
         self.historico_transicoes: List[Dict[str, str]] = []
         self.ultimo_erro: str = ""
         self.dossie_id: Optional[int] = None
@@ -442,7 +530,17 @@ class MotorMissaoFSM:
 
         est_raw = dict(reg.get("estrategia") or {}) if isinstance(reg.get("estrategia"), Mapping) else {}
         rel_cons_raw = est_raw.pop("_relatorio_consolidado", None)
+        esc_raw = est_raw.pop("_hipoteses_pendentes_escalacao", None)
+        grafo_raw = est_raw.pop("_grafo_hipoteses", None)
+        trace_raw = est_raw.pop("_trace_ooda", None)
         inst.relatorio_consolidado = dict(rel_cons_raw) if isinstance(rel_cons_raw, Mapping) else None
+        inst.hipoteses_pendentes_escalacao = [
+            HipotesePendenteEscalacao.from_dict(h)
+            for h in (esc_raw or [])
+            if isinstance(h, Mapping)
+        ]
+        inst.grafo_hipoteses_resumo = [dict(g) for g in (grafo_raw or []) if isinstance(g, Mapping)]
+        inst.trace_ooda = [dict(t) for t in (trace_raw or []) if isinstance(t, Mapping)]
         inst.estrategia = EstrategiaMissao.from_dict(est_raw) if est_raw.get("tarefas") else None
 
         hist_raw = reg.get("historico_transicoes") or []
@@ -473,16 +571,25 @@ class MotorMissaoFSM:
             dossie_id=self.dossie_id,
             criado_em=self.criado_em,
             atualizado_em=self.atualizado_em,
+            hipoteses_pendentes_escalacao=tuple(self.hipoteses_pendentes_escalacao),
+            grafo_hipoteses_resumo=tuple(dict(g) for g in self.grafo_hipoteses_resumo),
+            trace_ooda=tuple(dict(t) for t in self.trace_ooda),
         )
 
     def _persistir(self) -> None:
         self.atualizado_em = _agora_iso()
         snap = self.snapshot()
         payload_db = snap.to_dict()
+        est_env = dict(payload_db.get("estrategia") or {})
         if self.relatorio_consolidado is not None:
-            est_env = dict(payload_db.get("estrategia") or {})
             est_env["_relatorio_consolidado"] = dict(self.relatorio_consolidado)
-            payload_db["estrategia"] = est_env
+        if self.hipoteses_pendentes_escalacao:
+            est_env["_hipoteses_pendentes_escalacao"] = [h.to_dict() for h in self.hipoteses_pendentes_escalacao]
+        if self.grafo_hipoteses_resumo:
+            est_env["_grafo_hipoteses"] = [dict(g) for g in self.grafo_hipoteses_resumo[:64]]
+        if self.trace_ooda:
+            est_env["_trace_ooda"] = [dict(t) for t in self.trace_ooda[:128]]
+        payload_db["estrategia"] = est_env
         self.db_gateway.salvar_missao_estrategica(payload_db)
         if self.estrategia is not None and self.versao_estrategia > 0:
             existentes: Dict[str, Dict[str, Any]] = {}
@@ -870,11 +977,20 @@ class MotorMissaoFSM:
         max_spores: Optional[int] = None,
         timeout_total_s: Optional[float] = None,
         postura: Optional[str] = None,
+        adicionar_alvos_envelope: Sequence[str] = (),
+        adicionar_portas_envelope: Sequence[int] = (),
+        permitir_alvo_sem_porta: Optional[bool] = None,
+        adicionar_castas_envelope: Sequence[str] = (),
+        nivel_privilegio_max: Optional[str] = None,
+        max_ciclos_ooda: Optional[int] = None,
+        max_passos_react_host: Optional[int] = None,
+        persistir_sintetizadas: Optional[bool] = None,
+        promover_hipoteses_escaladas: Sequence[str] = (),
     ) -> SnapshotMissaoFSM:
         """
-        Aplica ajustes controlados do operador na estratégia durante `REVISAO_OPERADOR`,
-        invalida qualquer aprovação anterior e retorna obrigatoriamente por `PRE_FLIGHT_POLICY`
-        -> `REVISAO_OPERADOR`.
+        Aplica ajustes controlados do operador na estratégia e no `EnvelopeMandatoMissao`
+        durante `REVISAO_OPERADOR`, invalida qualquer aprovação anterior e retorna
+        obrigatoriamente por `PRE_FLIGHT_POLICY` -> `REVISAO_OPERADOR`.
         """
         if self.estado != EstadoMissaoFSM.REVISAO_OPERADOR:
             raise ErroTransicaoFSMInvalida(
@@ -936,12 +1052,137 @@ class MotorMissaoFSM:
                 raise ErroValidacaoEstrategia(f"postura inválida: {postura!r}.")
             postura_nova = p_norm
 
+        env_atual = self.estrategia.obter_envelope_mandato()
+        alvos_env = list(env_atual.alvos_autorizados)
+        for a_add in adicionar_alvos_envelope:
+            a_norm = normalizar_alvo_envelope(str(a_add or "").strip())
+            if a_norm and a_norm not in alvos_env:
+                alvos_env.append(a_norm)
+
+        portas_env = list(env_atual.portas_autorizadas)
+        for p_add in adicionar_portas_envelope:
+            if isinstance(p_add, bool) or not isinstance(p_add, int) or not (1 <= p_add <= 65535):
+                raise ErroValidacaoEstrategia(f"Porta inválida para Envelope: {p_add!r}.")
+            if p_add not in portas_env:
+                portas_env.append(int(p_add))
+
+        castas_env = list(env_atual.castas_autorizadas)
+        for c_add in adicionar_castas_envelope:
+            try:
+                c_enum = CastaSporeMissao(str(c_add or "").strip().upper())
+            except ValueError as exc:
+                raise ErroValidacaoEstrategia(f"Casta inválida para Envelope: {c_add!r}.") from exc
+            if c_enum not in castas_env:
+                castas_env.append(c_enum)
+
+        priv_novo = env_atual.nivel_privilegio_max
+        if nivel_privilegio_max is not None:
+            try:
+                priv_novo = NivelPrivilegioMandato(str(nivel_privilegio_max).strip().upper())
+            except ValueError as exc:
+                raise ErroValidacaoEstrategia(f"nivel_privilegio_max inválido: {nivel_privilegio_max!r}.") from exc
+
+        ciclos_novo = env_atual.max_ciclos_ooda
+        if max_ciclos_ooda is not None:
+            if isinstance(max_ciclos_ooda, bool) or not isinstance(max_ciclos_ooda, int) or not (1 <= max_ciclos_ooda <= MAX_CICLOS_OODA_LIMITE):
+                raise ErroValidacaoEstrategia(f"max_ciclos_ooda inválido: {max_ciclos_ooda!r}.")
+            ciclos_novo = int(max_ciclos_ooda)
+
+        react_novo = env_atual.max_passos_react_host
+        if max_passos_react_host is not None:
+            if isinstance(max_passos_react_host, bool) or not isinstance(max_passos_react_host, int) or not (0 <= max_passos_react_host <= MAX_PASSOS_REACT_HOST_LIMITE_ENVELOPE):
+                raise ErroValidacaoEstrategia(f"max_passos_react_host inválido: {max_passos_react_host!r}.")
+            react_novo = int(max_passos_react_host)
+
+        pers_novo = env_atual.persistir_sintetizadas
+        if persistir_sintetizadas is not None:
+            if not isinstance(persistir_sintetizadas, bool):
+                raise ErroValidacaoEstrategia(f"persistir_sintetizadas deve ser booleano: {persistir_sintetizadas!r}.")
+            pers_novo = persistir_sintetizadas
+
+        sem_porta_novo = env_atual.permitir_alvo_sem_porta
+        if permitir_alvo_sem_porta is not None:
+            if not isinstance(permitir_alvo_sem_porta, bool):
+                raise ErroValidacaoEstrategia("permitir_alvo_sem_porta deve ser booleano.")
+            sem_porta_novo = permitir_alvo_sem_porta
+
+        novo_env = EnvelopeMandatoMissao(
+            alvos_autorizados=tuple(alvos_env),
+            portas_autorizadas=tuple(portas_env),
+            permitir_alvo_sem_porta=sem_porta_novo,
+            castas_autorizadas=tuple(castas_env),
+            nivel_privilegio_max=priv_novo,
+            max_ciclos_ooda=ciclos_novo,
+            max_passos_react_host=react_novo,
+            persistir_sintetizadas=pers_novo,
+        )
+
+        # Promoção explícita de hipóteses escaladas (somente se agora cobertas pelo novo Envelope!)
+        prom_req = [str(x).strip().upper() for x in promover_hipoteses_escaladas if str(x).strip()]
+        if prom_req:
+            mapa_esc = {h.hipotese_id.upper(): h for h in self.hipoteses_pendentes_escalacao}
+            if "ALL" in prom_req:
+                ids_prom = list(mapa_esc.keys())
+            else:
+                for hid in prom_req:
+                    if hid not in mapa_esc:
+                        raise ErroValidacaoEstrategia(f"Hipótese escalada '{hid}' não encontrada na fila pendente.")
+                ids_prom = prom_req
+
+            obj_padrao = self.estrategia.objetivos[0].objetivo_id
+            usados_tids = {t.tarefa_id for t in novas_tarefas}
+            seq_idx = len(novas_tarefas) + 1
+            for hid in ids_prom:
+                h_esc = mapa_esc[hid]
+                casta_h = CastaSporeMissao(h_esc.casta_spore)
+                priv_h = NivelPrivilegioMandato(h_esc.nivel_privilegio_requerido)
+                ok_env, mot_env = novo_env.avaliar_conformidade(
+                    alvo_recurso=h_esc.alvo_recurso,
+                    porta=h_esc.porta,
+                    casta_spore=casta_h,
+                    nivel_privilegio_requerido=priv_h,
+                    parametros=h_esc.parametros,
+                )
+                if not ok_env:
+                    raise ErroValidacaoEstrategia(
+                        f"Não é possível promover '{h_esc.hipotese_id}': ainda fora do Envelope ({mot_env}). "
+                        "Amplie o Envelope explicitamente na mesma edição."
+                    )
+                while f"T{seq_idx:02d}" in usados_tids:
+                    seq_idx += 1
+                novo_tid = f"T{seq_idx:02d}"
+                usados_tids.add(novo_tid)
+                seq_idx += 1
+                novas_tarefas.append(
+                    TarefaSporePlanejada.from_dict(
+                        {
+                            "tarefa_id": novo_tid,
+                            "objetivo_id": obj_padrao,
+                            "casta_spore": casta_h.value,
+                            "hipotese": h_esc.hipotese,
+                            "alvo_recurso": h_esc.alvo_recurso,
+                            "porta": h_esc.porta,
+                            "ferramenta_ou_modo": h_esc.ferramenta_ou_modo,
+                            "parametros": dict(h_esc.parametros),
+                            "depende_de": [],
+                            "orcamento": OrcamentoTarefa(timeout_s=30.0, max_passos=3).to_dict(),
+                            "criterio_evidencia": f"Validar hipótese escalada {h_esc.hipotese_id}.",
+                            "habilitada": True,
+                        }
+                    )
+                )
+            prom_set = set(ids_prom)
+            self.hipoteses_pendentes_escalacao = [
+                h for h in self.hipoteses_pendentes_escalacao if h.hipotese_id.upper() not in prom_set
+            ]
+
         ordenadas, _ = validar_e_ordenar_dag_estrategia(novas_tarefas)
         self.estrategia = replace(
             self.estrategia,
             postura=postura_nova,
             tarefas=ordenadas,
             orcamento_global=orc,
+            envelope_mandato=novo_env,
         )
         self.postura = postura_nova
         self.estrategia_sha256_atual = calcular_sha256_estrategia(self.estrategia)
@@ -949,6 +1190,70 @@ class MotorMissaoFSM:
         self.aprovado_em = ""
         self._transitar(EstadoMissaoFSM.PRE_FLIGHT_POLICY, f"estrategia_editada:{self.estrategia_sha256_atual[:12]}")
         return self.executar_preflight_policy()
+
+    def escalar_para_revisao_operador(
+        self,
+        hipoteses_escaladas: Sequence[HipotesePendenteEscalacao | Mapping[str, Any]],
+        motivo: str = "",
+        *,
+        grafo_hipoteses: Sequence[Mapping[str, Any]] = (),
+        trace_ooda: Sequence[Mapping[str, Any]] = (),
+    ) -> SnapshotMissaoFSM:
+        """
+        Escalação Fail-Closed (Regra 15): ao descobrir vetor fora do Envelope aprovado,
+        registra as hipóteses pendentes, invalida o hash de aprovação corrente e transita
+        `DESPACHO_SPORES -> REVISAO_OPERADOR` exigindo nova aprovação SHA-256 do operador.
+        """
+        if self.estado != EstadoMissaoFSM.DESPACHO_SPORES:
+            raise ErroTransicaoFSMInvalida(
+                f"escalar_para_revisao_operador exige estado DESPACHO_SPORES (atual: {self.estado.value})."
+            )
+        existentes_chaves = {
+            (h.alvo_recurso, h.porta, h.casta_spore, h.ferramenta_ou_modo, h.motivo_fora_envelope)
+            for h in self.hipoteses_pendentes_escalacao
+        }
+        for item in hipoteses_escaladas:
+            h_obj = (
+                item
+                if isinstance(item, HipotesePendenteEscalacao)
+                else HipotesePendenteEscalacao.from_dict(item)
+            )
+            ch = (
+                h_obj.alvo_recurso,
+                h_obj.porta,
+                h_obj.casta_spore,
+                h_obj.ferramenta_ou_modo,
+                h_obj.motivo_fora_envelope,
+            )
+            if ch not in existentes_chaves:
+                existentes_chaves.add(ch)
+                self.hipoteses_pendentes_escalacao.append(h_obj)
+
+        if grafo_hipoteses:
+            self.grafo_hipoteses_resumo = [dict(g) for g in grafo_hipoteses[:64]]
+        if trace_ooda:
+            self.trace_ooda = [dict(t) for t in trace_ooda[:128]]
+
+        self.estrategia_sha256_aprovado = ""
+        self.aprovado_em = ""
+        motivo_limpo = redigir_evidencia_host_opsec(
+            motivo or "descoberta_fora_envelope_mandato", limite=180, colapsar_linhas=True
+        )
+        self._transitar(EstadoMissaoFSM.REVISAO_OPERADOR, f"escalacao_envelope:{motivo_limpo}")
+        return self.snapshot()
+
+    def registrar_telemetria_ooda(
+        self,
+        *,
+        grafo_hipoteses: Sequence[Mapping[str, Any]] = (),
+        trace_ooda: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
+        """Persiste o Grafo Vivo de Hipóteses e o Trace OODA no registro SQLite da missão."""
+        if grafo_hipoteses:
+            self.grafo_hipoteses_resumo = [dict(g) for g in grafo_hipoteses[:64]]
+        if trace_ooda:
+            self.trace_ooda = [dict(t) for t in trace_ooda[:128]]
+        self._persistir()
 
     def reexecutar_preflight(self) -> SnapshotMissaoFSM:
         """Reavalia `PRE_FLIGHT_POLICY` (`consumir_cota=False`) após ajuste de regras CRUD no PolicyEngine."""
@@ -1094,9 +1399,23 @@ class MotorMissaoFSM:
             return "\n".join(linhas)
 
         orc = self.estrategia.orcamento_global
+        env = self.estrategia.obter_envelope_mandato()
         linhas.append(
             f"Orcamento   : max_spores={orc.max_spores} | max_ondas={orc.max_ondas} | timeout_total={orc.timeout_total_s}s"
         )
+        linhas.append(
+            f"Envelope    : alvos={list(env.alvos_autorizados)} | portas={list(env.portas_autorizadas)} | "
+            f"priv_max={env.nivel_privilegio_max.value} | max_ciclos_ooda={env.max_ciclos_ooda} | "
+            f"max_passos_react_host={env.max_passos_react_host} | persistir_sintetizadas={env.persistir_sintetizadas}"
+        )
+        if self.hipoteses_pendentes_escalacao:
+            linhas.append("Escalacoes Pendentes (Fora do Envelope):")
+            for h_esc in self.hipoteses_pendentes_escalacao:
+                linhas.append(
+                    f"  - [{h_esc.hipotese_id}] {h_esc.casta_spore} -> {h_esc.alvo_recurso}"
+                    f"{f':{h_esc.porta}' if h_esc.porta is not None else ''} "
+                    f"({h_esc.motivo_fora_envelope}) | {h_esc.hipotese}"
+                )
         if self.estrategia.racional_estrategico:
             linhas.append(f"Racional    : {self.estrategia.racional_estrategico}")
         linhas.append("Objetivos   :")
@@ -1105,7 +1424,15 @@ class MotorMissaoFSM:
         linhas.append("DAG de Spores (ordenado por onda):")
         for t in self.estrategia.tarefas:
             deps = ",".join(t.depende_de) if t.depende_de else "-"
-            alvo_fmt = f"{t.alvo_recurso}:{t.porta}" if t.porta is not None else t.alvo_recurso
+            if t.porta is None:
+                alvo_fmt = t.alvo_recurso
+            elif "://" in t.alvo_recurso:
+                autoridade = t.alvo_recurso.split("://", 1)[1].split("/", 1)[0]
+                alvo_fmt = t.alvo_recurso if f":{t.porta}" in autoridade else f"{t.alvo_recurso} (porta {t.porta})"
+            elif t.alvo_recurso.endswith(f":{t.porta}"):
+                alvo_fmt = t.alvo_recurso
+            else:
+                alvo_fmt = f"{t.alvo_recurso}:{t.porta}"
             estado_hab = "ON" if t.habilitada else "OFF"
             linhas.append(
                 f"  - Onda {t.onda} | {t.tarefa_id} [{estado_hab}] {t.casta_spore.value} -> {alvo_fmt} "

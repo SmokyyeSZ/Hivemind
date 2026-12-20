@@ -40,6 +40,7 @@ try:
         EstadoSituacionalAlvo,
     )
     from Core.despachante_spores_missao import (
+        OODATraceEntry,
         ProvaMissaoConsolidada,
         ResultadoDespachoMissao,
         ResultadoTarefaSpore,
@@ -61,6 +62,7 @@ except ImportError:
         EstadoSituacionalAlvo,
     )
     from despachante_spores_missao import (  # type: ignore
+        OODATraceEntry,
         ProvaMissaoConsolidada,
         ResultadoDespachoMissao,
         ResultadoTarefaSpore,
@@ -137,13 +139,57 @@ def _normalizar_ascii_lower(texto: str) -> str:
     return sem_acento.lower()
 
 
+def formatar_trace_ooda_ascii(
+    trace_ooda: Sequence[OODATraceEntry | Mapping[str, Any]],
+) -> str:
+    """
+    Renderiza linha-a-linha em ASCII limpo e OPSEC-redigido (Regra 4) o trace auditável
+    de decisão OODA (`hipótese -> ação -> evidência -> tríade ML -> decisão`).
+    """
+    if not trace_ooda:
+        return "(sem registros OODA)"
+    linhas: List[str] = []
+    for item in trace_ooda:
+        d = item.to_dict() if isinstance(item, OODATraceEntry) else dict(item)
+        ciclo = int(d.get("ciclo", 0) or 0)
+        hid = str(d.get("hipotese_id") or "H-?")
+        hip = redigir_evidencia_host_opsec(str(d.get("hipotese") or ""), limite=120, colapsar_linhas=True)
+        acao = str(d.get("acao") or "ACAO")
+        cf = redigir_evidencia_host_opsec(str(d.get("casta_ferramenta") or "-"), limite=64, colapsar_linhas=True)
+        ap = redigir_evidencia_host_opsec(str(d.get("alvo_porta") or "-"), limite=64, colapsar_linhas=True)
+        ev = redigir_evidencia_host_opsec(str(d.get("evidencia_resumo") or "-"), limite=140, colapsar_linhas=True)
+        sha = str(d.get("evidencia_sha256") or "").strip()
+        sha_tag = f" [sha256={sha[:12]}]" if sha else ""
+        tri = d.get("triade_ml") if isinstance(d.get("triade_ml"), Mapping) else {}
+        tri_partes: List[str] = []
+        if "yuki_score" in tri:
+            tri_partes.append(f"yuki={tri['yuki_score']}")
+        if "nythral_b_nov" in tri:
+            tri_partes.append(f"ny_bnov={tri['nythral_b_nov']}")
+        if "murphy_perfil" in tri:
+            tri_partes.append(f"murphy={tri['murphy_perfil']}")
+        if "murphy_delay_s" in tri:
+            tri_partes.append(f"delay={tri['murphy_delay_s']}s")
+        if "max_spores_efetivo" in tri:
+            tri_partes.append(f"spores={tri['max_spores_efetivo']}")
+        tri_txt = f" | triade({','.join(tri_partes)})" if tri_partes else ""
+        dec = str(d.get("decisao_seguinte") or "-")
+        mot = redigir_evidencia_host_opsec(str(d.get("motivo_decisao") or "-"), limite=120, colapsar_linhas=True)
+        env_tag = "OK" if bool(d.get("dentro_envelope", True)) else "FORA_ENVELOPE"
+        linhas.append(
+            f"[C{ciclo:02d}] {hid} | {hip} -> {acao}({cf}@{ap}) -> ev={ev}{sha_tag}"
+            f"{tri_txt} -> DECISAO={dec} ({mot}) [ENVELOPE={env_tag}]"
+        )
+    return "\n".join(linhas)
+
+
 @dataclass(frozen=True)
 class ResultadoConsolidacaoMissao:
-    """Relatório final consolidado da missão, ancorado em provas SHA-256 e OPSEC Regra 4."""
+    """Relatório final consolidado da missão, ancorado em provas SHA-256, trace OODA e OPSEC Regra 4."""
 
     missao_id: str
     estado_final_fsm: str
-    status_consolidado: str  # PROVAS_CONFIRMADAS | PARCIAL_COM_BLOQUEIOS | SEM_ACHADOS_CONFIRMADOS | ABORTADA
+    status_consolidado: str  # PROVAS_CONFIRMADAS | PARCIAL_COM_BLOQUEIOS | SEM_ACHADOS_CONFIRMADOS | PAUSADA_ESCALACAO_ENVELOPE | ABORTADA
     provas_confirmadas: Tuple[ProvaMissaoConsolidada, ...]
     total_provas_confirmadas: int
     total_bloqueios_politica: int
@@ -157,6 +203,12 @@ class ResultadoConsolidacaoMissao:
     feedback_ml_registrado: int
     dossie_id: Optional[int]
     criado_em: str
+    ciclos_ooda_executados: int = 0
+    motivo_parada_ooda: str = ""
+    trace_ooda: Tuple[Dict[str, Any], ...] = ()
+    trace_ooda_ascii: str = ""
+    grafo_hipoteses: Tuple[Dict[str, Any], ...] = ()
+    hipoteses_pendentes_escalacao: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -176,6 +228,12 @@ class ResultadoConsolidacaoMissao:
             "feedback_ml_registrado": int(self.feedback_ml_registrado),
             "dossie_id": self.dossie_id,
             "criado_em": self.criado_em,
+            "ciclos_ooda_executados": int(self.ciclos_ooda_executados),
+            "motivo_parada_ooda": self.motivo_parada_ooda,
+            "trace_ooda": [dict(t) for t in self.trace_ooda],
+            "trace_ooda_ascii": self.trace_ooda_ascii,
+            "grafo_hipoteses": [dict(g) for g in self.grafo_hipoteses],
+            "hipoteses_pendentes_escalacao": [dict(h) for h in self.hipoteses_pendentes_escalacao],
         }
 
 
@@ -213,13 +271,14 @@ def detectar_contradicao_conclusao_missao(
     bloqueios_politica: Sequence[Mapping[str, Any]] = (),
     falhas_conexao: Sequence[Mapping[str, Any]] = (),
     abortada: bool = False,
+    escalada_operador: bool = False,
 ) -> Tuple[bool, str]:
     """
-    Detector determinístico anti-contradição no nível da missão (ADR-049):
+    Detector determinístico anti-contradição no nível da missão (ADR-049 / ADR-052):
     1. Com provas SHA-256 confirmadas: bloqueia negações globais ou negações de categorias
        específicas já confirmadas;
-    2. Sem provas, mas com bloqueios de política, falhas de conexão ou aborto cooperativo:
-       bloqueia afirmações enganosas de "alvo limpo / sistema seguro / sem vulnerabilidades".
+    2. Sem provas, mas com bloqueios de política, falhas de conexão, escalação pendente
+       ou aborto cooperativo: bloqueia afirmações enganosas de "alvo limpo / sistema seguro".
     """
     txt_norm = _normalizar_ascii_lower(conclusao_proposta)
     if not txt_norm.strip():
@@ -247,7 +306,7 @@ def detectar_contradicao_conclusao_missao(
                     return True, f"negacao_categoria_confirmada:{cat_ref}:{termo}"
         return False, ""
 
-    if bloqueios_politica or falhas_conexao or abortada:
+    if bloqueios_politica or falhas_conexao or abortada or escalada_operador:
         for cl in clausulas:
             if _RE_NEGACAO_GLOBAL_MISSAO.search(cl):
                 return True, "falso_cenario_limpo_com_bloqueios_ou_falhas"
@@ -263,6 +322,8 @@ def _resumir_evidencias_missao_factual(
     total_concluidas: int,
     abortada: bool,
     motivo_aborto: str,
+    escalada_operador: bool = False,
+    total_escalacoes: int = 0,
 ) -> str:
     partes: List[str] = []
     provas_ok = [p for p in provas_confirmadas if p.verificada and bool(p.evidencia_sha256)]
@@ -280,6 +341,11 @@ def _resumir_evidencias_missao_factual(
     if falhas_conexao:
         tids_c = ", ".join(str(f.get("tarefa_id") or "?") for f in falhas_conexao[:5])
         partes.append(f"{len(falhas_conexao)} falha(s) de conexao/transporte ({tids_c})")
+    if escalada_operador:
+        partes.append(
+            f"missao pausada em REVISAO_OPERADOR por escalacao fail-closed fora do Envelope "
+            f"({max(1, int(total_escalacoes))} hipotese(s) aguardando nova aprovacao SHA-256)"
+        )
     if abortada:
         partes.append(f"execucao interrompida cooperativamente ({motivo_aborto or 'aborto operador'})")
     if not partes:
@@ -298,11 +364,13 @@ def reconciliar_conclusao_com_evidencias_missao(
     total_concluidas: int = 0,
     abortada: bool = False,
     motivo_aborto: str = "",
+    escalada_operador: bool = False,
+    total_escalacoes: int = 0,
 ) -> Tuple[str, bool, str]:
     """
     Garante fidelidade factual da conclusão final da missão sob OPSEC (Regra 4):
-    se a conclusão proposta contradisser provas SHA-256 confirmadas ou mascarar bloqueios/falhas
-    como "alvo limpo", reconcilia deterministicamente com o resumo factual das evidências.
+    se a conclusão proposta contradisser provas SHA-256 confirmadas ou mascarar bloqueios/falhas/
+    escalações como "alvo limpo", reconcilia deterministicamente com o resumo factual das evidências.
     """
     proposta_red = redigir_evidencia_host_opsec(conclusao_proposta or "", limite=600, colapsar_linhas=True)
     contradiz, motivo_c = detectar_contradicao_conclusao_missao(
@@ -311,6 +379,7 @@ def reconciliar_conclusao_com_evidencias_missao(
         bloqueios_politica=bloqueios_politica,
         falhas_conexao=falhas_conexao,
         abortada=abortada,
+        escalada_operador=escalada_operador,
     )
     resumo_factual = _resumir_evidencias_missao_factual(
         provas_confirmadas=provas_confirmadas,
@@ -319,6 +388,8 @@ def reconciliar_conclusao_com_evidencias_missao(
         total_concluidas=total_concluidas,
         abortada=abortada,
         motivo_aborto=motivo_aborto,
+        escalada_operador=escalada_operador,
+        total_escalacoes=total_escalacoes,
     )
     if contradiz:
         return (
@@ -455,12 +526,31 @@ class ConsolidadorMissao:
 
         provas_web = [p.to_dict() for p in despacho.provas_confirmadas if p.origem == "WEB"]
         provas_host = [p.to_dict() for p in despacho.provas_confirmadas if p.origem == "HOST"]
+        trace_dicts = [
+            t.to_dict() if isinstance(t, OODATraceEntry) else dict(t)
+            for t in (getattr(despacho, "trace_ooda", ()) or ())
+        ]
+        trace_ascii = formatar_trace_ooda_ascii(trace_dicts)
         correlacao_obj = {
             "missao_id": fsm.missao_id,
             "estrategia_sha256_aprovado": despacho.estrategia_sha256_aprovado,
             "validacoes_ofensivas": provas_web,
             "bloqueios_politica": list(despacho.bloqueios_politica),
             "falhas_conexao": list(despacho.falhas_conexao),
+            "ciclos_ooda_executados": int(getattr(despacho, "ciclos_ooda_executados", 0) or 0),
+            "motivo_parada_ooda": str(getattr(despacho, "motivo_parada_ooda", "") or ""),
+            "grafo_hipoteses": [dict(g) for g in (getattr(despacho, "grafo_hipoteses", ()) or ())[:64]],
+            "hipoteses_pendentes_escalacao": [
+                dict(h) for h in (getattr(despacho, "hipoteses_pendentes_escalacao", ()) or ())[:32]
+            ],
+            "trace_ooda": trace_dicts[:128],
+            "trace_ooda_ascii": redigir_evidencia_host_opsec(trace_ascii, limite=4000),
+            "promocoes_nythral_auditadas": [
+                dict(p) for p in (getattr(despacho, "promocoes_nythral_auditadas", ()) or ())[:32]
+            ],
+            "sinais_murphy_ciclos": [
+                dict(m) for m in (getattr(despacho, "sinais_murphy_ciclos", ()) or ())[:24]
+            ],
         }
         postura_obj = {
             "provas_host_declarativas": provas_host,
@@ -518,11 +608,18 @@ class ConsolidadorMissao:
     ) -> ResultadoConsolidacaoMissao:
         """
         Executa a consolidação final da missão com guarda anti-contradição, atualiza a FSM
-        (`CONSOLIDACAO_EVIDENCIAS -> CONCLUIDA` ou `ABORTADA`) e registra feedback ML deduplicado.
+        (`CONSOLIDACAO_EVIDENCIAS -> CONCLUIDA`, `ABORTADA`, ou preserva `REVISAO_OPERADOR`
+        quando houve escalação fail-closed fora do Envelope) e registra feedback ML deduplicado.
         """
-        if fsm.estado not in (EstadoMissaoFSM.DESPACHO_SPORES, EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS):
+        escalada_op = bool(getattr(despacho, "escalada_operador", False))
+        estados_validos = (
+            (EstadoMissaoFSM.REVISAO_OPERADOR, EstadoMissaoFSM.DESPACHO_SPORES)
+            if escalada_op
+            else (EstadoMissaoFSM.DESPACHO_SPORES, EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS)
+        )
+        if fsm.estado not in estados_validos:
             raise ErroTransicaoFSMInvalida(
-                f"consolidar exige estado DESPACHO_SPORES ou CONSOLIDACAO_EVIDENCIAS (atual: {fsm.estado.value})."
+                f"consolidar exige estado {[e.value for e in estados_validos]} (atual: {fsm.estado.value})."
             )
 
         provas_ok = tuple(p for p in despacho.provas_confirmadas if p.verificada and bool(p.evidencia_sha256))
@@ -534,6 +631,16 @@ class ConsolidadorMissao:
         )
         risco = self._calcular_risco_estimado(provas_ok)
 
+        hip_esc_raw = tuple(dict(h) for h in (getattr(despacho, "hipoteses_pendentes_escalacao", ()) or ()))
+        grafo_raw = tuple(dict(g) for g in (getattr(despacho, "grafo_hipoteses", ()) or ()))
+        trace_dicts = tuple(
+            t.to_dict() if isinstance(t, OODATraceEntry) else dict(t)
+            for t in (getattr(despacho, "trace_ooda", ()) or ())
+        )
+        trace_ascii = formatar_trace_ooda_ascii(trace_dicts)
+        ciclos_ooda_exec = int(getattr(despacho, "ciclos_ooda_executados", 0) or 0)
+        motivo_parada = str(getattr(despacho, "motivo_parada_ooda", "") or "")
+
         conclusao_final, foi_reconc, motivo_reconc = reconciliar_conclusao_com_evidencias_missao(
             conclusao_proposta_llm,
             provas_confirmadas=provas_ok,
@@ -542,9 +649,13 @@ class ConsolidadorMissao:
             total_concluidas=total_concl,
             abortada=despacho.abortada,
             motivo_aborto=despacho.motivo_aborto,
+            escalada_operador=escalada_op,
+            total_escalacoes=len(hip_esc_raw),
         )
 
-        if despacho.abortada:
+        if escalada_op:
+            status_cons = "PAUSADA_ESCALACAO_ENVELOPE"
+        elif despacho.abortada:
             status_cons = "ABORTADA"
         elif provas_ok:
             status_cons = "PROVAS_CONFIRMADAS"
@@ -570,9 +681,13 @@ class ConsolidadorMissao:
             except sqlite3.Error as exc_dos:
                 logger.warning("[CONSOLIDADOR-MISSAO] Falha ao salvar dossiê da missão %s: %s", fsm.missao_id, exc_dos)
 
-        estado_final_esperado = (
-            EstadoMissaoFSM.ABORTADA.value if despacho.abortada else EstadoMissaoFSM.CONCLUIDA.value
-        )
+        if escalada_op:
+            estado_final_esperado = EstadoMissaoFSM.REVISAO_OPERADOR.value
+        elif despacho.abortada:
+            estado_final_esperado = EstadoMissaoFSM.ABORTADA.value
+        else:
+            estado_final_esperado = EstadoMissaoFSM.CONCLUIDA.value
+
         resultado_final = ResultadoConsolidacaoMissao(
             missao_id=fsm.missao_id,
             estado_final_fsm=estado_final_esperado,
@@ -590,10 +705,29 @@ class ConsolidadorMissao:
             feedback_ml_registrado=n_ml,
             dossie_id=dossie_id_salvo,
             criado_em=_agora_iso(),
+            ciclos_ooda_executados=ciclos_ooda_exec,
+            motivo_parada_ooda=motivo_parada,
+            trace_ooda=trace_dicts,
+            trace_ooda_ascii=trace_ascii,
+            grafo_hipoteses=grafo_raw,
+            hipoteses_pendentes_escalacao=hip_esc_raw,
         )
         fsm.relatorio_consolidado = resultado_final.to_dict()
 
-        if despacho.abortada:
+        if escalada_op:
+            if fsm.estado == EstadoMissaoFSM.DESPACHO_SPORES:
+                fsm.escalar_para_revisao_operador(
+                    hip_esc_raw,
+                    motivo=motivo_parada or "escalacao_envelope_consolidacao",
+                    grafo_hipoteses=grafo_raw,
+                    trace_ooda=trace_dicts,
+                )
+            else:
+                fsm.registrar_telemetria_ooda(
+                    grafo_hipoteses=grafo_raw,
+                    trace_ooda=trace_dicts,
+                )
+        elif despacho.abortada:
             fsm.abortar(despacho.motivo_aborto or "Missao abortada cooperativamente durante despacho.")
         else:
             if fsm.estado == EstadoMissaoFSM.DESPACHO_SPORES:
