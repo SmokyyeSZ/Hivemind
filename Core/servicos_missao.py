@@ -55,6 +55,7 @@ try:
     from Core.ml_murphy_opsec import MotorMLOpsecMurphy
     from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
     from Core.ml_yuki_taticas import MotorMLTaticasYuki
+    from Core.mother_mind import MotherMindSoberana
     from Core.motor_host_declarativo import redigir_evidencia_host_opsec
     from Core.motor_missao_fsm import (
         ErroAprovacaoEstrategia,
@@ -97,6 +98,7 @@ except ImportError:
     from ml_murphy_opsec import MotorMLOpsecMurphy  # type: ignore
     from ml_nythral_ferramentas import MotorMLFerramentasNythral  # type: ignore
     from ml_yuki_taticas import MotorMLTaticasYuki  # type: ignore
+    from mother_mind import MotherMindSoberana  # type: ignore
     from motor_host_declarativo import redigir_evidencia_host_opsec  # type: ignore
     from motor_missao_fsm import (  # type: ignore
         ErroAprovacaoEstrategia,
@@ -1150,6 +1152,25 @@ def validar_missao_pronta_para_execucao(db_path: str, missao_id: str) -> Snapsho
         gw.fechar()
 
 
+def _resolver_cortex_db_para_missao(
+    db_path: str,
+    cortex_db_path: Optional[str],
+) -> Optional[str]:
+    """
+    Resolve caminho isolado de `hivemind_cortex.db` para a missão:
+    - Se `cortex_db_path` for informado explicitamente, usa-o;
+    - Se `db_path` for um arquivo local (inclusive em diretório temporário de teste),
+      posiciona `hivemind_cortex.db` ao lado de `db_path` para isolamento limpo;
+    - Para `:memory:`, retorna `:memory:`.
+    """
+    if cortex_db_path is not None and str(cortex_db_path).strip():
+        return str(cortex_db_path).strip()
+    bruto = str(db_path or "").strip()
+    if not bruto or bruto == ":memory:":
+        return ":memory:"
+    return str(Path(bruto).expanduser().resolve().parent / "hivemind_cortex.db")
+
+
 def executar_missao(
     db_path: str,
     missao_id: str,
@@ -1164,6 +1185,8 @@ def executar_missao(
     modelo: str = "",
     modelo_sessao_ativo: str = "",
     timeout_llm_s: Optional[float] = None,
+    cortex_db_path: Optional[str] = None,
+    dual_model: bool = False,
     planejador_ooda: Optional[Any] = None,
     sintetizador_llm: Optional[Any] = None,
     llm_adapter_react_host: Optional[Any] = None,
@@ -1175,11 +1198,14 @@ def executar_missao(
 ) -> Dict[str, Any]:
     """
     Executa o ciclo OODA e ondas de Spores de uma missão estritamente aprovada
-    (`DESPACHO_SPORES` + SHA-256 íntegro), injetando Tríade ML (Yuki/Nythral/Murphy),
-    `planejador_ooda`, `sintetizador_llm`, `llm_adapter_react_host` e `ssh_configs_por_alvo`,
-    e consolida evidências com guarda anti-contradição (ADR-050 / ADR-052b).
+    (`DESPACHO_SPORES` + SHA-256 íntegro), sob comando hierárquico de `MotherMindSoberana`
+    + Tríade ML (Yuki/Nythral/Murphy) + `MemoriaColetiva` (`hivemind_cortex.db`),
+    injetando `planejador_ooda`, `sintetizador_llm`, `llm_adapter_react_host` e
+    `ssh_configs_por_alvo`, e consolidando evidências com guarda anti-contradição,
+    contraste ExpeL e Portão Voyager (ADR-050 / ADR-052b / Onda 2).
     """
     gw = GerenciadorSQLiteWAL(db_path)
+    mother_mind: Optional[MotherMindSoberana] = None
     try:
         gw.inicializar_tabelas_missoes()
         pe = PolicyEngine(gw)
@@ -1207,11 +1233,27 @@ def executar_missao(
         mod_eff = str(modelo or modelo_sessao_ativo or mod_est or "").strip()
 
         coord_eff = coordenador_ml if coordenador_ml is not None else _construir_triade_ml_para_gateway(gw)
+        yuki_eff = coord_eff._obter_yuki_ml() if hasattr(coord_eff, "_obter_yuki_ml") else None
         nythral_eff = coord_eff._obter_nythral_ml() if hasattr(coord_eff, "_obter_nythral_ml") else None
+        murphy_eff = coord_eff._obter_murphy_ml() if hasattr(coord_eff, "_obter_murphy_ml") else None
 
         if timeout_llm_s is not None and isinstance(timeout_llm_s, bool):
             raise ValueError("timeout_llm_s não pode ser booleano.")
         timeout_llm_eff = float(timeout_llm_s) if timeout_llm_s is not None else None
+
+        cortex_eff = _resolver_cortex_db_para_missao(db_path, cortex_db_path)
+        mother_mind = MotherMindSoberana(
+            db_gateway=gw,
+            policy_engine=pe,
+            cortex_db_path=cortex_eff,
+            ml_yuki=yuki_eff,
+            ml_nythral=nythral_eff,
+            ml_murphy=murphy_eff,
+            ollama_endpoint=ep_eff,
+            modelo=mod_eff or None,
+            dual_model=bool(dual_model),
+            timeout_padrao_s=float(timeout_llm_eff) if timeout_llm_eff is not None else 240.0,
+        )
 
         plan_ooda_eff = planejador_ooda
         if plan_ooda_eff is None and habilitar_ooda_llm:
@@ -1280,6 +1322,8 @@ def executar_missao(
             coordenador_ml=coord_eff,
             sintetizador_llm=sint_eff,
             planejador_ooda=plan_ooda_eff,
+            mother_mind=mother_mind,
+            memoria_coletiva=mother_mind.memoria_coletiva,
             llm_adapter_react_host=llm_adapter_react_host,
             ollama_host_react=host_ol,
             ollama_porta_react=porta_ol,
@@ -1296,7 +1340,10 @@ def executar_missao(
             callback_evento=_cb_despacho,
         )
 
-        consolidador = ConsolidadorMissao(coordenador_ml=coord_eff)
+        consolidador = ConsolidadorMissao(
+            coordenador_ml=coord_eff,
+            memoria_coletiva=mother_mind.memoria_coletiva,
+        )
         cons: ResultadoConsolidacaoMissao = consolidador.consolidar(
             fsm,
             despacho,
@@ -1345,11 +1392,16 @@ def executar_missao(
             "escalada_operador": bool(despacho.escalada_operador),
             "bloqueado_total_politica": bloqueado_total_politica,
             "abortada": bool(despacho.abortada),
+            "mother_mind_ativa": True,
+            "contexto_colonia_tipo": despachante.ultimo_contexto_colonia_tipo,
+            "skills_voyager_promovidas": int(cons.skills_voyager_promovidas),
             "despacho": despacho.to_dict(),
             "consolidacao": cons.to_dict(),
             "missao": snap_final.to_dict(),
         }
     finally:
+        if mother_mind is not None:
+            mother_mind.fechar()
         gw.fechar()
 
 

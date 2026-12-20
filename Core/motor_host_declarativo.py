@@ -2918,6 +2918,24 @@ class HostReactInvestigator:
         self._auto_modelo = bool(not mod_in or mod_in.lower() == "auto")
         self.modelo = mod_in if not self._auto_modelo else self.modelo_fallback
         self.origem_modelo: str = "explicito" if not self._auto_modelo else "pendente"
+        self.ultimo_format_schema_usado: bool = False
+
+    _SCHEMA_REACT_HOST_PASSO: Dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "acao": {"type": "string", "enum": ["INVESTIGAR", "CONCLUIR"]},
+            "raciocinio": {"type": "string"},
+            "objetivo": {"type": "string"},
+            "argv": {"type": "array", "items": {"type": "string"}},
+            "alvo_pista": {"type": "string"},
+            "categoria_lpe": {"type": "string"},
+            "severidade": {"type": "string", "enum": ["CRITICA", "ALTA", "MEDIA", "BAIXA", "INFO"]},
+            "tecnica_mitre": {"type": "string"},
+            "confirmar_prova": {"type": "boolean"},
+            "conclusao_final": {"type": "string"},
+        },
+        "required": ["acao", "raciocinio"],
+    }
 
     def _resolver_timeout_llm_s(self) -> float:
         try:
@@ -2979,56 +2997,74 @@ class HostReactInvestigator:
             except (RuntimeError, ValueError, OSError, TypeError) as exc_adp:
                 return None, redigir_evidencia_host_opsec(str(exc_adp), limite=180, colapsar_linhas=True)
 
-        conn: Optional[http.client.HTTPConnection] = None
+        self.ultimo_format_schema_usado = False
         modelo_eff = self._resolver_modelo_efetivo()
         msgs_env = [{"role": "system", "content": self._SYSTEM_PROMPT_REACT_HOST}] + [
             dict(m) for m in mensagens
         ]
-        try:
-            payload = json.dumps(
-                {
-                    "model": modelo_eff,
-                    "stream": False,
-                    "format": "json",
-                    "keep_alive": self.keep_alive,
-                    "messages": msgs_env,
-                    "options": {"temperature": 0.1, "num_predict": 420},
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            conn = http.client.HTTPConnection(
-                self.ollama_host,
-                self.ollama_porta,
-                timeout=max(0.2, float(timeout_s)),
-            )
-            conn.request(
-                "POST",
-                "/api/chat",
-                body=payload,
-                headers={"Content-Type": "application/json", "Connection": "close"},
-            )
-            resp = conn.getresponse()
-            raw = resp.read(65536).decode("utf-8", errors="replace")
-            if resp.status != 200 or not raw:
-                return None, f"Ollama HTTP {resp.status}"
-            env_js = json.loads(raw)
-            conteudo = str((env_js.get("message") or {}).get("content") or "").strip()
-            if not conteudo:
-                return None, "Resposta vazia do Ollama"
-            obj = json.loads(conteudo)
-            if not isinstance(obj, dict):
-                return None, "Payload JSON do Ollama nao e objeto"
+
+        def _post_chat_host(fmt_spec: Any, to_s: float) -> Tuple[Optional[Dict[str, Any]], int, Optional[str]]:
+            conn: Optional[http.client.HTTPConnection] = None
+            try:
+                payload = json.dumps(
+                    {
+                        "model": modelo_eff,
+                        "stream": False,
+                        "think": False,
+                        "format": fmt_spec,
+                        "keep_alive": self.keep_alive,
+                        "messages": msgs_env,
+                        "options": {"temperature": 0.0, "num_predict": 420},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                conn = http.client.HTTPConnection(
+                    self.ollama_host,
+                    self.ollama_porta,
+                    timeout=max(0.2, float(to_s)),
+                )
+                conn.request(
+                    "POST",
+                    "/api/chat",
+                    body=payload,
+                    headers={"Content-Type": "application/json", "Connection": "close"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read(65536).decode("utf-8", errors="replace")
+                if resp.status != 200 or not raw:
+                    return None, int(resp.status), f"Ollama HTTP {resp.status}"
+                env_js = json.loads(raw)
+                conteudo = str((env_js.get("message") or {}).get("content") or "").strip()
+                if not conteudo:
+                    return None, 200, "Resposta vazia do Ollama"
+                obj_p = json.loads(conteudo)
+                if not isinstance(obj_p, dict):
+                    return None, 200, "Payload JSON do Ollama nao e objeto"
+                return obj_p, 200, None
+            except (TimeoutError, socket.timeout):
+                return None, 0, f"timeout apos {float(to_s):.2f}s"
+            except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_ol:
+                return None, 0, redigir_evidencia_host_opsec(str(exc_ol), limite=180, colapsar_linhas=True)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError as exc_c:
+                        logger.debug("[HOST-REACT] Fechamento conexao Ollama ignorado: %s", exc_c)
+
+        t0_h = time.monotonic()
+        obj, st_http, err_h = _post_chat_host(self._SCHEMA_REACT_HOST_PASSO, float(timeout_s))
+        if obj is not None:
+            self.ultimo_format_schema_usado = True
             return obj, None
-        except (TimeoutError, socket.timeout):
-            return None, f"timeout apos {float(timeout_s):.2f}s"
-        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_ol:
-            return None, redigir_evidencia_host_opsec(str(exc_ol), limite=180, colapsar_linhas=True)
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError as exc_c:
-                    logger.debug("[HOST-REACT] Fechamento conexao Ollama ignorado: %s", exc_c)
+        if st_http in (200, 400, 422, 500):
+            restante = max(0.3, float(timeout_s) - (time.monotonic() - t0_h))
+            obj_fb, _, err_fb = _post_chat_host("json", restante)
+            if obj_fb is not None:
+                self.ultimo_format_schema_usado = False
+                return obj_fb, None
+            err_h = err_fb or err_h
+        return None, err_h
 
     def _verificar_politica_acao(
         self,

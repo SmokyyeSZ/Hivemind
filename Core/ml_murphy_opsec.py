@@ -592,6 +592,48 @@ def extrair_sinais_deteccao_saida(
     }
 
 
+_FAMILIAS_FLAGS_OPSEC: Dict[str, Tuple[str, ...]] = {
+    "concorrencia": ("-t", "--threads", "-threads", "-c", "--concurrency", "-j", "--jobs"),
+    "taxa": ("--max-rate", "-rate", "--rate", "--limit-rate"),
+    "atraso_s": ("--delay", "-Pause", "--pause", "--wait", "--sleep"),
+    "timeout_s": ("--max-time", "-m", "--timeout", "--host-timeout", "-maxtime"),
+    "silencioso": ("-q", "--quiet"),
+}
+
+# Matriz de perda Bayesiana E[Loss(k)] = p * C_det(k, postura) + (1 - p) * C_lat(k).
+# Sob RED (peso_stealth=1.0), fronteiras de transição: 0.44 / 0.65 / 0.85.
+# Sob BLUE (peso_stealth=0.60, auditoria autorizada), fronteiras: 0.567 / 0.756 / 0.904.
+_CUSTO_DETECCAO_POR_PERFIL_RED: Tuple[float, ...] = (1.00, 0.65, 0.30, 0.05)
+_CUSTO_LATENCIA_POR_PERFIL: Tuple[float, ...] = (0.00, 0.275, 0.925, 2.342)
+
+
+def selecionar_perfil_custo_bayesiano(
+    prob_deteccao: float,
+    *,
+    postura_red: float | bool = 1.0,
+) -> Tuple[int, float]:
+    """
+    Seleciona o nível OPSEC (0..3) que minimiza a perda esperada Bayesiana:
+        k* = argmin_k [ p * C_det(k, postura) + (1 - p) * C_lat(k) ]
+    Retorna `(nivel_otimo, perda_esperada_minima)`.
+    """
+    p = max(0.0, min(1.0, float(prob_deteccao)))
+    if isinstance(postura_red, bool):
+        peso_stealth = 1.0 if postura_red else 0.60
+    else:
+        peso_stealth = 1.0 if float(postura_red) > 0.0 else 0.60
+    melhor_k = 0
+    menor_perda = float("inf")
+    for k in range(len(CATALOGO_PERFIS_OPSEC)):
+        c_det = _CUSTO_DETECCAO_POR_PERFIL_RED[k] * peso_stealth
+        c_lat = _CUSTO_LATENCIA_POR_PERFIL[k]
+        perda = (p * c_det) + ((1.0 - p) * c_lat)
+        if perda < menor_perda:
+            menor_perda = perda
+            melhor_k = k
+    return melhor_k, round(menor_perda, 6)
+
+
 def construir_contexto_opsec(
     *,
     ferramenta: str,
@@ -650,6 +692,20 @@ def construir_contexto_opsec(
         intensidade = 0.35 if ferr == "web_sonda" else 0.15
     elif ferr == "validador_ofensivo":
         intensidade = 0.50
+    else:
+        # Inferência genérica de intensidade operacional para qualquer ferramenta do tool_registry
+        t_gen = _extrair_int_flag(args_s, ("-t", "--threads", "-c", "--concurrency", "-j"))
+        r_gen = _extrair_int_flag(args_s, ("--rate", "-rate", "--max-rate"))
+        if r_gen is not None and r_gen > 0:
+            intensidade = min(1.0, float(r_gen) / 50.0)
+        elif t_gen is not None and t_gen > 0:
+            intensidade = min(1.0, 0.25 + float(t_gen) / 25.0)
+        elif any(a in ("-a", "--all", "-r", "--recursive", "-A") for a in args_s):
+            intensidade = 0.55
+        elif ferr in ("nikto", "sqlmap", "hydra", "nuclei"):
+            intensidade = 0.65
+        else:
+            intensidade = 0.20
 
     tatica_norm = str(tatica_id or "").strip().lower()
     if tatica_norm == "validacao_ofensiva_controlada":
@@ -1490,16 +1546,15 @@ class MotorMLOpsecMurphy:
             prob_final, prob_prior, prob_mlp, peso_mlp, modo_ml = self.prever_risco_deteccao(ctx_eff)
 
             if modo_ml == "PREDITIVO_ATIVO":
-                nivel_ml = 0
-                if prob_final >= 0.85:
-                    nivel_ml = 3
-                elif prob_final >= 0.65:
-                    nivel_ml = 2
-                elif prob_final >= 0.45:
-                    nivel_ml = 1
+                nivel_ml, perda_esp = selecionar_perfil_custo_bayesiano(
+                    prob_final,
+                    postura_red=ctx_eff.postura_red,
+                )
                 if nivel_ml > perfil_eff.nivel:
                     perfil_eff = CATALOGO_PERFIS_OPSEC[nivel_ml]
-                    motivos.append(f"camada2_preditivo={perfil_eff.nome}(P={prob_final:.2f})")
+                    motivos.append(
+                        f"camada2_preditivo={perfil_eff.nome}(P={prob_final:.2f},loss={perda_esp:.3f})"
+                    )
 
             args_mod = list(args_in)
             modificado = False
@@ -1593,6 +1648,54 @@ class MotorMLOpsecMurphy:
                             args_mod = novo_t
                             modificado = True
                             motivos.append(f"nmap_T={perfil_eff.nmap_max_timing}")
+
+            elif ferr not in ("web_sonda", "curl", "validador_ofensivo") and (perfil_eff.nivel > 0 or rate_pol > 0):
+                # Modulação genérica dirigida por `flags_permitidas` do `tool_registry` (Regra 5/14)
+                # para qualquer ferramenta CLI além das 5 legadas (ex.: nikto, tshark, dig, openssl, ncat, etc.)
+                if flags_permitidas:
+                    perm_set = {str(f).strip() for f in flags_permitidas if str(f).strip()}
+                    # 1. Concorrência / threads
+                    for fl_c in _FAMILIAS_FLAGS_OPSEC["concorrencia"]:
+                        if fl_c in perm_set:
+                            t_alvo = max(1, perfil_eff.ffuf_max_threads)
+                            t_ex = _extrair_int_flag(args_mod, (fl_c,))
+                            if t_ex is None or t_ex > t_alvo:
+                                args_mod, ch_c = _definir_ou_substituir_flag(args_mod, fl_c, str(t_alvo))
+                                if ch_c:
+                                    modificado = True
+                                    motivos.append(f"{ferr}_generico_{fl_c}={t_alvo}")
+                            break
+                    # 2. Taxa / rate limit
+                    taxa_alvo = perfil_eff.ffuf_rate
+                    if rate_pol > 0:
+                        taxa_alvo = min(taxa_alvo, rate_pol)
+                    for fl_r in _FAMILIAS_FLAGS_OPSEC["taxa"]:
+                        if fl_r in perm_set and taxa_alvo > 0:
+                            r_ex = _extrair_int_flag(args_mod, (fl_r,))
+                            if r_ex is None or r_ex > taxa_alvo:
+                                args_mod, ch_r = _definir_ou_substituir_flag(args_mod, fl_r, str(max(1, taxa_alvo)))
+                                if ch_r:
+                                    modificado = True
+                                    motivos.append(f"{ferr}_generico_{fl_r}={max(1, taxa_alvo)}")
+                            break
+                    # 3. Atraso / pause quando perfil >= CAUTELOSO
+                    if perfil_eff.nivel >= 1:
+                        delay_s_alvo = max(1, int(math.ceil(float(perfil_eff.gobuster_delay_ms) / 1000.0)))
+                        for fl_d in _FAMILIAS_FLAGS_OPSEC["atraso_s"]:
+                            if fl_d in perm_set:
+                                args_mod, ch_d = _definir_ou_substituir_flag(args_mod, fl_d, str(delay_s_alvo))
+                                if ch_d:
+                                    modificado = True
+                                    motivos.append(f"{ferr}_generico_{fl_d}={delay_s_alvo}s")
+                                break
+                    # 4. Modo silencioso (-q/--quiet) quando perfil >= FURTIVO e suportado pela ferramenta
+                    if perfil_eff.nivel >= 2:
+                        for fl_q in _FAMILIAS_FLAGS_OPSEC["silencioso"]:
+                            if fl_q in perm_set and fl_q not in args_mod:
+                                args_mod.append(fl_q)
+                                modificado = True
+                                motivos.append(f"{ferr}_generico_{fl_q}")
+                                break
 
             fator_to, to_min_s, cad_red = self._calcular_timeout_opsec(
                 ferramenta=ferr,

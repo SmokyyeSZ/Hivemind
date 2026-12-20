@@ -764,7 +764,10 @@ print("8080/tcp open  http    Apache httpd 2.4.18 ((Ubuntu))")
                 self.assertIn("mapeamento_web_wahh2e", brief_a)
                 ny_curl = [n for n in payload_a["nythral"] if n["ferramenta"] == "curl"]
                 self.assertTrue(ny_curl)
-                self.assertIn(ny_curl[0]["receita_id"], ("curl:cabecalhos_http", "curl:robots_e_corpo"))
+                self.assertIn(
+                    ny_curl[0]["receita_id"],
+                    ("curl:headers_http", "curl:cabecalhos_http", "curl:robots_e_corpo"),
+                )
 
                 # Fase B: curl lê `/` e `/robots.txt` -> título e Disallow ficam visíveis e liberam validação
                 stdout_raiz = (

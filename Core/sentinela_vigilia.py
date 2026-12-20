@@ -39,7 +39,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger("Hivemind.SentinelaVigilia")
 
@@ -769,6 +769,166 @@ def _correlacionar_ecossistemas_loopback(
     return dock_grp + tcp_grp
 
 
+def projetar_sinais_ambientais_vigilia(
+    snapshot: Mapping[str, Any],
+    eventos: Sequence[Mapping[str, Any]] = (),
+) -> List[Dict[str, Any]]:
+    """
+    Projeta o estado passivo de `SentinelaVigilia` (`vigilia_estado.json` + deltas) em
+    registros estigmérgicos ambientais canônicos (100% stdlib, zero `sqlite3`) para
+    ingestão em `hivemind_cortex.db :: estigmergia_sinais` pela `MemoriaColetiva`.
+
+    Cada registro contém:
+      - `escopo`: `"ambiente:local"`
+      - `categoria`: `"servico_local" | "container_lab" | "anomalia_rede" | "vizinho_rede"`
+      - `chave`: identificador determinístico estável
+      - `conteudo`: metadados redigidos OPSEC (Regra 4)
+      - `intensidade`, `taxa_evaporacao_h`, `remover` (`True` para recursos encerrados)
+    """
+    sinais: List[Dict[str, Any]] = []
+    chaves_ativas: set[Tuple[str, str]] = set()
+    rede = snapshot.get("rede") if isinstance(snapshot.get("rede"), Mapping) else {}
+    portas_l = rede.get("portas_listen") if isinstance(rede.get("portas_listen"), list) else []
+    containers = snapshot.get("containers") if isinstance(snapshot.get("containers"), list) else []
+    vizinhos = rede.get("vizinhos_arp") if isinstance(rede.get("vizinhos_arp"), list) else []
+
+    for p in portas_l[:48]:
+        if not isinstance(p, Mapping):
+            continue
+        ip_p = str(p.get("ip") or "127.0.0.1").strip()
+        porta_i = int(p.get("porta", 0) or 0)
+        proto_p = str(p.get("protocolo") or "tcp").strip().lower()
+        if porta_i <= 0:
+            continue
+        chv = f"listen:{proto_p}:{ip_p}:{porta_i}"
+        chaves_ativas.add(("servico_local", chv))
+        sinais.append(
+            {
+                "escopo": "ambiente:local",
+                "categoria": "servico_local",
+                "chave": chv,
+                "conteudo": redigir_estrutura_opsec_vigilia(
+                    {
+                        "ip": ip_p,
+                        "porta": porta_i,
+                        "protocolo": proto_p,
+                        "escopo_bind": str(p.get("escopo_bind") or ""),
+                        "alvo_loopback": str(p.get("alvo_loopback") or ""),
+                    },
+                    limite_str=160,
+                ),
+                "intensidade": 0.90 if bool(p.get("acessivel_loopback")) else 0.70,
+                "taxa_evaporacao_h": 0.25,
+                "remover": False,
+            }
+        )
+
+    for c in containers[:24]:
+        if not isinstance(c, Mapping):
+            continue
+        cid = str(c.get("id_curto") or "").strip()
+        cnome = str(c.get("nome") or cid).strip().lstrip("/")
+        if not cnome:
+            continue
+        chv = f"container:{cnome}"
+        chaves_ativas.add(("container_lab", chv))
+        sinais.append(
+            {
+                "escopo": "ambiente:local",
+                "categoria": "container_lab",
+                "chave": chv,
+                "conteudo": redigir_estrutura_opsec_vigilia(
+                    {
+                        "id_curto": cid,
+                        "nome": cnome,
+                        "imagem": str(c.get("imagem") or ""),
+                        "estado": str(c.get("estado") or ""),
+                        "alvos_loopback": list(c.get("alvos_loopback") or [])[:6],
+                    },
+                    limite_str=180,
+                ),
+                "intensidade": 0.95,
+                "taxa_evaporacao_h": 0.20,
+                "remover": False,
+            }
+        )
+
+    for v in vizinhos[:16]:
+        if not isinstance(v, Mapping):
+            continue
+        ip_v = str(v.get("ip") or "").strip()
+        iface_v = str(v.get("interface") or "net").strip()
+        if not ip_v:
+            continue
+        chv = f"arp:{iface_v}:{ip_v}"
+        chaves_ativas.add(("vizinho_rede", chv))
+        sinais.append(
+            {
+                "escopo": "ambiente:local",
+                "categoria": "vizinho_rede",
+                "chave": chv,
+                "conteudo": redigir_estrutura_opsec_vigilia(
+                    {"ip": ip_v, "interface": iface_v}, limite_str=120
+                ),
+                "intensidade": 0.55,
+                "taxa_evaporacao_h": 0.35,
+                "remover": False,
+            }
+        )
+
+    evs_fontes = list(eventos) if eventos else list(snapshot.get("ultimos_eventos") or [])
+    for ev in evs_fontes[-20:]:
+        if not isinstance(ev, Mapping):
+            continue
+        tipo = str(ev.get("tipo") or "").upper()
+        dados = ev.get("dados") if isinstance(ev.get("dados"), Mapping) else {}
+        if tipo == "PORTA_ENCERRADA":
+            ip_e = str(dados.get("ip") or "127.0.0.1").strip()
+            porta_e = int(dados.get("porta", 0) or 0)
+            proto_e = str(dados.get("protocolo") or "tcp").strip().lower()
+            chv_e = f"listen:{proto_e}:{ip_e}:{porta_e}"
+            if porta_e > 0 and ("servico_local", chv_e) not in chaves_ativas:
+                sinais.append(
+                    {
+                        "escopo": "ambiente:local",
+                        "categoria": "servico_local",
+                        "chave": chv_e,
+                        "conteudo": {"motivo": "PORTA_ENCERRADA"},
+                        "intensidade": 0.0,
+                        "taxa_evaporacao_h": 2.0,
+                        "remover": True,
+                    }
+                )
+        elif tipo == "CONTAINER_ENCERRADO":
+            cnome_e = str(dados.get("nome") or dados.get("id_curto") or "").strip().lstrip("/")
+            chv_ce = f"container:{cnome_e}"
+            if cnome_e and ("container_lab", chv_ce) not in chaves_ativas:
+                sinais.append(
+                    {
+                        "escopo": "ambiente:local",
+                        "categoria": "container_lab",
+                        "chave": chv_ce,
+                        "conteudo": {"motivo": "CONTAINER_ENCERRADO"},
+                        "intensidade": 0.0,
+                        "taxa_evaporacao_h": 2.0,
+                        "remover": True,
+                    }
+                )
+        elif tipo == "ANOMALIA_CONEXOES_TCP":
+            sinais.append(
+                {
+                    "escopo": "ambiente:local",
+                    "categoria": "anomalia_rede",
+                    "chave": "tcp_estabelecidas:pico",
+                    "conteudo": redigir_estrutura_opsec_vigilia(dict(dados), limite_str=160),
+                    "intensidade": 1.20,
+                    "taxa_evaporacao_h": 0.50,
+                    "remover": False,
+                }
+            )
+    return sinais
+
+
 class SentinelaVigilia:
     """
     Organismo residente 100% passivo de observação de rede/containers (ADR-038).
@@ -794,6 +954,7 @@ class SentinelaVigilia:
         limiar_delta_conexoes_tcp: int = LIMIAR_DELTA_CONEXOES_TCP_PADRAO,
         timeout_docker_s: float = 1.5,
         hidratar_estado_anterior: bool = True,
+        on_deltas_callback: Optional[Callable[[Sequence[Mapping[str, Any]], Mapping[str, Any]], None]] = None,
     ) -> None:
         self.estado_path = Path(estado_path) if estado_path is not None else CAMINHO_ESTADO_PADRAO
         self.log_path = Path(log_path) if log_path is not None else CAMINHO_LOG_EVENTOS_PADRAO
@@ -808,6 +969,7 @@ class SentinelaVigilia:
         self.limiar_conexoes_tcp_absoluto = max(2, int(limiar_conexoes_tcp_absoluto))
         self.limiar_delta_conexoes_tcp = max(2, int(limiar_delta_conexoes_tcp))
         self.timeout_docker_s = max(0.2, float(timeout_docker_s))
+        self._on_deltas_callback = on_deltas_callback
 
         self._iniciado_mono = time.monotonic()
         self._iniciado_iso = _agora_utc_iso()
@@ -1130,6 +1292,11 @@ class SentinelaVigilia:
         snapshot = self._montar_snapshot(leitura, ativo_daemon=ativo_daemon)
         gravar_json_atomico_0600(self.estado_path, snapshot)
         self._estado_anterior = snapshot
+        if self._on_deltas_callback is not None:
+            try:
+                self._on_deltas_callback(list(eventos), snapshot)
+            except Exception as exc_cb:
+                logger.debug("[VIGILIA] Callback on_deltas_callback ignorou exceção: %s", exc_cb)
         return snapshot
 
     def solicitar_parada(self) -> None:

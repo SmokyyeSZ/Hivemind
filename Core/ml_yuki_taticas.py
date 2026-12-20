@@ -286,11 +286,13 @@ def _transicoes_prior_curriculo() -> Tuple[Tuple[str, str, float, float], ...]:
 class MotorMLTaticasYuki:
     """
     Motor Online de Seleção Tática Red Team do Hemisfério Yuki:
-    - MLP Policy Gradient (14 -> 16 tanh -> 11 softmax) com lr <= 0.01, gradient clipping e
+    - MLP Policy Gradient (14 -> 16 tanh -> K softmax) com lr <= 0.01, gradient clipping e
       regularização de entropia;
     - Matriz de Transição Tática Bayesiana + Priors Situacionais dominantes durante o
       warm-up dos primeiros ~25 episódios reais;
-    - Experience Replay (últimos 500 episódios) e assinatura SHA-256 em SQLite WAL.
+    - Experience Replay (últimos 500 episódios) e assinatura SHA-256 em SQLite WAL;
+    - Camada tática aberta (`recomendar_espaco_aberto`) integrada à `MemoriaColetiva`
+      para explorar protocolos inéditos (OOD) e skills Voyager fora das 12 táticas base.
     """
 
     def __init__(
@@ -889,6 +891,104 @@ class MotorMLTaticasYuki:
                 )
             )
         return saida, evitar
+
+    def recomendar_espaco_aberto(
+        self,
+        estado: EstadoSituacionalAlvo,
+        *,
+        contexto_consulta: str = "",
+        servicos_observados: Sequence[str] = (),
+        memoria_coletiva: Optional[Any] = None,
+        top_k: int = 5,
+    ) -> Dict[str, Any]:
+        """
+        Expande a decisão tática além do catálogo fechado de 12 táticas (Onda 2):
+          1. Obtém prior rápido das 12 táticas canônicas (`recomendar_taticas`);
+          2. Detecta serviços/protocolos fora das 14 features clássicas (`servicos_ood`);
+          3. Recupera skills Voyager verificadas, episódios ExpeL e cards semânticos na
+             `MemoriaColetiva` via RRF + Wilson Score + portão CRAG;
+          4. Sinaliza explicitamente `lacuna_epistemica=True` quando o domínio/serviço
+             observado é desconhecido ou CRAG != CORRECT, acionando estudo sob demanda.
+        """
+        taticas_nucleo, evitar = self.recomendar_taticas(estado, top_k=max(1, int(top_k)))
+        servicos_classicos = frozenset({"http", "https", "ssh", "tcp", "tls", "ssl", "web"})
+        servicos_norm: List[str] = []
+        servicos_ood: List[str] = []
+        for s in servicos_observados:
+            s_limpo = str(s or "").strip().lower()
+            if not s_limpo:
+                continue
+            if s_limpo not in servicos_norm:
+                servicos_norm.append(s_limpo)
+            if not any(tok in s_limpo for tok in servicos_classicos):
+                if s_limpo not in servicos_ood:
+                    servicos_ood.append(s_limpo)
+
+        candidatas_abertas: List[Dict[str, Any]] = []
+        avaliacao_crag: Optional[Dict[str, Any]] = None
+        lacuna_epistemica = bool(servicos_ood)
+
+        consulta_partes: List[str] = []
+        if str(contexto_consulta or "").strip():
+            consulta_partes.append(str(contexto_consulta).strip())
+        if servicos_norm:
+            consulta_partes.append(" ".join(servicos_norm))
+        consulta_eff = " ".join(consulta_partes).strip()
+
+        if memoria_coletiva is not None and consulta_eff and callable(getattr(memoria_coletiva, "buscar_hibrido", None)):
+            res_mem = memoria_coletiva.buscar_hibrido(
+                consulta_eff,
+                camadas=("skills", "episodica", "semantica", "biblioteca"),
+                limite=max(4, int(top_k) * 2),
+            )
+            crag_obj = res_mem.avaliacao_crag
+            avaliacao_crag = crag_obj.to_dict()
+            estado_crag_val = str(crag_obj.estado.value if hasattr(crag_obj.estado, "value") else crag_obj.estado)
+            if estado_crag_val != "CORRECT":
+                lacuna_epistemica = True
+            elif not servicos_ood:
+                lacuna_epistemica = False
+
+            for hit in res_mem.resultados[: max(1, int(top_k))]:
+                eh_verif = bool(
+                    hit.camada == "skills"
+                    and isinstance(hit.metadados, Mapping)
+                    and hit.metadados.get("verificada_em_campo")
+                )
+                candidatas_abertas.append(
+                    {
+                        "origem": f"memoria:{hit.camada}",
+                        "item_id": hit.item_id,
+                        "titulo": hit.titulo,
+                        "dominio": hit.dominio,
+                        "score_rrf": round(float(hit.score_rrf), 6),
+                        "wilson_lower_bound": round(float(hit.wilson_lower_bound), 4),
+                        "cobertura_lexical": round(float(hit.cobertura_lexical), 4),
+                        "verificacao_status": "SKILL_VERIFICADA" if eh_verif else "HIPOTESE_NAO_VERIFICADA",
+                        "ferramentas": list((hit.metadados or {}).get("ferramentas") or ()),
+                    }
+                )
+        elif not taticas_nucleo:
+            lacuna_epistemica = True
+
+        return {
+            "taticas_nucleo": [
+                {
+                    "tatica_id": t.tatica_id,
+                    "mitre_id": t.mitre_id,
+                    "probabilidade": t.probabilidade,
+                    "ferramentas_preferidas": list(t.ferramentas_preferidas),
+                    "motivo": t.motivo,
+                }
+                for t in taticas_nucleo
+            ],
+            "candidatas_abertas": candidatas_abertas,
+            "servicos_observados": servicos_norm,
+            "servicos_ood": servicos_ood,
+            "lacuna_epistemica": lacuna_epistemica,
+            "avaliacao_crag": avaliacao_crag,
+            "taticas_evitar": evitar,
+        }
 
     def calcular_coef_entropia_efetivo(
         self,

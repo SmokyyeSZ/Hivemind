@@ -32,8 +32,13 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 logger = logging.getLogger("Hivemind.NythralML")
 
 DIM_CONTEXTO_NYTHRAL: int = 10
-MAX_RECEITAS_ATIVAS_POR_FERRAMENTA: int = 10
-MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA: int = 3
+# Onda 2 (Opção B): tetos fixos artificiais (10 / 3) removidos em favor da poda por
+# dominância estatística de Wilson (Even-Dar et al., 2006 / Wilson, 1927):
+# arquiva-se `a` somente quando `usos >= 5` e `p_UB(a) < p_LB(a*)`.
+MAX_RECEITAS_ATIVAS_POR_FERRAMENTA: Optional[int] = None
+MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA: Optional[int] = None
+MIN_AMOSTRAS_DOMINANCIA_WILSON: int = 5
+Z_WILSON_DOMINANCIA: float = 1.96
 AMOSTRAS_MIN_PRIOR_NYTHRAL: float = 5.0
 PRIOR_RECOMPENSA_SEED_NYTHRAL: float = 0.30
 PRIOR_RECOMPENSA_AUTO_NYTHRAL: float = 0.15
@@ -124,8 +129,26 @@ class ReceitaFerramentaML:
     atualizado_em: str = ""
 
     @property
-    def taxa_sucesso(self) -> float:
+    def wilson_lower_bound(self) -> float:
+        return calcular_wilson_nythral_lb(self.sucessos, self.usos, z=Z_WILSON_DOMINANCIA)
+
+    @property
+    def wilson_upper_bound(self) -> float:
+        return calcular_wilson_nythral_ub(self.sucessos, self.usos, z=Z_WILSON_DOMINANCIA)
+
+    @property
+    def taxa_sucesso_bruta(self) -> float:
         return (self.sucessos / self.usos) if self.usos > 0 else 0.5
+
+    @property
+    def taxa_sucesso(self) -> float:
+        """
+        Estimativa conservadora de confiabilidade via Wilson Score Lower Bound (Wilson, 1927)
+        para eliminar viés de pequenas amostras (1/1 -> 0.2065 vs 19/20 -> 0.7639).
+        """
+        if self.usos <= 0:
+            return 0.5
+        return self.wilson_lower_bound
 
     @property
     def recompensa_suavizada(self) -> float:
@@ -141,6 +164,9 @@ class ReceitaFerramentaML:
             "usos": int(self.usos),
             "sucessos": int(self.sucessos),
             "taxa_sucesso": round(self.taxa_sucesso, 4),
+            "taxa_sucesso_bruta": round(self.taxa_sucesso_bruta, 4),
+            "wilson_lower_bound": round(self.wilson_lower_bound, 4),
+            "wilson_upper_bound": round(self.wilson_upper_bound, 4),
             "yield_medio": round(float(self.yield_medio), 4),
             "latencia_media_ms": round(float(self.latencia_media_ms), 2),
             "recompensa_media": round(float(self.recompensa_media), 4),
@@ -250,6 +276,46 @@ def _matvec(M: Sequence[Sequence[float]], x: Sequence[float]) -> List[float]:
 
 def _dot(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(a[i] * b[i] for i in range(len(a)))
+
+
+def calcular_wilson_nythral_lb(
+    sucessos: int,
+    usos: int,
+    z: float = Z_WILSON_DOMINANCIA,
+) -> float:
+    """Limite inferior do intervalo de Wilson (1927) em [0, 1]."""
+    n = max(0, int(usos))
+    if n == 0:
+        return 0.0
+    k = max(0, min(n, int(sucessos)))
+    p = float(k) / float(n)
+    zf = max(0.0, float(z))
+    z2 = zf * zf
+    nf = float(n)
+    denom = 1.0 + z2 / nf
+    centro = p + z2 / (2.0 * nf)
+    margem = zf * math.sqrt(max(0.0, (p * (1.0 - p) + z2 / (4.0 * nf)) / nf))
+    return round(max(0.0, min(1.0, (centro - margem) / denom)), 6)
+
+
+def calcular_wilson_nythral_ub(
+    sucessos: int,
+    usos: int,
+    z: float = Z_WILSON_DOMINANCIA,
+) -> float:
+    """Limite superior do intervalo de Wilson (1927) em [0, 1]."""
+    n = max(0, int(usos))
+    if n == 0:
+        return 1.0
+    k = max(0, min(n, int(sucessos)))
+    p = float(k) / float(n)
+    zf = max(0.0, float(z))
+    z2 = zf * zf
+    nf = float(n)
+    denom = 1.0 + z2 / nf
+    centro = p + z2 / (2.0 * nf)
+    margem = zf * math.sqrt(max(0.0, (p * (1.0 - p) + z2 / (4.0 * nf)) / nf))
+    return round(max(0.0, min(1.0, (centro + margem) / denom)), 6)
 
 
 def calcular_recompensa_suavizada(
@@ -569,13 +635,20 @@ class MotorMLFerramentasNythral:
         self,
         db_gateway: Optional[Any] = None,
         alpha: float = ALPHA_LINUCB_PADRAO,
-        max_receitas_por_ferramenta: int = MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
-        max_receitas_auto_por_ferramenta: int = MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA,
+        max_receitas_por_ferramenta: Optional[int] = MAX_RECEITAS_ATIVAS_POR_FERRAMENTA,
+        max_receitas_auto_por_ferramenta: Optional[int] = MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA,
+        min_amostras_dominancia_wilson: int = MIN_AMOSTRAS_DOMINANCIA_WILSON,
     ) -> None:
         self.db_gateway = db_gateway
         self.alpha = max(0.05, float(alpha))
-        self.max_receitas_por_ferramenta = max(2, int(max_receitas_por_ferramenta))
-        self.max_receitas_auto_por_ferramenta = max(1, min(self.max_receitas_por_ferramenta, int(max_receitas_auto_por_ferramenta)))
+        # Mantido como metadado opcional (None por padrão na Onda 2 — poda regida por dominância de Wilson)
+        self.max_receitas_por_ferramenta: Optional[int] = (
+            max(2, int(max_receitas_por_ferramenta)) if max_receitas_por_ferramenta is not None else None
+        )
+        self.max_receitas_auto_por_ferramenta: Optional[int] = (
+            max(1, int(max_receitas_auto_por_ferramenta)) if max_receitas_auto_por_ferramenta is not None else None
+        )
+        self.min_amostras_dominancia_wilson = max(2, int(min_amostras_dominancia_wilson))
         self._lock = threading.RLock()
         self._receitas: Dict[str, ReceitaFerramentaML] = {}
         self._penalidades_flag: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
@@ -1272,27 +1345,6 @@ class MotorMLFerramentasNythral:
                 a_inv_x = _matvec(rec.A_inv, x)
                 incerteza = math.sqrt(max(0.0, _dot(x, a_inv_x)))
                 pen = self._calcular_penalidade_flags(ferr_low, rec.args_template, ctx)
-                bonus_tatica = 0.0
-                if tatica_norm:
-                    tpl_set = set(rec.args_template)
-                    if tatica_norm == "enumeracao_servicos_versao" and ("-sV" in tpl_set or "-sC" in tpl_set):
-                        tem_seletor_amplo = ("--top-ports" in tpl_set) or ("-p-" in tpl_set)
-                        bonus_tatica = 0.15 if (tem_seletor_amplo and getattr(ctx, "portas_abertas_alvo", ())) else 0.75
-                    elif tatica_norm == "recon_portas_ocultas_full" and "-p-" in tpl_set:
-                        bonus_tatica = 0.65
-                    elif tatica_norm == "descoberta_rede_cidr" and "-sn" in tpl_set:
-                        bonus_tatica = 0.65
-                    elif tatica_norm == "recon_portas_inicial" and "--top-ports" in tpl_set:
-                        bonus_tatica = 0.35
-                    elif tatica_norm == "validacao_ofensiva_controlada" and (
-                        ferr_low == "validador_ofensivo" or rec.receita_id == "curl:validacao_endpoint_js"
-                    ):
-                        bonus_tatica = 0.70 if ferr_low == "validador_ofensivo" else 0.45
-                    elif tatica_norm == "mapeamento_web_wahh2e" and rec.receita_id in (
-                        "curl:cabecalhos_http",
-                        "curl:robots_e_corpo",
-                    ):
-                        bonus_tatica = 0.45
                 to_cap = min(rec.timeout_sugerido_s, _teto_timeout_receita(rec.origem, rec.args_template))
                 to_res = self._ajustar_timeout_por_politica(to_cap, ctx)
                 if rec.origem != "seed":
@@ -1308,7 +1360,8 @@ class MotorMLFerramentasNythral:
                     media_eff = media
                     incerteza_eff = incerteza
                     pen_to_auto = 0.0
-                score = media_eff + self.alpha * incerteza_eff + bonus_tatica - pen - pen_to_auto
+                # Forma canônica do LinUCB (Li et al., WWW 2010) sem offsets hardcoded `bonus_tatica`
+                score = media_eff + self.alpha * incerteza_eff - pen - pen_to_auto
                 args_res = self._resolver_args_template(rec.args_template, alvo=alvo, ctx=ctx)
                 cand = RecomendacaoFerramentaNythral(
                     ferramenta=ferr_low,
@@ -1480,53 +1533,36 @@ class MotorMLFerramentasNythral:
                     arquivadas.append(dup.receita_id)
                     self._persistir_receita(dup)
 
-            # 2) Limite dedicado para receitas auto_* quando a ferramenta já possui seeds curadas
-            tem_seeds_ferr = any(
-                r.ferramenta == ferr_low and r.origem == "seed"
-                for r in self._receitas.values()
-            )
-            autos_ativas = [
-                r for r in self._receitas.values()
-                if r.ativa and r.ferramenta == ferr_low and r.origem != "seed"
-            ]
-            if tem_seeds_ferr and len(autos_ativas) > self.max_receitas_auto_por_ferramenta:
-                autos_ativas.sort(
-                    key=lambda r: (
-                        float(r.recompensa_suavizada),
-                        int(r.usos),
-                        -float(r.timeout_sugerido_s),
-                        r.receita_id,
-                    )
-                )
-                excesso_auto = len(autos_ativas) - self.max_receitas_auto_por_ferramenta
-                for vitima in autos_ativas[:excesso_auto]:
-                    vitima.ativa = False
-                    vitima.atualizado_em = agora
-                    arquivadas.append(vitima.receita_id)
-                    self._persistir_receita(vitima)
-
-            # 3) Teto global de receitas ativas por ferramenta (preserva seeds sobre auto_* de baixa evidência)
+            # 2) Poda por Dominância Estatística de Wilson (Even-Dar et al., 2006 / Wilson, 1927):
+            # Remove tetos artificiais fixos (3 / 10). Uma receita `a` com `n_a >= min_amostras`
+            # só é arquivada quando seu limite superior de Wilson fica estritamente abaixo do
+            # limite inferior de Wilson da melhor receita ativa (`p_UB(a) < p_LB(a*)`), preservando
+            # receitas inéditas (n < 5) e receitas especializadas não-dominadas.
             ativas = [
                 r for r in self._receitas.values()
                 if r.ativa and r.ferramenta == ferr_low
             ]
-            if len(ativas) <= self.max_receitas_por_ferramenta:
-                return arquivadas
-            ativas.sort(
-                key=lambda r: (
-                    1 if r.origem == "seed" else 0,
-                    float(r.recompensa_suavizada),
-                    float(r.taxa_sucesso),
-                    int(r.usos),
-                    r.receita_id,
+            min_n = self.min_amostras_dominancia_wilson
+            qualificadas = [r for r in ativas if int(r.usos) >= min_n]
+            if len(qualificadas) >= 2:
+                campea = max(
+                    qualificadas,
+                    key=lambda r: (
+                        float(r.wilson_lower_bound),
+                        float(r.recompensa_suavizada),
+                        int(r.usos),
+                        r.receita_id,
+                    ),
                 )
-            )
-            excesso = len(ativas) - self.max_receitas_por_ferramenta
-            for vitima in ativas[:excesso]:
-                vitima.ativa = False
-                vitima.atualizado_em = agora
-                arquivadas.append(vitima.receita_id)
-                self._persistir_receita(vitima)
+                lb_campea = float(campea.wilson_lower_bound)
+                for cand in qualificadas:
+                    if cand.receita_id == campea.receita_id:
+                        continue
+                    if float(cand.wilson_upper_bound) < lb_campea:
+                        cand.ativa = False
+                        cand.atualizado_em = agora
+                        arquivadas.append(cand.receita_id)
+                        self._persistir_receita(cand)
         return arquivadas
 
     def consolidar_receitas_auto(self, ferramenta: Optional[str] = None) -> List[str]:
@@ -1788,6 +1824,8 @@ class MotorMLFerramentasNythral:
             ]
         return {
             "ferramenta": ferr_low,
+            "politica_poda": "dominancia_wilson",
+            "min_amostras_dominancia_wilson": self.min_amostras_dominancia_wilson,
             "teto_receitas_ativas": self.max_receitas_por_ferramenta,
             "total_ativas": len(ativas),
             "total_arquivadas": len(arquivadas),
@@ -1809,12 +1847,15 @@ class MotorMLFerramentasNythral:
             top = sorted(ativas, key=lambda r: (r.recompensa_suavizada, r.usos), reverse=True)[:5]
         return {
             "alpha_linucb": self.alpha,
+            "politica_poda": "dominancia_wilson",
+            "min_amostras_dominancia_wilson": self.min_amostras_dominancia_wilson,
             "teto_receitas_por_ferramenta": self.max_receitas_por_ferramenta,
             "ferramentas_cobertas": ferramentas,
             "receitas_ativas": len(ativas),
             "receitas_arquivadas": len(arquivadas),
             "total_execucoes_aprendidas": total_usos,
-            "taxa_sucesso_global": round(total_suc / total_usos, 4) if total_usos > 0 else 0.0,
+            "taxa_sucesso_global": round(calcular_wilson_nythral_lb(total_suc, total_usos), 4) if total_usos > 0 else 0.0,
+            "taxa_sucesso_global_bruta": round(total_suc / total_usos, 4) if total_usos > 0 else 0.0,
             "penalidades_flags_ativas": pen_ativas,
             "padroes_sondas_aprendidos": len(self._sondas_padroes),
             "erros_esquema_sondas_total": sum(

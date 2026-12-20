@@ -1,0 +1,91 @@
+{
+  "versao": "1.0",
+  "descricao": "Allowlist declarativa de fontes técnicas confiáveis para o Motor de Estudo da HIVEMIND (Regra 5 e Regra 14). Edite livremente para adicionar ou remover domínios homologados.",
+  "politica_seguranca": {
+    "esquemas_permitidos": ["https"],
+    "bloquear_ip_privado_padrao": true,
+    "max_bytes_documento": 1048576,
+    "timeout_http_s": 15.0,
+    "encapsular_anti_prompt_injection": true
+  },
+  "dominios_permitidos": [
+    {
+      "dominio": "owasp.org",
+      "categoria": "web_appsec",
+      "confianca": 0.92,
+      "descricao": "OWASP Foundation — guias, WSTG, Top 10 e documentação técnica."
+    },
+    {
+      "dominio": "cheatsheetseries.owasp.org",
+      "categoria": "web_appsec",
+      "confianca": 0.95,
+      "descricao": "OWASP Cheat Sheet Series — referências técnicas objetivas."
+    },
+    {
+      "dominio": "attack.mitre.org",
+      "categoria": "taticas_tecnicas",
+      "confianca": 0.95,
+      "descricao": "MITRE ATT&CK — taxonomia de técnicas, detecção e mitigação."
+    },
+    {
+      "dominio": "cwe.mitre.org",
+      "categoria": "taxonomia_fraquezas",
+      "confianca": 0.94,
+      "descricao": "MITRE CWE — catálogo estruturado de fraquezas de software."
+    },
+    {
+      "dominio": "nvd.nist.gov",
+      "categoria": "vulnerabilidades",
+      "confianca": 0.95,
+      "descricao": "NIST National Vulnerability Database (NVD)."
+    },
+    {
+      "dominio": "nmap.org",
+      "categoria": "ferramenta_rede",
+      "confianca": 0.95,
+      "descricao": "Documentação oficial Nmap e NSE (Nmap Scripting Engine)."
+    },
+    {
+      "dominio": "www.wireshark.org",
+      "categoria": "analise_trafego",
+      "confianca": 0.95,
+      "descricao": "Documentação oficial Wireshark / TShark e filtros de protocolo."
+    },
+    {
+      "dominio": "datatracker.ietf.org",
+      "categoria": "protocolos_rfc",
+      "confianca": 0.96,
+      "descricao": "IETF Datatracker — especificações RFC de protocolos de rede."
+    },
+    {
+      "dominio": "www.rfc-editor.org",
+      "categoria": "protocolos_rfc",
+      "confianca": 0.96,
+      "descricao": "RFC Editor — textos oficiais de RFCs."
+    },
+    {
+      "dominio": "curl.se",
+      "categoria": "ferramenta_http",
+      "confianca": 0.94,
+      "descricao": "Documentação oficial curl / libcurl."
+    },
+    {
+      "dominio": "docs.openssl.org",
+      "categoria": "criptografia_tls",
+      "confianca": 0.95,
+      "descricao": "Documentação oficial OpenSSL."
+    },
+    {
+      "dominio": "man7.org",
+      "categoria": "linux_manpages",
+      "confianca": 0.94,
+      "descricao": "Linux man-pages project (syscalls, rede, kernel, utilitários)."
+    },
+    {
+      "dominio": "wiki.archlinux.org",
+      "categoria": "linux_sistema",
+      "confianca": 0.90,
+      "descricao": "ArchWiki — documentação técnica de sistema Linux, rede e hardening."
+    }
+  ]
+}

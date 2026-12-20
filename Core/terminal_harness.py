@@ -1245,6 +1245,7 @@ class TerminalToolHarness:
         ferramenta_politica: Optional[str] = None,
         modo_politica: str = "cli",
         preservar_argv_sudo: bool = False,
+        registrar_uso_tool_registry: bool = True,
     ) -> ResultadoExecucaoTerminal:
         """
         Executa `argv` de forma segura (`shell=False`) sob JobObject (Win32) ou
@@ -1297,7 +1298,7 @@ class TerminalToolHarness:
             if to_dec > 0.0:
                 timeout_s = min(float(timeout_s), to_dec)
 
-        return self._executar_subprocesso_controlado(
+        res_exec = self._executar_subprocesso_controlado(
             binario_orig=binario_orig,
             argv_str=argv_str,
             timeout_s=timeout_s,
@@ -1305,6 +1306,79 @@ class TerminalToolHarness:
             env_sanitizado=env_sanitizado,
             preservar_argv_sudo=bool(preservar_argv_sudo),
         )
+        if registrar_uso_tool_registry:
+            self.registrar_uso_ferramenta(
+                nome_tool,
+                sucesso=(res_exec.causa == CausaErroTerminal.SUCESSO and res_exec.returncode == 0),
+            )
+        return res_exec
+
+    def registrar_uso_ferramenta(self, nome_tool: str, *, sucesso: bool) -> bool:
+        """
+        Incrementa `usos` e `sucessos` de `nome_tool` no `tool_registry` após execução
+        real autorizada pelo `PolicyEngine` (tirando ferramentas reais de `usos = 0`).
+        """
+        if self.db_gateway is None:
+            return False
+        nome_limpo = Path(str(nome_tool or "").strip()).stem.lower()
+        if not nome_limpo:
+            return False
+        agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with self.db_gateway.transacao_escrita() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE tool_registry
+                    SET usos = usos + 1,
+                        sucessos = sucessos + ?,
+                        atualizado_em = ?
+                    WHERE nome = ?
+                    """,
+                    (1 if sucesso else 0, agora, nome_limpo),
+                )
+                return int(cur.rowcount or 0) > 0
+        except sqlite3.Error as exc:
+            logger.debug("[TOOL-USAGE] Atualização de tool_registry ignorada para '%s': %s", nome_limpo, exc)
+            return False
+
+    def obter_anticorpos_flags_tool(self, nome_tool: str, *, limite: int = 32) -> Tuple[str, ...]:
+        """Lê flags historicamente banidas em `tool_learn_memory` para uma ferramenta CLI."""
+        if self.db_gateway is None:
+            return ()
+        nome_limpo = Path(str(nome_tool or "").strip()).stem.lower()
+        if not nome_limpo:
+            return ()
+
+        def _ler(conn: sqlite3.Connection) -> List[Tuple[Any, ...]]:
+            return conn.execute(
+                """
+                SELECT flags_banidas_json
+                FROM tool_learn_memory
+                WHERE LOWER(nome_tool) = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (nome_limpo, max(1, int(limite))),
+            ).fetchall()
+
+        try:
+            rows = self.db_gateway.executar_leitura(_ler)
+        except sqlite3.Error as exc:
+            logger.debug("[TOOL-LEARN] Leitura de anticorpos ignorada para '%s': %s", nome_limpo, exc)
+            return ()
+
+        banidas: List[str] = []
+        for r in rows:
+            try:
+                itens = json.loads(str(r[0] or "[]"))
+                if isinstance(itens, list):
+                    for fl in itens:
+                        s = str(fl or "").strip()
+                        if s.startswith("-") and s not in banidas:
+                            banidas.append(s)
+            except (ValueError, TypeError) as exc_j:
+                logger.debug("[TOOL-LEARN] JSON inválido em flags_banidas_json: %s", exc_j)
+        return tuple(banidas)
 
     @staticmethod
     def _inferir_aceita_alvo_posicional(nome: str, binario: str, texto_help: str = "") -> bool:
@@ -2365,12 +2439,22 @@ class TerminalToolHarness:
         exigir_json: bool = False,
         binario_fallback: Optional[str] = None,
         prefixo_args: Sequence[str] = (),
+        *,
+        porta: Optional[int] = None,
+        consumir_cota: bool = True,
+        flags_banidas_iniciais: Sequence[str] = (),
+        memoria_coletiva: Optional[Any] = None,
     ) -> Tuple[ResultadoExecucaoTerminal, FichaFerramentaCLI, Optional[Any]]:
         """
-        Executa ciclo `tool learn` sobre ferramenta cadastrada (ou cadastra via `--help`):
-        - Suporta saída em texto puro (`exigir_json=False`) ou JSON estrito (`exigir_json=True`);
+        Executa ciclo `tool learn` (Reflexion — Shinn et al., 2023) sobre ferramenta
+        cadastrada (ou cadastra via `--help`):
+        - Propaga `porta` e `consumir_cota` ao `PolicyEngine` (fail-closed);
+        - Combina anticorpos herdados (`flags_banidas_iniciais` + `tool_learn_memory`),
+          `--help` real da ferramenta e manpages/`--help` indexados na `MemoriaColetiva`;
         - Aplica PEP anti-injection antes de toda tentativa corrigida;
-        - Em impasse ou bloqueio anti-injection, retorna `RelatorioImpasseRegra4` sem falsos sucessos.
+        - Grava lições em `tool_learn_memory` e atualiza `tool_registry.usos`/`sucessos`;
+        - Expõe resumo detalhado em `self.ultimo_diagnostico_aprendizado` para propagação
+          evolutiva (`gen -> gen+1`).
         """
         from Spores.motor_aprendizado_cli import RelatorioImpasseRegra4
 
@@ -2384,11 +2468,30 @@ class TerminalToolHarness:
                 prefixo_args=prefixo_args,
             )
 
-        flags_banidas: set[str] = set()
+        pref_eff = tuple(prefixo_args) if prefixo_args else tuple(ficha.prefixo_args or ())
+        flags_banidas_heranca: set[str] = {
+            str(f).strip() for f in flags_banidas_iniciais if str(f).strip().startswith("-")
+        }
+        flags_banidas: set[str] = set(flags_banidas_heranca)
+        flags_banidas_novas: List[str] = []
+        manuais_consultados: List[str] = []
         args_correntes = list(args_iniciais)
         ultimo_res: Optional[ResultadoExecucaoTerminal] = None
+        tentativas_exec = 0
+
+        self.ultimo_diagnostico_aprendizado: Dict[str, Any] = {
+            "ferramenta": nome_tool,
+            "tentativas": 0,
+            "reparado": False,
+            "flags_banidas_aprendidas": [],
+            "flags_banidas_totais": sorted(flags_banidas),
+            "args_corrigidos": list(args_correntes),
+            "manuais_consultados": [],
+            "bloqueado_por_politica": False,
+        }
 
         for tentativa in range(1, max(1, int(max_tentativas)) + 1):
+            tentativas_exec = tentativa
             # Na primeira iteração pode conter flag ruim para disparar aprendizado; a partir da tentativa >= 2
             # ou se contiver metacaractere em qualquer tentativa, aplica PEP estrita antes do spawn.
             erro_sec = self.validar_argumentos_anti_injection(args_correntes, ficha)
@@ -2402,7 +2505,7 @@ class TerminalToolHarness:
                     acao_humana_requerida="Fornecer flags válidas presentes no --help ou aprovar manualmente.",
                 )
                 res_veto = ultimo_res or ResultadoExecucaoTerminal(
-                    comando=(ficha.binario, *prefixo_args, *args_correntes),
+                    comando=(ficha.binario, *pref_eff, *args_correntes),
                     binario=ficha.binario,
                     returncode=2,
                     stdout="",
@@ -2415,18 +2518,47 @@ class TerminalToolHarness:
                     arvore_encerrada_limpa=True,
                 )
                 self._registrar_learn_memory(
-                    nome_tool, res_veto.comando, res_veto.causa, erro_sec, "PEP_ANTI_INJECTION", list(flags_banidas), args_correntes, sucesso=False
+                    nome_tool, res_veto.comando, res_veto.causa, erro_sec, "PEP_ANTI_INJECTION", sorted(flags_banidas), args_correntes, sucesso=False
+                )
+                self.ultimo_diagnostico_aprendizado.update(
+                    {
+                        "tentativas": tentativas_exec,
+                        "flags_banidas_aprendidas": list(flags_banidas_novas),
+                        "flags_banidas_totais": sorted(flags_banidas),
+                        "args_corrigidos": list(args_correntes),
+                        "manuais_consultados": list(manuais_consultados),
+                    }
                 )
                 return res_veto, ficha, rel_inj
 
-            cmd = [ficha.binario] + list(prefixo_args) + args_correntes
+            cmd = [ficha.binario] + list(pref_eff) + args_correntes
             res = self.executar_comando(
                 cmd,
                 timeout_s=timeout_s,
                 alvo_recurso=alvo_recurso,
+                porta=porta,
+                consumir_cota=bool(consumir_cota and tentativa == 1),
                 ferramenta_politica=nome_tool,
+                registrar_uso_tool_registry=False,
             )
             ultimo_res = res
+
+            if getattr(res, "bloqueado_por_politica", False):
+                self.ultimo_diagnostico_aprendizado.update(
+                    {
+                        "tentativas": tentativas_exec,
+                        "bloqueado_por_politica": True,
+                    }
+                )
+                rel_pol = RelatorioImpasseRegra4(
+                    status_epistemico="ABORTO_REGRA_4_POLICY_BLOCKED",
+                    ferramenta=nome_tool,
+                    causa_raiz=res.motivo_politica or res.stderr or "POLICY_BLOCKED",
+                    evidencia_terminal=res.stderr[:250],
+                    tentativas_executadas=tentativa,
+                    acao_humana_requerida="Autorizar alvo/porta/ferramenta no PolicyEngine.",
+                )
+                return res, ficha, rel_pol
 
             if res.returncode == 0 and res.causa == CausaErroTerminal.SUCESSO:
                 if exigir_json:
@@ -2444,19 +2576,41 @@ class TerminalToolHarness:
                             acao_humana_requerida="Desabilitar exigir_json ou verificar versão da ferramenta.",
                         )
                         self._registrar_learn_memory(
-                            nome_tool, cmd, CausaErroTerminal.RUNTIME_ERROR, str(exc_j), "JSON_INVALIDO", list(flags_banidas), args_correntes, sucesso=False
+                            nome_tool, cmd, CausaErroTerminal.RUNTIME_ERROR, str(exc_j), "JSON_INVALIDO", sorted(flags_banidas), args_correntes, sucesso=False
                         )
                         return res, ficha, rel_j
+                reflexao_ok = (
+                    f"DOMINADA_APOS_REPARO(tent={tentativa};banidas={sorted(flags_banidas_novas)};manuais={len(manuais_consultados)})"
+                    if tentativa > 1
+                    else "DOMINADA_SUCESSO"
+                )
                 self._registrar_learn_memory(
-                    nome_tool, cmd, CausaErroTerminal.SUCESSO, res.stderr, "DOMINADA_SUCESSO", list(flags_banidas), args_correntes, sucesso=True
+                    nome_tool, cmd, CausaErroTerminal.SUCESSO, res.stderr, reflexao_ok, sorted(flags_banidas), args_correntes, sucesso=True
+                )
+                self.ultimo_diagnostico_aprendizado.update(
+                    {
+                        "tentativas": tentativas_exec,
+                        "reparado": tentativa > 1,
+                        "flags_banidas_aprendidas": list(flags_banidas_novas),
+                        "flags_banidas_totais": sorted(flags_banidas),
+                        "args_corrigidos": list(args_correntes),
+                        "manuais_consultados": list(manuais_consultados),
+                    }
                 )
                 return res, ficha, None
 
             for f_inv in res.flags_invalidas_detectadas:
-                flags_banidas.add(f_inv)
+                if f_inv not in flags_banidas:
+                    flags_banidas.add(f_inv)
+                if f_inv not in flags_banidas_novas:
+                    flags_banidas_novas.append(f_inv)
             for tok in args_correntes:
-                if tok.startswith("-") and ficha.flags_descobertas and tok.split("=", 1)[0] not in ficha.flags_descobertas:
-                    flags_banidas.add(tok.split("=", 1)[0])
+                if tok.startswith("-") and ficha.flags_descobertas:
+                    fn = tok.split("=", 1)[0]
+                    if fn not in ficha.flags_descobertas and self.validar_argumentos_anti_injection([tok], ficha) is not None:
+                        flags_banidas.add(fn)
+                        if fn not in flags_banidas_novas:
+                            flags_banidas_novas.append(fn)
 
             # Atualiza flags --help caso não tenha sido carregado antes
             if not ficha.flags_descobertas and ficha.caminho_resolvido:
@@ -2464,8 +2618,22 @@ class TerminalToolHarness:
                     nome=nome_tool,
                     binario=ficha.binario,
                     usar_help=True,
-                    prefixo_args=prefixo_args,
+                    prefixo_args=pref_eff,
                 )
+
+            # Consulta manpages / --help indexados na MemoriaColetiva (Onda 1) para subsidiar o reparo Reflexion
+            if memoria_coletiva is not None and callable(getattr(memoria_coletiva, "buscar_hibrido", None)):
+                try:
+                    q_man = f"{nome_tool} {res.stderr[:120]} {' '.join(flags_banidas_novas[:3])}".strip()
+                    res_man = memoria_coletiva.buscar_hibrido(
+                        q_man, camadas=("biblioteca", "semantica"), limite=3
+                    )
+                    for hit_m in getattr(res_man, "resultados", ())[:3]:
+                        tit_m = str(getattr(hit_m, "titulo", "") or getattr(hit_m, "prefixo_contextual", ""))[:80]
+                        if tit_m and tit_m not in manuais_consultados:
+                            manuais_consultados.append(tit_m)
+                except Exception as exc_mc:
+                    logger.debug("[TOOL-LEARN] Consulta FTS5 na MemoriaColetiva ignorada: %s", exc_mc)
 
             if res.causa in (
                 CausaErroTerminal.BINARY_NOT_FOUND,
@@ -2480,16 +2648,25 @@ class TerminalToolHarness:
                     acao_humana_requerida=f"Verificar instalação/permissão de '{ficha.binario}'.",
                 )
                 self._registrar_learn_memory(
-                    nome_tool, cmd, res.causa, res.stderr, rel_sys.status_epistemico, list(flags_banidas), [], sucesso=False
+                    nome_tool, cmd, res.causa, res.stderr, rel_sys.status_epistemico, sorted(flags_banidas), [], sucesso=False
+                )
+                self.ultimo_diagnostico_aprendizado.update(
+                    {
+                        "tentativas": tentativas_exec,
+                        "flags_banidas_aprendidas": list(flags_banidas_novas),
+                        "flags_banidas_totais": sorted(flags_banidas),
+                        "manuais_consultados": list(manuais_consultados),
+                    }
                 )
                 return res, ficha, rel_sys
 
-            # Sintetiza próximo vetor filtrando flags inválidas e mantendo valores posicionais/associados
+            # Sintetiza próximo vetor filtrando flags inválidas e mantendo alvos/argumentos válidos
             novos_args, erro_llm_inj = self._reparar_com_estado(
                 args_anteriores=args_correntes,
                 ficha=ficha,
                 flags_banidas=flags_banidas,
                 alvo_recurso=alvo_recurso,
+                porta=porta,
             )
 
             erro_novos = erro_llm_inj or self.validar_argumentos_anti_injection(novos_args, ficha)
@@ -2503,12 +2680,26 @@ class TerminalToolHarness:
                     acao_humana_requerida="Ajustar argumentos compatíveis com --help.",
                 )
                 self._registrar_learn_memory(
-                    nome_tool, cmd, res.causa, res.stderr, erro_novos, list(flags_banidas), novos_args, sucesso=False
+                    nome_tool, cmd, res.causa, res.stderr, erro_novos, sorted(flags_banidas), novos_args, sucesso=False
+                )
+                self.ultimo_diagnostico_aprendizado.update(
+                    {
+                        "tentativas": tentativas_exec,
+                        "flags_banidas_aprendidas": list(flags_banidas_novas),
+                        "flags_banidas_totais": sorted(flags_banidas),
+                        "args_corrigidos": list(novos_args),
+                        "manuais_consultados": list(manuais_consultados),
+                    }
                 )
                 return res, ficha, rel_guard
 
+            refl_rep = (
+                f"REPARO_COM_HELP_E_FTS5(manuais={manuais_consultados[:2]};banidas={sorted(flags_banidas_novas)})"
+                if manuais_consultados
+                else f"REPARO_COM_HELP(banidas={sorted(flags_banidas_novas)})"
+            )
             self._registrar_learn_memory(
-                nome_tool, cmd, res.causa, res.stderr, "REPARO_COM_HELP", list(flags_banidas), novos_args, sucesso=None
+                nome_tool, cmd, res.causa, res.stderr, refl_rep, sorted(flags_banidas), novos_args, sucesso=None
             )
             args_correntes = novos_args
 
@@ -2522,7 +2713,16 @@ class TerminalToolHarness:
             acao_humana_requerida="Revisar sintaxe ou argumentos da ferramenta.",
         )
         self._registrar_learn_memory(
-            nome_tool, ultimo_res.comando, ultimo_res.causa, ultimo_res.stderr, "LIMITE_TENTATIVAS", list(flags_banidas), args_correntes, sucesso=False
+            nome_tool, ultimo_res.comando, ultimo_res.causa, ultimo_res.stderr, "LIMITE_TENTATIVAS", sorted(flags_banidas), args_correntes, sucesso=False
+        )
+        self.ultimo_diagnostico_aprendizado.update(
+            {
+                "tentativas": tentativas_exec,
+                "flags_banidas_aprendidas": list(flags_banidas_novas),
+                "flags_banidas_totais": sorted(flags_banidas),
+                "args_corrigidos": list(args_correntes),
+                "manuais_consultados": list(manuais_consultados),
+            }
         )
         return ultimo_res, ficha, rel_lim
 
@@ -2548,11 +2748,24 @@ class TerminalToolHarness:
         ficha: FichaFerramentaCLI,
         flags_banidas: set[str],
         alvo_recurso: str,
+        porta: Optional[int] = None,
     ) -> Tuple[List[str], Optional[str]]:
-        """Syntetiza reparo com `--help` + PEP estrita e reporta veto LLM se injetado."""
+        """Syntetiza reparo com `--help` + PEP estrita, preservando alvos posicionais e reportando veto LLM."""
         limpos: List[str] = []
         pular_proximo = False
         flags_presentes: set[str] = set()
+        alvo_clean = str(alvo_recurso or "").strip()
+
+        def _eh_token_alvo_preservavel(tok_v: str) -> bool:
+            s = str(tok_v or "").strip()
+            if not s or s.startswith("-"):
+                return False
+            if "://" in s:
+                return True
+            if alvo_clean and alvo_clean != "local" and (s == alvo_clean or s.startswith(f"{alvo_clean}:")):
+                return True
+            return False
+
         for idx, tok in enumerate(args_anteriores):
             if pular_proximo:
                 pular_proximo = False
@@ -2560,7 +2773,12 @@ class TerminalToolHarness:
             if tok.startswith("-"):
                 f_nome = tok.split("=", 1)[0]
                 if f_nome in flags_banidas:
-                    if "=" not in tok and idx + 1 < len(args_anteriores) and not str(args_anteriores[idx + 1]).startswith("-"):
+                    if (
+                        "=" not in tok
+                        and idx + 1 < len(args_anteriores)
+                        and not str(args_anteriores[idx + 1]).startswith("-")
+                        and not _eh_token_alvo_preservavel(str(args_anteriores[idx + 1]))
+                    ):
                         pular_proximo = True
                     continue
                 flags_presentes.add(f_nome)
@@ -2594,14 +2812,28 @@ class TerminalToolHarness:
                 logger.debug("Fallback determinístico de síntese CLI após erro LLM: %s", exc)
 
         adicionou_flag_help = False
+        alvo_ja_presente = bool(
+            alvo_clean
+            and alvo_clean != "local"
+            and any(alvo_clean in str(tok_l) for tok_l in limpos)
+        )
         for flag in ficha.flags_descobertas:
             if flag in flags_banidas or flag == "--help" or flag in flags_presentes:
                 continue
-            if any(k in flag for k in ("alvo", "host", "target")):
-                limpos.extend([flag, alvo_recurso])
-                adicionou_flag_help = True
+            if flag in ("--alvo", "--host", "--target", "--url"):
+                if not alvo_ja_presente:
+                    limpos.extend([flag, alvo_recurso])
+                    flags_presentes.add(flag)
+                    alvo_ja_presente = True
+                    adicionou_flag_help = True
+            elif porta is not None and flag in ("--porta", "--port"):
+                if not alvo_ja_presente or f":{int(porta)}" not in " ".join(limpos):
+                    limpos.extend([flag, str(int(porta))])
+                    flags_presentes.add(flag)
+                    adicionou_flag_help = True
             elif flag in ficha.escolhas_por_flag and ficha.escolhas_por_flag[flag]:
                 limpos.extend([flag, ficha.escolhas_por_flag[flag][0]])
+                flags_presentes.add(flag)
                 adicionou_flag_help = True
         if erro_llm_pep is not None and not adicionou_flag_help:
             return limpos, erro_llm_pep

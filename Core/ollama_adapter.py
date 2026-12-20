@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # Garante acesso à raiz do repositório para importação de llm_adapter
 RAIZ_REPOSITORIO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -451,20 +451,24 @@ class OllamaAdapter(BaseLLMAdapter):
         self,
         messages: Sequence[Dict[str, str]],
         stream: bool = False,
-        fmt: Optional[str] = None,
+        fmt: Optional[Any] = None,
         options_extra: Optional[Dict[str, Any]] = None,
+        modelo_override: Optional[str] = None,
+        think_override: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        modelo_eff = str(modelo_override or "").strip() or self.modelo
         payload: Dict[str, Any] = {
-            "model": self.modelo,
+            "model": modelo_eff,
             "messages": [dict(m) for m in messages],
             "stream": bool(stream),
         }
         if self.keep_alive:
             payload["keep_alive"] = self.keep_alive
-        if self.desativar_thinking:
+        desativar_think = self.desativar_thinking if think_override is None else (not bool(think_override))
+        if desativar_think:
             payload["think"] = False
         if fmt is not None:
-            payload["format"] = fmt
+            payload["format"] = dict(fmt) if isinstance(fmt, Mapping) else fmt
         opts: Dict[str, Any] = {}
         if self.num_ctx is not None:
             opts["num_ctx"] = int(self.num_ctx)
@@ -1568,7 +1572,9 @@ class OllamaAdapter(BaseLLMAdapter):
                 return ultimo_resultado
             if not retentavel:
                 return ultimo_resultado
-            if eh_stream and float(timeout) >= 10.0 and erro and "timeout" in erro.lower():
+            if erro and (
+                (eh_stream and float(timeout) >= 10.0) or float(timeout) >= 15.0
+            ) and ("timeout" in erro.lower() or "timed out" in erro.lower()):
                 return ultimo_resultado
             if idx < total:
                 time.sleep(min(0.05 * idx, 0.2))
@@ -1579,10 +1585,16 @@ class OllamaAdapter(BaseLLMAdapter):
         payload: Dict[str, Any],
         timeout: float,
         callback_progresso: Optional[Callable[[float, int], None]] = None,
+        tentativas_override: Optional[int] = None,
     ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str]]:
         """
         Executa POST /api/chat protegido por Circuit Breaker e política anti-retry para 4xx.
         """
+        max_tent_eff = (
+            max(1, int(tentativas_override))
+            if tentativas_override is not None
+            else self.max_tentativas
+        )
         with self._cb_lock:
             self._atualizar_estado_cb_bloqueado()
             if self._cb_estado == EstadoCircuitBreaker.ABERTO:
@@ -1596,7 +1608,7 @@ class OllamaAdapter(BaseLLMAdapter):
                     if self._cb_estado == EstadoCircuitBreaker.ABERTO:
                         return None, 0, 0, f"CIRCUIT_BREAKER_ABERTO: {self._cb_ultimo_erro}"
                     sondagem_agora = self._cb_estado == EstadoCircuitBreaker.SEMI_ABERTO
-                tentativas = 1 if sondagem_agora else self.max_tentativas
+                tentativas = 1 if sondagem_agora else max_tent_eff
                 dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_tentativas(
                     payload, timeout, tentativas, callback_progresso=callback_progresso
                 )
@@ -1605,7 +1617,7 @@ class OllamaAdapter(BaseLLMAdapter):
                 return dados, tokens, latencia, erro
 
         dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_tentativas(
-            payload, timeout, self.max_tentativas, callback_progresso=callback_progresso
+            payload, timeout, max_tent_eff, callback_progresso=callback_progresso
         )
         sucesso = (erro is None) and (dados is not None)
         self._registrar_resultado_cb(sucesso, erro, retentavel, contar_falha_cb=contar_cb)
@@ -1945,6 +1957,202 @@ class OllamaAdapter(BaseLLMAdapter):
         self._auditar_em_sqlite("planejamento_cognitivo", ctx_hash, ultimo_raw[:4096], -1.0, 0, 0)
         raise RuntimeError(
             f"JSON cognitivo inválido retornado por '{self.modelo}' após 1 tentativa de reparo: {ultimo_raw[:200]!r}"
+        )
+
+    def chamar_chat_schema(
+        self,
+        system_prompt: str,
+        mensagens: Sequence[Dict[str, str]],
+        json_schema: Mapping[str, Any],
+        *,
+        modelo_override: Optional[str] = None,
+        timeout_s: Optional[float] = None,
+        num_ctx_override: Optional[int] = None,
+        num_predict_override: Optional[int] = None,
+        temperature: float = 0.0,
+        think: bool = False,
+        tipo_auditoria: str = "hierarquia_cognitiva",
+        callback_progresso: Optional[Callable[[float, int], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Invoca `POST /api/chat` com Constrained Decoding nativo via JSON Schema no campo
+        `format` (JSONSchemaBench — Geng et al., 2025), `temperature=0.0` padrão e `think=False`.
+
+        Em caso de servidor Ollama antigo que retorne HTTP 400 ao objeto schema, degrada
+        explicitamente para `format="json"` mantendo validação estrita posterior. Falha de
+        forma explícita (`RuntimeError`) quando o Ollama está indisponível ou retorna JSON inválido.
+        """
+        to = self.timeout_segundos if timeout_s is None else max(0.5, float(timeout_s))
+        modelo_eff = str(modelo_override or "").strip() or self.modelo
+        msgs_norm: List[Dict[str, str]] = [{"role": "system", "content": str(system_prompt)}]
+        for m in mensagens:
+            role = str(m.get("role", "user")).strip() or "user"
+            content = str(m.get("content", ""))
+            msgs_norm.append({"role": role, "content": content})
+
+        ctx_hash = hashlib.sha256(
+            json.dumps({"modelo": modelo_eff, "msgs": msgs_norm}, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+        opts_extra: Dict[str, Any] = {
+            "temperature": max(0.0, min(1.0, float(temperature))),
+        }
+        if num_ctx_override is not None:
+            if isinstance(num_ctx_override, bool) or int(num_ctx_override) <= 0:
+                raise ValueError(f"num_ctx_override inválido: {num_ctx_override!r}")
+            opts_extra["num_ctx"] = int(num_ctx_override)
+        if num_predict_override is not None:
+            if isinstance(num_predict_override, bool) or int(num_predict_override) <= 0:
+                raise ValueError(f"num_predict_override inválido: {num_predict_override!r}")
+            opts_extra["num_predict"] = int(num_predict_override)
+
+        usar_stream = callback_progresso is not None
+        usou_schema = True
+        fmt_ativo: Any = dict(json_schema)
+        ultimo_raw = ""
+        prazo_chamada = time.monotonic() + to
+        tent_http = 1 if to >= 15.0 else None
+
+        load_ms_acum = 0.0
+        prompt_tok_acum = 0
+        cached_tok_acum = 0
+        prompt_ms_acum = 0.0
+        eval_tok_acum = 0
+        eval_ms_acum = 0.0
+        tokens_acum = 0
+        latencia_acum = 0
+
+        chaves_obrigatorias = tuple(
+            str(k) for k in (json_schema.get("required") or ()) if str(k).strip()
+        )
+
+        for tentativa_parse in range(2):
+            restante_tent = max(1.0, prazo_chamada - time.monotonic())
+            msgs_envio = list(msgs_norm)
+            opts_tent = dict(opts_extra)
+            if tentativa_parse == 1:
+                if "num_predict" in opts_tent:
+                    opts_tent["num_predict"] = min(1024, max(int(opts_tent["num_predict"]) + 200, int(opts_tent["num_predict"] * 1.4)))
+                msgs_envio.append({"role": "assistant", "content": ultimo_raw[:600]})
+                msgs_envio.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Sua saída anterior foi truncada ou não continha todas as chaves obrigatórias "
+                            f"({list(chaves_obrigatorias)}). Responda EXCLUSIVAMENTE um único objeto JSON COMPACTO "
+                            "(1 linha, sem indentação, sem markdown) contendo todas as chaves obrigatórias."
+                        ),
+                    }
+                )
+            payload = self._construir_payload_chat(
+                messages=msgs_envio,
+                stream=usar_stream,
+                fmt=fmt_ativo,
+                options_extra=opts_tent,
+                modelo_override=modelo_eff,
+                think_override=bool(think),
+            )
+            dados, tokens, latencia, erro = self._executar_requisicao_threaded(
+                payload,
+                restante_tent,
+                callback_progresso=callback_progresso,
+                tentativas_override=tent_http,
+            )
+            # Fallback controlado apenas se o endpoint rejeitou objeto JSON Schema com HTTP 400
+            if (erro or not dados) and usou_schema and erro and "HTTP 400" in str(erro):
+                usou_schema = False
+                fmt_ativo = "json"
+                restante_fb = max(1.0, prazo_chamada - time.monotonic())
+                payload_fb = self._construir_payload_chat(
+                    messages=msgs_envio,
+                    stream=usar_stream,
+                    fmt="json",
+                    options_extra=opts_tent,
+                    modelo_override=modelo_eff,
+                    think_override=bool(think),
+                )
+                dados, tokens, latencia, erro = self._executar_requisicao_threaded(
+                    payload_fb,
+                    restante_fb,
+                    callback_progresso=callback_progresso,
+                    tentativas_override=tent_http,
+                )
+
+            if erro or not dados:
+                erro_str = str(erro or "Resposta HTTP vazia do Ollama")
+                self._auditar_em_sqlite(tipo_auditoria, ctx_hash, erro_str, -1.0, 0, latencia)
+                raise RuntimeError(
+                    f"Falha HTTP/CB em chamar_chat_schema ({self.endpoint_url}, modelo={modelo_eff}): {erro_str}"
+                )
+
+            # Extrai telemetria nativa do Ollama (prefill vs. geração) diretamente da resposta
+            load_ms_acum += float(dados.get("load_duration", 0) or 0) / 1e6
+            prompt_tok_acum += int(dados.get("prompt_eval_count", 0) or 0)
+            cached_tok_acum += int(dados.get("prompt_eval_cached_count", 0) or 0)
+            prompt_ms_acum += float(dados.get("prompt_eval_duration", 0) or 0) / 1e6
+            eval_tok_acum += int(dados.get("eval_count", 0) or 0)
+            eval_ms_acum += float(dados.get("eval_duration", 0) or 0) / 1e6
+            tokens_acum += int(tokens or 0)
+            latencia_acum += int(latencia or 0)
+
+            conteudo_raw = str(dados.get("message", {}).get("content", "") or "").strip()
+            ultimo_raw = conteudo_raw
+            parsed: Optional[Dict[str, Any]] = None
+            try:
+                obj_direto = json.loads(conteudo_raw)
+                if isinstance(obj_direto, dict):
+                    parsed = obj_direto
+            except ValueError:
+                parsed = None
+            if parsed is None:
+                # Extrai apenas objeto raiz completo (primeiro '{' ao último '}'), jamais sub-objeto interno truncado
+                i_ini = conteudo_raw.find("{")
+                i_fim = conteudo_raw.rfind("}")
+                if i_ini != -1 and i_fim > i_ini:
+                    try:
+                        obj_raiz = json.loads(conteudo_raw[i_ini : i_fim + 1])
+                        if isinstance(obj_raiz, dict):
+                            parsed = obj_raiz
+                    except ValueError:
+                        parsed = None
+            if parsed is not None and chaves_obrigatorias:
+                faltantes = [k for k in chaves_obrigatorias if k not in parsed]
+                if faltantes:
+                    logger.debug(
+                        "[OLLAMA-SCHEMA] Resposta JSON raiz sem chaves obrigatórias %s (tentativa %d).",
+                        faltantes,
+                        tentativa_parse + 1,
+                    )
+                    parsed = None
+            if parsed is not None:
+                self._auditar_em_sqlite(
+                    tipo_auditoria, ctx_hash, conteudo_raw[:4096], 0.92, tokens_acum, latencia_acum
+                )
+                tok_s_agg = (
+                    round(eval_tok_acum / (eval_ms_acum / 1000.0), 2)
+                    if eval_ms_acum > 0.0
+                    else 0.0
+                )
+                return {
+                    "dados": parsed,
+                    "modelo": modelo_eff,
+                    "constrained_decoding_schema": usou_schema,
+                    "tokens": int(tokens_acum),
+                    "latencia_ms": int(latencia_acum),
+                    "load_ms": round(load_ms_acum, 2),
+                    "prompt_tokens": int(prompt_tok_acum),
+                    "cached_tokens": int(cached_tok_acum),
+                    "prompt_eval_ms": round(prompt_ms_acum, 2),
+                    "eval_tokens": int(eval_tok_acum),
+                    "eval_ms": round(eval_ms_acum, 2),
+                    "tokens_por_segundo": tok_s_agg,
+                    "num_ctx": int(opts_tent.get("num_ctx", self.num_ctx or 0)),
+                    "raw": conteudo_raw,
+                }
+
+        self._auditar_em_sqlite(tipo_auditoria, ctx_hash, ultimo_raw[:4096], -1.0, 0, 0)
+        raise RuntimeError(
+            f"JSON estruturado inválido retornado por '{modelo_eff}' após 1 tentativa de reparo: {ultimo_raw[:200]!r}"
         )
 
     def responder_consulta_natural(

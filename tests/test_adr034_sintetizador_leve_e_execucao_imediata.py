@@ -225,7 +225,9 @@ class TestADR034SintetizadorLeveEExecucaoImediata(unittest.TestCase):
             self.assertEqual(len(srv_oll.chat_payloads), 1)
             pay = srv_oll.chat_payloads[0]
             self.assertEqual(pay["model"], "qwen2.5-coder:3b")
-            self.assertEqual(pay["format"], "json")
+            # Onda 2: Constrained Decoding nativo via JSON Schema (Geng et al., 2025)
+            self.assertIsInstance(pay["format"], dict)
+            self.assertIn("sondas", pay["format"].get("properties", {}))
             self.assertEqual(pay["keep_alive"], "10m")
             self.assertEqual(pay["options"]["temperature"], 0.1)
             self.assertEqual(pay["options"]["num_predict"], 450)

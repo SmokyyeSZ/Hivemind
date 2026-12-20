@@ -467,6 +467,22 @@ def _cmd_vigilia(args: argparse.Namespace) -> int:
                 intervalo_s=intervalo,
             )
             snap = sent.ciclo_unico(ativo_daemon=False)
+            sem_cortex = bool(getattr(args, "sem_cortex", False))
+            cortex_db_arg = getattr(args, "cortex_db", None)
+            # Sincroniza estigmergia em hivemind_cortex.db (somente se --cortex-db explícito ou snapshot padrão)
+            deve_sinc = (not sem_cortex) and (cortex_db_arg is not None or estado_path is None)
+            if deve_sinc:
+                try:
+                    from Core.memoria_coletiva import MemoriaColetiva
+
+                    with MemoriaColetiva(cortex_db_path=cortex_db_arg) as mem_vg:
+                        res_sync = mem_vg.sincronizar_estigmergia_vigilia(
+                            estado_path=sent.estado_path,
+                            forcar=True,
+                        )
+                    snap["estigmergia_sync"] = res_sync
+                except Exception as exc_sync:
+                    snap["estigmergia_sync"] = {"sincronizado": False, "motivo": str(exc_sync)[:120]}
             if usar_json:
                 _emitir_saida(snap, usar_json=True)
             else:
@@ -548,6 +564,311 @@ def _cmd_vigilia(args: argparse.Namespace) -> int:
     except (OSError, ValueError, _subp_vig.SubprocessError) as exc:
         return _emitir_erro_estruturado(
             f"vigilia:{acao}", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
+        )
+
+
+def _cmd_estudar(args: argparse.Namespace) -> int:
+    from Core.biblioteca_estudo import MotorEstudoBiblioteca
+    from Core.memoria_coletiva import MemoriaColetiva
+
+    acao = str(args.acao_estudar)
+    usar_json = bool(getattr(args, "json", False))
+    cortex_db = getattr(args, "cortex_db", None)
+    biblioteca_dir = getattr(args, "dir_biblioteca", None)
+    allowlist_path = getattr(args, "allowlist", None)
+
+    try:
+        with MemoriaColetiva(cortex_db) as mem:
+            motor = MotorEstudoBiblioteca(
+                mem,
+                diretorio_biblioteca=biblioteca_dir,
+                allowlist_path=allowlist_path,
+            )
+
+            if acao == "ferramentas":
+                ferrs = list(getattr(args, "ferramentas", None) or ())
+                sem_leg = bool(getattr(args, "sem_db_legado", False))
+                db_leg = None if sem_leg else str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+                res = motor.estudar_ferramentas_sistema(
+                    ferramentas=ferrs or None,
+                    db_legado_path=db_leg,
+                    atualizar_tool_registry=(not sem_leg),
+                    timeout_help_s=float(getattr(args, "timeout_help", 3.0) or 3.0),
+                )
+                if usar_json:
+                    _emitir_saida(res, usar_json=True)
+                else:
+                    _emitir_saida(
+                        f"[ESTUDAR-FERRAMENTAS] processadas={res['ferramentas_processadas']} "
+                        f"man={res['manpages_indexadas']} help={res['helps_indexados']} "
+                        f"cards={res['cards_semanticos_atualizados']} chunks={res['total_chunks']} "
+                        f"tool_registry_atualizado={res['tool_registry_atualizado']} "
+                        f"({res['duracao_ms']:.1f}ms)",
+                        usar_json=False,
+                    )
+                    for item in res["detalhes"][:20]:
+                        _emitir_saida(
+                            f"  - {item['ferramenta']}: man={item['man_indexado']} "
+                            f"help={item['help_indexado']} flags={item['flags_descobertas']} "
+                            f"chunks={item['chunks_adicionados']}",
+                            usar_json=False,
+                        )
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            if acao == "biblioteca":
+                res = motor.indexar_biblioteca_local(
+                    diretorio=biblioteca_dir,
+                    forcar_reindexacao=bool(getattr(args, "forcar", False)),
+                )
+                if usar_json:
+                    _emitir_saida(res, usar_json=True)
+                else:
+                    _emitir_saida(
+                        f"[ESTUDAR-BIBLIOTECA] dir={res['diretorio']} "
+                        f"encontrados={res['arquivos_encontrados']} "
+                        f"indexados={res['arquivos_indexados']} "
+                        f"inalterados={res['arquivos_inalterados']} "
+                        f"chunks={res['total_chunks']} erros={len(res['erros'])} "
+                        f"({res['duracao_ms']:.1f}ms)",
+                        usar_json=False,
+                    )
+                    for err_i in res["erros"][:10]:
+                        _emitir_saida(f"  [ERRO] {err_i}", usar_json=False)
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            if acao == "url":
+                url_alvo = str(getattr(args, "url", "") or "").strip()
+                res = motor.estudar_url_confiavel(
+                    url_alvo,
+                    destilar_llm=bool(getattr(args, "destilar", False)),
+                    ollama_endpoint=str(getattr(args, "endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434"),
+                    modelo=getattr(args, "modelo", None),
+                    dual_model=bool(getattr(args, "dual_model", False)),
+                )
+                if usar_json:
+                    _emitir_saida(res, usar_json=True)
+                else:
+                    if not res.get("ok"):
+                        _emitir_saida(f"[ESTUDAR-URL] BLOQUEADO/FALHA: {res.get('erro')}", usar_json=False, erro=True)
+                    else:
+                        idx_r = res.get("indexacao") or {}
+                        _emitir_saida(
+                            f"[ESTUDAR-URL] OK url={res['url']} dominio={res['dominio']} "
+                            f"chunks={idx_r.get('chunks_indexados', 0)} "
+                            f"injecoes_neutralizadas={res.get('padroes_injecao_neutralizados', 0)} "
+                            f"({res['duracao_ms']:.1f}ms)",
+                            usar_json=False,
+                        )
+                return int(CodigoSaidaCLI.SUCESSO) if res.get("ok") else int(CodigoSaidaCLI.ERRO_OPERACIONAL)
+
+            if acao == "buscar":
+                consulta_txt = " ".join(getattr(args, "consulta", None) or ()).strip()
+                if not consulta_txt:
+                    return _emitir_erro_estruturado(
+                        "estudar:buscar", "Consulta vazia.", usar_json, CodigoSaidaCLI.ERRO_USO
+                    )
+                res_q = mem.buscar_hibrido(
+                    consulta_txt,
+                    camadas=("biblioteca", "semantica"),
+                    dominio=getattr(args, "dominio", None),
+                    limite=int(getattr(args, "limite", 8) or 8),
+                )
+                payload_q = res_q.to_dict()
+                if usar_json:
+                    _emitir_saida(payload_q, usar_json=True)
+                else:
+                    cr = payload_q["avaliacao_crag"]
+                    _emitir_saida(
+                        f"[ESTUDAR-BUSCAR] consulta={consulta_txt!r} crag={cr['estado']} "
+                        f"conf={cr['confianca']:.2f} acao={cr['acao_recomendada']} "
+                        f"retornados={payload_q['total_retornados']}/{payload_q['total_candidatos_fts']} "
+                        f"({payload_q['duracao_ms']:.1f}ms)",
+                        usar_json=False,
+                    )
+                    for i, h in enumerate(payload_q["resultados"], start=1):
+                        trecho = str(h["conteudo"]).replace("\n", " ")[:150]
+                        _emitir_saida(
+                            f"  {i}. [{h['camada']}] rrf={h['score_rrf']:.5f} bm25={h['bm25_raw']:.3f} "
+                            f"cov={h['cobertura_lexical']:.2f} {h['prefixo_contextual']} :: {trecho}",
+                            usar_json=False,
+                        )
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            if acao == "tema":
+                tema_txt = " ".join(getattr(args, "consulta", None) or ()).strip()
+                if not tema_txt:
+                    return _emitir_erro_estruturado(
+                        "estudar:tema", "Tema vazio.", usar_json, CodigoSaidaCLI.ERRO_USO
+                    )
+                res_t = motor.estudar_tema(
+                    tema_txt,
+                    dominio=getattr(args, "dominio", None),
+                    limite=int(getattr(args, "limite", 8) or 8),
+                    destilar_llm=bool(getattr(args, "destilar", False)),
+                    ollama_endpoint=str(getattr(args, "endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434"),
+                    modelo=getattr(args, "modelo", None),
+                    dual_model=bool(getattr(args, "dual_model", False)),
+                    timeout_llm_s=float(getattr(args, "timeout", 90.0) or 90.0),
+                )
+                if usar_json:
+                    _emitir_saida(res_t, usar_json=True)
+                else:
+                    cr = res_t["avaliacao_crag"]
+                    _emitir_saida(
+                        f"[ESTUDAR-TEMA] tema={tema_txt!r} crag={cr['estado']} "
+                        f"conf={cr['confianca']:.2f} acao={cr['acao_recomendada']} "
+                        f"blocos_llm={len(res_t['blocos_contexto_llm'])} ({res_t['duracao_ms']:.1f}ms)",
+                        usar_json=False,
+                    )
+                    dest = res_t.get("destilacao_llm")
+                    if isinstance(dest, dict):
+                        if dest.get("ok") and res_t.get("card_salvo"):
+                            cs = res_t["card_salvo"]
+                            _emitir_saida(
+                                f"  [CARD-SALVO] id={cs['card_id']} modelo={dest.get('modelo')} "
+                                f"schema={dest.get('constrained_decoding_schema')} "
+                                f"lat={dest.get('latencia_ms')}ms | {cs['titulo']}",
+                                usar_json=False,
+                            )
+                        else:
+                            _emitir_saida(f"  [DESTILACAO-FALHA] {dest.get('erro')}", usar_json=False, erro=True)
+                dest_r = res_t.get("destilacao_llm")
+                if isinstance(dest_r, dict) and not dest_r.get("ok"):
+                    return int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA)
+                return int(CodigoSaidaCLI.SUCESSO)
+
+        return _emitir_erro_estruturado(
+            "estudar", f"Ação estudar desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    except (FileNotFoundError, OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
+        return _emitir_erro_estruturado(
+            f"estudar:{acao}", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
+        )
+
+
+def _cmd_memoria(args: argparse.Namespace) -> int:
+    from Core.memoria_coletiva import CAMADAS_VALIDAS, MemoriaColetiva
+
+    acao = str(args.acao_memoria)
+    usar_json = bool(getattr(args, "json", False))
+    cortex_db = getattr(args, "cortex_db", None)
+
+    try:
+        if acao == "status":
+            stats = MemoriaColetiva.obter_estatisticas_ro(cortex_db)
+            if usar_json:
+                _emitir_saida(stats, usar_json=True)
+            else:
+                cnt = stats["contagens"]
+                _emitir_saida(
+                    f"[MEMORIA-STATUS] db={stats['cortex_db_path']} (ro)\n"
+                    f"  semantica={cnt['memoria_semantica']} | episodica={cnt['memoria_episodica']} "
+                    f"(contraste_expel={stats['episodios_com_contraste_expel']}) | "
+                    f"skills_voyager={cnt['memoria_skills_voyager']} (verificadas={stats['skills_verificadas']}) | "
+                    f"estigmergia={cnt['estigmergia_sinais']}\n"
+                    f"  biblioteca_docs={cnt['biblioteca_documentos']} | chunks={cnt['biblioteca_chunks']} | "
+                    f"fts5={','.join(stats['indices_fts5'])}",
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        with MemoriaColetiva(cortex_db) as mem:
+            if acao == "hidratar":
+                db_leg = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+                res_h = mem.hidratar_do_banco_legado(db_leg)
+                if usar_json:
+                    _emitir_saida(res_h, usar_json=True)
+                else:
+                    _emitir_saida(
+                        f"[MEMORIA-HIDRATAR] legado={res_h['db_legado_path']} -> cortex={res_h['cortex_db_path']}\n"
+                        f"  dossies={res_h['dossies_lidos']} missoes={res_h['missoes_lidas']} "
+                        f"tool_learn={res_h['tool_learn_lidos']} -> "
+                        f"episodios_novos={res_h['episodios_inseridos']} "
+                        f"(duplicados={res_h['episodios_duplicados_ignorados']}) | "
+                        f"skills={res_h['skills_importadas']} | "
+                        f"helps_idx={res_h['ferramentas_help_indexadas']} ({res_h['duracao_ms']:.1f}ms)",
+                        usar_json=False,
+                    )
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            if acao == "buscar":
+                consulta_txt = " ".join(getattr(args, "consulta", None) or ()).strip()
+                if not consulta_txt:
+                    return _emitir_erro_estruturado(
+                        "memoria:buscar", "Consulta vazia.", usar_json, CodigoSaidaCLI.ERRO_USO
+                    )
+                cam_arg = str(getattr(args, "camada", "todas") or "todas").strip().lower()
+                camadas = CAMADAS_VALIDAS if cam_arg == "todas" else (cam_arg,)
+                res_b = mem.buscar_hibrido(
+                    consulta_txt,
+                    camadas=camadas,
+                    dominio=getattr(args, "dominio", None),
+                    limite=int(getattr(args, "limite", 8) or 8),
+                )
+                payload_b = res_b.to_dict()
+                if usar_json:
+                    _emitir_saida(payload_b, usar_json=True)
+                else:
+                    cr = payload_b["avaliacao_crag"]
+                    _emitir_saida(
+                        f"[MEMORIA-BUSCAR] consulta={consulta_txt!r} camadas={','.join(camadas)} "
+                        f"crag={cr['estado']} conf={cr['confianca']:.2f} acao={cr['acao_recomendada']} "
+                        f"({payload_b['duracao_ms']:.1f}ms)",
+                        usar_json=False,
+                    )
+                    for i, h in enumerate(payload_b["resultados"], start=1):
+                        trecho = str(h["conteudo"]).replace("\n", " ")[:150]
+                        _emitir_saida(
+                            f"  {i}. [{h['camada']}] rrf={h['score_rrf']:.5f} wilson={h['wilson_lower_bound']:.3f} "
+                            f"rec={h['recencia']:.3f} bm25={h['bm25_raw']:.3f} {h['prefixo_contextual']} :: {trecho}",
+                            usar_json=False,
+                        )
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            if acao == "skills":
+                sks = mem.listar_skills_voyager(
+                    dominio=getattr(args, "dominio", None),
+                    apenas_verificadas=bool(getattr(args, "apenas_verificadas", False)),
+                    limite=int(getattr(args, "limite", 30) or 30),
+                )
+                payload_s = {"total": len(sks), "skills": [s.to_dict() for s in sks]}
+                if usar_json:
+                    _emitir_saida(payload_s, usar_json=True)
+                else:
+                    _emitir_saida(f"[MEMORIA-SKILLS] Total={len(sks)}", usar_json=False)
+                    for s in sks:
+                        _emitir_saida(
+                            f"  - {s.nome} [{s.dominio}] verif={s.verificada_em_campo} "
+                            f"wilson={s.wilson_lower_bound:.4f} ({s.sucessos}/{s.usos}) :: {s.descricao[:100]}",
+                            usar_json=False,
+                        )
+                return int(CodigoSaidaCLI.SUCESSO)
+
+            if acao == "sinais":
+                sns = mem.ler_sinais_estigmergia(
+                    escopo=getattr(args, "escopo", None),
+                    categoria=getattr(args, "categoria", None),
+                    limite=int(getattr(args, "limite", 30) or 30),
+                )
+                payload_sn = {"total": len(sns), "sinais": [s.to_dict() for s in sns]}
+                if usar_json:
+                    _emitir_saida(payload_sn, usar_json=True)
+                else:
+                    _emitir_saida(f"[MEMORIA-SINAIS] Total={len(sns)}", usar_json=False)
+                    for s in sns:
+                        _emitir_saida(
+                            f"  - [{s.escopo}|{s.categoria}] {s.chave} "
+                            f"tau={s.intensidade_efetiva:.3f}/{s.intensidade_base:.2f} emissor={s.emissor}",
+                            usar_json=False,
+                        )
+                return int(CodigoSaidaCLI.SUCESSO)
+
+        return _emitir_erro_estruturado(
+            "memoria", f"Ação memoria desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+    except (FileNotFoundError, OSError, ValueError, sqlite3.Error) as exc:
+        return _emitir_erro_estruturado(
+            f"memoria:{acao}", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
         )
 
 
@@ -4169,6 +4490,8 @@ def _cmd_missao(args: argparse.Namespace) -> int:
                 ollama_endpoint=getattr(args, "endpoint", None),
                 modelo=str(getattr(args, "modelo", "") or ""),
                 timeout_llm_s=getattr(args, "timeout", None),
+                cortex_db_path=getattr(args, "cortex_db", None),
+                dual_model=bool(getattr(args, "dual_model", False)),
                 ssh_configs_por_alvo=ssh_map,
                 habilitar_ooda_llm=(not bool(getattr(args, "sem_ooda_llm", False))),
                 habilitar_sintetizador=(not bool(getattr(args, "sem_sintetizador", False))),
@@ -4246,6 +4569,179 @@ def _cmd_missao(args: argparse.Namespace) -> int:
         )
 
 
+def _cmd_genoma(args: argparse.Namespace) -> int:
+    """Inspeciona linhagens evolutivas de `GenomaOperacionalSpore` em `hivemind_cortex.db` (Onda 3)."""
+    from Core.memoria_coletiva import MemoriaColetiva
+
+    acao = str(getattr(args, "acao_genoma", "linhagens") or "linhagens").strip().lower()
+    usar_json = bool(getattr(args, "json", False))
+    cortex_db = getattr(args, "cortex_db", None)
+    nicho = getattr(args, "nicho", None)
+    limite = max(1, int(getattr(args, "limite", 24) or 24))
+
+    try:
+        with MemoriaColetiva(cortex_db_path=cortex_db) as mem:
+            if acao == "linhagens":
+                linhagens = mem.listar_linhagens_genoma(
+                    dominio_nicho=nicho,
+                    apenas_ativas=True,
+                    limite=limite,
+                )
+                payload = {
+                    "ok": True,
+                    "cortex_db": str(mem.cortex_db_path),
+                    "nicho": nicho,
+                    "total": len(linhagens),
+                    "linhagens": linhagens,
+                }
+                if usar_json:
+                    _emitir_saida(payload, usar_json=True)
+                else:
+                    linhas = [
+                        f"[GENOMA-LINHAGENS] total={len(linhagens)} | cortex={mem.cortex_db_path}"
+                    ]
+                    for g in linhagens:
+                        anti = g.get("anticorpos_flags_banidas") or {}
+                        anti_n = sum(len(v) for v in anti.values()) if isinstance(anti, dict) else 0
+                        linhas.append(
+                            f"  - {g.get('genoma_id')} | lin={g.get('linhagem_id')} g={g.get('geracao')} "
+                            f"nicho={g.get('dominio_nicho')} usos={g.get('usos_linhagem')} "
+                            f"suc={g.get('sucessos_epistemicos')} W_LB={float(g.get('fitness_wilson', 0.0)):.4f} "
+                            f"W_UB={float(g.get('score_selecao_ucb_wilson', 1.0)):.4f} "
+                            f"ruido={float(g.get('ruido_medio', 0.0)):.3f} opsec={g.get('perfil_opsec')} "
+                            f"anticorpos={anti_n}"
+                        )
+                    _emitir_saida("\n".join(linhas), usar_json=False)
+                return int(CodigoSaidaCLI.SUCESSO)
+        return int(CodigoSaidaCLI.ERRO_USO)
+    except (ValueError, RuntimeError, sqlite3.Error, OSError) as exc:
+        return _emitir_erro_estruturado(
+            f"genoma:{acao}",
+            str(exc),
+            usar_json,
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+        )
+
+
+def _cmd_conselho(args: argparse.Namespace) -> int:
+    """Deliberação hierárquica Nível 0 (MotherMind) + Nível 1 (Yuki/Nythral/Murphy — Onda 2)."""
+    from Core.conselho_tenentes import ErroConselhoLLMIndisponivel
+    from Core.mother_mind import MotherMindSoberana
+    from Core.policy_engine import PolicyEngine
+    from Core.servicos_missao import _resolver_cortex_db_para_missao, parsear_endpoint_ollama_loopback
+    from Core.sqlite_gateway import GerenciadorSQLiteWAL
+
+    acao = str(getattr(args, "acao_conselho", "") or "").strip()
+    usar_json = bool(getattr(args, "json", False))
+    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db").strip()
+
+    if acao != "deliberar":
+        return _emitir_erro_estruturado(
+            "conselho", f"Ação conselho desconhecida: {acao!r}.", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+
+    objetivo = " ".join(str(x) for x in (getattr(args, "objetivo", ()) or ())).strip()
+    if not objetivo:
+        return _emitir_erro_estruturado(
+            "conselho:deliberar",
+            "Informe o objetivo técnico para deliberação.",
+            usar_json,
+            CodigoSaidaCLI.ERRO_USO,
+        )
+
+    try:
+        host_ol, porta_ol = parsear_endpoint_ollama_loopback(getattr(args, "endpoint", None))
+        endpoint_eff = f"http://{host_ol}:{porta_ol}"
+        portas = _parsear_csv_portas(getattr(args, "portas", None))
+        servicos = _parsear_csv_textos(getattr(args, "servicos", None))
+        alvo = str(getattr(args, "alvo", "") or "").strip()
+        postura = str(getattr(args, "postura", "RED") or "RED").strip().upper()
+        timeout_s = float(getattr(args, "timeout", 360.0) or 360.0)
+        if timeout_s <= 0.0:
+            raise ValueError("--timeout deve ser maior que zero.")
+    except ValueError as exc:
+        return _emitir_erro_estruturado(
+            "conselho:deliberar", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO
+        )
+
+    cortex_eff = _resolver_cortex_db_para_missao(db_path, getattr(args, "cortex_db", None))
+    gw = GerenciadorSQLiteWAL(db_path)
+    try:
+        pe = PolicyEngine(gw)
+        with MotherMindSoberana(
+            db_gateway=gw,
+            policy_engine=pe,
+            cortex_db_path=cortex_eff,
+            ollama_endpoint=endpoint_eff,
+            modelo=getattr(args, "modelo", None),
+            dual_model=bool(getattr(args, "dual_model", False)),
+            timeout_padrao_s=timeout_s,
+        ) as mm:
+            dec = mm.deliberar_objetivo(
+                objetivo,
+                alvo=alvo,
+                portas=portas,
+                postura=postura,
+                servicos_observados=servicos,
+                permitir_estudo_crag=not bool(getattr(args, "sem_estudo_crag", False)),
+                destilar_estudo_llm=bool(getattr(args, "destilar_estudo", False)),
+                forcar_conselho_completo=bool(getattr(args, "forcar_completo", False)),
+                timeout_total_s=timeout_s,
+            )
+            dados = dec.to_dict()
+            dados["ok"] = True
+            dados["db_path"] = os.path.abspath(db_path)
+            dados["cortex_db_path"] = os.path.abspath(str(cortex_eff)) if cortex_eff != ":memory:" else ":memory:"
+            if usar_json:
+                _emitir_saida(dados, usar_json=True)
+            else:
+                cons_d = dados.get("conselho") or {}
+                linhas = [
+                    "=== DELIBERACAO HIERARQUICA (MOTHERMIND + CONSELHO DOS 3 TENENTES) ===",
+                    f"Decisao      : {dados['decisao']} | Modo Conselho: {cons_d.get('modo_deliberacao', '-')} | CRAG: {(dados.get('avaliacao_crag') or {}).get('estado', '-')}",
+                    f"Modelo L0/L1 : {dados['modelo_mothermind']} / {cons_d.get('modelo_tenentes', '-')} | ConstrainedSchema: {dados['constrained_decoding_schema']}",
+                    f"Latencia     : total={dados['latencia_total_ms']}ms | conselho={cons_d.get('latencia_total_ms', 0)}ms | arbitragem={dados['latencia_arbitragem_ms']}ms",
+                    f"Prefill/Eval : prefill={dados.get('prompt_eval_total_ms', 0.0)}ms | eval={dados.get('eval_total_ms', 0.0)}ms | tok/s={dados.get('tokens_por_segundo_medio', 0.0)} | prompt_arb={dados.get('prompt_chars_arbitragem', 0)} chars",
+                    f"Tokens / RSS : tokens={dados['tokens_totais']} | rss={dados['rss_mb']} MiB",
+                    f"Racional     : {dados['racional']}",
+                    f"Acoes ({len(dados['acoes_aprovadas'])})  :",
+                ]
+                mp_d = cons_d.get("parecer_murphy") or {}
+                pol_map = mp_d.get("decisoes_policy_por_hipotese") or {}
+                neg_pol = [
+                    f"{hid}({info.get('ferramenta')}@{info.get('alvo')}:{info.get('porta')}={info.get('motivo')})"
+                    for hid, info in pol_map.items()
+                    if isinstance(info, dict) and info.get("permitido") is False
+                ]
+                if neg_pol:
+                    linhas.insert(-1, f"PolicyEngine : NEGADO em {', '.join(neg_pol)}")
+                for ac in dados["acoes_aprovadas"]:
+                    args_ac = ac.get("argumentos") or ac.get("args") or ()
+                    linhas.append(
+                        f"  - [{ac.get('hipotese_id')}] {ac.get('ferramenta')} {' '.join(str(x) for x in args_ac)} "
+                        f"| status={ac.get('status_verificacao')} | opsec={ac.get('perfil_opsec')} delay={ac.get('delay_s')}s"
+                    )
+                if dados.get("conflitos_arbitrados"):
+                    linhas.append(f"Conflitos ({len(dados['conflitos_arbitrados'])}):")
+                    for cf in dados["conflitos_arbitrados"]:
+                        linhas.append(f"  - {cf.get('tenentes')}: {cf.get('divergencia')} -> {cf.get('resolucao')}")
+                _emitir_saida("\n".join(linhas), usar_json=False)
+            return int(CodigoSaidaCLI.SUCESSO)
+    except ErroConselhoLLMIndisponivel as exc:
+        return _emitir_erro_estruturado(
+            "conselho:deliberar",
+            str(exc),
+            usar_json,
+            CodigoSaidaCLI.FALHA_INFRA_EXTERNA,
+            db_path=db_path,
+        )
+    except (ValueError, RuntimeError, sqlite3.Error, OSError) as exc:
+        cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
+        return _emitir_erro_estruturado("conselho:deliberar", str(exc), usar_json, cod, db_path=db_path)
+    finally:
+        gw.fechar()
+
+
 def construir_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI oficial do HIVEMIND ACM v1.1."""
     parser = argparse.ArgumentParser(
@@ -4306,6 +4802,9 @@ def construir_parser() -> argparse.ArgumentParser:
         p_va.add_argument("--log-path", dest="log_path", default=argparse.SUPPRESS)
         p_va.add_argument("--pid-path", dest="pid_path", default=argparse.SUPPRESS)
         p_va.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if nm_vg == "ciclo":
+            p_va.add_argument("--cortex-db", dest="cortex_db", default=None, help="Banco hivemind_cortex.db para sincronizar estigmergia.")
+            p_va.add_argument("--sem-cortex", dest="sem_cortex", action="store_true", default=False, help="Não sincroniza sinais ambientais para hivemind_cortex.db.")
         if nm_vg in ("ciclo", "start", "instalar-systemd"):
             p_va.add_argument("--intervalo", type=float, default=5.0, help="Intervalo entre varreduras em segundos (padrão: 5.0).")
         if nm_vg == "start":
@@ -4313,6 +4812,98 @@ def construir_parser() -> argparse.ArgumentParser:
             p_va.add_argument("--max-ciclos", dest="max_ciclos", type=int, default=None, help="Encerra após N ciclos no modo foreground.")
         if nm_vg == "instalar-systemd":
             p_va.add_argument("--unit-dir", dest="unit_dir", default=None, help="Diretório alternativo para gravar a unit systemd --user.")
+
+    p_est = sub.add_parser(
+        "estudar",
+        help="Motor de Estudo contextualizado FTS5/CRAG (`ferramentas`, `biblioteca`, `url`, `tema`, `buscar`).",
+    )
+    p_est.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho do banco isolado hivemind_cortex.db.")
+    p_est.add_argument("--dir", dest="dir_biblioteca", default=None, help="Diretório local de livros/notas (padrão: biblioteca/).")
+    p_est.add_argument("--allowlist", dest="allowlist", default=None, help="Caminho para fontes_confiaveis.json.")
+    p_est.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub_est = p_est.add_subparsers(dest="acao_estudar", required=True)
+
+    p_est_f = sub_est.add_parser("ferramentas", help="Indexa manpages (/usr/share/man) e --help real das ferramentas CLI.")
+    p_est_f.add_argument("ferramentas", nargs="*", help="Nomes específicos de ferramentas (omita para todas instaladas).")
+    p_est_f.add_argument("--db", default="hivemind.db", help="Banco legado para atualizar apenas tool_registry.")
+    p_est_f.add_argument("--sem-db-legado", dest="sem_db_legado", action="store_true", help="Indexa apenas em hivemind_cortex.db sem tocar em hivemind.db.")
+    p_est_f.add_argument("--timeout-help", dest="timeout_help", type=float, default=3.0, help="Timeout por --help em segundos.")
+    p_est_f.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_est_f.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_est_b = sub_est.add_parser("biblioteca", help="Indexa arquivos reais (.pdf, .md, .txt, .rst, .json) em biblioteca/.")
+    p_est_b.add_argument("--dir", dest="dir_biblioteca", default=argparse.SUPPRESS)
+    p_est_b.add_argument("--forcar", action="store_true", help="Força reindexação mesmo quando SHA-256 não mudou.")
+    p_est_b.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_est_b.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_est_u = sub_est.add_parser("url", help="Busca e indexa documentação técnica sob allowlist declarativa.")
+    p_est_u.add_argument("url", help="URL HTTPS de domínio homologado em biblioteca/fontes_confiaveis.json.")
+    p_est_u.add_argument("--allowlist", dest="allowlist", default=argparse.SUPPRESS)
+    p_est_u.add_argument("--destilar", action="store_true", help="Destila Card de Estudo via Ollama local (Constrained Decoding).")
+    p_est_u.add_argument("--endpoint", default="http://127.0.0.1:11434", help="Endpoint Ollama loopback.")
+    p_est_u.add_argument("--modelo", default=None, help="Modelo Ollama (padrão: qwen2.5-coder:3b; opção: qwen3:4b).")
+    p_est_u.add_argument("--dual-model", dest="dual_model", action="store_true", help="Ativa modo Dual-Model opcional.")
+    p_est_u.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_est_u.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_est_q = sub_est.add_parser("buscar", help="Busca Contextual BM25 + RRF (k=60) + CRAG sobre documentação e cards.")
+    p_est_q.add_argument("consulta", nargs="+", help="Termos técnicos de busca.")
+    p_est_q.add_argument("--dominio", default=None, help="Filtro opcional de domínio.")
+    p_est_q.add_argument("--limite", type=int, default=8, help="Máximo de resultados (padrão: 8).")
+    p_est_q.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_est_q.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_est_t = sub_est.add_parser("tema", help="Executa avaliação CRAG sobre um tema e opcionalmente destila Card via LLM.")
+    p_est_t.add_argument("consulta", nargs="+", help="Tema técnico a estudar.")
+    p_est_t.add_argument("--dominio", default=None, help="Filtro opcional de domínio.")
+    p_est_t.add_argument("--limite", type=int, default=8, help="Máximo de resultados recuperados.")
+    p_est_t.add_argument("--destilar", action="store_true", help="Destila Card via Ollama local (<= 4 chunks anti-Lost-in-the-Middle).")
+    p_est_t.add_argument("--endpoint", default="http://127.0.0.1:11434", help="Endpoint Ollama loopback.")
+    p_est_t.add_argument("--modelo", default=None, help="Modelo Ollama (padrão: qwen2.5-coder:3b; opção: qwen3:4b).")
+    p_est_t.add_argument("--dual-model", dest="dual_model", action="store_true", help="Ativa modo Dual-Model opcional.")
+    p_est_t.add_argument("--timeout", type=float, default=90.0, help="Timeout LLM em segundos (padrão: 90).")
+    p_est_t.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_est_t.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_mem = sub.add_parser(
+        "memoria",
+        help="Memória Coletiva CoALA isolada em hivemind_cortex.db (`status`, `hidratar`, `buscar`, `skills`, `sinais`).",
+    )
+    p_mem.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho do banco isolado hivemind_cortex.db.")
+    p_mem.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub_mem = p_mem.add_subparsers(dest="acao_memoria", required=True)
+
+    p_mem_st = sub_mem.add_parser("status", help="Exibe contagens e índices FTS5 de hivemind_cortex.db (?mode=ro).")
+    p_mem_st.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_mem_st.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_mem_hi = sub_mem.add_parser("hidratar", help="Hidrata hivemind_cortex.db de forma idempotente lendo hivemind.db (?mode=ro).")
+    p_mem_hi.add_argument("--db", default="hivemind.db", help="Banco legado hivemind.db para leitura ?mode=ro.")
+    p_mem_hi.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_mem_hi.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_mem_bu = sub_mem.add_parser("buscar", help="Busca híbrida RRF (k=60) + Wilson + Recência + CRAG na Memória Coletiva.")
+    p_mem_bu.add_argument("consulta", nargs="+", help="Termos técnicos de consulta.")
+    p_mem_bu.add_argument("--camada", default="todas", choices=("todas", "semantica", "episodica", "skills", "biblioteca"), help="Camada CoALA alvo.")
+    p_mem_bu.add_argument("--dominio", default=None, help="Filtro opcional de domínio/classe.")
+    p_mem_bu.add_argument("--limite", type=int, default=8, help="Máximo de resultados (padrão: 8).")
+    p_mem_bu.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_mem_bu.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_mem_sk = sub_mem.add_parser("skills", help="Lista skills Voyager ordenadas por Wilson Score Lower Bound.")
+    p_mem_sk.add_argument("--dominio", default=None, help="Filtro de domínio.")
+    p_mem_sk.add_argument("--apenas-verificadas", dest="apenas_verificadas", action="store_true", help="Exibe apenas skills verificadas em campo.")
+    p_mem_sk.add_argument("--limite", type=int, default=30, help="Limite de skills.")
+    p_mem_sk.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_mem_sk.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_mem_sn = sub_mem.add_parser("sinais", help="Lista feromônios ativos na estigmergia com evaporação exponencial.")
+    p_mem_sn.add_argument("--escopo", default=None, help="Filtro de escopo.")
+    p_mem_sn.add_argument("--categoria", default=None, help="Filtro de categoria.")
+    p_mem_sn.add_argument("--limite", type=int, default=30, help="Limite de sinais.")
+    p_mem_sn.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_mem_sn.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_meta = sub.add_parser("meta", help="Operações de catálogo, dataset e cura do Meta-Córtex.")
     p_meta.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
@@ -4655,6 +5246,8 @@ def construir_parser() -> argparse.ArgumentParser:
     p_m_ex.add_argument("--timeout", type=float, default=None, help="Timeout em segundos para chamadas LLM durante a execução.")
     p_m_ex.add_argument("--sem-ooda-llm", dest="sem_ooda_llm", action="store_true", default=False, help="Desativa ciclos adaptativos OODA via LLM (executa apenas o DAG aprovado + Tríade ML).")
     p_m_ex.add_argument("--sem-sintetizador", dest="sem_sintetizador", action="store_true", default=False, help="Desativa síntese de sondas via LLM (executa apenas catálogo declarativo).")
+    p_m_ex.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho alternativo do banco isolado hivemind_cortex.db.")
+    p_m_ex.add_argument("--dual-model", dest="dual_model", action="store_true", default=False, help="Opt-in: ativa Dual-Model (mothermind:latest L0 + qwen2.5-coder:3b L1).")
     _adicionar_flags_comuns_subparser(p_m_ex, False)
 
     p_m_rel = sub_missao.add_parser("relatorio", help="Exibe relatório consolidado, provas SHA-256 e bloqueios (?mode=ro).")
@@ -4670,6 +5263,44 @@ def construir_parser() -> argparse.ArgumentParser:
     p_m_ls.add_argument("--estado", default=None, help="Filtra por estado FSM (ex.: REVISAO_OPERADOR, CONCLUIDA).")
     p_m_ls.add_argument("--limite", type=int, default=50, help="Limite máximo de missões exibidas (padrão: 50).")
     _adicionar_flags_comuns_subparser(p_m_ls, False)
+
+    p_cons = sub.add_parser(
+        "conselho",
+        help="Deliberação cognitiva hierárquica Nível 0 (MotherMind) + Nível 1 (Yuki/Nythral/Murphy — Onda 2).",
+    )
+    _adicionar_flags_comuns_subparser(p_cons, True)
+    sub_cons = p_cons.add_subparsers(dest="acao_conselho", required=True)
+    p_cons_del = sub_cons.add_parser(
+        "deliberar",
+        help="Executa ciclo completo Percepção -> CRAG -> Conselho dos 3 Tenentes -> Arbitragem MotherMind.",
+    )
+    p_cons_del.add_argument("objetivo", nargs="+", help="Objetivo técnico em linguagem natural.")
+    p_cons_del.add_argument("--alvo", default="", help="Host/IP alvo autorizado (opcional).")
+    p_cons_del.add_argument("--portas", default=None, help="Portas TCP CSV observadas (ex.: 80,443,3000).")
+    p_cons_del.add_argument("--servicos", default=None, help="Serviços/protocolos CSV observados (ex.: http,redis,mqtt).")
+    p_cons_del.add_argument("--postura", default="RED", choices=("RED", "BLUE"), help="Postura operacional (padrão: RED).")
+    p_cons_del.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho do banco isolado hivemind_cortex.db.")
+    p_cons_del.add_argument("--endpoint", default="http://127.0.0.1:11434", help="Endpoint Ollama loopback.")
+    p_cons_del.add_argument("--modelo", default=None, help="Modelo Ollama (padrão Single-Model: qwen2.5-coder:3b; opção: qwen3:4b).")
+    p_cons_del.add_argument("--dual-model", dest="dual_model", action="store_true", default=False, help="Opt-in: Dual-Model (mothermind:latest L0 + 3b L1).")
+    p_cons_del.add_argument("--timeout", type=float, default=360.0, help="Orçamento total de timeout em segundos (padrão: 360.0).")
+    p_cons_del.add_argument("--sem-estudo-crag", dest="sem_estudo_crag", action="store_true", default=False, help="Desativa disparo automático de estudo local quando CRAG=INCORRECT.")
+    p_cons_del.add_argument("--destilar-estudo", dest="destilar_estudo", action="store_true", default=False, help="Destila Card via LLM se estudo sob demanda for acionado.")
+    p_cons_del.add_argument("--forcar-completo", dest="forcar_completo", action="store_true", default=False, help="Força consulta aos 3 Tenentes mesmo quando CRAG=CORRECT.")
+    _adicionar_flags_comuns_subparser(p_cons_del, False)
+
+    p_gen = sub.add_parser(
+        "genoma",
+        help="Auditoria das linhagens evolutivas de GenomaOperacionalSpore (Wilson LB/UB — Onda 3).",
+    )
+    p_gen.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho do banco isolado hivemind_cortex.db.")
+    p_gen.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
+    sub_gen = p_gen.add_subparsers(dest="acao_genoma", required=True)
+    p_gen_ls = sub_gen.add_parser("linhagens", help="Lista linhagens ativas ordenadas por Wilson Lower Bound (exibindo Wilson UB de seleção).")
+    p_gen_ls.add_argument("--nicho", default=None, help="Filtra por nicho operacional (ex.: aplicacao_web, rede_tcp, host_ssh).")
+    p_gen_ls.add_argument("--limite", type=int, default=24, help="Máximo de linhagens exibidas (padrão: 24).")
+    p_gen_ls.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_gen_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     return parser
 
@@ -4694,6 +5325,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "explicar": _cmd_explicar,
         "pedir": _cmd_pedir,
         "vigilia": _cmd_vigilia,
+        "estudar": _cmd_estudar,
+        "memoria": _cmd_memoria,
         "meta": _cmd_meta,
         "policy": _cmd_policy,
         "tool": _cmd_tool,
@@ -4701,6 +5334,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "db": _cmd_db,
         "dossie": _cmd_dossie,
         "missao": _cmd_missao,
+        "conselho": _cmd_conselho,
+        "genoma": _cmd_genoma,
         "host-lpe": _cmd_host_lpe,
         "ml": _cmd_ml,
         "cve": _cmd_cve,

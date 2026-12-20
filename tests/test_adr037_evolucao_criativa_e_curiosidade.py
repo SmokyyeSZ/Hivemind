@@ -282,9 +282,9 @@ class TestADR037EvolucaoCriativaECuriosidade(unittest.TestCase):
                 self.assertAlmostEqual(p_ms["r_beta"], round(2.0 / 3.0, 4), places=4)
                 self.assertGreater(p_ms["score_cand"], p1["score_cand"])
 
-                # `ml_nythral_receitas` permanece 100% intocada
+                # `ml_nythral_receitas` permanece 100% intocada e poda usa dominância de Wilson (Opção B — Onda 2)
                 self.assertEqual(len(ny.listar_receitas(apenas_ativas=False)), receitas_antes)
-                self.assertEqual(MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA, 3)
+                self.assertIsNone(MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA)
 
                 # Persistência em SQLite WAL sobrevive a reinicialização
                 ny_reload = MotorMLFerramentasNythral(db_gateway=gw)

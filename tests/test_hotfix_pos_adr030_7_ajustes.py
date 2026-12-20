@@ -479,31 +479,46 @@ class TestHotfixPosAdr030SeteAjustes(unittest.TestCase):
                         timeout_s=90.0,
                     )
 
+                # Sem teto fixo artificial de 3 receitas (Opção B — Onda 2): receitas novas com n=1
+                # permanecem ativas, mas receita consistentemente falha (n >= 5) é podada por dominância de Wilson
+                self.assertIsNone(MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA)
                 ativas_nmap = ny.listar_receitas("nmap", apenas_ativas=True)
                 autos_nmap = [r for r in ativas_nmap if r["origem"] != "seed"]
-                self.assertLessEqual(
-                    len(autos_nmap),
-                    MAX_RECEITAS_AUTO_ATIVAS_POR_FERRAMENTA,
-                    msg=f"Excesso de auto_* ativas: {[r['receita_id'] for r in autos_nmap]}",
-                )
+                self.assertGreaterEqual(len(autos_nmap), 5)
+                rid_fraca = autos_nmap[-1]["receita_id"]
+                for _ in range(6):
+                    ny.registrar_execucao_real(
+                        ferramenta="nmap",
+                        args_usados=tuple(autos_nmap[-1]["args_template"]),
+                        ctx=ctx,
+                        rc=1,
+                        causa="TIMEOUT_OR_STALL",
+                        duracao_ms=30000.0,
+                        evidencias_novas=0,
+                        receita_id=rid_fraca,
+                    )
+                ativas_pos_poda = ny.listar_receitas("nmap", apenas_ativas=True)
+                ids_pos_poda = {r["receita_id"] for r in ativas_pos_poda}
+                self.assertNotIn(rid_fraca, ids_pos_poda)
+                autos_nmap = [r for r in ativas_pos_poda if r["origem"] != "seed"]
                 # Teto de timeout contido nas auto_*
                 for r in autos_nmap:
                     teto_esp = TIMEOUT_TETO_AUTO_FULLSCAN_S if "-p-" in r["args_template"] else TIMEOUT_TETO_AUTO_PADRAO_S
                     self.assertLessEqual(float(r["timeout_sugerido_s"]), teto_esp)
 
-                # Receita consolidada (12 usos) supera 1-uso auto_* no ranking suavizado
-                self.assertEqual(ativas_nmap[0]["receita_id"], "nmap:rapido_top1000")
+                # Receita consolidada (12 usos) supera 1-uso auto_* no ranking suavizado e Wilson Lower Bound
+                self.assertEqual(ativas_pos_poda[0]["receita_id"], "nmap:rapido_top1000")
                 self.assertGreater(
                     calcular_recompensa_suavizada(0.654, 31, "seed"),
                     calcular_recompensa_suavizada(0.994, 1, "descoberta_llm"),
                 )
 
-                # Recomendação LinUCB para recon_portas_inicial prefere receita seed consolidada sobre 1-uso auto_*
+                # Recomendação LinUCB puro seleciona receita válida ativa de nmap sem offset hardcoded
                 ctx_ini = ContextoFerramentaML(alvo_local=1.0, tem_http=0.0, postura_red=1.0)
                 rec = ny.recomendar_receita("nmap", ctx_ini, alvo="127.0.0.1", tatica_alvo="recon_portas_inicial")
                 self.assertIsNotNone(rec)
                 assert rec is not None
-                self.assertEqual(rec.receita_id, "nmap:rapido_top1000")
+                self.assertIn(rec.receita_id, ids_pos_poda)
             finally:
                 gw.fechar()
 

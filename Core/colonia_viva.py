@@ -99,6 +99,7 @@ class TarefaColonia:
     postura: str = "RED"
     missao_desc: str = ""
     executor_campo: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
+    genoma_operacional: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -789,6 +790,7 @@ class OrquestradorColoniaViva:
                         "slot": slot,
                         "colonia": self,
                         "arquivo_genoma": arq_genoma_str,
+                        "genoma_operacional": tarefa.genoma_operacional,
                     }
                     out = exec_fn(ctx_comp)
                     if isinstance(out.get("payload"), dict):
@@ -807,6 +809,22 @@ class OrquestradorColoniaViva:
                     max_passos=max(1, int(chassis.spec_chassi.max_retries) + 1),
                     exploracao=0.05,
                 )
+                # Persiste Genoma Operacional fenotípico no arquivo Spores_Genoma/spore_<dna8>.json (Onda 3)
+                gen_op_final = payload_box.get("genoma_operacional") or tarefa.genoma_operacional
+                if isinstance(gen_op_final, dict) and arq_genoma_str and self._genoma_mgr is not None:
+                    try:
+                        self._genoma_mgr.finalizar_genoma(
+                            arq_genoma_str,
+                            status_ciclo=str(ciclo_info.get("status_ciclo", "CONCLUIDO")),
+                            estado_cognitivo=chassis.estado,
+                            recompensa=float(ciclo_info.get("recompensa", 0.0)),
+                            delta_sinaptico=ciclo_info.get("delta_sinaptico"),
+                            resumo=str(ciclo_info.get("status_ciclo", "CONCLUIDO")),
+                            pesos_neurais=chassis.cerebro.pesos,
+                            genoma_operacional=gen_op_final,
+                        )
+                    except Exception as exc_go:
+                        logger.debug("[COLONIA] Persistência de genoma_operacional ignorada: %s", exc_go)
                 dur_total_ms = round((time.monotonic_ns() - inicio_ns) / 1_000_000.0, 2)
                 if resultados_box:
                     res = resultados_box[-1]

@@ -604,28 +604,61 @@ class TestFase2TriadeMLETokens(unittest.TestCase):
                 assert rec_escolhida is not None
                 self.assertEqual(rec_escolhida.receita_id, "nmap:full_evasivo_filtrado")
 
-                # Teto obrigatório de 10 receitas ativas por ferramenta: promove 13 receitas inéditas
-                for i in range(13):
-                    # Receitas de índice menor recebem menos evidências (menor recompensa)
+                # Poda por dominância estatística de Wilson (Opção B — Onda 2):
+                # sem teto fixo artificial (MAX_RECEITAS_ATIVAS_POR_FERRAMENTA=None);
+                # receitas novas com n < 5 permanecem ativas, enquanto receitas consistentemente
+                # inferiores (UB(a) < LB(a*) com n >= 5) são arquivadas automaticamente.
+                self.assertIsNone(MAX_RECEITAS_ATIVAS_POR_FERRAMENTA)
+                for i in range(6):
                     motor.registrar_execucao_real(
                         ferramenta="sonda_custom",
                         args_usados=(f"--modo-{i}", "--json"),
                         ctx=ctx_fw,
                         rc=0,
                         causa="SUCESSO",
-                        duracao_ms=float(20000 - i * 1000),
-                        evidencias_novas=1 if i < 4 else 4,
+                        duracao_ms=float(8000 - i * 500),
+                        evidencias_novas=3,
                         timeout_s=30.0,
                     )
+                insp_ini = motor.inspecionar_ferramenta("sonda_custom")
+                self.assertEqual(insp_ini["total_ativas"], 6)
+                self.assertEqual(insp_ini["total_arquivadas"], 0)
+
+                # Cria campeã robusta (7/7) e 2 receitas dominadas (0/6 cada) -> poda por dominância de Wilson
+                rid_campea = insp_ini["receitas_ativas"][0]["receita_id"]
+                rids_fracas = [insp_ini["receitas_ativas"][1]["receita_id"], insp_ini["receitas_ativas"][2]["receita_id"]]
+                for _ in range(6):
+                    motor.registrar_execucao_real(
+                        ferramenta="sonda_custom",
+                        args_usados=("--modo-0", "--json"),
+                        ctx=ctx_fw,
+                        rc=0,
+                        causa="SUCESSO",
+                        duracao_ms=1500.0,
+                        evidencias_novas=4,
+                        receita_id=rid_campea,
+                    )
+                for idx_f, rid_f in enumerate(rids_fracas, start=1):
+                    for _ in range(6):
+                        motor.registrar_execucao_real(
+                            ferramenta="sonda_custom",
+                            args_usados=(f"--modo-{idx_f}", "--json"),
+                            ctx=ctx_fw,
+                            rc=1,
+                            causa="TIMEOUT_OR_STALL",
+                            duracao_ms=25000.0,
+                            evidencias_novas=0,
+                            receita_id=rid_f,
+                        )
                 insp = motor.inspecionar_ferramenta("sonda_custom")
-                self.assertEqual(insp["total_ativas"], MAX_RECEITAS_ATIVAS_POR_FERRAMENTA)
-                self.assertEqual(insp["total_arquivadas"], 3)
+                self.assertEqual(insp["total_ativas"], 4)
+                self.assertEqual(insp["total_arquivadas"], 2)
 
                 # Recarga do SQLite WAL deve preservar estado exato
                 motor2 = MotorMLFerramentasNythral(db_gateway=gw)
                 insp2 = motor2.inspecionar_ferramenta("sonda_custom")
-                self.assertEqual(insp2["total_ativas"], MAX_RECEITAS_ATIVAS_POR_FERRAMENTA)
-                self.assertEqual(insp2["total_arquivadas"], 3)
+                self.assertEqual(insp2["total_ativas"], 4)
+                self.assertEqual(insp2["total_arquivadas"], 2)
                 rec2 = motor2.recomendar_receita("nmap", ctx_fw, alvo="10.0.99.150")
                 self.assertIsNotNone(rec2)
                 assert rec2 is not None

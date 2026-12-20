@@ -4429,6 +4429,37 @@ class SintetizadorSondasOllama:
         self.ultimos_fewshot_rejeitados: Tuple[Dict[str, str], ...] = ()
         self.ultimos_fewshot_omitidos_orcamento: Tuple[str, ...] = ()
         self.ultimo_trace_sintese: Dict[str, Any] = {}
+        self.ultimo_format_schema_usado: bool = False
+
+    _SCHEMA_SINTESE_SONDAS: Dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "sondas": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1},
+                        "descricao": {"type": "string"},
+                        "categoria_evidencia": {"type": "string"},
+                        "vetor": {"type": "string"},
+                        "metodo": {"type": "string"},
+                        "path_template": {"type": "string"},
+                        "headers": {"type": "object"},
+                        "body_json": {"type": "object"},
+                        "body_form": {"type": "object"},
+                        "manter_cookies": {"type": "boolean"},
+                        "criterios": {"type": "object"},
+                        "etapas": {"type": "array", "items": {"type": "object"}},
+                    },
+                    "required": ["id", "descricao"],
+                },
+            }
+        },
+        "required": ["sondas"],
+    }
 
     def resolver_modelo_efetivo(self) -> str:
         """
@@ -4461,8 +4492,8 @@ class SintetizadorSondasOllama:
         temperature: float = 0.1,
         num_predict: int = 450,
     ) -> Optional[Dict[str, Any]]:
-        conn: Optional[http.client.HTTPConnection] = None
         self._ultimo_erro_ollama_direto = ""
+        self.ultimo_format_schema_usado = False
         modelo_eff = self.resolver_modelo_efetivo()
         if isinstance(prompt_ou_mensagens, str):
             msgs_env = [
@@ -4473,46 +4504,65 @@ class SintetizadorSondasOllama:
             msgs_env = [{"role": "system", "content": self._SYSTEM_PROMPT_SINTESE}] + list(prompt_ou_mensagens)
         temp_eff = round(max(0.0, min(1.0, float(temperature))), 2)
         np_eff = max(120, min(1024, int(num_predict or 450)))
-        try:
-            payload = json.dumps(
-                {
-                    "model": modelo_eff,
-                    "stream": False,
-                    "format": "json",
-                    "keep_alive": self.keep_alive,
-                    "messages": msgs_env,
-                    "options": {"temperature": temp_eff, "num_predict": np_eff},
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            conn = http.client.HTTPConnection(self.ollama_host, self.ollama_porta, timeout=float(timeout_s))
-            conn.request("POST", "/api/chat", body=payload, headers={"Content-Type": "application/json", "Connection": "close"})
-            resp = conn.getresponse()
-            raw = resp.read(65536).decode("utf-8", errors="replace")
-            if resp.status != 200 or not raw:
-                self._ultimo_erro_ollama_direto = f"HTTP {resp.status}"
-                return None
-            envelope = json.loads(raw)
-            conteudo = str((envelope.get("message") or {}).get("content") or "").strip()
-            if not conteudo:
-                self._ultimo_erro_ollama_direto = "resposta vazia do Ollama"
-                return None
-            obj = json.loads(conteudo)
-            return obj if isinstance(obj, dict) else None
-        except (TimeoutError, socket.timeout) as exc_to:
-            self._ultimo_erro_ollama_direto = f"timeout apos {float(timeout_s):.2f}s"
-            logger.debug("[SINTESE-SONDAS] Timeout ao consultar Ollama local (%s, %.2fs): %s", modelo_eff, float(timeout_s), exc_to)
-            return None
-        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
-            self._ultimo_erro_ollama_direto = str(exc) or type(exc).__name__
-            logger.debug("[SINTESE-SONDAS] Falha ao consultar Ollama local (%s): %s", modelo_eff, exc)
-            return None
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError as exc_c:
-                    logger.debug("[SINTESE-SONDAS] Fechamento de conexao Ollama ignorado: %s", exc_c)
+
+        def _post_chat_sintese(fmt_spec: Any, to_s: float) -> Tuple[Optional[Dict[str, Any]], int, str]:
+            conn: Optional[http.client.HTTPConnection] = None
+            try:
+                payload = json.dumps(
+                    {
+                        "model": modelo_eff,
+                        "stream": False,
+                        "think": False,
+                        "format": fmt_spec,
+                        "keep_alive": self.keep_alive,
+                        "messages": msgs_env,
+                        "options": {"temperature": temp_eff, "num_predict": np_eff},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                conn = http.client.HTTPConnection(self.ollama_host, self.ollama_porta, timeout=float(to_s))
+                conn.request("POST", "/api/chat", body=payload, headers={"Content-Type": "application/json", "Connection": "close"})
+                resp = conn.getresponse()
+                raw = resp.read(65536).decode("utf-8", errors="replace")
+                if resp.status != 200 or not raw:
+                    return None, int(resp.status), f"HTTP {resp.status}"
+                envelope = json.loads(raw)
+                conteudo = str((envelope.get("message") or {}).get("content") or "").strip()
+                if not conteudo:
+                    return None, 200, "resposta vazia do Ollama"
+                obj_p = json.loads(conteudo)
+                if not isinstance(obj_p, dict):
+                    return None, 200, "payload JSON nao e objeto"
+                return obj_p, 200, ""
+            except (TimeoutError, socket.timeout) as exc_to:
+                logger.debug("[SINTESE-SONDAS] Timeout ao consultar Ollama local (%s, %.2fs): %s", modelo_eff, float(to_s), exc_to)
+                return None, 0, f"timeout apos {float(to_s):.2f}s"
+            except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
+                logger.debug("[SINTESE-SONDAS] Falha ao consultar Ollama local (%s): %s", modelo_eff, exc)
+                return None, 0, str(exc) or type(exc).__name__
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError as exc_c:
+                        logger.debug("[SINTESE-SONDAS] Fechamento de conexao Ollama ignorado: %s", exc_c)
+
+        t0_sint = time.monotonic()
+        obj, status_http, err_msg = _post_chat_sintese(self._SCHEMA_SINTESE_SONDAS, float(timeout_s))
+        if obj is not None:
+            self.ultimo_format_schema_usado = True
+            return obj
+
+        if status_http in (200, 400, 422, 500):
+            restante = max(0.5, float(timeout_s) - (time.monotonic() - t0_sint))
+            obj_fb, _, err_fb = _post_chat_sintese("json", restante)
+            if obj_fb is not None:
+                self.ultimo_format_schema_usado = False
+                return obj_fb
+            err_msg = err_fb or err_msg
+
+        self._ultimo_erro_ollama_direto = err_msg
+        return None
 
     def _invocar_modelo(
         self,

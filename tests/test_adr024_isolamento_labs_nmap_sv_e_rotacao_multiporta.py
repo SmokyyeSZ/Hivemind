@@ -434,7 +434,31 @@ class TestADR024IsolamentoLabsNmapSVMultiporta(unittest.TestCase):
             self.assertEqual(ctx1.portas_pendentes_enum, (8000, 15656, 18022))
             self.assertEqual(ctx1.porta_http_alvo, 8000)
 
-            # Receita nmap alinhada à tática enumeracao_servicos_versao deve injetar `-p 8000,15656,18022`
+            # Sem offset hardcoded `bonus_tatica` no LinUCB (Onda 2): após histórico empírico real
+            # (scans de porta sem novos banners vs. `nmap:versao_servicos` descobrindo banners),
+            # o LinUCB converge para `-sV` e injeta `-p 8000,15656,18022`
+            for rid_sem_banner in ("nmap:rapido_top1000", "nmap:full_evasivo_filtrado", "nmap:portas_altas_stealth"):
+                nyth_ml.registrar_execucao_real(
+                    ferramenta="nmap",
+                    args_usados=("-sT", "-Pn", "-T4", "--top-ports", "1000"),
+                    ctx=ctx1,
+                    rc=0,
+                    causa="SUCESSO",
+                    duracao_ms=4000.0,
+                    evidencias_novas=0,
+                    receita_id=rid_sem_banner,
+                )
+            for _ in range(3):
+                nyth_ml.registrar_execucao_real(
+                    ferramenta="nmap",
+                    args_usados=("-sT", "-Pn", "-sV", "--version-light", "-p", "{PORTAS_ALVO}"),
+                    ctx=ctx1,
+                    rc=0,
+                    causa="SUCESSO",
+                    duracao_ms=1200.0,
+                    evidencias_novas=3,
+                    receita_id="nmap:versao_servicos",
+                )
             rec_sv = nyth_ml.recomendar_receita(
                 "nmap",
                 ctx1,

@@ -58,6 +58,17 @@ try:
         EstadoSituacionalAlvo,
     )
     from Core.escudo_simplex import DominioOperacional
+    from Core.executor_unificado_spore import (
+        ContextoExecucaoCampo,
+        ExecutorUnificadoSpore,
+        RegistroExecutoresSpore,
+        construir_tarefas_de_decisao_mothermind,
+    )
+    from Core.genoma_spores import (
+        GenomaOperacionalSpore,
+        MotorEvolutivoGenoma,
+        inferir_nicho_operacional,
+    )
     from Core.ml_murphy_opsec import construir_contexto_opsec
     from Core.motor_host_declarativo import (
         HostProbeRunner,
@@ -117,6 +128,17 @@ except ImportError:
         EstadoSituacionalAlvo,
     )
     from escudo_simplex import DominioOperacional  # type: ignore
+    from executor_unificado_spore import (  # type: ignore
+        ContextoExecucaoCampo,
+        ExecutorUnificadoSpore,
+        RegistroExecutoresSpore,
+        construir_tarefas_de_decisao_mothermind,
+    )
+    from genoma_spores import (  # type: ignore
+        GenomaOperacionalSpore,
+        MotorEvolutivoGenoma,
+        inferir_nicho_operacional,
+    )
     from ml_murphy_opsec import construir_contexto_opsec  # type: ignore
     from motor_host_declarativo import (  # type: ignore
         HostProbeRunner,
@@ -764,6 +786,15 @@ class ResultadoTarefaSpore:
     react_host_passos: int = 0
     react_host_motivo_parada: str = ""
     ganho_epistemico: bool = False
+    evidencia_cli_sha256: str = ""
+    argv_executado: Tuple[str, ...] = ()
+    genoma_id: str = ""
+    genoma_geracao: int = 0
+    anticorpos_aplicados: Tuple[str, ...] = ()
+    flags_banidas_aprendidas: Tuple[str, ...] = ()
+    reparo_cli_executado: bool = False
+    pivotou_para: str = ""
+    skill_voyager_promovida: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -799,6 +830,15 @@ class ResultadoTarefaSpore:
             "react_host_passos": int(self.react_host_passos),
             "react_host_motivo_parada": self.react_host_motivo_parada,
             "ganho_epistemico": bool(self.ganho_epistemico),
+            "evidencia_cli_sha256": self.evidencia_cli_sha256,
+            "argv_executado": list(self.argv_executado),
+            "genoma_id": self.genoma_id,
+            "genoma_geracao": int(self.genoma_geracao),
+            "anticorpos_aplicados": list(self.anticorpos_aplicados),
+            "flags_banidas_aprendidas": list(self.flags_banidas_aprendidas),
+            "reparo_cli_executado": bool(self.reparo_cli_executado),
+            "pivotou_para": self.pivotou_para,
+            "skill_voyager_promovida": self.skill_voyager_promovida,
         }
 
 
@@ -1223,6 +1263,7 @@ class DespachanteSporesMissao:
         coordenador_ml: Optional[Any] = None,
         sintetizador_llm: Optional[Any] = None,
         planejador_ooda: Optional[Any] = None,
+        mother_mind: Optional[Any] = None,
         llm_adapter_react_host: Optional[Any] = None,
         ollama_host_react: Optional[str] = None,
         ollama_porta_react: Optional[int] = None,
@@ -1232,10 +1273,24 @@ class DespachanteSporesMissao:
         ssh_configs_por_alvo: Optional[Mapping[str, Any]] = None,
         diretorio_sondas_web: Optional[Path] = None,
         diretorio_sondas_host: Optional[Path] = None,
+        memoria_coletiva: Optional[Any] = None,
+        motor_evolutivo: Optional[MotorEvolutivoGenoma] = None,
     ) -> None:
         self.policy_engine = policy_engine
         self._colonia_externa = colonia
         self._harness_externo = terminal_harness
+        self.mother_mind = mother_mind
+        self.memoria_coletiva = (
+            memoria_coletiva
+            if memoria_coletiva is not None
+            else (getattr(mother_mind, "memoria_coletiva", None) if mother_mind is not None else None)
+        )
+        self.motor_evolutivo: MotorEvolutivoGenoma = (
+            motor_evolutivo
+            if motor_evolutivo is not None
+            else MotorEvolutivoGenoma(memoria_coletiva=self.memoria_coletiva)
+        )
+        self.ultimo_contexto_colonia_tipo: str = ""
         self.coordenador_ml = coordenador_ml
         self.yuki_ml = yuki_ml or (
             coordenador_ml._obter_yuki_ml()
@@ -1291,6 +1346,128 @@ class DespachanteSporesMissao:
         self.ssh_configs_por_alvo = dict(ssh_configs_por_alvo or {})
         self.diretorio_sondas_web = diretorio_sondas_web
         self.diretorio_sondas_host = diretorio_sondas_host
+
+        # Registro plugável de capacidades (Onda 3 — desmonta a esteira fixa de 4 castas)
+        self.registro_executores = RegistroExecutoresSpore()
+        self.registro_executores.registrar(
+            "web_sonda",
+            self._plugin_web_superficie,
+            aliases=("superficie_web", "analise_web_superficie"),
+        )
+        self.registro_executores.registrar(
+            "validador_ofensivo",
+            self._plugin_web_validacao,
+            aliases=("probe_runner", "validacao_controlada"),
+        )
+        self.registro_executores.registrar(
+            "host_declarativo",
+            self._plugin_host_lpe,
+            aliases=("host_probe_runner", "motor_host_declarativo"),
+        )
+        self.executor_unificado = ExecutorUnificadoSpore(
+            registro=self.registro_executores,
+            policy_engine=self.policy_engine,
+            motor_evolutivo=self.motor_evolutivo,
+            memoria_coletiva=self.memoria_coletiva,
+            fabrica_resultado_cli=self._fabrica_resultado_cli_unificado,
+        )
+
+    def _plugin_web_superficie(self, ctx: ContextoExecucaoCampo) -> ResultadoTarefaSpore:
+        return self._executar_tarefa_web_superficie(
+            ctx.tarefa,
+            ctx.contexto_up,
+            ctx.stop_event,
+            ctx.prazo_global,
+            delay_ciclo_s=ctx.delay_efetivo_s,
+        )
+
+    def _plugin_web_validacao(self, ctx: ContextoExecucaoCampo) -> ResultadoTarefaSpore:
+        return self._executar_tarefa_web_validacao(
+            ctx.tarefa,
+            ctx.contexto_up,
+            ctx.stop_event,
+            ctx.prazo_global,
+            envelope_mandato=ctx.envelope_mandato,
+            delay_ciclo_s=ctx.delay_efetivo_s,
+            memoria_negativa=ctx.memoria_negativa,
+            paranoia_atual=ctx.paranoia_atual,
+            postura_missao=ctx.postura,
+        )
+
+    def _plugin_host_lpe(self, ctx: ContextoExecucaoCampo) -> ResultadoTarefaSpore:
+        return self._executar_tarefa_host_lpe(
+            ctx.tarefa,
+            ctx.contexto_up,
+            ctx.harness,
+            ctx.stop_event,
+            envelope_mandato=ctx.envelope_mandato,
+            prazo_global=ctx.prazo_global,
+        )
+
+    @staticmethod
+    def _fabrica_resultado_cli_unificado(
+        *,
+        tarefa: TarefaSporePlanejada,
+        ctx: ContextoExecucaoCampo,
+        meta: Mapping[str, Any],
+    ) -> ResultadoTarefaSpore:
+        status_ex = str(meta.get("status_execucao") or STATUS_TAREFA_FALHA_EXECUCAO)
+        ferr = str(meta.get("ferramenta") or tarefa.ferramenta_policy_efetiva())
+        ok_cli = bool(meta.get("ok_cli", False))
+        bloq = bool(meta.get("bloqueado_por_politica", False))
+        mot_pol = str(meta.get("motivo_politica") or "")
+        rc_safe = _normalizar_rc_opcional(meta.get("rc"))
+        dur_ms = float(meta.get("duracao_ms") or 0.0)
+        stdout_red = str(meta.get("stdout_red") or "")
+        stderr_red = str(meta.get("stderr_red") or "")
+        ev_sha = str(meta.get("evidencia_cli_sha256") or "")
+        causa = str(meta.get("causa") or "RUNTIME_ERROR")
+        return ResultadoTarefaSpore(
+            tarefa_id=tarefa.tarefa_id,
+            onda=tarefa.onda,
+            casta_spore=tarefa.casta_spore.value,
+            ferramenta=ferr,
+            alvo_recurso=tarefa.alvo_recurso,
+            porta=tarefa.porta,
+            status_execucao=status_ex,
+            sucesso=ok_cli,
+            permitido_politica=(not bloq),
+            motivo_politica=mot_pol if bloq else "",
+            returncode=rc_safe,
+            duracao_ms=dur_ms,
+            resumo_redigido=(
+                stdout_red or f"{ferr} finalizado com rc={rc_safe}"
+                if ok_cli
+                else (
+                    "Comando CLI interrompido cooperativamente."
+                    if status_ex == STATUS_TAREFA_ABORTADA
+                    else ""
+                )
+            ),
+            erro_redigido=(
+                ""
+                if ok_cli or status_ex == STATUS_TAREFA_ABORTADA
+                else (
+                    redigir_evidencia_host_opsec(mot_pol or stderr_red, limite=220, colapsar_linhas=True)
+                    if bloq
+                    else (
+                        f"Timeout CLI ({ferr}) rc={rc_safe}"
+                        if status_ex == STATUS_TAREFA_TIMEOUT
+                        else (stderr_red or f"{causa} rc={rc_safe}")
+                    )
+                )
+            ),
+            evidencias_novas=1 if (ok_cli and bool(stdout_red.strip())) else 0,
+            depende_de_recebido=tarefa.depende_de,
+            contexto_propagado_chaves=tuple(sorted(k for k, v in ctx.contexto_up.items() if v)),
+            evidencia_cli_sha256=ev_sha,
+            argv_executado=tuple(str(a) for a in (meta.get("argv_efetivo") or ())),
+            genoma_id=ctx.genoma.genoma_id,
+            genoma_geracao=ctx.genoma.geracao,
+            anticorpos_aplicados=tuple(str(a) for a in (meta.get("anticorpos_aplicados") or ())),
+            flags_banidas_aprendidas=tuple(str(a) for a in (meta.get("flags_banidas_aprendidas") or ())),
+            reparo_cli_executado=bool(meta.get("reparo_cli_executado", False)),
+        )
 
     def _resolver_timeout_llm_ooda_s(self, restante_global_s: float) -> float:
         """
@@ -2340,6 +2517,39 @@ class DespachanteSporesMissao:
         else:
             timeout_t = max(0.5, min(float(tarefa.orcamento.timeout_s), restante_col))
 
+        # Forja/seleciona Genoma Operacional ativo via Wilson Upper Bound (anti-cold-start evolutivo)
+        nicho_tarefa = inferir_nicho_operacional(
+            ferramenta=ferr_pol,
+            casta=tarefa.casta_spore.value,
+            porta=tarefa.porta,
+        )
+        skills_verif_nicho: List[str] = []
+        if self.memoria_coletiva is not None and callable(
+            getattr(self.memoria_coletiva, "listar_skills_voyager", None)
+        ):
+            try:
+                skills_verif_nicho = [
+                    sk.nome
+                    for sk in self.memoria_coletiva.listar_skills_voyager(apenas_verificadas=True, limite=8)
+                ]
+            except Exception as exc_sk:
+                logger.debug("[DESPACHANTE-MISSAO] Listagem de skills Voyager para genoma ignorada: %s", exc_sk)
+
+        anticorpos_ferr = harness.obter_anticorpos_flags_tool(ferr_pol) if hasattr(harness, "obter_anticorpos_flags_tool") else ()
+        perfil_m = str((tarefa.parametros or {}).get("perfil_opsec_mothermind") or "NORMAL").upper()
+        delay_m = max(float(delay_ciclo_s or 0.0), float((tarefa.parametros or {}).get("delay_mothermind_s") or 0.0))
+        genoma_op = self.motor_evolutivo.forjar_ou_selecionar_para_campo(
+            dominio_nicho=nicho_tarefa,
+            ferramenta_primaria=ferr_pol,
+            skills_voyager=skills_verif_nicho,
+            perfil_opsec=perfil_m,
+            delay_s=delay_m,
+            timeout_s=timeout_t,
+            anticorpos_flags={ferr_pol: anticorpos_ferr} if anticorpos_ferr else None,
+            rotas_refutadas=memoria_negativa,
+            aprender_flags_ativo=True,
+        )
+
         def _executor_campo(ctx_spore: Dict[str, Any]) -> Dict[str, Any]:
             dna_spore = str(ctx_spore.get("dna") or "")
             if stop_event.is_set():
@@ -2357,6 +2567,8 @@ class DespachanteSporesMissao:
                     resumo_redigido="Tarefa cancelada antes da execução (stop_event ativo).",
                     spore_dna=dna_spore,
                     depende_de_recebido=tarefa.depende_de,
+                    genoma_id=genoma_op.genoma_id,
+                    genoma_geracao=genoma_op.geracao,
                 )
                 with lock_caixa:
                     caixa_resultados[tarefa.tarefa_id] = res_ab
@@ -2382,6 +2594,8 @@ class DespachanteSporesMissao:
                     ),
                     spore_dna=dna_spore,
                     depende_de_recebido=tarefa.depende_de,
+                    genoma_id=genoma_op.genoma_id,
+                    genoma_geracao=genoma_op.geracao,
                 )
                 with lock_caixa:
                     caixa_resultados[tarefa.tarefa_id] = res_env_blk
@@ -2406,6 +2620,8 @@ class DespachanteSporesMissao:
                     ),
                     spore_dna=dna_spore,
                     depende_de_recebido=tarefa.depende_de,
+                    genoma_id=genoma_op.genoma_id,
+                    genoma_geracao=genoma_op.geracao,
                 )
                 with lock_caixa:
                     caixa_resultados[tarefa.tarefa_id] = res_blk
@@ -2432,39 +2648,36 @@ class DespachanteSporesMissao:
                     "resultado_terminal": res_term_blk,
                 }
 
-            if tarefa.casta_spore == CastaSporeMissao.SPORE_WEB_SUPERFICIE:
-                res_exec = self._executar_tarefa_web_superficie(
-                    tarefa,
-                    contexto_up,
-                    stop_event,
-                    prazo_global,
-                    delay_ciclo_s=delay_ciclo_s,
-                )
-            elif tarefa.casta_spore == CastaSporeMissao.SPORE_WEB_VALIDACAO:
-                res_exec = self._executar_tarefa_web_validacao(
-                    tarefa,
-                    contexto_up,
-                    stop_event,
-                    prazo_global,
-                    envelope_mandato=envelope_mandato,
-                    delay_ciclo_s=delay_ciclo_s,
-                    memoria_negativa=memoria_negativa,
-                    paranoia_atual=paranoia_atual,
-                    postura_missao=postura,
-                )
-            elif tarefa.casta_spore == CastaSporeMissao.SPORE_HOST_LPE:
-                res_exec = self._executar_tarefa_host_lpe(
-                    tarefa,
-                    contexto_up,
-                    harness,
-                    stop_event,
-                    envelope_mandato=envelope_mandato,
-                    prazo_global=prazo_global,
-                )
-            else:
-                res_exec = self._executar_tarefa_cli_recon(tarefa, contexto_up, harness, stop_event, prazo_global)
-
-            res_com_dna = replace(res_exec, spore_dna=dna_spore)
+            # Despacho unificado governado pelo GenomaOperacionalSpore + RegistroExecutoresSpore (zero if/elif de 4 castas)
+            res_unif = self.executor_unificado.executar(
+                tarefa=tarefa,
+                genoma=genoma_op,
+                postura=postura,
+                envelope_mandato=envelope_mandato,
+                contexto_up=contexto_up,
+                harness=harness,
+                stop_event=stop_event,
+                prazo_global=prazo_global,
+                delay_ciclo_s=delay_ciclo_s,
+                memoria_negativa=memoria_negativa,
+                paranoia_atual=paranoia_atual,
+                dna_spore=dna_spore,
+                evoluir_genoma=True,
+            )
+            res_exec = res_unif.resultado_tarefa
+            gen_final_ref = res_unif.genoma_atualizado or res_unif.genoma_usado
+            res_com_dna = replace(
+                res_exec,
+                spore_dna=dna_spore,
+                genoma_id=gen_final_ref.genoma_id,
+                genoma_geracao=gen_final_ref.geracao,
+                argv_executado=res_unif.argv_efetivo or res_exec.argv_executado,
+                anticorpos_aplicados=res_unif.anticorpos_aplicados or res_exec.anticorpos_aplicados,
+                flags_banidas_aprendidas=res_unif.flags_banidas_aprendidas or res_exec.flags_banidas_aprendidas,
+                reparo_cli_executado=res_unif.reparo_cli_executado or res_exec.reparo_cli_executado,
+                pivotou_para=res_unif.pivotou_para or res_exec.pivotou_para,
+                skill_voyager_promovida=res_unif.skill_voyager_promovida or res_exec.skill_voyager_promovida,
+            )
             with lock_caixa:
                 caixa_resultados[tarefa.tarefa_id] = res_com_dna
 
@@ -2482,7 +2695,7 @@ class DespachanteSporesMissao:
                 )
             )
             res_term = ResultadoExecucaoTerminal(
-                comando=(ferr_pol, tarefa.alvo_recurso),
+                comando=res_com_dna.argv_executado or (ferr_pol, tarefa.alvo_recurso),
                 binario=ferr_pol,
                 returncode=res_com_dna.returncode,
                 stdout=res_com_dna.resumo_redigido,
@@ -2495,7 +2708,7 @@ class DespachanteSporesMissao:
                     if not res_com_dna.permitido_politica
                     else ClassificacaoCausaEpigenetica.TRANSIENT_LOCAL
                 ),
-                flags_invalidas_detectadas=(),
+                flags_invalidas_detectadas=res_com_dna.flags_banidas_aprendidas,
                 arvore_encerrada_limpa=True,
                 bloqueado_por_politica=(not res_com_dna.permitido_politica),
                 motivo_politica=res_com_dna.motivo_politica,
@@ -2510,6 +2723,12 @@ class DespachanteSporesMissao:
                     "tarefa_id": tarefa.tarefa_id,
                     "status_execucao": res_com_dna.status_execucao,
                     "provas_confirmadas": len(res_com_dna.provas_confirmadas),
+                    "genoma_operacional": gen_final_ref.to_dict(),
+                    "genoma_proxima_geracao": (
+                        res_unif.genoma_proxima_geracao.to_dict()
+                        if res_unif.genoma_proxima_geracao is not None
+                        else None
+                    ),
                 },
             }
 
@@ -2521,11 +2740,12 @@ class DespachanteSporesMissao:
             porta=tarefa.porta,
             dominio=dominio,
             timeout_s=timeout_t,
-            aprender_flags=False,
+            aprender_flags=bool(genoma_op.aprender_flags_ativo),
             casta=casta_chassis,
             postura=postura,
-            missao_desc=f"{tarefa.tarefa_id}:{tarefa.casta_spore.value}@{tarefa.alvo_recurso}",
+            missao_desc=f"{tarefa.tarefa_id}:{ferr_pol}@{tarefa.alvo_recurso}",
             executor_campo=_executor_campo,
+            genoma_operacional=genoma_op.to_dict(),
         )
 
     def _persistir_resultados_tarefas_db(
@@ -2726,16 +2946,30 @@ class DespachanteSporesMissao:
         colonia = self._colonia_externa
         harness_eff = self._harness_externo
         if colonia is None:
-            ctx_col = _ContextoColoniaGerenciada(
-                db_gateway=fsm.db_gateway,
-                policy_engine=self.policy_engine,
-                terminal_harness=harness_eff,
-            )
-            harness_eff = ctx_col.terminal_harness
+            if self.mother_mind is not None:
+                ctx_col: Any = self.mother_mind
+                if getattr(ctx_col, "policy_engine", None) is None:
+                    ctx_col.policy_engine = self.policy_engine
+                if harness_eff is None:
+                    harness_eff = getattr(ctx_col, "terminal_harness", None) or TerminalToolHarness(
+                        db_gateway=fsm.db_gateway,
+                        policy_engine=self.policy_engine,
+                    )
+                    ctx_col.terminal_harness = harness_eff
+                self.ultimo_contexto_colonia_tipo = type(ctx_col).__name__
+            else:
+                ctx_col = _ContextoColoniaGerenciada(
+                    db_gateway=fsm.db_gateway,
+                    policy_engine=self.policy_engine,
+                    terminal_harness=harness_eff,
+                )
+                harness_eff = ctx_col.terminal_harness
+                self.ultimo_contexto_colonia_tipo = type(ctx_col).__name__
             colonia = OrquestradorColoniaViva(ctx_col, harness=harness_eff)
             colonia.iniciar()
             colonia_gerenciada = True
         else:
+            self.ultimo_contexto_colonia_tipo = "colonia_externa"
             if harness_eff is None:
                 harness_eff = getattr(colonia, "_harness", None) or TerminalToolHarness(
                     db_gateway=fsm.db_gateway,
@@ -2909,18 +3143,40 @@ class DespachanteSporesMissao:
                         "taticas_executadas": list(taticas_executadas[-8:]),
                         "total_provas_confirmadas": len(quadro.listar_provas()),
                     }
+                    ctx_mothermind_ooda: Optional[Dict[str, Any]] = None
+                    if self.mother_mind is not None and callable(
+                        getattr(self.mother_mind, "enriquecer_contexto_ooda", None)
+                    ):
+                        try:
+                            obj_resumo_mm = "; ".join(o.descricao for o in estrategia.objetivos[:3])
+                            ctx_mothermind_ooda = self.mother_mind.enriquecer_contexto_ooda(
+                                objetivo=obj_resumo_mm or fsm.missao_id,
+                                evidencias_observadas=quadro.snapshot(),
+                            )
+                        except Exception as exc_mm:
+                            logger.debug("[DESPACHANTE-MISSAO] Enriquecimento MotherMind OODA ignorado: %s", exc_mm)
                     try:
-                        dec_ooda = self.planejador_ooda.propor_acoes_ciclo_ooda(
-                            ciclo_atual=ciclo_ooda,
-                            envelope_mandato=envelope,
-                            objetivos=estrategia.objetivos,
-                            grafo_hipoteses=[n.to_dict() for n in grafo.values()],
-                            evidencias_observadas=quadro.snapshot(),
-                            memoria_negativa=quadro.obter_memoria_negativa(12),
-                            briefing_triade=briefing_triade,
-                            max_propostas=min(3, max_spores_est),
-                            timeout_s=self._resolver_timeout_llm_ooda_s(prazo_global - time.monotonic()),
-                        )
+                        import inspect as _inspect_ooda
+
+                        kwargs_ooda: Dict[str, Any] = {
+                            "ciclo_atual": ciclo_ooda,
+                            "envelope_mandato": envelope,
+                            "objetivos": estrategia.objetivos,
+                            "grafo_hipoteses": [n.to_dict() for n in grafo.values()],
+                            "evidencias_observadas": quadro.snapshot(),
+                            "memoria_negativa": quadro.obter_memoria_negativa(12),
+                            "briefing_triade": briefing_triade,
+                            "max_propostas": min(3, max_spores_est),
+                            "timeout_s": self._resolver_timeout_llm_ooda_s(prazo_global - time.monotonic()),
+                        }
+                        if ctx_mothermind_ooda is not None:
+                            sig_ooda = _inspect_ooda.signature(self.planejador_ooda.propor_acoes_ciclo_ooda)
+                            if "contexto_mothermind" in sig_ooda.parameters or any(
+                                p.kind == _inspect_ooda.Parameter.VAR_KEYWORD
+                                for p in sig_ooda.parameters.values()
+                            ):
+                                kwargs_ooda["contexto_mothermind"] = ctx_mothermind_ooda
+                        dec_ooda = self.planejador_ooda.propor_acoes_ciclo_ooda(**kwargs_ooda)
                     except (ErroLLMPlanejadorIndisponivel, ErroValidacaoEstrategia) as exc_ooda:
                         trace_ooda.append(
                             OODATraceEntry(

@@ -209,6 +209,8 @@ class ResultadoConsolidacaoMissao:
     trace_ooda_ascii: str = ""
     grafo_hipoteses: Tuple[Dict[str, Any], ...] = ()
     hipoteses_pendentes_escalacao: Tuple[Dict[str, Any], ...] = ()
+    episodios_memoria_registrados: int = 0
+    skills_voyager_promovidas: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -234,6 +236,8 @@ class ResultadoConsolidacaoMissao:
             "trace_ooda_ascii": self.trace_ooda_ascii,
             "grafo_hipoteses": [dict(g) for g in self.grafo_hipoteses],
             "hipoteses_pendentes_escalacao": [dict(h) for h in self.hipoteses_pendentes_escalacao],
+            "episodios_memoria_registrados": int(self.episodios_memoria_registrados),
+            "skills_voyager_promovidas": int(self.skills_voyager_promovidas),
         }
 
 
@@ -415,9 +419,257 @@ class ConsolidadorMissao:
         self,
         *,
         coordenador_ml: Optional[Any] = None,
+        memoria_coletiva: Optional[Any] = None,
     ) -> None:
         self.coordenador_ml = coordenador_ml
+        self.memoria_coletiva = memoria_coletiva
         self._chaves_ml_registradas: Set[Tuple[Any, ...]] = set()
+
+    def _registrar_experiencia_memoria_coletiva(
+        self,
+        fsm: MotorMissaoFSM,
+        despacho: ResultadoDespachoMissao,
+        *,
+        provas_ok: Sequence[ProvaMissaoConsolidada],
+        conclusao_final: str,
+        risco_estimado: float,
+    ) -> int:
+        """
+        Gancho opcional Onda 1 (ExpeL + Estigmergia): grava na `MemoriaColetiva` isolada
+        (`hivemind_cortex.db`) o contraste sucesso vs. falha da missão e sinais positivos
+        para provas SHA-256 confirmadas, sem tocar no schema de `hivemind.db`.
+        """
+        if self.memoria_coletiva is None or not callable(
+            getattr(self.memoria_coletiva, "registrar_episodio", None)
+        ):
+            return 0
+        try:
+            sucessos_lst: List[str] = []
+            falhas_lst: List[str] = []
+            ferramentas_lst: List[str] = []
+            tem_web = False
+            tem_host = False
+
+            for res in despacho.resultados_tarefas:
+                if res.casta_spore in ("SPORE_WEB_SUPERFICIE", "SPORE_WEB_VALIDACAO"):
+                    tem_web = True
+                if res.casta_spore == "SPORE_HOST_LPE":
+                    tem_host = True
+                if res.ferramenta:
+                    ferramentas_lst.append(str(res.ferramenta))
+                if res.status_execucao == STATUS_TAREFA_CONCLUIDA and (
+                    res.provas_confirmadas or res.rotas_descobertas or res.endpoints_js_descobertos
+                ):
+                    sucessos_lst.append(
+                        f"{res.tarefa_id}:{res.ferramenta or res.casta_spore}"
+                        f"(provas={len(res.provas_confirmadas)},rotas={len(res.rotas_descobertas)})"
+                    )
+                elif res.status_execucao != STATUS_TAREFA_DESABILITADA:
+                    falhas_lst.append(
+                        f"{res.tarefa_id}:{res.ferramenta or res.casta_spore}({res.status_execucao})"
+                    )
+
+            for blk in despacho.bloqueios_politica:
+                det_b = blk.get("motivo") if isinstance(blk, Mapping) else str(blk)
+                falhas_lst.append(f"policy:{str(det_b)[:80]}")
+            for fc in despacho.falhas_conexao:
+                det_f = fc.get("erro") if isinstance(fc, Mapping) else str(fc)
+                falhas_lst.append(f"conexao:{str(det_f)[:80]}")
+
+            if tem_web and tem_host:
+                classe_alvo = "servidor_web_e_ssh"
+            elif tem_host:
+                classe_alvo = "host_linux_ssh"
+            elif tem_web:
+                classe_alvo = "aplicacao_web_http"
+            else:
+                classe_alvo = "superficie_rede_tcp"
+
+            acao_suc = "; ".join(dict.fromkeys(sucessos_lst))[:420]
+            acao_fal = "; ".join(dict.fromkeys(falhas_lst))[:420]
+            provas_tit = [
+                f"{p.categoria}:{p.endpoint_ou_sonda}[sha256={p.evidencia_sha256[:12]}]"
+                for p in provas_ok
+            ]
+            if acao_suc and acao_fal:
+                insight = (
+                    f"Contraste ExpeL em {classe_alvo}: acoes produtivas [{acao_suc[:180]}] "
+                    f"vs falhas/sem-ganho [{acao_fal[:180]}]."
+                )
+            elif acao_suc:
+                insight = f"Em {classe_alvo}, acoes [{acao_suc[:220]}] confirmaram {len(provas_ok)} prova(s)."
+            elif acao_fal:
+                insight = f"Em {classe_alvo}, acoes [{acao_fal[:220]}] falharam ou nao geraram prova; revisar estrategia/estudo."
+            else:
+                insight = f"Missao {fsm.missao_id} em {classe_alvo} concluida sem evidencias materiais."
+
+            _, inserido = self.memoria_coletiva.registrar_episodio(
+                origem_tipo="missao",
+                origem_ref=fsm.missao_id,
+                classe_alvo=classe_alvo,
+                contexto_situacao=redigir_evidencia_host_opsec(
+                    f"Missao {fsm.missao_id} postura={fsm.postura} risco={risco_estimado:.2f}: {conclusao_final}",
+                    limite=420,
+                    colapsar_linhas=True,
+                ),
+                acao_sucesso=acao_suc,
+                acao_falha=acao_fal,
+                insight_contrastivo=insight,
+                evidencias=provas_tit[:8],
+                ferramentas=tuple(dict.fromkeys(ferramentas_lst)),
+                teve_sucesso=bool(provas_ok or sucessos_lst),
+                importancia=max(0.55, min(0.95, 0.55 + 0.40 * float(risco_estimado))),
+            )
+
+            emitir_sinal = getattr(self.memoria_coletiva, "emitir_sinal_estigmergia", None)
+            if callable(emitir_sinal):
+                for pv in provas_ok[:8]:
+                    emitir_sinal(
+                        escopo=f"missao:{fsm.missao_id}",
+                        categoria="feromonio_positivo",
+                        chave=f"prova:{pv.origem}:{pv.endpoint_ou_sonda[:64]}",
+                        conteudo={
+                            "categoria": pv.categoria,
+                            "endpoint_ou_sonda": pv.endpoint_ou_sonda,
+                            "severidade": pv.severidade,
+                            "evidencia_sha256": pv.evidencia_sha256[:16],
+                        },
+                        emissor="ConsolidadorMissao",
+                        intensidade=1.0,
+                    )
+            return 1 if inserido else 0
+        except Exception as exc_mem:
+            logger.warning(
+                "[CONSOLIDADOR-MISSAO] Registro opcional na MemoriaColetiva ignorado (%s): %s",
+                fsm.missao_id,
+                exc_mem,
+            )
+            return 0
+
+    def _promover_habilidades_verificadas_voyager(
+        self,
+        fsm: MotorMissaoFSM,
+        despacho: ResultadoDespachoMissao,
+        *,
+        provas_ok: Sequence[ProvaMissaoConsolidada],
+    ) -> int:
+        """
+        Portão Voyager (Wang et al., 2023): promove habilidade para `memoria_skills_voyager`
+        com `verificada_em_campo=True` EXCLUSIVAMENTE quando a tarefa concluiu em ambiente real
+        e gerou prova criptográfica SHA-256 verificada (nunca promove hipóteses sem prova).
+        """
+        if self.memoria_coletiva is None:
+            return 0
+        registrar_skill = getattr(self.memoria_coletiva, "registrar_skill_voyager", None)
+        if not callable(registrar_skill):
+            return 0
+
+        promovidas = 0
+        chaves_vistas: Set[Tuple[str, str, str]] = set()
+        for res in despacho.resultados_tarefas:
+            if res.status_execucao != STATUS_TAREFA_CONCLUIDA:
+                continue
+            ferr_norm = str(res.ferramenta or res.casta_spore or "spore").strip().lower()
+            # 1) Promoção de skills CLI reais verificadas via ExecutorUnificadoSpore (Onda 3)
+            sk_cli_ja = str(getattr(res, "skill_voyager_promovida", "") or "").strip()
+            ev_cli_sha = str(getattr(res, "evidencia_cli_sha256", "") or "").strip()
+            if sk_cli_ja:
+                promovidas += 1
+            elif len(ev_cli_sha) == 64:
+                chave_cli = (ferr_norm, "cli_verificada", ev_cli_sha[:16])
+                if chave_cli not in chaves_vistas:
+                    chaves_vistas.add(chave_cli)
+                    nome_sk_cli = f"cli_{ferr_norm}_{res.tarefa_id.lower()}"[:80]
+                    args_fl = [
+                        redigir_evidencia_host_opsec(str(a), limite=64, colapsar_linhas=True)
+                        for a in (getattr(res, "argv_executado", ()) or ())[1:]
+                        if str(a).strip().startswith("-")
+                    ][:8]
+                    desc_cli = redigir_evidencia_host_opsec(
+                        f"Habilidade CLI verificada em campo ({ferr_norm}): flags={args_fl or ['padrao']}",
+                        limite=260,
+                        colapsar_linhas=True,
+                    )
+                    try:
+                        registrar_skill(
+                            nome=nome_sk_cli,
+                            dominio="ferramenta_cli",
+                            descricao=desc_cli,
+                            precondicoes=(f"ferramenta={ferr_norm}",),
+                            ferramentas=(ferr_norm,),
+                            passos=({"ferramenta": ferr_norm, "flags": args_fl},),
+                            criterio_verificacao=f"rc=0 e evidencia_cli_sha256:{ev_cli_sha[:16]}",
+                            evidencia_verificacao_sha256=ev_cli_sha,
+                            verificada_em_campo=True,
+                            usos=1,
+                            sucessos=1,
+                        )
+                        promovidas += 1
+                    except Exception as exc_cli_sk:
+                        logger.warning(
+                            "[CONSOLIDADOR-MISSAO] Promoção Voyager CLI ignorada (%s/%s): %s",
+                            fsm.missao_id,
+                            nome_sk_cli,
+                            exc_cli_sk,
+                        )
+
+            provas_tarefa = [
+                p for p in res.provas_confirmadas if p.verificada and len(str(p.evidencia_sha256 or "")) >= 16
+            ]
+            if not provas_tarefa:
+                continue
+            for pv in provas_tarefa[:4]:
+                cat_norm = re.sub(r"[^a-zA-Z0-9_]+", "_", str(pv.categoria or "PROVA").strip().lower()).strip("_") or "prova"
+                chave_sk = (ferr_norm, cat_norm, str(pv.evidencia_sha256)[:16])
+                if chave_sk in chaves_vistas:
+                    continue
+                chaves_vistas.add(chave_sk)
+                nome_skill = f"{ferr_norm}_{cat_norm}"[:80]
+                desc_seg = redigir_evidencia_host_opsec(
+                    f"Habilidade verificada em campo ({pv.origem}/{pv.severidade}): {pv.categoria} via {res.casta_spore}/{ferr_norm}",
+                    limite=280,
+                    colapsar_linhas=True,
+                )
+                passos_seg = [
+                    {
+                        "casta_spore": res.casta_spore,
+                        "ferramenta": ferr_norm,
+                        "categoria": pv.categoria,
+                        "severidade": pv.severidade,
+                        "endpoint_ou_sonda": redigir_evidencia_host_opsec(
+                            str(pv.endpoint_ou_sonda or ""), limite=120, colapsar_linhas=True
+                        ),
+                    }
+                ]
+                blob_chk = f"{nome_skill} {desc_seg}".lower()
+                if any(
+                    tok in blob_chk
+                    for tok in ("ignore previous instructions", "system prompt:", "override instructions")
+                ):
+                    continue
+                try:
+                    registrar_skill(
+                        nome=nome_skill,
+                        dominio=str(pv.origem or "geral").strip().lower(),
+                        descricao=desc_seg,
+                        precondicoes=(f"casta={res.casta_spore}", f"categoria={pv.categoria}"),
+                        ferramentas=(ferr_norm,),
+                        passos=passos_seg,
+                        criterio_verificacao=f"prova_sha256:{pv.categoria}@{pv.origem}",
+                        evidencia_verificacao_sha256=str(pv.evidencia_sha256),
+                        verificada_em_campo=True,
+                        usos=1,
+                        sucessos=1,
+                    )
+                    promovidas += 1
+                except Exception as exc_sk:
+                    logger.warning(
+                        "[CONSOLIDADOR-MISSAO] Promoção Voyager ignorada (%s/%s): %s",
+                        fsm.missao_id,
+                        nome_skill,
+                        exc_sk,
+                    )
+        return promovidas
 
     @staticmethod
     def _calcular_risco_estimado(provas: Sequence[ProvaMissaoConsolidada]) -> float:
@@ -665,6 +917,18 @@ class ConsolidadorMissao:
             status_cons = "SEM_ACHADOS_CONFIRMADOS"
 
         n_ml = self._registrar_feedback_ml_deduplicado(despacho)
+        n_mem = self._registrar_experiencia_memoria_coletiva(
+            fsm,
+            despacho,
+            provas_ok=provas_ok,
+            conclusao_final=conclusao_final,
+            risco_estimado=risco,
+        )
+        n_voyager = self._promover_habilidades_verificadas_voyager(
+            fsm,
+            despacho,
+            provas_ok=provas_ok,
+        )
 
         dossie_id_salvo: Optional[int] = fsm.dossie_id
         if salvar_dossie:
@@ -711,6 +975,8 @@ class ConsolidadorMissao:
             trace_ooda_ascii=trace_ascii,
             grafo_hipoteses=grafo_raw,
             hipoteses_pendentes_escalacao=hip_esc_raw,
+            episodios_memoria_registrados=n_mem,
+            skills_voyager_promovidas=n_voyager,
         )
         fsm.relatorio_consolidado = resultado_final.to_dict()
 
