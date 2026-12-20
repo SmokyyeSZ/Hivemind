@@ -3761,12 +3761,39 @@ def _parsear_csv_ids(valor: Optional[str]) -> Tuple[str, ...]:
     return tuple(item.strip().upper() for item in str(valor).split(",") if item.strip())
 
 
+def _parsear_csv_textos(valor: Optional[str]) -> Tuple[str, ...]:
+    if not valor:
+        return ()
+    return tuple(item.strip() for item in str(valor).split(",") if item.strip())
+
+
+def _parsear_csv_portas(valor: Optional[str]) -> Tuple[int, ...]:
+    if not valor:
+        return ()
+    portas: List[int] = []
+    for item in str(valor).split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if not tok.isdigit():
+            raise ValueError(f"Porta inválida em --adicionar-portas-envelope: {tok!r} (esperado inteiro 1..65535).")
+        p_int = int(tok)
+        if not (1 <= p_int <= 65535):
+            raise ValueError(f"Porta fora da faixa [1, 65535]: {p_int}.")
+        if p_int not in portas:
+            portas.append(p_int)
+    return tuple(portas)
+
+
 def _formatar_texto_relatorio_missao(dados: Dict[str, Any]) -> str:
     rel = dados.get("relatorio") if isinstance(dados.get("relatorio"), dict) else {}
+    ciclos_ooda = int(rel.get("ciclos_ooda_executados", 0) or 0)
+    motivo_parada = str(rel.get("motivo_parada_ooda") or "-")
     linhas = [
         f"=== RELATORIO DE MISSAO — {dados.get('missao_id', '')} ===",
         f"Estado FSM  : {dados.get('estado_fsm', '')} | Postura: {dados.get('postura', 'RED')} | Versao: v{dados.get('versao_estrategia', 0)}",
         f"Status      : {rel.get('status_consolidado', '')} | Risco: {float(rel.get('risco_estimado', 0.0) or 0.0):.4f}",
+        f"Ciclos OODA : {ciclos_ooda} | Parada: {motivo_parada}",
         f"Provas OK   : {int(rel.get('total_provas_confirmadas', 0) or 0)} | Bloqueios Policy: {int(rel.get('total_bloqueios_politica', 0) or 0)} | Falhas Conexao: {int(rel.get('total_falhas_conexao', 0) or 0)}",
         f"Tarefas     : concluidas={int(rel.get('total_tarefas_concluidas', 0) or 0)} falhas={int(rel.get('total_tarefas_falhas', 0) or 0)}",
     ]
@@ -3803,6 +3830,48 @@ def _formatar_texto_relatorio_missao(dados: Dict[str, Any]) -> str:
                 linhas.append(
                     f"  - {fc.get('tarefa_id', '?')} ({fc.get('alvo', '')}): {fc.get('erro', '')}"
                 )
+    trace_ascii = str(rel.get("trace_ooda_ascii") or dados.get("trace_ooda_ascii") or "").strip()
+    if trace_ascii and trace_ascii != "(sem registros OODA)":
+        linhas.append("Trace OODA (ASCII):")
+        for ln_tr in trace_ascii.splitlines():
+            linhas.append(f"  {ln_tr}")
+    grafo = rel.get("grafo_hipoteses") if isinstance(rel.get("grafo_hipoteses"), list) else dados.get("grafo_hipoteses")
+    if isinstance(grafo, list) and grafo:
+        linhas.append(f"Grafo de Hipoteses ({len(grafo)}):")
+        for g in grafo:
+            if not isinstance(g, dict):
+                continue
+            gp = g.get("porta")
+            galvo = f"{g.get('alvo_recurso', '')}:{gp}" if gp is not None else str(g.get("alvo_recurso", ""))
+            marc = f" [{g.get('marcacao')}]" if g.get("marcacao") else ""
+            linhas.append(
+                f"  - {g.get('hipotese_id', '?')} [{g.get('estado', '?')}] "
+                f"{g.get('casta_spore', '')}@{galvo} | {g.get('motivo_estado', '')}{marc}"
+            )
+    escalacoes = (
+        rel.get("hipoteses_pendentes_escalacao")
+        if isinstance(rel.get("hipoteses_pendentes_escalacao"), list)
+        else dados.get("hipoteses_pendentes_escalacao")
+    )
+    if isinstance(escalacoes, list) and escalacoes:
+        mid_s = str(dados.get("missao_id") or "<MISSAO_ID>")
+        linhas.append(f"Escalacoes Pendentes ({len(escalacoes)} — Fora do Envelope):")
+        ids_esc: List[str] = []
+        for h_esc in escalacoes:
+            if not isinstance(h_esc, dict):
+                continue
+            hid_e = str(h_esc.get("hipotese_id") or "?")
+            ids_esc.append(hid_e)
+            pe_e = h_esc.get("porta")
+            al_e = f"{h_esc.get('alvo_recurso', '')}:{pe_e}" if pe_e is not None else str(h_esc.get("alvo_recurso", ""))
+            linhas.append(
+                f"  - [{hid_e}] {h_esc.get('casta_spore', '')} -> {al_e} "
+                f"({h_esc.get('motivo_fora_envelope', '')}) | {h_esc.get('hipotese', '')}"
+            )
+        if ids_esc:
+            linhas.append(
+                f"Proximo     : python3 main.py missao editar {mid_s} ... --promover-escaladas {','.join(ids_esc)}"
+            )
     return "\n".join(linhas)
 
 
@@ -4012,6 +4081,15 @@ def _cmd_missao(args: argparse.Namespace) -> int:
                 max_spores=getattr(args, "max_spores", None),
                 timeout_total_s=getattr(args, "timeout_total", None),
                 postura=getattr(args, "postura", None),
+                adicionar_alvos_envelope=_parsear_csv_textos(getattr(args, "adicionar_alvos_envelope", None)),
+                adicionar_portas_envelope=_parsear_csv_portas(getattr(args, "adicionar_portas_envelope", None)),
+                permitir_alvo_sem_porta=getattr(args, "permitir_alvo_sem_porta", None),
+                adicionar_castas_envelope=_parsear_csv_ids(getattr(args, "adicionar_castas_envelope", None)),
+                nivel_privilegio_max=getattr(args, "nivel_privilegio_max", None),
+                max_ciclos_ooda=getattr(args, "max_ciclos_ooda", None),
+                max_passos_react_host=getattr(args, "max_passos_react_host", None),
+                persistir_sintetizadas=getattr(args, "persistir_sintetizadas", None),
+                promover_hipoteses_escaladas=_parsear_csv_ids(getattr(args, "promover_escaladas", None)),
                 reexecutar_preflight=bool(getattr(args, "reexecutar_preflight", False)),
             )
             return _responder(
@@ -4052,13 +4130,38 @@ def _cmd_missao(args: argparse.Namespace) -> int:
             mid = str(args.missao_id).strip()
             dir_web = Path(args.sondas_web_dir).expanduser().resolve() if getattr(args, "sondas_web_dir", None) else None
             dir_host = Path(args.sondas_host_dir).expanduser().resolve() if getattr(args, "sondas_host_dir", None) else None
+
+            porta_ssh_raw = str(getattr(args, "porta_ssh", "22") or "22").strip()
+            if not porta_ssh_raw.isdigit():
+                raise ValueError(f"--porta-ssh inválida: {porta_ssh_raw!r} (esperado inteiro 1..65535).")
+            senha_ssh_raw = getattr(args, "senha", None)
+            ssh_cfg = _parsear_ssh_cli(
+                getattr(args, "ssh", None),
+                int(porta_ssh_raw),
+                getattr(args, "chave_ssh", None),
+                senha_ssh=senha_ssh_raw,
+                senha_arquivo=getattr(args, "senha_arquivo", None),
+                ssh_legado=bool(getattr(args, "ssh_legado", False)),
+            )
+            ssh_map = {ssh_cfg.host: ssh_cfg} if ssh_cfg is not None else None
+            segs_exec: Tuple[str, ...] = (str(senha_ssh_raw),) if senha_ssh_raw else ()
+
+            def _prog_exec(linha: str) -> None:
+                _emitir_progresso_stderr(linha, segredos=segs_exec)
+
             res = executar_missao(
                 db_path,
                 mid,
                 salvar_dossie=bool(getattr(args, "salvar_dossie", False)),
                 diretorio_sondas_web=dir_web,
                 diretorio_sondas_host=dir_host,
-                callback_progresso=_prog,
+                ollama_endpoint=getattr(args, "endpoint", None),
+                modelo=str(getattr(args, "modelo", "") or ""),
+                timeout_llm_s=getattr(args, "timeout", None),
+                ssh_configs_por_alvo=ssh_map,
+                habilitar_ooda_llm=(not bool(getattr(args, "sem_ooda_llm", False))),
+                habilitar_sintetizador=(not bool(getattr(args, "sem_sintetizador", False))),
+                callback_progresso=_prog_exec,
             )
             cod = (
                 CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA
@@ -4484,13 +4587,26 @@ def construir_parser() -> argparse.ArgumentParser:
     p_m_rev.add_argument("missao_id", help="Identificador da missão.")
     _adicionar_flags_comuns_subparser(p_m_rev, False)
 
-    p_m_ed = sub_missao.add_parser("editar", help="Ajusta tarefas/orçamento da estratégia em REVISAO_OPERADOR e reexecuta Pre-Flight.")
+    p_m_ed = sub_missao.add_parser("editar", help="Ajusta tarefas, Envelope de Mandato e promoções escaladas em REVISAO_OPERADOR.")
     p_m_ed.add_argument("missao_id", help="Identificador da missão.")
     p_m_ed.add_argument("--desabilitar", default=None, help="IDs de tarefas CSV a desabilitar (ex.: T02,T03).")
     p_m_ed.add_argument("--habilitar", default=None, help="IDs de tarefas CSV a habilitar.")
     p_m_ed.add_argument("--max-spores", dest="max_spores", type=int, default=None, help="Novo limite de max_spores.")
     p_m_ed.add_argument("--timeout-total", dest="timeout_total", type=float, default=None, help="Novo timeout global em segundos.")
     p_m_ed.add_argument("--postura", default=None, choices=("RED", "BLUE"), help="Nova postura (RED/BLUE).")
+    p_m_ed.add_argument("--adicionar-alvos-envelope", dest="adicionar_alvos_envelope", default=None, help="Hosts/IPs CSV a acrescentar no Envelope (ex.: 10.10.10.2,sub.lab).")
+    p_m_ed.add_argument("--adicionar-portas-envelope", dest="adicionar_portas_envelope", default=None, help="Portas TCP CSV a acrescentar no Envelope (ex.: 8080,8443).")
+    grp_sem_porta = p_m_ed.add_mutually_exclusive_group()
+    grp_sem_porta.add_argument("--permitir-alvo-sem-porta", dest="permitir_alvo_sem_porta", action="store_true", default=None, help="Autoriza tarefas sem porta explícita (ex.: CLI/Host local) no Envelope.")
+    grp_sem_porta.add_argument("--exigir-porta-envelope", dest="permitir_alvo_sem_porta", action="store_false", help="Exige porta explícita no Envelope.")
+    p_m_ed.add_argument("--adicionar-castas-envelope", dest="adicionar_castas_envelope", default=None, help="Castas CSV a acrescentar no Envelope (ex.: SPORE_HOST_LPE,SPORE_WEB_VALIDACAO).")
+    p_m_ed.add_argument("--nivel-privilegio-max", dest="nivel_privilegio_max", default=None, choices=("PADRAO", "AUTENTICADO", "PRIVILEGIADO_HOST"), help="Novo teto de privilégio do Envelope.")
+    p_m_ed.add_argument("--max-ciclos-ooda", dest="max_ciclos_ooda", type=int, default=None, help="Novo teto de ciclos OODA no Envelope (1..12).")
+    p_m_ed.add_argument("--max-passos-react-host", dest="max_passos_react_host", type=int, default=None, help="Novo orçamento de passos ReAct no Host (0..8).")
+    grp_pers_sint = p_m_ed.add_mutually_exclusive_group()
+    grp_pers_sint.add_argument("--persistir-sintetizadas", dest="persistir_sintetizadas", action="store_true", default=None, help="Habilita promoção em disco de sondas sintetizadas (via portão de 4 filtros).")
+    grp_pers_sint.add_argument("--nao-persistir-sintetizadas", dest="persistir_sintetizadas", action="store_false", help="Desabilita gravação em disco de sondas sintetizadas no Envelope.")
+    p_m_ed.add_argument("--promover-escaladas", dest="promover_escaladas", default=None, help="IDs CSV de hipóteses escaladas a promover após expandir o Envelope (ex.: H-ESC-C2-P1).")
     p_m_ed.add_argument("--reexecutar-preflight", dest="reexecutar_preflight", action="store_true", help="Reexecuta Pre-Flight PolicyEngine sem alterar tarefas.")
     _adicionar_flags_comuns_subparser(p_m_ed, False)
 
@@ -4507,11 +4623,22 @@ def construir_parser() -> argparse.ArgumentParser:
     p_m_ap.add_argument("sha256", help="SHA-256 canônico da estratégia revisada.")
     _adicionar_flags_comuns_subparser(p_m_ap, False)
 
-    p_m_ex = sub_missao.add_parser("executar", help="Despacha Spores de missão estritamente aprovada e consolida evidências.")
+    p_m_ex = sub_missao.add_parser("executar", help="Despacha ciclo OODA e Spores de missão estritamente aprovada e consolida evidências.")
     p_m_ex.add_argument("missao_id", help="Identificador da missão em DESPACHO_SPORES.")
     p_m_ex.add_argument("--salvar-dossie", dest="salvar_dossie", action="store_true", help="Persiste resumo em dossie_servidores_alvo (15 colunas preservadas).")
     p_m_ex.add_argument("--sondas-web-dir", dest="sondas_web_dir", default=None, help="Diretório alternativo de receitas declarativas Web.")
     p_m_ex.add_argument("--sondas-host-dir", dest="sondas_host_dir", default=None, help="Diretório alternativo de receitas declarativas de Host.")
+    p_m_ex.add_argument("--ssh", default=None, help="Alvo/credencial SSH '[usuario@]host' para tarefas SPORE_HOST_LPE.")
+    p_m_ex.add_argument("--porta-ssh", dest="porta_ssh", default="22", help="Porta SSH para SPORE_HOST_LPE (1..65535; padrão: 22).")
+    p_m_ex.add_argument("--chave-ssh", "--chave", dest="chave_ssh", default=None, help="Arquivo de chave privada SSH.")
+    p_m_ex.add_argument("--senha", default=None, help="Senha SSH temporária em memória (SSH_ASKPASS; nunca persistida).")
+    p_m_ex.add_argument("--senha-arquivo", dest="senha_arquivo", default=None, help="Arquivo com senha SSH (permissão 0600).")
+    p_m_ex.add_argument("--ssh-legado", dest="ssh_legado", action="store_true", default=False, help="Opt-in: habilita algoritmos ssh-rsa legados para OpenSSH antigos.")
+    p_m_ex.add_argument("--endpoint", default=None, help="Endpoint Ollama loopback para OODA/sintetizador/ReAct Host (padrão: herda da missão ou 127.0.0.1:11434).")
+    p_m_ex.add_argument("--modelo", default="", help="Modelo Ollama explícito para OODA/sintetizador (padrão: modelo da estratégia ou residente em /api/ps).")
+    p_m_ex.add_argument("--timeout", type=float, default=None, help="Timeout em segundos para chamadas LLM durante a execução.")
+    p_m_ex.add_argument("--sem-ooda-llm", dest="sem_ooda_llm", action="store_true", default=False, help="Desativa ciclos adaptativos OODA via LLM (executa apenas o DAG aprovado + Tríade ML).")
+    p_m_ex.add_argument("--sem-sintetizador", dest="sem_sintetizador", action="store_true", default=False, help="Desativa síntese de sondas via LLM (executa apenas catálogo declarativo).")
     _adicionar_flags_comuns_subparser(p_m_ex, False)
 
     p_m_rel = sub_missao.add_parser("relatorio", help="Exibe relatório consolidado, provas SHA-256 e bloqueios (?mode=ro).")

@@ -32,7 +32,12 @@ import urllib.parse
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
-    from Core.consolidador_missao import ConsolidadorMissao, ResultadoConsolidacaoMissao
+    from Core.consolidador_missao import (
+        ConsolidadorMissao,
+        ResultadoConsolidacaoMissao,
+        formatar_trace_ooda_ascii,
+    )
+    from Core.coordenador_triade_ml import CoordenadorTriadeML
     from Core.despachante_spores_missao import (
         DespachanteSporesMissao,
         ResultadoDespachoMissao,
@@ -47,6 +52,9 @@ try:
         LeitorContextoMissao,
         ResultadoLeituraContexto,
     )
+    from Core.ml_murphy_opsec import MotorMLOpsecMurphy
+    from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
+    from Core.ml_yuki_taticas import MotorMLTaticasYuki
     from Core.motor_host_declarativo import redigir_evidencia_host_opsec
     from Core.motor_missao_fsm import (
         ErroAprovacaoEstrategia,
@@ -56,14 +64,22 @@ try:
         SnapshotMissaoFSM,
     )
     from Core.planejador_estrategia_missao import (
+        CastaSporeMissao,
         ErroLLMPlanejadorIndisponivel,
         ErroValidacaoEstrategia,
         PlanejadorEstrategiaMissao,
+        normalizar_alvo_envelope,
     )
     from Core.policy_engine import PolicyEngine
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
+    from Core.validacao_controlada import SintetizadorSondasOllama
 except ImportError:
-    from consolidador_missao import ConsolidadorMissao, ResultadoConsolidacaoMissao  # type: ignore
+    from consolidador_missao import (  # type: ignore
+        ConsolidadorMissao,
+        ResultadoConsolidacaoMissao,
+        formatar_trace_ooda_ascii,
+    )
+    from coordenador_triade_ml import CoordenadorTriadeML  # type: ignore
     from despachante_spores_missao import (  # type: ignore
         DespachanteSporesMissao,
         ResultadoDespachoMissao,
@@ -78,6 +94,9 @@ except ImportError:
         LeitorContextoMissao,
         ResultadoLeituraContexto,
     )
+    from ml_murphy_opsec import MotorMLOpsecMurphy  # type: ignore
+    from ml_nythral_ferramentas import MotorMLFerramentasNythral  # type: ignore
+    from ml_yuki_taticas import MotorMLTaticasYuki  # type: ignore
     from motor_host_declarativo import redigir_evidencia_host_opsec  # type: ignore
     from motor_missao_fsm import (  # type: ignore
         ErroAprovacaoEstrategia,
@@ -87,12 +106,15 @@ except ImportError:
         SnapshotMissaoFSM,
     )
     from planejador_estrategia_missao import (  # type: ignore
+        CastaSporeMissao,
         ErroLLMPlanejadorIndisponivel,
         ErroValidacaoEstrategia,
         PlanejadorEstrategiaMissao,
+        normalizar_alvo_envelope,
     )
     from policy_engine import PolicyEngine  # type: ignore
     from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
+    from validacao_controlada import SintetizadorSondasOllama  # type: ignore
 
 logger = logging.getLogger("Hivemind.ServicosMissao")
 
@@ -109,6 +131,69 @@ EVENTOS_SSE_MISSAO: Tuple[str, ...] = (
 
 def _agora_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+class _PortadorTriadeMissao:
+    """Contêiner leve real da Tríade ML (Yuki, Nythral, Murphy) sobre um GerenciadorSQLiteWAL."""
+
+    def __init__(self, gateway: GerenciadorSQLiteWAL) -> None:
+        self.db_gateway = gateway
+        self.yuki = type("_EnvoltorioYuki", (), {"ml_taticas": MotorMLTaticasYuki(db_gateway=gateway)})()
+        self.nythral = type("_EnvoltorioNythral", (), {"ml_ferramentas": MotorMLFerramentasNythral(db_gateway=gateway)})()
+        self.murphy = MotorMLOpsecMurphy(db_gateway=gateway)
+
+
+def _construir_triade_ml_para_gateway(gateway: GerenciadorSQLiteWAL) -> CoordenadorTriadeML:
+    """Instancia `CoordenadorTriadeML` real (< 5 ms CPU, 100% stdlib, sem carregar MotherMind/LLM)."""
+    return CoordenadorTriadeML(_PortadorTriadeMissao(gateway))
+
+
+def _normalizar_mapa_ssh_missao(
+    ssh_configs_por_alvo: Optional[Mapping[str, Any]],
+    tarefas_missao: Sequence[Any],
+) -> Dict[str, Any]:
+    """
+    Normaliza o mapa `alvo -> ConfigConexaoSSH` cobrindo chaves equivalentes (`host`, `user@host`,
+    `host:porta`) e tarefas `SPORE_HOST_LPE` cujo host canônico corresponda ao host SSH informado.
+    """
+    mapa: Dict[str, Any] = {}
+    if not ssh_configs_por_alvo:
+        return mapa
+    por_host_norm: Dict[str, Any] = {}
+    for chave_raw, cfg in ssh_configs_por_alvo.items():
+        if cfg is None:
+            continue
+        k_s = str(chave_raw or "").strip()
+        if k_s:
+            mapa[k_s] = cfg
+        host_cfg = str(getattr(cfg, "host", "") or "").strip()
+        usr_cfg = str(getattr(cfg, "usuario", "") or "").strip()
+        porta_cfg = getattr(cfg, "porta", None)
+        if host_cfg:
+            h_low = host_cfg.lower()
+            mapa.setdefault(host_cfg, cfg)
+            mapa.setdefault(h_low, cfg)
+            por_host_norm[h_low] = cfg
+            if usr_cfg:
+                mapa.setdefault(f"{usr_cfg}@{host_cfg}", cfg)
+                mapa.setdefault(f"{usr_cfg}@{h_low}", cfg)
+            if porta_cfg is not None and not isinstance(porta_cfg, bool):
+                mapa.setdefault(f"{host_cfg}:{int(porta_cfg)}", cfg)
+                if usr_cfg:
+                    mapa.setdefault(f"{usr_cfg}@{host_cfg}:{int(porta_cfg)}", cfg)
+    for t in tarefas_missao:
+        if getattr(t, "casta_spore", None) != CastaSporeMissao.SPORE_HOST_LPE:
+            continue
+        alvo_t = str(getattr(t, "alvo_recurso", "") or "").strip()
+        if not alvo_t or alvo_t in mapa:
+            continue
+        try:
+            host_t = normalizar_alvo_envelope(alvo_t)
+        except Exception:
+            host_t = alvo_t.lower()
+        if host_t in por_host_norm:
+            mapa[alvo_t] = por_host_norm[host_t]
+    return mapa
 
 
 def parsear_endpoint_ollama_loopback(endpoint: Optional[str]) -> Tuple[str, int]:
@@ -298,6 +383,28 @@ def _formatar_resumo_revisao_de_dict(dados: Mapping[str, Any]) -> str:
     linhas.append(
         f"Orcamento   : max_spores={orc.get('max_spores', 0)} | timeout_total={orc.get('timeout_total_s', 0)}s"
     )
+    env = est.get("envelope_mandato") if isinstance(est.get("envelope_mandato"), Mapping) else None
+    if env is not None:
+        linhas.append(
+            f"Envelope    : alvos={list(env.get('alvos_autorizados') or ())} | "
+            f"portas={list(env.get('portas_autorizadas') or ())} | "
+            f"priv_max={env.get('nivel_privilegio_max', 'PADRAO')} | "
+            f"max_ciclos_ooda={env.get('max_ciclos_ooda', 4)} | "
+            f"max_passos_react_host={env.get('max_passos_react_host', 2)} | "
+            f"persistir_sintetizadas={bool(env.get('persistir_sintetizadas', True))}"
+        )
+    esc_raw = dados.get("hipoteses_pendentes_escalacao") or est.get("_hipoteses_pendentes_escalacao") or []
+    if isinstance(esc_raw, list) and esc_raw:
+        linhas.append("Escalacoes Pendentes (Fora do Envelope):")
+        for h_esc in esc_raw:
+            if not isinstance(h_esc, Mapping):
+                continue
+            p_esc = h_esc.get("porta")
+            al_esc = f"{h_esc.get('alvo_recurso', '')}:{p_esc}" if p_esc is not None else str(h_esc.get("alvo_recurso", ""))
+            linhas.append(
+                f"  - [{h_esc.get('hipotese_id', '?')}] {h_esc.get('casta_spore', '')} -> {al_esc} "
+                f"({h_esc.get('motivo_fora_envelope', '')}) | {h_esc.get('hipotese', '')}"
+            )
     if est.get("racional_estrategico"):
         linhas.append(f"Racional    : {est.get('racional_estrategico')}")
 
@@ -370,9 +477,41 @@ def _construir_relatorio_de_registro_ro(dados: Mapping[str, Any]) -> Dict[str, A
             if isinstance(pv, Mapping) and pv.get("verificada") and pv.get("evidencia_sha256"):
                 provas_tarefas.append(dict(pv))
 
+    est_d = dados.get("estrategia") if isinstance(dados.get("estrategia"), Mapping) else {}
+    trace_raw = (
+        (rel_pers.get("trace_ooda") if isinstance(rel_pers, Mapping) else None)
+        or dados.get("trace_ooda")
+        or est_d.get("_trace_ooda")
+        or []
+    )
+    trace_list = [dict(t) for t in trace_raw if isinstance(t, Mapping)] if isinstance(trace_raw, list) else []
+    trace_ascii = (
+        str(rel_pers.get("trace_ooda_ascii") or "")
+        if isinstance(rel_pers, Mapping) and rel_pers.get("trace_ooda_ascii")
+        else (formatar_trace_ooda_ascii(trace_list) if trace_list else "")
+    )
+    grafo_raw = (
+        (rel_pers.get("grafo_hipoteses") if isinstance(rel_pers, Mapping) else None)
+        or dados.get("grafo_hipoteses")
+        or est_d.get("_grafo_hipoteses")
+        or []
+    )
+    grafo_list = [dict(g) for g in grafo_raw if isinstance(g, Mapping)] if isinstance(grafo_raw, list) else []
+    esc_raw = (
+        (rel_pers.get("hipoteses_pendentes_escalacao") if isinstance(rel_pers, Mapping) else None)
+        or dados.get("hipoteses_pendentes_escalacao")
+        or est_d.get("_hipoteses_pendentes_escalacao")
+        or []
+    )
+    esc_list = [dict(h) for h in esc_raw if isinstance(h, Mapping)] if isinstance(esc_raw, list) else []
+
     if isinstance(rel_pers, Mapping) and rel_pers.get("status_consolidado"):
         relatorio = dict(rel_pers)
         relatorio.setdefault("provas_confirmadas", provas_tarefas)
+        relatorio.setdefault("trace_ooda", trace_list)
+        relatorio.setdefault("trace_ooda_ascii", trace_ascii)
+        relatorio.setdefault("grafo_hipoteses", grafo_list)
+        relatorio.setdefault("hipoteses_pendentes_escalacao", esc_list)
     else:
         if estado == EstadoMissaoFSM.ABORTADA.value:
             status_cons = "ABORTADA"
@@ -386,6 +525,12 @@ def _construir_relatorio_de_registro_ro(dados: Mapping[str, Any]) -> Dict[str, A
             conclusao = (
                 f"Missao concluida com {len(provas_tarefas)} prova(s) SHA-256 confirmada(s), "
                 f"{len(bloqueios)} bloqueio(s) de politica e {len(falhas_conn)} falha(s) de conexao."
+            )
+        elif estado == EstadoMissaoFSM.REVISAO_OPERADOR.value and esc_list:
+            status_cons = "PAUSADA_ESCALACAO_ENVELOPE"
+            conclusao = (
+                f"Missao pausada em REVISAO_OPERADOR com {len(esc_list)} hipotese(s) fora do Envelope "
+                "aguardando nova aprovacao SHA-256."
             )
         else:
             status_cons = f"PENDENTE_{estado}"
@@ -408,6 +553,12 @@ def _construir_relatorio_de_registro_ro(dados: Mapping[str, Any]) -> Dict[str, A
             "feedback_ml_registrado": 0,
             "dossie_id": dados.get("dossie_id"),
             "criado_em": str(dados.get("atualizado_em") or ""),
+            "ciclos_ooda_executados": 0,
+            "motivo_parada_ooda": "",
+            "trace_ooda": trace_list,
+            "trace_ooda_ascii": trace_ascii,
+            "grafo_hipoteses": grafo_list,
+            "hipoteses_pendentes_escalacao": esc_list,
         }
 
     return {
@@ -425,6 +576,10 @@ def _construir_relatorio_de_registro_ro(dados: Mapping[str, Any]) -> Dict[str, A
         "falhas_conexao": falhas_conn,
         "tarefas_spores": tarefas,
         "historico_transicoes": list(dados.get("historico_transicoes") or []),
+        "trace_ooda": trace_list,
+        "trace_ooda_ascii": trace_ascii,
+        "grafo_hipoteses": grafo_list,
+        "hipoteses_pendentes_escalacao": esc_list,
     }
 
 
@@ -477,6 +632,18 @@ def obter_missao_ro(db_path: str, missao_id: str) -> Dict[str, Any]:
     dados = GerenciadorSQLiteWAL.ler_missao_estrategica_ro(db_path, missao_id)
     if dados is None:
         raise LookupError(f"Missão '{missao_id}' não encontrada.")
+    est_d = dados.get("estrategia")
+    if isinstance(est_d, dict):
+        esc_r = est_d.pop("_hipoteses_pendentes_escalacao", None)
+        gr_r = est_d.pop("_grafo_hipoteses", None)
+        tr_r = est_d.pop("_trace_ooda", None)
+        dados["hipoteses_pendentes_escalacao"] = [dict(h) for h in esc_r if isinstance(h, Mapping)] if isinstance(esc_r, list) else []
+        dados["grafo_hipoteses"] = [dict(g) for g in gr_r if isinstance(g, Mapping)] if isinstance(gr_r, list) else []
+        dados["trace_ooda"] = [dict(t) for t in tr_r if isinstance(t, Mapping)] if isinstance(tr_r, list) else []
+    else:
+        dados.setdefault("hipoteses_pendentes_escalacao", [])
+        dados.setdefault("grafo_hipoteses", [])
+        dados.setdefault("trace_ooda", [])
     dados["resumo_revisao_terminal"] = _formatar_resumo_revisao_de_dict(dados)
     return {"ok": True, "missao": dados}
 
@@ -602,18 +769,22 @@ def iniciar_missao(
                 "resumo_revisao_terminal": fsm.formatar_resumo_revisao_terminal(),
             }
 
-        # Constrói FonteContextoMissao conforme tipo solicitado
+        # Constrói FonteContextoMissao conforme tipo solicitado (preservando endpoint Ollama loopback nos metadados)
+        meta_op_ep: Optional[Dict[str, str]] = None
+        if ollama_endpoint is not None and str(ollama_endpoint).strip():
+            meta_op_ep = {"ollama_endpoint": f"http://{planejador.ollama_host}:{planejador.ollama_porta}"}
+
         if url is not None and str(url).strip():
-            fonte = FonteContextoMissao.de_url(str(url).strip())
+            fonte = FonteContextoMissao.de_url(str(url).strip(), metadados_operador=meta_op_ep)
         elif arquivo is not None and str(arquivo).strip():
-            fonte = FonteContextoMissao.de_arquivo_local(str(arquivo).strip())
+            fonte = FonteContextoMissao.de_arquivo_local(str(arquivo).strip(), metadados_operador=meta_op_ep)
         elif enunciado_arquivo is not None and str(enunciado_arquivo).strip():
             txt_enunc = _ler_arquivo_enunciado_manual(str(enunciado_arquivo).strip())
-            fonte = FonteContextoMissao.de_texto_manual(txt_enunc)
+            fonte = FonteContextoMissao.de_texto_manual(txt_enunc, metadados_operador=meta_op_ep)
         elif dossie_id is not None:
-            fonte = FonteContextoMissao.de_dossie_existente(int(dossie_id), db_path=db_path)
+            fonte = FonteContextoMissao.de_dossie_existente(int(dossie_id), db_path=db_path, metadados_operador=meta_op_ep)
         else:
-            fonte = FonteContextoMissao.de_texto_manual(str(enunciado or ""))
+            fonte = FonteContextoMissao.de_texto_manual(str(enunciado or ""), metadados_operador=meta_op_ep)
 
         _log(f"[MISSAO] Ingerindo contexto ({fonte.tipo.value}) em {fsm.missao_id}...")
         res_leitura, snap = fsm.ingerir_fonte(fonte)
@@ -715,7 +886,10 @@ def fornecer_enunciado_missao(
             raise LookupError(str(exc)) from exc
 
         _log(f"[MISSAO] Registrando enunciado manual para {fsm.missao_id}...")
-        res_leitura, snap = fsm.fornecer_enunciado_manual(texto_manual)
+        meta_op_man: Optional[Dict[str, str]] = None
+        if ollama_endpoint is not None and str(ollama_endpoint).strip():
+            meta_op_man = {"ollama_endpoint": f"http://{planejador.ollama_host}:{planejador.ollama_porta}"}
+        res_leitura, snap = fsm.fornecer_enunciado_manual(texto_manual, metadados_operador=meta_op_man)
         _emitir_estado_sse(publicar_sse, snap, detalhe="enunciado_manual_recebido")
 
         if not res_leitura.sucesso:
@@ -767,10 +941,19 @@ def editar_missao(
     max_spores: Optional[int] = None,
     timeout_total_s: Optional[float] = None,
     postura: Optional[str] = None,
+    adicionar_alvos_envelope: Sequence[str] = (),
+    adicionar_portas_envelope: Sequence[int] = (),
+    permitir_alvo_sem_porta: Optional[bool] = None,
+    adicionar_castas_envelope: Sequence[str] = (),
+    nivel_privilegio_max: Optional[str] = None,
+    max_ciclos_ooda: Optional[int] = None,
+    max_passos_react_host: Optional[int] = None,
+    persistir_sintetizadas: Optional[bool] = None,
+    promover_hipoteses_escaladas: Sequence[str] = (),
     reexecutar_preflight: bool = False,
     publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
-    """Edita tarefas/orçamento ou reexecuta Pre-Flight PolicyEngine em `REVISAO_OPERADOR`."""
+    """Edita tarefas, Envelope de Mandato, promoções escaladas ou reexecuta Pre-Flight em `REVISAO_OPERADOR`."""
     gw = GerenciadorSQLiteWAL(db_path)
     try:
         gw.inicializar_tabelas_missoes()
@@ -786,6 +969,15 @@ def editar_missao(
             or max_spores is not None
             or timeout_total_s is not None
             or postura is not None
+            or adicionar_alvos_envelope
+            or adicionar_portas_envelope
+            or permitir_alvo_sem_porta is not None
+            or adicionar_castas_envelope
+            or nivel_privilegio_max is not None
+            or max_ciclos_ooda is not None
+            or max_passos_react_host is not None
+            or persistir_sintetizadas is not None
+            or promover_hipoteses_escaladas
         )
         if reexecutar_preflight and not tem_edicao:
             snap = fsm.reexecutar_preflight()
@@ -793,8 +985,8 @@ def editar_missao(
         else:
             if not tem_edicao:
                 raise ValueError(
-                    "Informe ao menos uma alteração (--desabilitar, --habilitar, --max-spores, "
-                    "--timeout-total, --postura ou --reexecutar-preflight)."
+                    "Informe ao menos uma alteração (tarefas, orçamento, Envelope, --promover-escaladas "
+                    "ou --reexecutar-preflight)."
                 )
             snap = fsm.editar_estrategia(
                 desabilitar_tarefas=desabilitar_tarefas,
@@ -802,6 +994,15 @@ def editar_missao(
                 max_spores=max_spores,
                 timeout_total_s=timeout_total_s,
                 postura=postura,
+                adicionar_alvos_envelope=adicionar_alvos_envelope,
+                adicionar_portas_envelope=adicionar_portas_envelope,
+                permitir_alvo_sem_porta=permitir_alvo_sem_porta,
+                adicionar_castas_envelope=adicionar_castas_envelope,
+                nivel_privilegio_max=nivel_privilegio_max,
+                max_ciclos_ooda=max_ciclos_ooda,
+                max_passos_react_host=max_passos_react_host,
+                persistir_sintetizadas=persistir_sintetizadas,
+                promover_hipoteses_escaladas=promover_hipoteses_escaladas,
             )
             det = "estrategia_editada"
 
@@ -953,12 +1154,24 @@ def executar_missao(
     stop_event: Optional[threading.Event] = None,
     coordenador_ml: Optional[Any] = None,
     colonia: Optional[Any] = None,
+    ollama_endpoint: Optional[str] = None,
+    modelo: str = "",
+    modelo_sessao_ativo: str = "",
+    timeout_llm_s: Optional[float] = None,
+    planejador_ooda: Optional[Any] = None,
+    sintetizador_llm: Optional[Any] = None,
+    llm_adapter_react_host: Optional[Any] = None,
+    ssh_configs_por_alvo: Optional[Mapping[str, Any]] = None,
+    habilitar_ooda_llm: bool = True,
+    habilitar_sintetizador: bool = True,
     publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
     callback_progresso: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Executa as ondas de Spores de uma missão estritamente aprovada (`DESPACHO_SPORES` + SHA-256
-    íntegro) e consolida evidências com guarda anti-contradição.
+    Executa o ciclo OODA e ondas de Spores de uma missão estritamente aprovada
+    (`DESPACHO_SPORES` + SHA-256 íntegro), injetando Tríade ML (Yuki/Nythral/Murphy),
+    `planejador_ooda`, `sintetizador_llm`, `llm_adapter_react_host` e `ssh_configs_por_alvo`,
+    e consolida evidências com guarda anti-contradição (ADR-050 / ADR-052b).
     """
     gw = GerenciadorSQLiteWAL(db_path)
     try:
@@ -972,14 +1185,59 @@ def executar_missao(
         # Portão obrigatório antes de instanciar Data Plane ou Spores
         fsm.validar_pronto_para_despacho()
 
+        # Precedência de endpoint Ollama loopback: explícito > metadados da missão > padrão 127.0.0.1:11434
+        ep_herdado = ""
+        if fsm.pacote_contexto is not None and fsm.pacote_contexto.metadados_operador:
+            try:
+                meta_op_d = dict(fsm.pacote_contexto.metadados_operador)
+                ep_herdado = str(meta_op_d.get("ollama_endpoint") or "").strip()
+            except (TypeError, ValueError):
+                ep_herdado = ""
+        ep_raw = str(ollama_endpoint or "").strip() or ep_herdado or "http://127.0.0.1:11434"
+        host_ol, porta_ol = parsear_endpoint_ollama_loopback(ep_raw)
+        ep_eff = f"http://{host_ol}:{porta_ol}"
+
+        mod_est = str(fsm.estrategia.modelo_llm or "").strip() if fsm.estrategia is not None else ""
+        mod_eff = str(modelo or modelo_sessao_ativo or mod_est or "").strip()
+
+        coord_eff = coordenador_ml if coordenador_ml is not None else _construir_triade_ml_para_gateway(gw)
+        nythral_eff = coord_eff._obter_nythral_ml() if hasattr(coord_eff, "_obter_nythral_ml") else None
+
+        plan_ooda_eff = planejador_ooda
+        if plan_ooda_eff is None and habilitar_ooda_llm:
+            plan_ooda_eff = construir_planejador_missao(
+                ollama_endpoint=ep_eff,
+                modelo=mod_eff,
+                modelo_sessao_ativo=mod_eff,
+                timeout_s=timeout_llm_s,
+            )
+
+        sint_eff = sintetizador_llm
+        if sint_eff is None and habilitar_sintetizador:
+            sint_eff = SintetizadorSondasOllama(
+                ollama_host=host_ol,
+                ollama_porta=porta_ol,
+                modelo=mod_eff or "auto",
+                modelo_sessao_ativo=mod_eff,
+                modo_divergente=True,
+                nythral_ml=nythral_eff,
+                timeout_s=float(timeout_llm_s) if timeout_llm_s is not None else None,
+            )
+
+        tarefas_est = fsm.estrategia.tarefas if fsm.estrategia is not None else ()
+        ssh_map_eff = _normalizar_mapa_ssh_missao(ssh_configs_por_alvo, tarefas_est)
+
         def _cb_despacho(ev: Dict[str, Any]) -> None:
+            tipo_ev = str(ev.get("tipo") or "progresso")
             ev_seguro = {
                 "missao_id": fsm.missao_id,
-                "tipo": str(ev.get("tipo") or "progresso"),
+                "tipo": tipo_ev,
                 "tarefa_id": str(ev.get("tarefa_id") or ""),
                 "onda": int(ev.get("onda") or 0),
+                "ciclo_ooda": int(ev.get("ciclo_ooda") or ev.get("ciclo") or 0),
                 "status": str(ev.get("status") or ""),
                 "provas": int(ev.get("provas") or 0),
+                "ganho_epistemico": bool(ev.get("ganho_epistemico", False)),
                 "spore_dna": redigir_evidencia_host_opsec(
                     str(ev.get("spore_dna") or ""), limite=64, colapsar_linhas=True
                 ),
@@ -987,20 +1245,35 @@ def executar_missao(
             }
             _publicar_evento_sse(publicar_sse, "mission_spore_update", ev_seguro)
             if callback_progresso is not None:
-                callback_progresso(
-                    f"[MISSAO] Onda {ev_seguro['onda']} | {ev_seguro['tarefa_id']} -> "
-                    f"{ev_seguro['status']} (provas={ev_seguro['provas']})"
-                )
+                if tipo_ev == "escalacao_envelope":
+                    n_hip = len(ev.get("hipoteses") or ())
+                    callback_progresso(
+                        f"[MISSAO] Ciclo OODA {ev_seguro['ciclo_ooda']} | ESCALACAO_ENVELOPE "
+                        f"({n_hip} hipotese(s) fora do Envelope -> REVISAO_OPERADOR)"
+                    )
+                else:
+                    callback_progresso(
+                        f"[MISSAO] Onda {ev_seguro['onda']} (C{ev_seguro['ciclo_ooda']:02d}) | "
+                        f"{ev_seguro['tarefa_id']} -> {ev_seguro['status']} (provas={ev_seguro['provas']})"
+                    )
 
         if callback_progresso is not None:
             callback_progresso(
-                f"[MISSAO] Despachando Spores aprovados para {fsm.missao_id} "
-                f"(sha256={fsm.estrategia_sha256_aprovado[:12]})..."
+                f"[MISSAO] Despachando ciclo OODA para {fsm.missao_id} "
+                f"(sha256={fsm.estrategia_sha256_aprovado[:12]}, ooda_llm={'ON' if plan_ooda_eff else 'OFF'}, "
+                f"ssh_alvos={len(ssh_map_eff)})..."
             )
 
         despachante = DespachanteSporesMissao(
             policy_engine=pe,
             colonia=colonia,
+            coordenador_ml=coord_eff,
+            sintetizador_llm=sint_eff,
+            planejador_ooda=plan_ooda_eff,
+            llm_adapter_react_host=llm_adapter_react_host,
+            ollama_host_react=host_ol,
+            ollama_porta_react=porta_ol,
+            ssh_configs_por_alvo=ssh_map_eff,
             diretorio_sondas_web=diretorio_sondas_web,
             diretorio_sondas_host=diretorio_sondas_host,
         )
@@ -1010,7 +1283,7 @@ def executar_missao(
             callback_evento=_cb_despacho,
         )
 
-        consolidador = ConsolidadorMissao(coordenador_ml=coordenador_ml)
+        consolidador = ConsolidadorMissao(coordenador_ml=coord_eff)
         cons: ResultadoConsolidacaoMissao = consolidador.consolidar(
             fsm,
             despacho,
@@ -1025,6 +1298,9 @@ def executar_missao(
                 "missao_id": cons.missao_id,
                 "estado_final_fsm": cons.estado_final_fsm,
                 "status_consolidado": cons.status_consolidado,
+                "ciclos_ooda_executados": int(cons.ciclos_ooda_executados),
+                "motivo_parada_ooda": str(cons.motivo_parada_ooda),
+                "escalada_operador": bool(despacho.escalada_operador),
                 "total_provas_confirmadas": cons.total_provas_confirmadas,
                 "total_bloqueios_politica": cons.total_bloqueios_politica,
                 "total_falhas_conexao": cons.total_falhas_conexao,
@@ -1046,12 +1322,14 @@ def executar_missao(
             and cons.total_tarefas_concluidas == 0
             and cons.total_bloqueios_politica > 0
             and not despacho.abortada
+            and not despacho.escalada_operador
         )
 
         return {
             "ok": not bloqueado_total_politica and not despacho.abortada,
             "missao_id": fsm.missao_id,
             "estado_fsm": snap_final.estado.value,
+            "escalada_operador": bool(despacho.escalada_operador),
             "bloqueado_total_politica": bloqueado_total_politica,
             "abortada": bool(despacho.abortada),
             "despacho": despacho.to_dict(),
@@ -1099,6 +1377,16 @@ class GerenciadorMissoesWeb:
         diretorio_sondas_web: Optional[Path] = None,
         diretorio_sondas_host: Optional[Path] = None,
         coordenador_ml: Optional[Any] = None,
+        ollama_endpoint: Optional[str] = None,
+        modelo: str = "",
+        modelo_sessao_ativo: str = "",
+        timeout_llm_s: Optional[float] = None,
+        planejador_ooda: Optional[Any] = None,
+        sintetizador_llm: Optional[Any] = None,
+        llm_adapter_react_host: Optional[Any] = None,
+        ssh_configs_por_alvo: Optional[Mapping[str, Any]] = None,
+        habilitar_ooda_llm: bool = True,
+        habilitar_sintetizador: bool = True,
     ) -> Dict[str, Any]:
         mid = str(missao_id or "").strip()
         # Valida sincronamente existência + DESPACHO_SPORES + SHA-256 íntegro antes de qualquer thread
@@ -1116,6 +1404,16 @@ class GerenciadorMissoesWeb:
                 diretorio_sondas_web=diretorio_sondas_web,
                 diretorio_sondas_host=diretorio_sondas_host,
                 coordenador_ml=coordenador_ml,
+                ollama_endpoint=ollama_endpoint,
+                modelo=modelo,
+                modelo_sessao_ativo=modelo_sessao_ativo,
+                timeout_llm_s=timeout_llm_s,
+                planejador_ooda=planejador_ooda,
+                sintetizador_llm=sintetizador_llm,
+                llm_adapter_react_host=llm_adapter_react_host,
+                ssh_configs_por_alvo=ssh_configs_por_alvo,
+                habilitar_ooda_llm=habilitar_ooda_llm,
+                habilitar_sintetizador=habilitar_sintetizador,
                 publicar_sse=self.publicar_sse,
             )
 
@@ -1135,6 +1433,16 @@ class GerenciadorMissoesWeb:
                         diretorio_sondas_host=diretorio_sondas_host,
                         stop_event=stop_ev,
                         coordenador_ml=coordenador_ml,
+                        ollama_endpoint=ollama_endpoint,
+                        modelo=modelo,
+                        modelo_sessao_ativo=modelo_sessao_ativo,
+                        timeout_llm_s=timeout_llm_s,
+                        planejador_ooda=planejador_ooda,
+                        sintetizador_llm=sintetizador_llm,
+                        llm_adapter_react_host=llm_adapter_react_host,
+                        ssh_configs_por_alvo=ssh_configs_por_alvo,
+                        habilitar_ooda_llm=habilitar_ooda_llm,
+                        habilitar_sintetizador=habilitar_sintetizador,
                         publicar_sse=self.publicar_sse,
                     )
                 except Exception as exc:

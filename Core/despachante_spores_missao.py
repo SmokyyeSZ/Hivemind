@@ -1973,7 +1973,19 @@ class DespachanteSporesMissao:
             if isinstance(v, Mapping) and str(v.get("resumo") or "").strip()
         ]
 
-        runner = HostProbeRunner(policy_engine=self.policy_engine, harness=harness)
+        conector_ssh = None
+        if ssh_cfg is not None:
+            try:
+                from Core.analisador_servidor import ConectorInternoServidor
+            except ImportError:
+                from analisador_servidor import ConectorInternoServidor  # type: ignore
+            conector_ssh = ConectorInternoServidor(harness=harness, policy_engine=self.policy_engine)
+
+        runner = HostProbeRunner(
+            policy_engine=self.policy_engine,
+            harness=harness,
+            conector_ssh=conector_ssh,
+        )
         res_h = runner.executar_catalogo(
             alvo_recurso=tarefa.alvo_recurso,
             porta=tarefa.porta,
@@ -2761,6 +2773,11 @@ class DespachanteSporesMissao:
 
                 # 4) Fase Orient->Decide adaptativa via LLM (quando plano pronto esgotou e há orçamento OODA)
                 if not prontas_pares:
+                    if quadro.listar_bloqueios() and not any(
+                        r.status_execucao == STATUS_TAREFA_CONCLUIDA for r in resultados_por_id.values()
+                    ):
+                        motivo_parada_ooda = MOTIVO_PARADA_GRAFO_ESGOTADO
+                        break
                     if self.planejador_ooda is None or ciclo_ooda > max_ciclos_ooda:
                         motivo_parada_ooda = (
                             MOTIVO_PARADA_OBJETIVO_PROVADO
