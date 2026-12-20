@@ -718,23 +718,163 @@ def _prioridade_bundle_js(caminho_js: str) -> Tuple[int, str]:
     return (3, caminho_js)
 
 
+def _extrair_hostname_limpo_sni(valor: Optional[str]) -> str:
+    """Extrai apenas o hostname limpo de `hostname_sni` (aceitando URL, host:porta ou host puro)."""
+    bruto = str(valor or "").strip()
+    if not bruto:
+        return ""
+    if "://" in bruto:
+        esquema_raw, resto = bruto.split("://", 1)
+        autoridade = resto.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if "@" in autoridade:
+            url_parse = f"{esquema_raw}://{autoridade.rsplit('@', 1)[1]}"
+        else:
+            url_parse = bruto
+        try:
+            parsed = urllib.parse.urlsplit(url_parse)
+            return (parsed.hostname or "").strip().strip("[]")
+        except ValueError:
+            return ""
+    if "/" in bruto:
+        bruto = bruto.split("/", 1)[0].strip()
+    if "@" in bruto:
+        bruto = bruto.rsplit("@", 1)[1].strip()
+    if bruto.startswith("[") and "]" in bruto:
+        return bruto[1 : bruto.index("]")].strip()
+    if bruto.count(":") == 1:
+        h_p, p_p = bruto.split(":", 1)
+        if p_p.isdigit():
+            return h_p.strip()
+    return bruto.strip("[]")
+
+
+def normalizar_alvo_web(
+    host: str,
+    porta: Any = None,
+    *,
+    usar_tls: bool = False,
+) -> Tuple[str, Any, bool, str]:
+    """
+    Normaliza `host` (URL `http://...` / `https://...`, `host:porta`, `[ipv6]:porta` ou host puro)
+    para `(hostname, porta_efetiva, usar_tls_efetivo, esquema)`.
+
+    Regras de segurança (fail-closed):
+    - `porta` booleana (`True`/`False`) nunca é silenciada nem sobrescrita (preservada para
+      rejeição fail-closed por `_avaliar_politica_web` / `ValueError`).
+    - Em URLs (`http://` ou `https://`), extrai `hostname`, `scheme` (`https` -> `usar_tls=True`,
+      `http` -> `usar_tls=False`) e porta explícita (que prevalece sobre `porta` padrão ou divergente).
+    - Em URLs sem porta explícita, usa `porta` informada ou o padrão do esquema (`80`/`443`).
+    - Em `host:porta` / `[ipv6]:porta`, extrai `hostname` limpo e porta explícita sem duplicar `:porta`
+      e sem passar `host:porta` para resolução DNS.
+    - Rejeita com `ValueError` esquemas fora de `http`/`https`, hostname vazio ou portas fora de `[1, 65535]`.
+    """
+    bruto = str(host or "").strip()
+    tls_eff = bool(usar_tls)
+    porta_eh_bool = isinstance(porta, bool)
+
+    if not bruto:
+        raise ValueError("Host alvo web vazio.")
+
+    if "://" in bruto:
+        esquema_raw, resto = bruto.split("://", 1)
+        autoridade = resto.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if "@" in autoridade:
+            url_parse = f"{esquema_raw}://{autoridade.rsplit('@', 1)[1]}"
+        else:
+            url_parse = bruto
+        try:
+            parsed = urllib.parse.urlsplit(url_parse)
+        except ValueError as exc:
+            raise ValueError(f"URL web malformada: {bruto!r}") from exc
+        esquema = (parsed.scheme or "").strip().lower()
+        if esquema not in ("http", "https"):
+            raise ValueError(f"Esquema de URL não suportado para sonda web: {esquema!r}")
+        hostname = (parsed.hostname or "").strip()
+        if not hostname:
+            raise ValueError(f"URL web sem hostname válido: {bruto!r}")
+        try:
+            porta_url = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"Porta inválida na URL web: {bruto!r}") from exc
+        if porta_url is not None and not (1 <= int(porta_url) <= 65535):
+            raise ValueError(f"Porta fora da faixa [1, 65535] na URL web: {porta_url}")
+
+        tls_eff = esquema == "https"
+        if porta_eh_bool:
+            return hostname, porta, tls_eff, esquema
+        if porta_url is not None:
+            return hostname, int(porta_url), tls_eff, esquema
+        if porta is not None and str(porta).strip() != "":
+            return hostname, porta, tls_eff, esquema
+        return hostname, (443 if tls_eff else 80), tls_eff, esquema
+
+    sem_path = bruto.split("/", 1)[0].strip()
+    if "@" in sem_path:
+        sem_path = sem_path.rsplit("@", 1)[1].strip()
+
+    if sem_path.startswith("[") and "]" in sem_path:
+        idx = sem_path.index("]")
+        hostname = sem_path[1:idx].strip()
+        if not hostname:
+            raise ValueError(f"Host IPv6 vazio em: {bruto!r}")
+        resto_v6 = sem_path[idx + 1 :].strip()
+        porta_extr: Optional[int] = None
+        if resto_v6:
+            if not resto_v6.startswith(":") or not resto_v6[1:].isdigit():
+                raise ValueError(f"Porta inválida em host IPv6: {bruto!r}")
+            porta_extr = int(resto_v6[1:])
+            if not (1 <= porta_extr <= 65535):
+                raise ValueError(f"Porta fora da faixa [1, 65535]: {porta_extr}")
+        if porta_eh_bool:
+            return hostname, porta, tls_eff, ""
+        if porta_extr is not None:
+            return hostname, porta_extr, tls_eff, ""
+        return hostname, porta, tls_eff, ""
+
+    if sem_path.count(":") == 1:
+        h_part, p_part = sem_path.split(":", 1)
+        h_clean = h_part.strip()
+        p_clean = p_part.strip()
+        if h_clean and p_clean.isdigit():
+            porta_hp = int(p_clean)
+            if not (1 <= porta_hp <= 65535):
+                raise ValueError(f"Porta fora da faixa [1, 65535]: {porta_hp}")
+            if porta_eh_bool:
+                return h_clean, porta, tls_eff, ""
+            return h_clean, porta_hp, tls_eff, ""
+        if h_clean and p_clean:
+            raise ValueError(f"Porta inválida em host:porta: {bruto!r}")
+
+    return sem_path, porta, tls_eff, ""
+
+
 def _requisicao_http_bruta(
     host: str,
-    porta: int,
+    porta: Optional[int],
     caminho: str,
     *,
-    usar_tls: bool,
-    timeout_s: float,
+    usar_tls: bool = False,
+    timeout_s: float = 2.5,
     hostname_sni: Optional[str] = None,
     max_body_bytes: Optional[int] = None,
 ) -> Tuple[int, List[Tuple[str, str]], bytes]:
     """Executa uma requisição GET HTTP/1.1 com Connection: close e cleanup determinístico."""
+    host_limpo, porta_eff, usar_tls_eff, _ = normalizar_alvo_web(
+        host, porta, usar_tls=bool(usar_tls)
+    )
+    if isinstance(porta_eff, bool) or porta_eff is None:
+        raise ValueError(f"Porta inválida para requisição HTTP: {porta_eff!r}")
+    porta_int = int(porta_eff)
+    if not (1 <= porta_int <= 65535):
+        raise ValueError(f"Porta fora da faixa [1, 65535] para requisição HTTP: {porta_int}")
+
     caminho_norm = _sanitizar_caminho_requisicao(caminho)
-    host_hdr = (hostname_sni or host).strip()
+    sni_limpo = _extrair_hostname_limpo_sni(hostname_sni) if hostname_sni else ""
+    host_hdr = (sni_limpo or host_limpo).strip()
     if ":" in host_hdr and not host_hdr.startswith("["):
         host_hdr = f"[{host_hdr}]"
-    porta_padrao = 443 if usar_tls else 80
-    host_linha = host_hdr if int(porta) == porta_padrao else f"{host_hdr}:{int(porta)}"
+    porta_padrao = 443 if usar_tls_eff else 80
+    host_linha = host_hdr if porta_int == porta_padrao else f"{host_hdr}:{porta_int}"
 
     req_bytes = (
         f"GET {caminho_norm} HTTP/1.1\r\n"
@@ -748,16 +888,16 @@ def _requisicao_http_bruta(
     max_corpo_eff = max(1024, int(max_body_bytes)) if max_body_bytes is not None else _MAX_BODY_BYTES
     limite_leitura = max_corpo_eff + 32_768
 
-    if not usar_tls:
-        with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as conn:
+    if not usar_tls_eff:
+        with _conectar_tcp_ipv4_explicito(host_limpo, porta_int, timeout_s=timeout_s) as conn:
             conn.sendall(req_bytes)
             bruto = _ler_resposta_http_stream(conn, limite_leitura, max_corpo=max_corpo_eff)
     else:
-        sni = (hostname_sni or host).strip().strip("[]") or None
+        sni = (sni_limpo or host_limpo).strip().strip("[]") or None
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        with _conectar_tcp_ipv4_explicito(host, int(porta), timeout_s=timeout_s) as raw_sock:
+        with _conectar_tcp_ipv4_explicito(host_limpo, porta_int, timeout_s=timeout_s) as raw_sock:
             with ctx.wrap_socket(raw_sock, server_hostname=sni) as sconn:
                 sconn.sendall(req_bytes)
                 bruto = _ler_resposta_http_stream(sconn, limite_leitura, max_corpo=max_corpo_eff)
@@ -826,7 +966,7 @@ def _requisicao_http_bruta(
 
 def calibrar_baseline_soft404(
     host: str,
-    porta: int,
+    porta: Optional[int] = None,
     *,
     usar_tls: bool = False,
     timeout_s: float = 2.0,
@@ -843,10 +983,18 @@ def calibrar_baseline_soft404(
     Ativa o filtro somente quando ambos retornam HTTP 200 com hash SHA-256 ou tamanho/tipo
     consistentes (comportamento típico de Angular/React/Vue fallback para `index.html`).
     """
+    try:
+        host_limpo, porta_eff, usar_tls_eff, _ = normalizar_alvo_web(
+            host, porta, usar_tls=bool(usar_tls)
+        )
+    except ValueError as exc_alvo:
+        logger.debug("[ANALISE-WEB] Calibração soft-404 abortada (alvo/porta inválidos): %s", exc_alvo)
+        return BaselineSoft404(ativo=False)
+
     perm_cal, mot_cal, to_pol, _ = _avaliar_politica_web(
         policy_engine,
-        alvo=host,
-        porta=porta,
+        alvo=host_limpo,
+        porta=porta_eff,
         escopo_pinado=escopo_pinado,
         consumir_cota=consumir_cota,
         ferramenta=ferramenta,
@@ -855,24 +1003,24 @@ def calibrar_baseline_soft404(
         logger.debug("[ANALISE-WEB] Calibração soft-404 bloqueada por política (fail-closed): %s", mot_cal)
         return BaselineSoft404(ativo=False)
 
-    porta_int = int(porta)
+    porta_int = int(porta_eff)
     timeout_eff = min(float(timeout_s), to_pol) if to_pol > 0.0 else float(timeout_s)
-    sni_alvo = hostname_sni or host
+    sni_alvo = _extrair_hostname_limpo_sni(hostname_sni) or host_limpo
     resultados: List[Tuple[int, str, bytes]] = []
     for probe in _PROBES_SOFT404:
         try:
             st, hdrs, corpo = _requisicao_http_bruta(
-                host,
+                host_limpo,
                 porta_int,
                 probe,
-                usar_tls=usar_tls,
+                usar_tls=usar_tls_eff,
                 timeout_s=timeout_eff,
                 hostname_sni=sni_alvo,
             )
             ct = next((v for k, v in hdrs if k.lower() == "content-type"), "")
             resultados.append((st, ct, corpo))
-        except (OSError, ssl.SSLError) as exc:
-            logger.debug("[ANALISE-WEB] Sonda baseline soft-404 falhou em %s:%s%s: %s", host, porta, probe, exc)
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            logger.debug("[ANALISE-WEB] Sonda baseline soft-404 falhou em %s:%s%s: %s", host_limpo, porta_int, probe, exc)
             return BaselineSoft404(ativo=False)
 
     if len(resultados) != 2:
@@ -1248,8 +1396,12 @@ def _avaliar_politica_web(
 ) -> Tuple[bool, str, float, int]:
     """Valida Target Scope Pinning e consulta PolicyEngine em modo estritamente fail-closed (ADR-040)."""
     if escopo_pinado:
-        alvo_norm = str(alvo or "").strip().strip("[]").lower()
-        escopo_norm = {str(s).strip().strip("[]").lower() for s in escopo_pinado if str(s).strip()}
+        alvo_norm = (_extrair_hostname_limpo_sni(alvo) or str(alvo or "").strip().strip("[]")).lower()
+        escopo_norm = {
+            (_extrair_hostname_limpo_sni(s) or str(s).strip().strip("[]")).lower()
+            for s in escopo_pinado
+            if str(s).strip()
+        }
         if alvo_norm and escopo_norm and alvo_norm not in escopo_norm:
             return False, f"Alvo '{alvo}' fora do escopo pinado autorizado ({sorted(escopo_norm)}).", 0.0, 0
 
@@ -1346,7 +1498,7 @@ def _carregar_limites_dinamicos(
 
 def analisar_superficie_web_alvo(
     host: str,
-    porta: int,
+    porta: Optional[int] = None,
     *,
     usar_tls: bool = False,
     hostname_sni: Optional[str] = None,
@@ -1371,10 +1523,14 @@ def analisar_superficie_web_alvo(
     """
     modo_norm = str(modo_web or MODO_WEB_COMPLETA).strip().upper()
     if modo_norm in ("DESATIVADA", "OFF", "SEM_WEB"):
+        try:
+            host_des, porta_des, tls_des, _ = normalizar_alvo_web(host, porta, usar_tls=bool(usar_tls))
+        except ValueError:
+            host_des, porta_des, tls_des = str(host or "").strip(), porta, bool(usar_tls)
         return ResumoSuperficieWeb(
-            alvo=host,
-            porta=_porta_segura_resumo(porta),
-            usar_tls=bool(usar_tls),
+            alvo=host_des,
+            porta=_porta_segura_resumo(porta_des),
+            usar_tls=bool(tls_des),
             modo_execucao=MODO_WEB_DESATIVADA,
             rotas_testadas=0,
         )
@@ -1383,25 +1539,58 @@ def analisar_superficie_web_alvo(
     else:
         modo_norm = MODO_WEB_COMPLETA
 
+    try:
+        host_limpo, porta_eff, usar_tls_eff, _ = normalizar_alvo_web(
+            host, porta, usar_tls=bool(usar_tls)
+        )
+    except ValueError as exc_alvo:
+        logger.warning("[ANALISE-WEB] Alvo/porta inválidos (fail-closed): %s", exc_alvo)
+        motivo_inv = f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:ValueError (fail-closed)"
+        return ResumoSuperficieWeb(
+            alvo=str(host or "").strip(),
+            porta=_porta_segura_resumo(porta),
+            usar_tls=bool(usar_tls),
+            modo_execucao=MODO_WEB_BLOQUEADO,
+            rotas_testadas=0,
+            bloqueado_por_politica=True,
+            motivo_bloqueio=motivo_inv,
+            achados_web=(f"[WEB-BLOQUEADO-POLITICA] {motivo_inv}",),
+        )
+
     permitido, motivo_veto, timeout_pol, rate_pol = _avaliar_politica_web(
         policy_engine,
-        alvo=host,
-        porta=porta,
+        alvo=host_limpo,
+        porta=porta_eff,
         escopo_pinado=escopo_pinado,
         consumir_cota=False,
     )
     if not permitido:
         return ResumoSuperficieWeb(
-            alvo=host,
-            porta=_porta_segura_resumo(porta),
-            usar_tls=bool(usar_tls),
+            alvo=host_limpo,
+            porta=_porta_segura_resumo(porta_eff),
+            usar_tls=bool(usar_tls_eff),
             modo_execucao=MODO_WEB_BLOQUEADO,
             rotas_testadas=0,
             bloqueado_por_politica=True,
             motivo_bloqueio=motivo_veto,
             achados_web=(f"[WEB-BLOQUEADO-POLITICA] {motivo_veto}",),
         )
-    porta_int = int(porta)
+    porta_int = int(porta_eff)
+    if not (1 <= porta_int <= 65535):
+        motivo_rng = f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:ValueError (fail-closed)"
+        return ResumoSuperficieWeb(
+            alvo=host_limpo,
+            porta=0,
+            usar_tls=bool(usar_tls_eff),
+            modo_execucao=MODO_WEB_BLOQUEADO,
+            rotas_testadas=0,
+            bloqueado_por_politica=True,
+            motivo_bloqueio=motivo_rng,
+            achados_web=(f"[WEB-BLOQUEADO-POLITICA] {motivo_rng}",),
+        )
+    host = host_limpo
+    porta = porta_int
+    usar_tls = bool(usar_tls_eff)
 
     max_rotas, prof_max = _carregar_limites_dinamicos(
         policy_engine,
@@ -1463,7 +1652,7 @@ def analisar_superficie_web_alvo(
     delay_cauteloso_s = max(0.10, delay_init_eff) if delay_init_eff > 0.0 else 0.10
     modo_cauteloso_ativo = bool(delay_init_eff > 0.0)
     retentativas_429: Set[str] = set()
-    sni_alvo = hostname_sni or host
+    sni_alvo = _extrair_hostname_limpo_sni(hostname_sni) or host
     baseline_404 = BaselineSoft404(ativo=False)
     bundles_js_candidatos: List[str] = []
 
@@ -2071,5 +2260,6 @@ __all__ = [
     "RotaWebDescoberta",
     "analisar_superficie_web_alvo",
     "calibrar_baseline_soft404",
+    "normalizar_alvo_web",
     "resumir_web_para_llm_e_q4",
 ]

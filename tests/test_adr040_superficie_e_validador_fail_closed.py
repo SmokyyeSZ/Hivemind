@@ -38,8 +38,10 @@ from Core.analise_web_superficie import (
     MOTIVO_ERRO_AVALIACAO_POLITICA as MOTIVO_ERRO_WEB,
     MOTIVO_POLICY_ENGINE_AUSENTE as MOTIVO_AUSENTE_WEB,
     _avaliar_politica_web,
+    _requisicao_http_bruta,
     analisar_superficie_web_alvo,
     calibrar_baseline_soft404,
+    normalizar_alvo_web,
 )
 from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.despachante_cirurgico import ClassificacaoIntencaoCirurgica, DespachanteCirurgico
@@ -90,7 +92,14 @@ class _ServidorLoopbackAuditavelEtapa2:
             def do_GET(self) -> None:
                 rota = self.path.split("?", 1)[0]
                 with outer._lock:
-                    outer.requisicoes.append({"metodo": "GET", "path": self.path, "rota": rota})
+                    outer.requisicoes.append(
+                        {
+                            "metodo": "GET",
+                            "path": self.path,
+                            "rota": rota,
+                            "host_header": str(self.headers.get("Host", "") or ""),
+                        }
+                    )
 
                 if rota == "/":
                     html = (
@@ -573,6 +582,142 @@ class TestADR040SuperficieEValidadorFailClosed(unittest.TestCase):
                 self.assertEqual(res_rl_web.rotas_testadas, 2)
                 self.assertEqual(srv.total_requisicoes(), 2)
                 self.assertTrue(any("RATE_LIMIT" in e for e in res_rl_web.erros_nao_fatais))
+
+    def test_05_normalizacao_url_porta_explicita_em_superficie_e_requisicao_bruta(self) -> None:
+        # 1) Testes unitários diretos de normalizar_alvo_web (:8080, :8443, URL sem porta, host puro e host:porta)
+        self.assertEqual(normalizar_alvo_web("http://127.0.0.1:8080", 80, usar_tls=False), ("127.0.0.1", 8080, False, "http"))
+        self.assertEqual(normalizar_alvo_web("http://127.0.0.1:8080", 443, usar_tls=True), ("127.0.0.1", 8080, False, "http"))
+        self.assertEqual(normalizar_alvo_web("http://127.0.0.1:8080", None, usar_tls=False), ("127.0.0.1", 8080, False, "http"))
+        self.assertEqual(normalizar_alvo_web("https://127.0.0.1:8443", 80, usar_tls=False), ("127.0.0.1", 8443, True, "https"))
+        self.assertEqual(normalizar_alvo_web("https://127.0.0.1:8443", 443, usar_tls=False), ("127.0.0.1", 8443, True, "https"))
+        self.assertEqual(normalizar_alvo_web("https://127.0.0.1:8443", None, usar_tls=False), ("127.0.0.1", 8443, True, "https"))
+        self.assertEqual(normalizar_alvo_web("http://127.0.0.1", None, usar_tls=False), ("127.0.0.1", 80, False, "http"))
+        self.assertEqual(normalizar_alvo_web("https://127.0.0.1", None, usar_tls=False), ("127.0.0.1", 443, True, "https"))
+        self.assertEqual(normalizar_alvo_web("http://127.0.0.1", 8080, usar_tls=False), ("127.0.0.1", 8080, False, "http"))
+        self.assertEqual(normalizar_alvo_web("127.0.0.1", 8080, usar_tls=False), ("127.0.0.1", 8080, False, ""))
+        self.assertEqual(normalizar_alvo_web("127.0.0.1:8080", 80, usar_tls=False), ("127.0.0.1", 8080, False, ""))
+
+        with self.assertRaises(ValueError):
+            normalizar_alvo_web("gopher://127.0.0.1:70", 80)
+        with self.assertRaises(ValueError):
+            normalizar_alvo_web("http://127.0.0.1:99999", 80)
+
+        # 2) Execução real em loopback: _requisicao_http_bruta e analisar_superficie_web_alvo com URL + porta explícita
+        with _ServidorLoopbackAuditavelEtapa2(modo_spa_soft404=False) as srv:
+            host_esperado = f"127.0.0.1:{srv.porta}"
+
+            # 2a) _requisicao_http_bruta com URL contendo :porta explícita e argumento porta divergente (80)
+            st_url, _, corpo_url = _requisicao_http_bruta(
+                f"http://127.0.0.1:{srv.porta}",
+                80,
+                "/",
+                usar_tls=False,
+                timeout_s=2.0,
+            )
+            self.assertEqual(st_url, 200)
+            self.assertIn(b"Lab ADR040 Etapa 2", corpo_url)
+            self.assertEqual(srv.snapshot_requisicoes()[-1]["host_header"], host_esperado)
+
+            # 2b) _requisicao_http_bruta com host:porta sem esquema (não tenta resolver 127.0.0.1:porta via DNS)
+            st_hp, _, _ = _requisicao_http_bruta(
+                f"127.0.0.1:{srv.porta}",
+                80,
+                "/robots.txt",
+                usar_tls=False,
+                timeout_s=2.0,
+            )
+            self.assertEqual(st_hp, 200)
+            self.assertEqual(srv.snapshot_requisicoes()[-1]["host_header"], host_esperado)
+
+            # 2c) _requisicao_http_bruta com URL sem porta explícita + porta explícita no argumento
+            st_sem, _, _ = _requisicao_http_bruta(
+                "http://127.0.0.1",
+                srv.porta,
+                "/api/diag/status",
+                usar_tls=False,
+                timeout_s=2.0,
+            )
+            self.assertEqual(st_sem, 200)
+            self.assertEqual(srv.snapshot_requisicoes()[-1]["host_header"], host_esperado)
+
+            # 2d) analisar_superficie_web_alvo com host=http://127.0.0.1:<porta> e porta divergente=80 sob PolicyEngine estrito
+            srv.limpar_requisicoes()
+            with _policy_loopback_estrita(srv.porta, ferramentas=("web_sonda",)) as (pe_srv, _):
+                res_url = analisar_superficie_web_alvo(
+                    f"http://127.0.0.1:{srv.porta}",
+                    porta=80,
+                    usar_tls=True,  # esquema http:// na URL deve prevalecer
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_srv,
+                    escopo_pinado=frozenset({"127.0.0.1"}),
+                    timeout_s=2.0,
+                )
+                self.assertFalse(res_url.bloqueado_por_politica)
+                self.assertEqual(res_url.alvo, "127.0.0.1")
+                self.assertEqual(res_url.porta, srv.porta)
+                self.assertFalse(res_url.usar_tls)
+                caminhos_url = {r.caminho for r in res_url.rotas_descobertas}
+                self.assertIn("/", caminhos_url)
+                self.assertIn("/robots.txt", caminhos_url)
+                self.assertGreater(srv.total_requisicoes(), 0)
+                for req in srv.snapshot_requisicoes():
+                    self.assertEqual(req["host_header"], host_esperado)
+                    self.assertNotIn(f":{srv.porta}:{srv.porta}", req["host_header"])
+
+                # Porta booleana continua fail-closed mesmo quando URL traz porta explícita
+                reqs_antes_bool = srv.total_requisicoes()
+                res_bool = analisar_superficie_web_alvo(
+                    f"http://127.0.0.1:{srv.porta}",
+                    porta=True,  # type: ignore[arg-type]
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_srv,
+                )
+                self.assertTrue(res_bool.bloqueado_por_politica)
+                self.assertTrue(res_bool.motivo_bloqueio.startswith(f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:"))
+                self.assertEqual(res_bool.rotas_testadas, 0)
+                self.assertEqual(srv.total_requisicoes(), reqs_antes_bool)
+
+            # 2e) Fail-closed: PolicyEngine que só libera porta 80 DEVE bloquear URL com :srv.porta e https://...:8443
+            srv.limpar_requisicoes()
+            with _policy_loopback_estrita(80, ferramentas=("web_sonda",)) as (pe_so_80, _):
+                res_neg_srv = analisar_superficie_web_alvo(
+                    f"http://127.0.0.1:{srv.porta}",
+                    porta=80,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_so_80,
+                )
+                self.assertTrue(res_neg_srv.bloqueado_por_politica)
+                self.assertEqual(res_neg_srv.motivo_bloqueio, "FORA_DO_ESCOPO_ALLOW_ATIVO")
+                self.assertEqual(res_neg_srv.alvo, "127.0.0.1")
+                self.assertEqual(res_neg_srv.porta, srv.porta)
+                self.assertFalse(res_neg_srv.usar_tls)
+                self.assertEqual(res_neg_srv.rotas_testadas, 0)
+
+                res_neg_8443 = analisar_superficie_web_alvo(
+                    "https://127.0.0.1:8443",
+                    porta=80,
+                    usar_tls=False,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_so_80,
+                )
+                self.assertTrue(res_neg_8443.bloqueado_por_politica)
+                self.assertEqual(res_neg_8443.motivo_bloqueio, "FORA_DO_ESCOPO_ALLOW_ATIVO")
+                self.assertEqual(res_neg_8443.alvo, "127.0.0.1")
+                self.assertEqual(res_neg_8443.porta, 8443)
+                self.assertTrue(res_neg_8443.usar_tls)
+                self.assertEqual(res_neg_8443.rotas_testadas, 0)
+
+                res_inv_url = analisar_superficie_web_alvo(
+                    "http://127.0.0.1:99999",
+                    porta=80,
+                    modo_web=MODO_WEB_RAPIDA,
+                    policy_engine=pe_so_80,
+                )
+                self.assertTrue(res_inv_url.bloqueado_por_politica)
+                self.assertTrue(res_inv_url.motivo_bloqueio.startswith(f"{MOTIVO_ERRO_AVALIACAO_POLITICA}:"))
+                self.assertEqual(res_inv_url.rotas_testadas, 0)
+
+                self.assertEqual(srv.total_requisicoes(), 0)
 
 
 if __name__ == "__main__":

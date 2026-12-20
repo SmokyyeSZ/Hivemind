@@ -588,6 +588,101 @@ class TestADR049DespachoSporesConsolidacao(unittest.TestCase):
         finally:
             srv.fechar()
 
+    def test_06_despacho_url_com_porta_explicita_em_ondas_sem_duplicar_porta(self) -> None:
+        srv = _ServidorWebRealMissao()
+        try:
+            with tempfile.TemporaryDirectory(prefix="hm_adr049_urlport_") as td:
+                td_p = Path(td)
+                dir_sondas = _criar_sonda_prometheus_dir(td_p)
+                gw = GerenciadorSQLiteWAL(str(td_p / "urlport.db"))
+                pe = PolicyEngine(gw)
+                pe.criar_regra(
+                    nome="allow_web_urlport",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=["127.0.0.1"],
+                    portas=[srv.porta],
+                    ferramentas=["web_sonda", "validador_ofensivo"],
+                    prioridade=10,
+                )
+                try:
+                    # Onda 0 traz URL com porta explícita e porta divergente (80);
+                    # Onda 1 traz URL com porta explícita e porta=None.
+                    est = validar_esquema_estrategia_bruta(
+                        {
+                            "postura": "RED",
+                            "racional_estrategico": "Despachar tarefas web com URL de porta explicita.",
+                            "orcamento_global": {
+                                "max_spores": 2,
+                                "max_ondas": 3,
+                                "timeout_total_s": 60.0,
+                                "max_tarefas": 4,
+                            },
+                            "objetivos": [
+                                {
+                                    "objetivo_id": "OBJ1",
+                                    "descricao": "Validar superficie e exposicao via URL com porta explicita.",
+                                    "prioridade": 1,
+                                    "criterio_sucesso": "Prova SHA-256 confirmada na porta real.",
+                                }
+                            ],
+                            "tarefas": [
+                                {
+                                    "tarefa_id": "T01",
+                                    "objetivo_id": "OBJ1",
+                                    "casta_spore": CastaSporeMissao.SPORE_WEB_SUPERFICIE.value,
+                                    "hipotese": "Mapear rotas em URL com porta explicita.",
+                                    "alvo_recurso": f"http://127.0.0.1:{srv.porta}",
+                                    "porta": 80,
+                                    "ferramenta_ou_modo": "web_sonda",
+                                    "parametros": {"modo_web": "rapida", "rotas_extras": ["/metrics"]},
+                                    "depende_de": [],
+                                    "orcamento": {"timeout_s": 10.0, "max_passos": 2},
+                                    "criterio_evidencia": "Descoberta de /metrics.",
+                                },
+                                {
+                                    "tarefa_id": "T02",
+                                    "objetivo_id": "OBJ1",
+                                    "casta_spore": CastaSporeMissao.SPORE_WEB_VALIDACAO.value,
+                                    "hipotese": "Validar /metrics usando URL com porta explicita.",
+                                    "alvo_recurso": f"http://127.0.0.1:{srv.porta}/metrics",
+                                    "porta": None,
+                                    "ferramenta_ou_modo": "validador_ofensivo",
+                                    "parametros": {"declarativo": True, "diretorio_sondas": str(dir_sondas)},
+                                    "depende_de": ["T01"],
+                                    "orcamento": {"timeout_s": 12.0, "max_passos": 3},
+                                    "criterio_evidencia": "Prova criptografica SHA-256 em /metrics.",
+                                },
+                            ],
+                        }
+                    )
+                    self.assertEqual(est.tarefas[0].porta, srv.porta)
+                    self.assertEqual(est.tarefas[1].porta, srv.porta)
+
+                    fsm = _preparar_fsm_em_revisao_ou_aprovada(gw, pe, est, td_p, aprovar=True)
+                    desp = DespachanteSporesMissao(policy_engine=pe)
+                    res_desp = desp.despachar(fsm)
+
+                    self.assertFalse(res_desp.abortada)
+                    por_id = {r.tarefa_id: r for r in res_desp.resultados_tarefas}
+                    self.assertEqual(por_id["T01"].status_execucao, STATUS_TAREFA_CONCLUIDA)
+                    self.assertEqual(por_id["T02"].status_execucao, STATUS_TAREFA_CONCLUIDA)
+                    self.assertEqual(por_id["T01"].porta, srv.porta)
+                    self.assertEqual(por_id["T02"].porta, srv.porta)
+                    self.assertNotIn(f":{srv.porta}:{srv.porta}", por_id["T01"].resumo_redigido)
+                    self.assertNotIn(f":{srv.porta}:{srv.porta}", por_id["T02"].resumo_redigido)
+                    self.assertGreaterEqual(len(res_desp.provas_confirmadas), 1)
+                    self.assertEqual(res_desp.provas_confirmadas[0].alvo, "127.0.0.1")
+                    self.assertEqual(res_desp.provas_confirmadas[0].porta, srv.porta)
+                    # QuadroEvidenciasMissao indexa pela chave canônica 127.0.0.1:<porta> sem duplicar :porta
+                    rotas_mapa = res_desp.snapshot_quadro.get("rotas_web_por_alvo") or {}
+                    self.assertIn(f"127.0.0.1:{srv.porta}", rotas_mapa)
+                    self.assertIn("/metrics", rotas_mapa[f"127.0.0.1:{srv.porta}"])
+                    self.assertIn("rotas_descobertas", por_id["T02"].contexto_propagado_chaves)
+                finally:
+                    gw.fechar()
+        finally:
+            srv.fechar()
+
 
 if __name__ == "__main__":
     unittest.main()

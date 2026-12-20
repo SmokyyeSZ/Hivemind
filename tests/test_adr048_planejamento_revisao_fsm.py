@@ -50,10 +50,12 @@ from Core.motor_missao_fsm import (
     carregar_e_validar_plano_aprovado,
 )
 from Core.planejador_estrategia_missao import (
+    AlvoIdentificado,
     CastaSporeMissao,
     ErroLLMPlanejadorIndisponivel,
     ErroValidacaoEstrategia,
     PlanejadorEstrategiaMissao,
+    TarefaSporePlanejada,
     calcular_sha256_estrategia,
     resolver_timeout_planejador_s,
     validar_esquema_estrategia_bruta,
@@ -852,6 +854,136 @@ class TestADR048PlanejamentoRevisaoFSM(unittest.TestCase):
                     os.chmod(db_copia, 0o644)
         finally:
             ollama.fechar()
+
+    def test_09_normalizacao_porta_explicita_url_em_alvo_e_tarefa(self) -> None:
+        # 1) AlvoIdentificado: URL com porta explícita (:8080, :8443) prevalece sobre padrão/divergente
+        for porta_in in (None, 80, 443, 9000):
+            alvo_http = AlvoIdentificado.from_dict(
+                {"alvo": "http://127.0.0.1:8080", "porta": porta_in, "protocolo": "http"}
+            )
+            self.assertEqual(alvo_http.porta, 8080)
+            self.assertEqual(alvo_http.protocolo, "http")
+
+            alvo_https = AlvoIdentificado.from_dict(
+                {"alvo": "https://127.0.0.1:8443/painel", "porta": porta_in, "protocolo": "http"}
+            )
+            self.assertEqual(alvo_https.porta, 8443)
+            self.assertEqual(alvo_https.protocolo, "https")
+
+        # Construtor direto também aplica precedência de porta explícita
+        self.assertEqual(AlvoIdentificado(alvo="http://127.0.0.1:8080", porta=80).porta, 8080)
+        self.assertEqual(AlvoIdentificado(alvo="https://127.0.0.1:8443", porta=443).porta, 8443)
+
+        # URL sem porta explícita: infere 80/443 se porta=None, preserva porta informada se válida
+        self.assertEqual(AlvoIdentificado.from_dict({"alvo": "http://127.0.0.1", "porta": None}).porta, 80)
+        self.assertEqual(AlvoIdentificado.from_dict({"alvo": "https://127.0.0.1", "porta": None}).porta, 443)
+        self.assertEqual(AlvoIdentificado.from_dict({"alvo": "http://127.0.0.1", "porta": 8080}).porta, 8080)
+        self.assertEqual(AlvoIdentificado.from_dict({"alvo": "https://127.0.0.1", "porta": 8443}).porta, 8443)
+
+        # Host puro e host:porta
+        self.assertEqual(AlvoIdentificado.from_dict({"alvo": "127.0.0.1", "porta": 8080}).porta, 8080)
+        self.assertIsNone(AlvoIdentificado.from_dict({"alvo": "127.0.0.1", "porta": None}).porta)
+        self.assertEqual(AlvoIdentificado.from_dict({"alvo": "127.0.0.1:8080", "porta": 80}).porta, 8080)
+
+        # Rejeições fail-closed: porta booleana ou porta inválida na URL
+        with self.assertRaises(ErroValidacaoEstrategia):
+            AlvoIdentificado.from_dict({"alvo": "http://127.0.0.1:8080", "porta": True})
+        with self.assertRaises(ErroValidacaoEstrategia):
+            AlvoIdentificado.from_dict({"alvo": "http://127.0.0.1:99999", "porta": 80})
+        with self.assertRaises(ErroValidacaoEstrategia):
+            AlvoIdentificado.from_dict({"alvo": "http://127.0.0.1:0", "porta": 80})
+
+        # 2) TarefaSporePlanejada: porta explícita prevalece + usar_tls coerente com https://
+        def _raw_tarefa(alvo_recurso: str, porta_val: Any, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            return {
+                "tarefa_id": "T01",
+                "objetivo_id": "OBJ1",
+                "casta_spore": CastaSporeMissao.SPORE_WEB_SUPERFICIE.value,
+                "hipotese": "Mapear superficie HTTP/HTTPS na porta correta.",
+                "alvo_recurso": alvo_recurso,
+                "porta": porta_val,
+                "ferramenta_ou_modo": "web_sonda",
+                "parametros": dict(params or {"modo_web": "rapida"}),
+                "depende_de": [],
+                "orcamento": {"timeout_s": 20.0, "max_passos": 2},
+                "criterio_evidencia": "Rotas válidas retornadas.",
+            }
+
+        for porta_in in (None, 80, 443, 9090):
+            t_8080 = TarefaSporePlanejada.from_dict(_raw_tarefa("http://127.0.0.1:8080", porta_in))
+            self.assertEqual(t_8080.porta, 8080)
+            self.assertFalse(t_8080.parametros.get("usar_tls", False))
+
+            t_8443 = TarefaSporePlanejada.from_dict(_raw_tarefa("https://127.0.0.1:8443", porta_in))
+            self.assertEqual(t_8443.porta, 8443)
+            self.assertTrue(t_8443.parametros.get("usar_tls"))
+
+        # URL sem porta explícita e host puro em TarefaSporePlanejada
+        self.assertEqual(TarefaSporePlanejada.from_dict(_raw_tarefa("http://127.0.0.1", None)).porta, 80)
+        t_https_sem_porta = TarefaSporePlanejada.from_dict(_raw_tarefa("https://127.0.0.1", None))
+        self.assertEqual(t_https_sem_porta.porta, 443)
+        self.assertTrue(t_https_sem_porta.parametros.get("usar_tls"))
+        self.assertEqual(TarefaSporePlanejada.from_dict(_raw_tarefa("http://127.0.0.1", 8080)).porta, 8080)
+        self.assertEqual(TarefaSporePlanejada.from_dict(_raw_tarefa("127.0.0.1", 8080)).porta, 8080)
+        self.assertIsNone(TarefaSporePlanejada.from_dict(_raw_tarefa("127.0.0.1", None)).porta)
+
+        # Porta booleana continua rejeitada mesmo com URL explícita
+        with self.assertRaises(ErroValidacaoEstrategia):
+            TarefaSporePlanejada.from_dict(_raw_tarefa("http://127.0.0.1:8080", True))
+
+        # 3) Integração com PolicyEngine real no PRE_FLIGHT_POLICY (zero conflito de porta e zero :8080:8080)
+        est_url = validar_esquema_estrategia_bruta(
+            {
+                "postura": "RED",
+                "racional_estrategico": "Validar precedencia de porta explicita em URL.",
+                "orcamento_global": {"max_spores": 2, "max_ondas": 2, "timeout_total_s": 60.0, "max_tarefas": 4},
+                "objetivos": [
+                    {
+                        "objetivo_id": "OBJ1",
+                        "descricao": "Mapear servico web em porta alternativa 8080.",
+                        "prioridade": 1,
+                        "criterio_sucesso": "Superficie mapeada em 8080.",
+                    }
+                ],
+                "tarefas": [_raw_tarefa("http://127.0.0.1:8080", 80)],
+            }
+        )
+        self.assertEqual(est_url.tarefas[0].porta, 8080)
+
+        with tempfile.TemporaryDirectory(prefix="hm_adr048_urlport_") as td:
+            gw = GerenciadorSQLiteWAL(os.path.join(td, "urlport.db"))
+            pe = PolicyEngine(gw)
+            try:
+                # Regra estrita apenas para 127.0.0.1:8080 -> deve AUTORIZAR
+                pe.criar_regra(
+                    nome="allow_only_8080",
+                    efeito=EfeitoPolitica.ALLOW,
+                    escopo_alvos=["127.0.0.1"],
+                    portas=[8080],
+                    ferramentas=["web_sonda"],
+                    prioridade=10,
+                )
+                fsm = MotorMissaoFSM(db_gateway=gw, policy_engine=pe)
+                fsm.estrategia = est_url
+                fsm.versao_estrategia = 1
+                fsm.estrategia_sha256_atual = calcular_sha256_estrategia(est_url)
+                fsm.transitar_para(EstadoMissaoFSM.INTERPRETACAO_LLM, "teste_url_8080")
+                fsm.transitar_para(EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA, "teste_url_8080")
+                fsm.transitar_para(EstadoMissaoFSM.PRE_FLIGHT_POLICY, "teste_url_8080")
+                snap_ok = fsm.executar_preflight_policy()
+                assert snap_ok.estrategia is not None
+                self.assertEqual(snap_ok.estrategia.tarefas[0].preflight.status, "AUTORIZADA_POLICY")
+                self.assertEqual(snap_ok.estrategia.tarefas[0].preflight.porta_avaliada, 8080)
+                resumo_term = fsm.formatar_resumo_revisao_terminal()
+                self.assertNotIn(":8080:8080", resumo_term)
+
+                # Troca regra para permitir apenas porta 80 -> tarefa com URL :8080 deve ser NEGADA fail-closed
+                pe.editar_regra("allow_only_8080", portas=[80])
+                snap_neg = fsm.reexecutar_preflight()
+                assert snap_neg.estrategia is not None
+                self.assertEqual(snap_neg.estrategia.tarefas[0].preflight.status, "NEGADA_POLICY")
+            finally:
+                gw.fechar()
 
 
 if __name__ == "__main__":
