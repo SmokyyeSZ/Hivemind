@@ -76,6 +76,7 @@ try:
         NivelPrivilegioMandato,
         PropostaAcaoOODA,
         TarefaSporePlanejada,
+        avaliar_coerencia_proposta_ooda,
         extrair_alvo_porta_esquema,
         inferir_nivel_privilegio_tarefa,
         resolver_timeout_planejador_s,
@@ -134,6 +135,7 @@ except ImportError:
         NivelPrivilegioMandato,
         PropostaAcaoOODA,
         TarefaSporePlanejada,
+        avaliar_coerencia_proposta_ooda,
         extrair_alvo_porta_esquema,
         inferir_nivel_privilegio_tarefa,
         resolver_timeout_planejador_s,
@@ -2176,8 +2178,9 @@ class DespachanteSporesMissao:
 
         resumo_txt = (
             f"Host declarativo em {tarefa.alvo_recurso}: sondas_executadas={res_h.sondas_executadas}, "
-            f"provas_confirmadas={len(provas)}, react_passos={react_passos}/{max_passos_react_eff}, "
-            f"erros_conexao={res_h.sondas_erro_conexao}"
+            f"provas_confirmadas={len(provas)}, react_passos={react_passos}/{max_passos_react_eff}"
+            + (f" ({react_motivo})" if react_motivo else "")
+            + f", erros_conexao={res_h.sondas_erro_conexao}"
         )
         return ResultadoTarefaSpore(
             tarefa_id=tarefa.tarefa_id,
@@ -2968,67 +2971,99 @@ class DespachanteSporesMissao:
                         motivo_parada_ooda = MOTIVO_PARADA_SATURACAO_EPISTEMICA
                         break
 
-                    # Avalia cada proposta do LLM contra o Envelope (Fail-Closed!)
+                    # Avalia cada proposta do LLM contra o Envelope + Verificador Pós-Reflexion (Fail-Closed!)
+                    propostas_dentro_envelope: List[PropostaAcaoOODA] = []
                     novas_escalacoes_ciclo: List[HipotesePendenteEscalacao] = []
-                    for idx_p, prop in enumerate(dec_ooda.propostas, start=1):
-                        ok_prop, mot_prop = envelope.avaliar_conformidade(
-                            alvo_recurso=prop.alvo_recurso,
-                            porta=prop.porta,
-                            casta_spore=prop.casta_spore,
-                            parametros=prop.parametros,
-                            nivel_privilegio_requerido=prop.nivel_privilegio_requerido,
+                    triade_ooda_trace = dict(briefing_triade)
+                    if getattr(dec_ooda, "retry_reflexion_usado", False):
+                        triade_ooda_trace["reflexion_retry"] = True
+                        triade_ooda_trace["reflexion_motivos"] = list(
+                            getattr(dec_ooda, "motivos_retry_reflexion", ())[:4]
                         )
-                        if not ok_prop:
-                            hid_esc = f"H-ESC-C{ciclo_ooda}-P{idx_p}"
-                            no_esc = NoHipoteseMissao(
-                                hipotese_id=hid_esc,
-                                tarefa_id=hid_esc,
-                                objetivo_id=obj_padrao_id,
-                                hipotese=prop.hipotese,
-                                casta_spore=prop.casta_spore.value,
-                                ferramenta_ou_modo=prop.ferramenta_ou_modo,
-                                alvo_recurso=prop.alvo_recurso,
-                                porta=prop.porta,
-                                estado=EstadoHipoteseOODA.PENDENTE,
-                                origem="OODA_LLM",
-                                ciclo_criacao=ciclo_ooda,
-                                motivo_estado=mot_prop,
-                                escalacao_pendente=True,
-                                marcacao="ESCALACAO_PENDENTE",
-                            )
-                            grafo[hid_esc] = no_esc
-                            novas_escalacoes_ciclo.append(
-                                HipotesePendenteEscalacao(
-                                    hipotese_id=hid_esc,
-                                    ciclo_origem=ciclo_ooda,
-                                    hipotese=prop.hipotese,
-                                    casta_spore=prop.casta_spore.value,
-                                    alvo_recurso=prop.alvo_recurso,
-                                    porta=prop.porta,
-                                    ferramenta_ou_modo=prop.ferramenta_ou_modo,
-                                    parametros=dict(prop.parametros),
-                                    nivel_privilegio_requerido=prop.nivel_privilegio_requerido.value,
-                                    motivo_fora_envelope=mot_prop,
-                                    registrado_em=_agora_iso(),
-                                )
-                            )
+
+                    for idx_p, prop in enumerate(dec_ooda.propostas, start=1):
+                        diag_p = avaliar_coerencia_proposta_ooda(prop, envelope)
+                        if diag_p.dentro_envelope:
+                            propostas_dentro_envelope.append(prop)
+                            continue
+
+                        mot_prop = diag_p.motivo_envelope
+                        just_efetiva = (
+                            str(getattr(prop, "justificativa_escalacao", "") or "").strip()
+                            or str(dec_ooda.racional or "").strip()
+                        )
+                        if diag_p.casta_incompativel or not just_efetiva:
+                            mot_aluc = ";".join(diag_p.erros[:3]) or mot_prop
                             trace_ooda.append(
                                 OODATraceEntry(
                                     ciclo=ciclo_ooda,
                                     timestamp=_agora_iso(),
-                                    hipotese_id=hid_esc,
+                                    hipotese_id=f"H-ALUC-C{ciclo_ooda}-P{idx_p}",
                                     hipotese=prop.hipotese,
-                                    acao="ESCALAR_ENVELOPE",
+                                    acao="DESCARTAR_ALUCINACAO_OODA",
                                     casta_ferramenta=f"{prop.casta_spore.value}:{prop.ferramenta_ou_modo}",
                                     alvo_porta=self._formatar_alvo_porta(prop.alvo_recurso, prop.porta),
-                                    evidencia_resumo=dec_ooda.racional or "Proposta OODA excede o Envelope aprovado",
+                                    evidencia_resumo=just_efetiva
+                                    or "Proposta fora do Envelope sem justificativa factual ou com casta incompatível",
                                     evidencia_sha256="",
-                                    triade_ml=briefing_triade,
-                                    decisao_seguinte="ESCALAR_OPERADOR",
-                                    motivo_decisao=mot_prop,
+                                    triade_ml=triade_ooda_trace,
+                                    decisao_seguinte="PIVOTAR",
+                                    motivo_decisao=mot_aluc,
                                     dentro_envelope=False,
                                 )
                             )
+                            continue
+
+                        hid_esc = f"H-ESC-C{ciclo_ooda}-P{idx_p}"
+                        no_esc = NoHipoteseMissao(
+                            hipotese_id=hid_esc,
+                            tarefa_id=hid_esc,
+                            objetivo_id=obj_padrao_id,
+                            hipotese=prop.hipotese,
+                            casta_spore=prop.casta_spore.value,
+                            ferramenta_ou_modo=prop.ferramenta_ou_modo,
+                            alvo_recurso=prop.alvo_recurso,
+                            porta=prop.porta,
+                            estado=EstadoHipoteseOODA.PENDENTE,
+                            origem="OODA_LLM",
+                            ciclo_criacao=ciclo_ooda,
+                            motivo_estado=mot_prop,
+                            escalacao_pendente=True,
+                            marcacao="ESCALACAO_PENDENTE",
+                        )
+                        grafo[hid_esc] = no_esc
+                        novas_escalacoes_ciclo.append(
+                            HipotesePendenteEscalacao(
+                                hipotese_id=hid_esc,
+                                ciclo_origem=ciclo_ooda,
+                                hipotese=prop.hipotese,
+                                casta_spore=prop.casta_spore.value,
+                                alvo_recurso=prop.alvo_recurso,
+                                porta=prop.porta,
+                                ferramenta_ou_modo=prop.ferramenta_ou_modo,
+                                parametros=dict(prop.parametros),
+                                nivel_privilegio_requerido=prop.nivel_privilegio_requerido.value,
+                                motivo_fora_envelope=mot_prop,
+                                registrado_em=_agora_iso(),
+                            )
+                        )
+                        trace_ooda.append(
+                            OODATraceEntry(
+                                ciclo=ciclo_ooda,
+                                timestamp=_agora_iso(),
+                                hipotese_id=hid_esc,
+                                hipotese=prop.hipotese,
+                                acao="ESCALAR_ENVELOPE",
+                                casta_ferramenta=f"{prop.casta_spore.value}:{prop.ferramenta_ou_modo}",
+                                alvo_porta=self._formatar_alvo_porta(prop.alvo_recurso, prop.porta),
+                                evidencia_resumo=just_efetiva,
+                                evidencia_sha256="",
+                                triade_ml=triade_ooda_trace,
+                                decisao_seguinte="ESCALAR_OPERADOR",
+                                motivo_decisao=mot_prop,
+                                dentro_envelope=False,
+                            )
+                        )
 
                     if novas_escalacoes_ciclo:
                         hipoteses_escaladas.extend(novas_escalacoes_ciclo)
@@ -3052,9 +3087,9 @@ class DespachanteSporesMissao:
                         )
                         break
 
-                    # Converte propostas dentro do Envelope em tarefas OODA filtradas por memória negativa/duplicidade
+                    # Converte apenas propostas validadas dentro do Envelope em tarefas OODA
                     mem_neg_atual = set(quadro.obter_memoria_negativa(24))
-                    for prop in dec_ooda.propostas:
+                    for prop in propostas_dentro_envelope:
                         sig_p = self._assinatura_acao_ooda(
                             prop.casta_spore,
                             prop.alvo_recurso,

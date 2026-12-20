@@ -785,7 +785,9 @@ class TestADR048PlanejamentoRevisaoFSM(unittest.TestCase):
                     con_dst.close()
                     con_src.close()
 
-                # Verifica baseline exata: 29 tabelas e 15 colunas em dossie_servidores_alvo
+                # Verifica baseline exata: banco pré-ADR-048 (29 tabelas) ou vivo já migrado (31 tabelas)
+                # e sempre exatamente 15 colunas em dossie_servidores_alvo.
+                tabelas_missao = {"missoes_estrategicas", "missao_tarefas_spores"}
                 con_chk0 = sqlite3.connect(db_copia)
                 try:
                     tabs_antes = {
@@ -798,12 +800,49 @@ class TestADR048PlanejamentoRevisaoFSM(unittest.TestCase):
                 finally:
                     con_chk0.close()
 
-                self.assertEqual(len(tabs_antes), 29)
+                ja_migrado = tabelas_missao.issubset(tabs_antes)
                 self.assertEqual(len(cols_dossie_antes), 15)
-                self.assertNotIn("missoes_estrategicas", tabs_antes)
-                self.assertNotIn("missao_tarefas_spores", tabs_antes)
+                if ja_migrado:
+                    self.assertEqual(len(tabs_antes), 31)
+                    self.assertEqual(len(tabs_antes - tabelas_missao), 29)
+                    # Valida explicitamente a rota de migração aditiva 29 -> 31 em cópia temporária isolada
+                    db_pre = os.path.join(td, "hivemind_pre_adr048.db")
+                    con_p1 = sqlite3.connect(db_copia)
+                    con_p2 = sqlite3.connect(db_pre)
+                    try:
+                        con_p1.backup(con_p2)
+                        con_p2.execute("DROP TABLE IF EXISTS missao_tarefas_spores")
+                        con_p2.execute("DROP TABLE IF EXISTS missoes_estrategicas")
+                        con_p2.commit()
+                        tabs_pre = {
+                            str(r[0])
+                            for r in con_p2.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                        }
+                    finally:
+                        con_p2.close()
+                        con_p1.close()
+                    self.assertEqual(len(tabs_pre), 29)
+                    gw_pre = GerenciadorSQLiteWAL(db_pre)
+                    try:
+                        gw_pre.inicializar_tabelas_missoes()
+                    finally:
+                        gw_pre.fechar()
+                    con_p3 = sqlite3.connect(db_pre)
+                    try:
+                        tabs_pos_pre = {
+                            str(r[0])
+                            for r in con_p3.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                        }
+                    finally:
+                        con_p3.close()
+                    self.assertEqual(len(tabs_pos_pre), 31)
+                    self.assertEqual(tabs_pos_pre - tabs_pre, tabelas_missao)
+                else:
+                    self.assertEqual(len(tabs_antes), 29)
+                    self.assertNotIn("missoes_estrategicas", tabs_antes)
+                    self.assertNotIn("missao_tarefas_spores", tabs_antes)
 
-                # Aplica inicialização idempotente (2x) + persiste missão real
+                # Aplica inicialização idempotente (2x) + persiste missão real (29->31 ou 31->31)
                 gw = GerenciadorSQLiteWAL(db_copia)
                 pe = PolicyEngine(gw)
                 try:
@@ -819,7 +858,7 @@ class TestADR048PlanejamentoRevisaoFSM(unittest.TestCase):
                 finally:
                     gw.fechar()
 
-                # Valida exatamente 31 tabelas (29 originais + 2 novas) e 15 colunas intactas
+                # Valida exatamente 31 tabelas (29 originais + 2 de missões) e 15 colunas intactas
                 con_chk1 = sqlite3.connect(db_copia)
                 try:
                     integ = con_chk1.execute("PRAGMA integrity_check").fetchone()[0]
@@ -835,7 +874,8 @@ class TestADR048PlanejamentoRevisaoFSM(unittest.TestCase):
 
                 self.assertEqual(integ, "ok")
                 self.assertEqual(len(tabs_depois), 31)
-                self.assertEqual(tabs_depois - tabs_antes, {"missoes_estrategicas", "missao_tarefas_spores"})
+                self.assertTrue(tabelas_missao.issubset(tabs_depois))
+                self.assertEqual(tabs_depois - tabs_antes, set() if ja_migrado else tabelas_missao)
                 self.assertEqual(cols_dossie_depois, cols_dossie_antes)
                 self.assertEqual(len(cols_dossie_depois), 15)
 

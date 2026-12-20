@@ -36,7 +36,7 @@ import logging
 from pathlib import Path
 import re
 import secrets
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
     from Core.leitor_contexto_missao import (
@@ -601,6 +601,8 @@ class MotorMissaoFSM:
         if self.estrategia is not None and self.versao_estrategia > 0:
             existentes: Dict[str, Dict[str, Any]] = {}
             if self.estado in (
+                EstadoMissaoFSM.PRE_FLIGHT_POLICY,
+                EstadoMissaoFSM.REVISAO_OPERADOR,
                 EstadoMissaoFSM.DESPACHO_SPORES,
                 EstadoMissaoFSM.CONSOLIDACAO_EVIDENCIAS,
                 EstadoMissaoFSM.CONCLUIDA,
@@ -614,7 +616,9 @@ class MotorMissaoFSM:
                     if tid_ex:
                         existentes[tid_ex] = item_ex
             tarefas_rows = []
+            ids_est: Set[str] = set()
             for t in self.estrategia.tarefas:
+                ids_est.add(t.tarefa_id)
                 prev = existentes.get(t.tarefa_id)
                 st_exec = "PLANEJADA"
                 res_exec: Any = {}
@@ -642,9 +646,43 @@ class MotorMissaoFSM:
                         "preflight_regra": t.preflight.regra_aplicada,
                         "status_execucao": st_exec,
                         "resultado": res_exec,
-                        "atualizado_em": self.atualizado_em,
+                        "atualizado_em": (
+                            str(prev.get("atualizado_em") or self.atualizado_em)
+                            if (prev is not None and st_exec != "PLANEJADA")
+                            else self.atualizado_em
+                        ),
                     }
                 )
+            for tid_ex, prev_dyn in existentes.items():
+                if tid_ex in ids_est:
+                    continue
+                if (
+                    str(prev_dyn.get("status_execucao") or "PLANEJADA") != "PLANEJADA"
+                    or bool(prev_dyn.get("resultado"))
+                ):
+                    tarefas_rows.append(
+                        {
+                            "tarefa_id": tid_ex,
+                            "ordem_topologica": int(prev_dyn.get("ordem_topologica", 0) or 0),
+                            "onda": int(prev_dyn.get("onda", 0) or 0),
+                            "casta_spore": str(prev_dyn.get("casta_spore") or ""),
+                            "ferramenta_ou_modo": str(prev_dyn.get("ferramenta_ou_modo") or ""),
+                            "alvo_recurso": str(prev_dyn.get("alvo_recurso") or ""),
+                            "porta": prev_dyn.get("porta"),
+                            "habilitada": bool(prev_dyn.get("habilitada", True)),
+                            "depende_de": list(prev_dyn.get("depende_de") or ()),
+                            "parametros": dict(prev_dyn.get("parametros") or {}),
+                            "orcamento": dict(prev_dyn.get("orcamento") or {}),
+                            "preflight_status": str(prev_dyn.get("preflight_status") or "AUTORIZADA_POLICY"),
+                            "preflight_motivo": str(prev_dyn.get("preflight_motivo") or ""),
+                            "preflight_regra": str(prev_dyn.get("preflight_regra") or ""),
+                            "status_execucao": str(prev_dyn.get("status_execucao") or "PLANEJADA"),
+                            "resultado": prev_dyn.get("resultado")
+                            if isinstance(prev_dyn.get("resultado"), Mapping)
+                            else {},
+                            "atualizado_em": str(prev_dyn.get("atualizado_em") or self.atualizado_em),
+                        }
+                    )
             self.db_gateway.salvar_tarefas_spores_missao(
                 self.missao_id,
                 self.versao_estrategia,
