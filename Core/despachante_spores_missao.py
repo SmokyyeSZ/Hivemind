@@ -38,6 +38,7 @@ from enum import Enum
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import threading
@@ -60,6 +61,7 @@ try:
     from Core.ml_murphy_opsec import construir_contexto_opsec
     from Core.motor_host_declarativo import (
         HostProbeRunner,
+        TIMEOUT_TOTAL_REACT_HOST_MAX_S,
         redigir_evidencia_host_opsec,
     )
     from Core.motor_missao_fsm import (
@@ -76,6 +78,7 @@ try:
         TarefaSporePlanejada,
         extrair_alvo_porta_esquema,
         inferir_nivel_privilegio_tarefa,
+        resolver_timeout_planejador_s,
     )
     from Core.policy_engine import (
         MOTIVO_ERRO_AVALIACAO_POLITICA,
@@ -96,6 +99,7 @@ try:
         extrair_assinatura_estrutural_sonda,
         persistir_sonda_sintetizada,
         redigir_estrutura_opsec,
+        resolver_timeout_sintetizador_s,
         sanitizar_receita_para_fewshot,
         validar_esquema_sonda_declarativa,
     )
@@ -115,6 +119,7 @@ except ImportError:
     from ml_murphy_opsec import construir_contexto_opsec  # type: ignore
     from motor_host_declarativo import (  # type: ignore
         HostProbeRunner,
+        TIMEOUT_TOTAL_REACT_HOST_MAX_S,
         redigir_evidencia_host_opsec,
     )
     from motor_missao_fsm import (  # type: ignore
@@ -131,6 +136,7 @@ except ImportError:
         TarefaSporePlanejada,
         extrair_alvo_porta_esquema,
         inferir_nivel_privilegio_tarefa,
+        resolver_timeout_planejador_s,
     )
     from policy_engine import (  # type: ignore
         MOTIVO_ERRO_AVALIACAO_POLITICA,
@@ -151,6 +157,7 @@ except ImportError:
         extrair_assinatura_estrutural_sonda,
         persistir_sonda_sintetizada,
         redigir_estrutura_opsec,
+        resolver_timeout_sintetizador_s,
         sanitizar_receita_para_fewshot,
         validar_esquema_sonda_declarativa,
     )
@@ -1217,6 +1224,9 @@ class DespachanteSporesMissao:
         llm_adapter_react_host: Optional[Any] = None,
         ollama_host_react: Optional[str] = None,
         ollama_porta_react: Optional[int] = None,
+        timeout_llm_s: Optional[float] = None,
+        modelo_llm_react: str = "auto",
+        modelo_sessao_ativo_react: str = "",
         ssh_configs_por_alvo: Optional[Mapping[str, Any]] = None,
         diretorio_sondas_web: Optional[Path] = None,
         diretorio_sondas_host: Optional[Path] = None,
@@ -1253,9 +1263,79 @@ class DespachanteSporesMissao:
             if ollama_porta_react is not None
             else (getattr(planejador_ooda, "ollama_porta", 11434) if planejador_ooda is not None else 11434)
         )
+        if timeout_llm_s is not None:
+            if isinstance(timeout_llm_s, bool) or not isinstance(timeout_llm_s, (int, float)):
+                raise ValueError(f"timeout_llm_s inválido: {timeout_llm_s!r}.")
+            to_llm_val = float(timeout_llm_s)
+            if not math.isfinite(to_llm_val) or to_llm_val <= 0.0:
+                raise ValueError(f"timeout_llm_s deve ser finito e positivo: {timeout_llm_s!r}.")
+            self.timeout_llm_s: Optional[float] = to_llm_val
+        else:
+            self.timeout_llm_s = None
+        mod_plan = (
+            str(
+                getattr(planejador_ooda, "modelo_explicito", "")
+                or getattr(planejador_ooda, "modelo_sessao_ativo", "")
+                or ""
+            ).strip()
+            if planejador_ooda is not None
+            else ""
+        )
+        mod_react_in = str(modelo_llm_react or "").strip()
+        self.modelo_llm_react = (
+            mod_react_in if (mod_react_in and mod_react_in.lower() != "auto") else (mod_plan or "auto")
+        )
+        self.modelo_sessao_ativo_react = str(modelo_sessao_ativo_react or "").strip() or mod_plan
         self.ssh_configs_por_alvo = dict(ssh_configs_por_alvo or {})
         self.diretorio_sondas_web = diretorio_sondas_web
         self.diretorio_sondas_host = diretorio_sondas_host
+
+    def _resolver_timeout_llm_ooda_s(self, restante_global_s: float) -> float:
+        """
+        Resolve o timeout efetivo para o ciclo OODA (`planejador_ooda.propor_acoes_ciclo_ooda`),
+        propagando `timeout_llm_s` explícito ou `_timeout_instancia` do planejador sem teto
+        artificial de 20s, limitado apenas pelo prazo global restante da missão.
+        """
+        restante = max(0.5, float(restante_global_s))
+        to_inst = getattr(self.planejador_ooda, "_timeout_instancia", None)
+        to_base, _ = resolver_timeout_planejador_s(
+            self.timeout_llm_s,
+            timeout_instancia=to_inst,
+        )
+        return round(max(0.2, min(float(to_base), restante)), 3)
+
+    def _resolver_orcamento_react_host_s(
+        self,
+        tarefa: TarefaSporePlanejada,
+        max_passos_react_eff: int,
+        restante_global_s: float,
+    ) -> Tuple[float, float]:
+        """
+        Calcula `(timeout_total_react_s, timeout_llm_react_s)` para `HostReactInvestigator`,
+        eliminando tetos artificiais de 10s/30s sobre inferência CPU local e respeitando o
+        prazo global da estratégia aprovada (`prazo_global`).
+        """
+        restante = max(1.0, float(restante_global_s))
+        if max_passos_react_eff <= 0:
+            to_base = max(1.0, min(float(tarefa.orcamento.timeout_s), restante))
+            return round(to_base, 3), round(to_base, 3)
+
+        to_inst = getattr(self.planejador_ooda, "_timeout_instancia", None)
+        to_llm_base, _ = resolver_timeout_sintetizador_s(
+            timeout_explicito=self.timeout_llm_s,
+            timeout_instancia=to_inst,
+            modo_profundo=False,
+        )
+        orc_react_desejado = max(
+            float(tarefa.orcamento.timeout_s),
+            float(to_llm_base) * float(max(1, int(max_passos_react_eff))),
+        )
+        timeout_total_react_eff = max(
+            1.0,
+            min(orc_react_desejado, restante, float(TIMEOUT_TOTAL_REACT_HOST_MAX_S)),
+        )
+        timeout_llm_react_eff = max(0.2, min(float(to_llm_base), timeout_total_react_eff))
+        return round(timeout_total_react_eff, 3), round(timeout_llm_react_eff, 3)
 
     def _emitir_evento(
         self,
@@ -1966,7 +2046,11 @@ class DespachanteSporesMissao:
         else:
             max_passos_react_eff = teto_react_envelope
 
-        timeout_react_eff = max(1.0, min(float(tarefa.orcamento.timeout_s), max(1.0, prazo_global - time.monotonic())))
+        timeout_total_react_eff, timeout_llm_react_eff = self._resolver_orcamento_react_host_s(
+            tarefa,
+            max_passos_react_eff,
+            prazo_global - time.monotonic(),
+        )
         evidencias_up = [
             redigir_evidencia_host_opsec(str(v.get("resumo") or ""), limite=220, colapsar_linhas=True)
             for v in (contexto_up.get("upstream_resumos") or {}).values()
@@ -1994,11 +2078,13 @@ class DespachanteSporesMissao:
             sonda_ids=sonda_ids_seq,
             nythral_ml=self.nythral_ml,
             max_passos_react_host=max_passos_react_eff,
-            timeout_total_react_s=timeout_react_eff,
-            timeout_llm_react_s=min(10.0, timeout_react_eff),
+            timeout_total_react_s=timeout_total_react_eff,
+            timeout_llm_react_s=timeout_llm_react_eff,
             llm_adapter_react=self.llm_adapter_react_host,
             ollama_host_react=self.ollama_host_react,
             ollama_porta_react=self.ollama_porta_react,
+            modelo_llm_react=self.modelo_llm_react,
+            modelo_sessao_ativo_react=self.modelo_sessao_ativo_react,
             evidencias_extras_react=tuple(evidencias_up[:8]),
         )
         dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
@@ -2237,7 +2323,19 @@ class DespachanteSporesMissao:
         ferr_pol = tarefa.ferramenta_policy_efetiva()
         casta_chassis = _MAPA_CASTA_CHASSIS.get(tarefa.casta_spore, "batedor")
         dominio = _MAPA_DOMINIO_CASTA.get(tarefa.casta_spore, DominioOperacional.CLI_TERMINAL)
-        timeout_t = max(0.5, min(float(tarefa.orcamento.timeout_s), max(0.5, prazo_global - time.monotonic())))
+        restante_col = max(0.5, prazo_global - time.monotonic())
+        if (
+            tarefa.casta_spore == CastaSporeMissao.SPORE_HOST_LPE
+            and int(envelope_mandato.max_passos_react_host) > 0
+        ):
+            to_react_col, _ = self._resolver_orcamento_react_host_s(
+                tarefa,
+                int(envelope_mandato.max_passos_react_host),
+                restante_col,
+            )
+            timeout_t = max(0.5, min(max(float(tarefa.orcamento.timeout_s), to_react_col), restante_col))
+        else:
+            timeout_t = max(0.5, min(float(tarefa.orcamento.timeout_s), restante_col))
 
         def _executor_campo(ctx_spore: Dict[str, Any]) -> Dict[str, Any]:
             dna_spore = str(ctx_spore.get("dna") or "")
@@ -2818,7 +2916,7 @@ class DespachanteSporesMissao:
                             memoria_negativa=quadro.obter_memoria_negativa(12),
                             briefing_triade=briefing_triade,
                             max_propostas=min(3, max_spores_est),
-                            timeout_s=min(20.0, max(1.0, prazo_global - time.monotonic())),
+                            timeout_s=self._resolver_timeout_llm_ooda_s(prazo_global - time.monotonic()),
                         )
                     except (ErroLLMPlanejadorIndisponivel, ErroValidacaoEstrategia) as exc_ooda:
                         trace_ooda.append(

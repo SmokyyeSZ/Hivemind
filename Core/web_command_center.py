@@ -1175,6 +1175,7 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 if isinstance(timeout_raw, bool):
                     raise ValueError("timeout_s não pode ser booleano.")
                 timeout_val = float(timeout_raw) if timeout_raw is not None and str(timeout_raw).strip() != "" else None
+                postura_body = str(body.get("postura") or "").strip()
                 res_ini = iniciar_missao(
                     self.server.db_path,
                     url=body.get("url"),
@@ -1184,7 +1185,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                     dossie_id=dossie_id_val,
                     plano_arquivo=body.get("plano_arquivo"),
                     confirmar_hash=body.get("confirmar_hash"),
-                    postura=str(body.get("postura") or "RED"),
+                    postura=postura_body or "RED",
+                    postura_forcada=bool(postura_body),
                     somente_ingestao=bool(body.get("somente_ingestao", False)),
                     ollama_endpoint=body.get("ollama_endpoint") or ctx_m.get("ollama_endpoint"),
                     modelo=str(body.get("modelo") or ""),

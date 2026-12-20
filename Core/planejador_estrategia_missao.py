@@ -1348,6 +1348,7 @@ def validar_esquema_estrategia_bruta(
     raw: Mapping[str, Any],
     *,
     versao_override: Optional[int] = None,
+    postura_override: Optional[str] = None,
     estrategia_id_padrao: str = "",
     feedback_replanejamento: str = "",
     modelo_llm: str = "",
@@ -1358,7 +1359,10 @@ def validar_esquema_estrategia_bruta(
     if not isinstance(raw, Mapping):
         raise ErroValidacaoEstrategia("Estratégia deve ser um objeto JSON.")
 
-    postura = str(raw.get("postura") or "RED").strip().upper()
+    if postura_override is not None and str(postura_override).strip():
+        postura = str(postura_override).strip().upper()
+    else:
+        postura = str(raw.get("postura") or "RED").strip().upper()
     if postura not in ("RED", "BLUE"):
         raise ErroValidacaoEstrategia(f"Postura inválida na estratégia: {postura!r} (esperado RED ou BLUE).")
 
@@ -1909,6 +1913,7 @@ class PlanejadorEstrategiaMissao:
         estrategia_id: str = "",
         feedback_replanejamento: str = "",
         estrategia_anterior: Optional[EstrategiaMissao] = None,
+        postura_forcada: Optional[str] = None,
         timeout_s: Optional[float] = None,
     ) -> EstrategiaMissao:
         """Executa a etapa `PLANEJAMENTO_ESTRATEGIA` (ou replanejamento `versao + 1`) via LLM ativo."""
@@ -1917,11 +1922,22 @@ class PlanejadorEstrategiaMissao:
         if not isinstance(interpretacao, InterpretacaoEnunciado):
             raise ErroValidacaoEstrategia("montar_estrategia exige InterpretacaoEnunciado válido.")
 
+        postura_sob: Optional[str] = None
+        if postura_forcada is not None and str(postura_forcada).strip():
+            postura_sob = str(postura_forcada).strip().upper()
+            if postura_sob not in ("RED", "BLUE"):
+                raise ErroValidacaoEstrategia(f"postura_forcada inválida: {postura_forcada!r} (esperado RED ou BLUE).")
+
         bloco_isolado = _garantir_bloco_isolado_pacote(pacote)
         partes_u = [
             f"Versao solicitada: {int(versao)}",
             f"Interpretacao estruturada: {json.dumps(interpretacao.to_dict(), ensure_ascii=False)}",
         ]
+        if postura_sob is not None:
+            partes_u.append(
+                f"Restricao soberana de postura definida explicitamente pelo operador: {postura_sob} "
+                f"(obrigatorio manter postura='{postura_sob}' na estrategia)."
+            )
         if estrategia_anterior is not None:
             partes_u.append(
                 f"Estrategia anterior (v{estrategia_anterior.versao}): "
@@ -1944,6 +1960,7 @@ class PlanejadorEstrategiaMissao:
         return validar_esquema_estrategia_bruta(
             obj,
             versao_override=int(versao),
+            postura_override=postura_sob,
             estrategia_id_padrao=estrategia_id,
             feedback_replanejamento=feedback_replanejamento,
             modelo_llm=modelo_eff,

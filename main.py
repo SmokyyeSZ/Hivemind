@@ -893,7 +893,15 @@ def _executar_policy_com_engine(pe: PolicyEngine, args: argparse.Namespace) -> i
         elif acao == "list":
             regras = pe.listar_regras(apenas_ativas=bool(args.ativas))
             payload = {"total": len(regras), "regras": [asdict(r) for r in regras]}
-            msg = f"[POLICY-LIST] Total={len(regras)}"
+            linhas_pol = [f"[POLICY-LIST] Total={len(regras)}"]
+            for r in regras:
+                alvos_fmt = ",".join(r.escopo_alvos) if r.escopo_alvos else "*"
+                portas_fmt = ",".join(str(p) for p in r.portas) if r.portas else "*"
+                linhas_pol.append(
+                    f"  id={r.id} | nome={r.nome} | efeito={r.efeito.value} | "
+                    f"ativa={r.ativa} | alvos={alvos_fmt} | portas={portas_fmt} | prioridade={r.prioridade}"
+                )
+            msg = "\n".join(linhas_pol)
         elif acao == "get":
             regra = pe.obter_regra(_resolver_identificador(args))
             if regra is None:
@@ -3982,6 +3990,8 @@ def _cmd_missao(args: argparse.Namespace) -> int:
                 if enunc_inline is not None:
                     raise ValueError("Não combine --stdin com --enunciado.")
                 enunc_inline = _ler_enunciado_multilinha_stdin()
+            postura_cli = getattr(args, "postura", None)
+            postura_explicita = postura_cli is not None and str(postura_cli).strip() != ""
             res = iniciar_missao(
                 db_path,
                 url=getattr(args, "url", None),
@@ -3991,7 +4001,8 @@ def _cmd_missao(args: argparse.Namespace) -> int:
                 dossie_id=getattr(args, "dossie_id", None),
                 plano_arquivo=getattr(args, "plano_arquivo", None),
                 confirmar_hash=getattr(args, "confirmar_hash", None),
-                postura=str(getattr(args, "postura", "RED") or "RED"),
+                postura=str(postura_cli).strip().upper() if postura_explicita else "RED",
+                postura_forcada=postura_explicita,
                 somente_ingestao=bool(getattr(args, "somente_ingestao", False)),
                 ollama_endpoint=getattr(args, "endpoint", None),
                 modelo=str(getattr(args, "modelo", "") or ""),
@@ -4558,7 +4569,12 @@ def construir_parser() -> argparse.ArgumentParser:
     p_m_start.add_argument("--dossie-id", dest="dossie_id", type=int, default=None, help="ID de dossiê existente (?mode=ro).")
     p_m_start.add_argument("--plano-arquivo", dest="plano_arquivo", default=None, help="Estratégia JSON previamente revisada (exige --confirmar-hash).")
     p_m_start.add_argument("--confirmar-hash", dest="confirmar_hash", default=None, help="SHA-256 canônico obrigatório junto com --plano-arquivo.")
-    p_m_start.add_argument("--postura", default="RED", choices=("RED", "BLUE"), help="Postura da missão (padrão: RED).")
+    p_m_start.add_argument(
+        "--postura",
+        default=None,
+        choices=("RED", "BLUE"),
+        help="Postura soberana da missão (RED ou BLUE); quando informada, prevalece sobre a sugestão do LLM (padrão inicial: RED).",
+    )
     p_m_start.add_argument("--somente-ingestao", dest="somente_ingestao", action="store_true", help="Para após ingestão sem invocar o LLM.")
     p_m_start.add_argument("--endpoint", default=None, help="Endpoint Ollama loopback (padrão: http://127.0.0.1:11434).")
     p_m_start.add_argument("--modelo", default="", help="Modelo Ollama explícito (padrão: reutiliza residente em /api/ps).")

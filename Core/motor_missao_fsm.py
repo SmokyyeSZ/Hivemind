@@ -458,6 +458,7 @@ class MotorMissaoFSM:
         planejador: Optional[PlanejadorEstrategiaMissao] = None,
         missao_id: str = "",
         postura: str = "RED",
+        postura_forcada: bool = False,
     ) -> None:
         if db_gateway is None:
             raise ValueError("db_gateway (GerenciadorSQLiteWAL) é obrigatório em MotorMissaoFSM.")
@@ -477,6 +478,7 @@ class MotorMissaoFSM:
         self.estado: EstadoMissaoFSM = EstadoMissaoFSM.INGESTAO_CONTEXTO
         self.versao_estrategia: int = 0
         self.postura: str = postura_norm
+        self.postura_soberana: Optional[str] = postura_norm if bool(postura_forcada) else None
         self.estrategia_sha256_atual: str = ""
         self.estrategia_sha256_aprovado: str = ""
         self.aprovado_em: str = ""
@@ -533,6 +535,9 @@ class MotorMissaoFSM:
         esc_raw = est_raw.pop("_hipoteses_pendentes_escalacao", None)
         grafo_raw = est_raw.pop("_grafo_hipoteses", None)
         trace_raw = est_raw.pop("_trace_ooda", None)
+        postura_sob_raw = est_raw.pop("_postura_soberana", None)
+        postura_sob_norm = str(postura_sob_raw or "").strip().upper()
+        inst.postura_soberana = postura_sob_norm if postura_sob_norm in ("RED", "BLUE") else None
         inst.relatorio_consolidado = dict(rel_cons_raw) if isinstance(rel_cons_raw, Mapping) else None
         inst.hipoteses_pendentes_escalacao = [
             HipotesePendenteEscalacao.from_dict(h)
@@ -589,6 +594,8 @@ class MotorMissaoFSM:
             est_env["_grafo_hipoteses"] = [dict(g) for g in self.grafo_hipoteses_resumo[:64]]
         if self.trace_ooda:
             est_env["_trace_ooda"] = [dict(t) for t in self.trace_ooda[:128]]
+        if self.postura_soberana in ("RED", "BLUE"):
+            est_env["_postura_soberana"] = self.postura_soberana
         payload_db["estrategia"] = est_env
         self.db_gateway.salvar_missao_estrategica(payload_db)
         if self.estrategia is not None and self.versao_estrategia > 0:
@@ -789,7 +796,7 @@ class MotorMissaoFSM:
             raise
 
         self.interpretacao = interp
-        self.postura = interp.postura_sugerida
+        self.postura = self.postura_soberana if self.postura_soberana in ("RED", "BLUE") else interp.postura_sugerida
         self.ultimo_erro = ""
         self._transitar(EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA, f"interpretacao_ok:{interp.modelo_llm}")
         return self.snapshot()
@@ -816,6 +823,7 @@ class MotorMissaoFSM:
                 self.interpretacao,
                 versao=proxima_versao,
                 estrategia_id=self.estrategia.estrategia_id if self.estrategia else "",
+                postura_forcada=self.postura_soberana,
                 timeout_s=timeout_s,
             )
         except ErroLLMPlanejadorIndisponivel as exc_llm:
@@ -828,9 +836,11 @@ class MotorMissaoFSM:
             self._persistir()
             raise
 
+        if self.postura_soberana in ("RED", "BLUE") and est.postura != self.postura_soberana:
+            est = replace(est, postura=self.postura_soberana)
         self.estrategia = est
         self.versao_estrategia = est.versao
-        self.postura = est.postura
+        self.postura = self.postura_soberana if self.postura_soberana in ("RED", "BLUE") else est.postura
         self.estrategia_sha256_atual = calcular_sha256_estrategia(est)
         self.estrategia_sha256_aprovado = ""
         self.aprovado_em = ""
@@ -1046,11 +1056,13 @@ class MotorMissaoFSM:
             orc = replace(orc, timeout_total_s=round(float(timeout_total_s), 3))
 
         postura_nova = self.estrategia.postura
+        postura_editada_operador = False
         if postura is not None:
             p_norm = str(postura).strip().upper()
             if p_norm not in ("RED", "BLUE"):
                 raise ErroValidacaoEstrategia(f"postura inválida: {postura!r}.")
             postura_nova = p_norm
+            postura_editada_operador = True
 
         env_atual = self.estrategia.obter_envelope_mandato()
         alvos_env = list(env_atual.alvos_autorizados)
@@ -1185,6 +1197,8 @@ class MotorMissaoFSM:
             envelope_mandato=novo_env,
         )
         self.postura = postura_nova
+        if postura_editada_operador:
+            self.postura_soberana = postura_nova
         self.estrategia_sha256_atual = calcular_sha256_estrategia(self.estrategia)
         self.estrategia_sha256_aprovado = ""
         self.aprovado_em = ""
@@ -1295,6 +1309,7 @@ class MotorMissaoFSM:
                 estrategia_id=est_anterior.estrategia_id if est_anterior else "",
                 feedback_replanejamento=fb,
                 estrategia_anterior=est_anterior,
+                postura_forcada=self.postura_soberana,
                 timeout_s=timeout_s,
             )
         except (ErroLLMPlanejadorIndisponivel, ErroValidacaoEstrategia) as exc:
@@ -1305,9 +1320,11 @@ class MotorMissaoFSM:
             self._transitar(EstadoMissaoFSM.REVISAO_OPERADOR, f"falha_replanejamento_v{versao_nova}")
             raise
 
+        if self.postura_soberana in ("RED", "BLUE") and est_nova.postura != self.postura_soberana:
+            est_nova = replace(est_nova, postura=self.postura_soberana)
         self.estrategia = est_nova
         self.versao_estrategia = est_nova.versao
-        self.postura = est_nova.postura
+        self.postura = self.postura_soberana if self.postura_soberana in ("RED", "BLUE") else est_nova.postura
         self.estrategia_sha256_atual = calcular_sha256_estrategia(est_nova)
         self.estrategia_sha256_aprovado = ""
         self.aprovado_em = ""

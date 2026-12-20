@@ -637,13 +637,17 @@ def obter_missao_ro(db_path: str, missao_id: str) -> Dict[str, Any]:
         esc_r = est_d.pop("_hipoteses_pendentes_escalacao", None)
         gr_r = est_d.pop("_grafo_hipoteses", None)
         tr_r = est_d.pop("_trace_ooda", None)
+        ps_r = est_d.pop("_postura_soberana", None)
         dados["hipoteses_pendentes_escalacao"] = [dict(h) for h in esc_r if isinstance(h, Mapping)] if isinstance(esc_r, list) else []
         dados["grafo_hipoteses"] = [dict(g) for g in gr_r if isinstance(g, Mapping)] if isinstance(gr_r, list) else []
         dados["trace_ooda"] = [dict(t) for t in tr_r if isinstance(t, Mapping)] if isinstance(tr_r, list) else []
+        ps_norm = str(ps_r or "").strip().upper()
+        dados["postura_soberana"] = ps_norm if ps_norm in ("RED", "BLUE") else None
     else:
         dados.setdefault("hipoteses_pendentes_escalacao", [])
         dados.setdefault("grafo_hipoteses", [])
         dados.setdefault("trace_ooda", [])
+        dados.setdefault("postura_soberana", None)
     dados["resumo_revisao_terminal"] = _formatar_resumo_revisao_de_dict(dados)
     return {"ok": True, "missao": dados}
 
@@ -679,6 +683,7 @@ def iniciar_missao(
     plano_arquivo: Optional[str] = None,
     confirmar_hash: Optional[str] = None,
     postura: str = "RED",
+    postura_forcada: bool = False,
     somente_ingestao: bool = False,
     ollama_endpoint: Optional[str] = None,
     modelo: str = "",
@@ -748,6 +753,7 @@ def iniciar_missao(
             leitor=leitor,
             planejador=planejador,
             postura=postura,
+            postura_forcada=bool(postura_forcada),
         )
         _emitir_estado_sse(publicar_sse, fsm.snapshot(), detalhe="missao_criada")
 
@@ -1203,13 +1209,17 @@ def executar_missao(
         coord_eff = coordenador_ml if coordenador_ml is not None else _construir_triade_ml_para_gateway(gw)
         nythral_eff = coord_eff._obter_nythral_ml() if hasattr(coord_eff, "_obter_nythral_ml") else None
 
+        if timeout_llm_s is not None and isinstance(timeout_llm_s, bool):
+            raise ValueError("timeout_llm_s não pode ser booleano.")
+        timeout_llm_eff = float(timeout_llm_s) if timeout_llm_s is not None else None
+
         plan_ooda_eff = planejador_ooda
         if plan_ooda_eff is None and habilitar_ooda_llm:
             plan_ooda_eff = construir_planejador_missao(
                 ollama_endpoint=ep_eff,
                 modelo=mod_eff,
                 modelo_sessao_ativo=mod_eff,
-                timeout_s=timeout_llm_s,
+                timeout_s=timeout_llm_eff,
             )
 
         sint_eff = sintetizador_llm
@@ -1221,7 +1231,7 @@ def executar_missao(
                 modelo_sessao_ativo=mod_eff,
                 modo_divergente=True,
                 nythral_ml=nythral_eff,
-                timeout_s=float(timeout_llm_s) if timeout_llm_s is not None else None,
+                timeout_s=timeout_llm_eff,
             )
 
         tarefas_est = fsm.estrategia.tarefas if fsm.estrategia is not None else ()
@@ -1273,6 +1283,9 @@ def executar_missao(
             llm_adapter_react_host=llm_adapter_react_host,
             ollama_host_react=host_ol,
             ollama_porta_react=porta_ol,
+            timeout_llm_s=timeout_llm_eff,
+            modelo_llm_react=mod_eff or "auto",
+            modelo_sessao_ativo_react=mod_eff,
             ssh_configs_por_alvo=ssh_map_eff,
             diretorio_sondas_web=diretorio_sondas_web,
             diretorio_sondas_host=diretorio_sondas_host,
