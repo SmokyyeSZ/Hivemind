@@ -212,10 +212,74 @@ def _iniciar_servidor_ollama_lab(porta_alvo: int) -> Tuple[ThreadingHTTPServer, 
                 txt_msgs = "\n".join(str(m.get("content") or "") for m in msgs if isinstance(m, dict))
                 prompt_txt = f"{req.get('system') or ''}\n{req.get('prompt') or ''}\n{txt_msgs}"
 
-                if "casta_spore" in prompt_txt or "orcamento_global" in prompt_txt:
+                if "Tenente Yuki" in prompt_txt or "hipoteses_priorizadas" in prompt_txt:
+                    with lock:
+                        estado["chamadas_chat"] += 1
+                    resp_obj: Dict[str, Any] = {
+                        "hipoteses_priorizadas": [
+                            {
+                                "id": "H1",
+                                "descricao": f"Validar superficie e exposicao em 127.0.0.1:{porta_alvo}",
+                                "dominio": "web",
+                                "origem_conhecimento": "HIPOTESE_EXPLORATORIA",
+                                "ganho_epistemico_esperado": "MEDIO",
+                                "tatica_ou_skill_ref": "validacao_ofensiva_controlada",
+                            }
+                        ],
+                        "lacunas_estudo": [],
+                        "recomendar_pivoteamento": False,
+                        "racional": "Superficie e /metrics ja verificados.",
+                    }
+                elif "Tenente Nythral" in prompt_txt or "planos_execucao" in prompt_txt:
+                    with lock:
+                        estado["chamadas_chat"] += 1
+                    resp_obj = {
+                        "planos_execucao": [
+                            {
+                                "hipotese_id": "H1",
+                                "ferramenta": "validador_ofensivo",
+                                "argumentos_estruturados": ["/metrics"],
+                                "skill_voyager_ref": "",
+                                "status_verificacao": "HIPOTESE_NAO_VERIFICADA",
+                                "criterio_verificacao_campo": "Prova SHA-256 em /metrics",
+                            }
+                        ],
+                        "flags_evitar": [],
+                        "lacunas_sintaxe": [],
+                        "racional": "Sem novas receitas pendentes.",
+                    }
+                elif "Tenente Murphy" in prompt_txt or "ajustes_cadencia" in prompt_txt:
+                    with lock:
+                        estado["chamadas_chat"] += 1
+                    resp_obj = {
+                        "avaliacoes": [
+                            {
+                                "hipotese_id": "H1",
+                                "aprovado_opsec": True,
+                                "nivel_risco": "BAIXO",
+                                "perfil_sugerido": "NORMAL",
+                                "ajustes_cadencia": {"delay_s": 0.0, "max_concorrencia": 2, "timeout_min_s": 10.0},
+                                "motivo_opsec": "Dentro do Envelope loopback autorizado.",
+                            }
+                        ],
+                        "alerta_global": "",
+                    }
+                elif "MotherMind" in prompt_txt and "arbitragem" in prompt_txt.lower():
+                    with lock:
+                        estado["chamadas_chat"] += 1
+                    resp_obj = {
+                        "decisao": "ENCERRAR_SATURADO",
+                        "acoes_aprovadas": [],
+                        "conflitos_arbitrados": [],
+                        "temas_estudo_crag": [],
+                        "requer_escalacao_envelope": False,
+                        "justificativa_escalacao": "",
+                        "racional": "Objetivo confirmado com prova SHA-256 em /metrics.",
+                    }
+                elif "casta_spore" in prompt_txt or "orcamento_global" in prompt_txt:
                     with lock:
                         estado["chamadas_generate"] += 1
-                    resp_obj: Dict[str, Any] = {
+                    resp_obj = {
                         "postura": "RED",
                         "racional_estrategico": "Onda 0 mapeia superficie web; Onda 1 valida exposicao /metrics com prova SHA-256.",
                         "orcamento_global": {"max_spores": 2, "timeout_total_s": 60.0},
@@ -778,7 +842,23 @@ class TestADR050InterfaceMissaoCliWeb(unittest.TestCase):
                 th_sse.start()
                 time.sleep(0.15)
 
-                # 1) POST /api/missions (401 -> AGUARDANDO_ENUNCIADO_MANUAL)
+                def _aguardar_job_web(job_id: str, timeout_s: float = 15.0) -> Dict[str, Any]:
+                    prazo_j = time.monotonic() + timeout_s
+                    while time.monotonic() < prazo_j:
+                        st_j, _, raw_j = _http_req_web(
+                            porta_web,
+                            "GET",
+                            f"/api/missions/jobs/{job_id}",
+                            cookie=cookie,
+                        )
+                        self.assertEqual(st_j, 200, raw_j.decode("utf-8"))
+                        jb = json.loads(raw_j.decode("utf-8"))["job"]
+                        if jb["status"] not in ("QUEUED", "RUNNING"):
+                            return jb
+                        time.sleep(0.05)
+                    self.fail(f"Timeout aguardando job Web {job_id}")
+
+                # 1) POST /api/missions (padrão assíncrono 202 Accepted; 401 -> AGUARDANDO_ENUNCIADO_MANUAL)
                 st_c, _, raw_c = _http_req_web(
                     porta_web,
                     "POST",
@@ -790,12 +870,16 @@ class TestADR050InterfaceMissaoCliWeb(unittest.TestCase):
                         "ollama_endpoint": f"http://127.0.0.1:{porta_ol}",
                     },
                 )
-                self.assertEqual(st_c, 200)
-                d_c = json.loads(raw_c.decode("utf-8"))
+                self.assertEqual(st_c, 202, raw_c.decode("utf-8"))
+                d_c_job = json.loads(raw_c.decode("utf-8"))
+                self.assertTrue(d_c_job["aceito"])
+                jb_c = _aguardar_job_web(d_c_job["job_id"])
+                self.assertEqual(jb_c["status"], "SUCCEEDED", jb_c)
+                d_c = jb_c["resultado"]
                 self.assertEqual(d_c["estado_fsm"], "AGUARDANDO_ENUNCIADO_MANUAL")
                 mid = d_c["missao_id"]
 
-                # 2) POST /api/missions/<id>/manual -> REVISAO_OPERADOR
+                # 2) POST /api/missions/<id>/manual (202 Accepted -> REVISAO_OPERADOR)
                 st_m, _, raw_m = _http_req_web(
                     porta_web,
                     "POST",
@@ -807,11 +891,12 @@ class TestADR050InterfaceMissaoCliWeb(unittest.TestCase):
                         "ollama_endpoint": f"http://127.0.0.1:{porta_ol}",
                     },
                 )
-                self.assertEqual(st_m, 200, raw_m.decode("utf-8"))
-                d_m = json.loads(raw_m.decode("utf-8"))
-                self.assertEqual(d_m["estado_fsm"], "REVISAO_OPERADOR")
+                self.assertEqual(st_m, 202, raw_m.decode("utf-8"))
+                jb_m = _aguardar_job_web(json.loads(raw_m.decode("utf-8"))["job_id"])
+                self.assertEqual(jb_m["status"], "SUCCEEDED", jb_m)
+                self.assertEqual(jb_m["resultado"]["estado_fsm"], "REVISAO_OPERADOR")
 
-                # 3) POST /api/missions/<id>/replan -> versao 2
+                # 3) POST /api/missions/<id>/replan (202 Accepted -> versao 2)
                 st_rp, _, raw_rp = _http_req_web(
                     porta_web,
                     "POST",
@@ -823,8 +908,10 @@ class TestADR050InterfaceMissaoCliWeb(unittest.TestCase):
                         "ollama_endpoint": f"http://127.0.0.1:{porta_ol}",
                     },
                 )
-                self.assertEqual(st_rp, 200, raw_rp.decode("utf-8"))
-                d_rp = json.loads(raw_rp.decode("utf-8"))
+                self.assertEqual(st_rp, 202, raw_rp.decode("utf-8"))
+                jb_rp = _aguardar_job_web(json.loads(raw_rp.decode("utf-8"))["job_id"])
+                self.assertEqual(jb_rp["status"], "SUCCEEDED", jb_rp)
+                d_rp = jb_rp["resultado"]
                 self.assertEqual(d_rp["missao"]["versao_estrategia"], 2)
                 sha_v2 = d_rp["missao"]["estrategia_sha256_atual"]
 
@@ -889,15 +976,16 @@ class TestADR050InterfaceMissaoCliWeb(unittest.TestCase):
                 self.assertIn("event: mission_strategy_ready", sse_txt)
                 self.assertIn("event: mission_spore_update", sse_txt)
                 self.assertIn("event: mission_consolidated", sse_txt)
+                self.assertIn("event: mission_job_update", sse_txt)
 
-                # 8) Abortar segunda missão via POST /api/missions/<id>/abort
+                # 8) Abortar segunda missão via POST /api/missions (opt-in sincrono: true) + /abort
                 st_m2, _, raw_m2 = _http_req_web(
                     porta_web,
                     "POST",
                     "/api/missions",
                     cookie=cookie,
                     csrf=csrf,
-                    body={"enunciado": "Missao para aborto web", "somente_ingestao": True},
+                    body={"enunciado": "Missao para aborto web", "somente_ingestao": True, "sincrono": True},
                 )
                 self.assertEqual(st_m2, 201)
                 mid2 = json.loads(raw_m2.decode("utf-8"))["missao_id"]

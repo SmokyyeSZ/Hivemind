@@ -41,6 +41,11 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+try:
+    from Core.opsec_redactor import OPSEC_REDACTOR_VIGILIA
+except ImportError:
+    from opsec_redactor import OPSEC_REDACTOR_VIGILIA  # type: ignore
+
 logger = logging.getLogger("Hivemind.SentinelaVigilia")
 
 VERSAO_ESQUEMA_VIGILIA: str = "adr-038.v1"
@@ -118,40 +123,26 @@ def _parse_iso_utc(texto: str) -> Optional[datetime]:
 
 
 def redigir_texto_opsec_vigilia(texto: str, limite: int = 240) -> str:
-    """Aplica redação OPSEC (Regra 4) sobre textos antes de gravar snapshots ou eventos."""
-    s = " ".join(str(texto or "").split()).strip()
-    if not s:
-        return ""
-    s = _RE_JWT_REDACAO.sub("[JWT_REDIGIDO]", s)
-    s = _RE_BEARER_REDACAO.sub(r"\1 [TOKEN_REDIGIDO]", s)
-    s = _RE_COOKIE_INLINE_REDACAO.sub(r"\1[COOKIE_REDIGIDO]", s)
-    s = _RE_SEGREDO_KV_REDACAO.sub(lambda m: f"{m.group(1)}[REDIGIDO]{m.group(3) or ''}", s)
-    s = _RE_CHAVES_NUVEM_REDACAO.sub("[CHAVE_REDIGIDA]", s)
-    s = _RE_EMAIL_REDACAO.sub(r"\1***@\2", s)
-    if len(s) > limite:
-        return s[: max(8, limite - 3)] + "..."
-    return s
+    """Aplica redação OPSEC (Regra 4) via `OpsecRedactor` canônico antes de gravar snapshots/eventos."""
+    return OPSEC_REDACTOR_VIGILIA.redigir_texto(
+        texto,
+        limite=limite,
+        colapsar_espacos=True,
+        mascarar_email=True,
+        mascarar_cookie_inline=True,
+    )
 
 
 def redigir_estrutura_opsec_vigilia(obj: Any, *, limite_str: int = 240) -> Any:
-    """Aplica redação OPSEC recursiva (Regra 4) em estruturas JSON de vigília."""
-    if isinstance(obj, str):
-        return redigir_texto_opsec_vigilia(obj, limite=limite_str)
-    if isinstance(obj, Mapping):
-        out: Dict[str, Any] = {}
-        for k, v in obj.items():
-            ks = str(k)
-            kl = ks.lower()
-            if any(tok in kl for tok in _CHAVES_DICT_SENSIVEIS):
-                out[ks] = "[REDIGIDO]" if v not in (None, "") else v
-            else:
-                out[ks] = redigir_estrutura_opsec_vigilia(v, limite_str=limite_str)
-        return out
-    if isinstance(obj, (list, tuple)):
-        return [redigir_estrutura_opsec_vigilia(it, limite_str=limite_str) for it in obj]
-    if isinstance(obj, (int, float, bool)) or obj is None:
-        return obj
-    return redigir_texto_opsec_vigilia(str(obj), limite=limite_str)
+    """Aplica redação OPSEC recursiva (Regra 4) via `OpsecRedactor` canônico em estruturas JSON de vigília."""
+    return OPSEC_REDACTOR_VIGILIA.redigir_estrutura(
+        obj,
+        limite_str=limite_str,
+        mascarar_email=True,
+        mascarar_cookie_inline=True,
+        colapsar_espacos=True,
+        tratar_headers_dict=False,
+    )
 
 
 def obter_rss_mb_processo(pid: Optional[int] = None) -> Optional[float]:

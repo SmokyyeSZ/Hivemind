@@ -29,29 +29,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+try:
+    from Core.opsec_redactor import OPSEC_REDACTOR_LOGS
+except ImportError:
+    from opsec_redactor import OPSEC_REDACTOR_LOGS  # type: ignore
+
 logger = logging.getLogger("Hivemind.LoggerOperacional")
 
 MAX_SESSOES_PADRAO: int = 30
 MAX_BYTES_SAIDA_PADRAO: int = 16384
-
-_RE_REDACAO_PADROES: Tuple[Tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"(--senha-ssh|--senha|--password|--passphrase)(\s*[:=]\s*|\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", re.IGNORECASE),
-        r"\1\2[REDACTED]",
-    ),
-    (
-        re.compile(r"\b(SSH_ASKPASS|SSH_PASS|HIVEMIND_SSH_PASS|API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET_KEY)\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", re.IGNORECASE),
-        r"\1=[REDACTED]",
-    ),
-    (
-        re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\r\n]+", re.IGNORECASE),
-        r"\1[REDACTED]",
-    ),
-    (
-        re.compile(r"\b(senha|password|passphrase|token|secret|api_key)\s*([:=])\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)", re.IGNORECASE),
-        r"\1\2[REDACTED]",
-    ),
-)
 
 
 def _diretorio_logs_padrao() -> Path:
@@ -62,41 +48,23 @@ def sanitizar_texto_operacional(
     texto: Any,
     extras_sensiveis: Sequence[str] = (),
 ) -> str:
-    """Remove credenciais, senhas SSH, tokens e segredos transientes antes de gravar em disco."""
-    s = str(texto if texto is not None else "")
-    if not s:
-        return ""
-    for padrao, subst in _RE_REDACAO_PADROES:
-        s = padrao.sub(subst, s)
-    for seg in extras_sensiveis:
-        seg_s = str(seg or "")
-        if len(seg_s) >= 2 and seg_s in s:
-            s = s.replace(seg_s, "[REDACTED]")
-    return s
+    """Remove credenciais, senhas SSH, tokens e segredos transientes via `OpsecRedactor` canônico."""
+    return OPSEC_REDACTOR_LOGS.redigir_texto(
+        texto,
+        segredos_extras=extras_sensiveis,
+    )
 
 
 def sanitizar_estrutura_operacional(
     obj: Any,
     extras_sensiveis: Sequence[str] = (),
 ) -> Any:
-    """Sanitiza recursivamente dicts/listas/tuplas/strings preservando tipagem serializável em JSON."""
-    if isinstance(obj, str):
-        return sanitizar_texto_operacional(obj, extras_sensiveis=extras_sensiveis)
-    if isinstance(obj, Mapping):
-        out: Dict[str, Any] = {}
-        for k, v in obj.items():
-            k_str = str(k)
-            k_low = k_str.lower()
-            if any(tok in k_low for tok in ("senha", "password", "passphrase", "secret", "api_key", "askpass")):
-                out[k_str] = "[REDACTED]" if v not in (None, "") else v
-            else:
-                out[k_str] = sanitizar_estrutura_operacional(v, extras_sensiveis=extras_sensiveis)
-        return out
-    if isinstance(obj, (list, tuple)):
-        return [sanitizar_estrutura_operacional(x, extras_sensiveis=extras_sensiveis) for x in obj]
-    if isinstance(obj, (int, float, bool)) or obj is None:
-        return obj
-    return sanitizar_texto_operacional(str(obj), extras_sensiveis=extras_sensiveis)
+    """Sanitiza recursivamente dicts/listas/tuplas/strings via `OpsecRedactor` canônico."""
+    return OPSEC_REDACTOR_LOGS.redigir_estrutura(
+        obj,
+        segredos_extras=extras_sensiveis,
+        tratar_headers_dict=False,
+    )
 
 
 def _truncar_saida_bytes(texto: str, max_bytes: int) -> str:

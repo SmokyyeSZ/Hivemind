@@ -345,6 +345,7 @@ class TestOnda4UnificacaoEPoda(unittest.TestCase):
                     criterio_verificacao="banner HTTP identificado",
                     precondicoes=("porta TCP 3000",),
                     ferramentas=("nmap",),
+                    evidencia_verificacao_sha256="c3d4e5f60718293a4b5c6d7e8f901122",
                     verificada_em_campo=True,
                     usos=8,
                     sucessos=8,

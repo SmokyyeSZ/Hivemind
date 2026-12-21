@@ -29,6 +29,11 @@ import re
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 import urllib.parse
 
+try:
+    from Core.opsec_redactor import OPSEC_REDACTOR_CANONICO
+except ImportError:
+    from opsec_redactor import OPSEC_REDACTOR_CANONICO  # type: ignore
+
 logger = logging.getLogger("Hivemind.AnalisadorFluxoWeb")
 
 _MAX_ENDPOINTS_JS = 120
@@ -347,23 +352,14 @@ def _eh_placeholder_segredo(valor: str) -> bool:
 
 def _redigir_valor(valor: str) -> Tuple[str, int, str]:
     """
-    Aplica redação obrigatória de segredos/tokens (ADR-027 Decisão 4).
+    Aplica redação obrigatória de segredos/tokens (ADR-027 Decisão 4) via `OpsecRedactor` canônico.
     Retorna `(valor_redigido, tamanho, sha256_prefix)` sem jamais preservar o segredo completo.
     """
-    bruto = str(valor or "")
-    tam = len(bruto)
-    digest = hashlib.sha256(bruto.encode("utf-8", errors="replace")).hexdigest()[:8]
-    if tam >= 12:
-        red = f"{bruto[:4]}...{bruto[-4:]}"
-    elif tam >= 8:
-        red = f"{bruto[:2]}...{bruto[-2:]}"
-    else:
-        red = "***"
-    return red, tam, digest
+    return OPSEC_REDACTOR_CANONICO.redigir_valor_curto(valor)
 
 
 def _sanitizar_trecho_sem_segredos(texto: str, limite: int = 180) -> str:
-    """Redige eventuais tokens dentro de comentários antes de expor o trecho."""
+    """Redige eventuais tokens dentro de comentários via `OpsecRedactor` canônico antes de expor o trecho."""
     t = " ".join(str(texto or "").split()).strip()
     for pat in (_RE_JWT, _RE_AWS_KEY, _RE_GITHUB_TOK):
         t = pat.sub(lambda m: _redigir_valor(m.group(1))[0], t)
@@ -377,7 +373,7 @@ def _sanitizar_trecho_sem_segredos(texto: str, limite: int = 180) -> str:
         return m.group(0).replace(val, red)
 
     t = _RE_ATRIB_SEGREDO.sub(_sub_atrib, t)
-    return t[:limite]
+    return OPSEC_REDACTOR_CANONICO.redigir_texto(t, colapsar_espacos=True)[:limite]
 
 
 def _extrair_comentarios_js(codigo: str) -> List[str]:

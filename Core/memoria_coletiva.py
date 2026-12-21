@@ -131,6 +131,23 @@ def resolver_caminho_cortex_db(caminho: Optional[str | Path] = None) -> Path:
     return CAMINHO_CORTEX_DB_PADRAO
 
 
+_RE_SHA256_HEX_VOYAGER = re.compile(r"^[0-9a-fA-F]{16,128}$")
+
+
+def validar_evidencia_sha256_voyager(sha: Any) -> str:
+    """
+    Valida rigorosamente o hash criptográfico exigido pelo Portão Voyager (Sprint 0 — Eixo 5).
+    Aceita exclusivamente string hexadecimal com 16..128 caracteres (sem placeholders ou
+    valores vazios); retorna string normalizada em minúsculas ou `""` se inválida.
+    """
+    if sha is None or isinstance(sha, bool):
+        return ""
+    candidato = str(sha).strip()
+    if not candidato or not _RE_SHA256_HEX_VOYAGER.fullmatch(candidato):
+        return ""
+    return candidato.lower()
+
+
 def _agora_utc() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -1390,50 +1407,65 @@ class MemoriaColetiva:
         )[:12]
         passos_t = tuple(sanitizar_estrutura_operacional(dict(p)) for p in passos)[:16]
         comp_t = tuple(dict.fromkeys(str(s).strip() for s in skills_compostas if str(s).strip()))[:12]
-        sha_ev = str(evidencia_verificacao_sha256 or "").strip()[:128]
-        ver_flag = bool(verificada_em_campo)
+        sha_ev = validar_evidencia_sha256_voyager(evidencia_verificacao_sha256)
+        if bool(verificada_em_campo) and not sha_ev:
+            logger.warning(
+                "[MEMORIA-VOYAGER] Skill '%s' solicitou verificada_em_campo=True sem "
+                "evidencia_verificacao_sha256 hexadecimal válida; rebaixada fail-closed para CANDIDATA.",
+                nome_s,
+            )
+        ver_flag = bool(verificada_em_campo) and bool(sha_ev)
         u_in = max(0, int(usos))
         s_in = max(0, min(u_in, int(sucessos)))
         imp_f = max(0.0, min(1.0, float(importancia)))
 
         sid = f"skill_{_sha256_texto(nome_s)[:16]}"
         agora = _agora_utc_iso()
-        estado_lbl = "VERIFICADA" if ver_flag else "CANDIDATA"
-        prefixo = construir_prefixo_contextual(f"skill:{nome_s}", f"voyager_{dom_s}", estado_lbl)
         passos_resumo = " ; ".join(
             f"{p.get('ferramenta', p.get('acao', ''))} {p.get('args', '')}".strip()
             for p in passos_t
         )
-        texto_fts = "\n".join(
-            p
-            for p in (
-                prefixo,
-                f"Skill: {nome_s} — {desc_s}",
-                ("Pré-condições: " + " ; ".join(pre_t)) if pre_t else "",
-                ("Ferramentas: " + ", ".join(ferr_t)) if ferr_t else "",
-                ("Passos: " + passos_resumo) if passos_resumo else "",
-                ("Compõe skills: " + ", ".join(comp_t)) if comp_t else "",
-                f"Verificação: {crit_s}",
-            )
-            if p
-        )
 
         with self.db_gateway.transacao_escrita() as conn:
             row = conn.execute(
-                "SELECT skill_id, usos, sucessos, verificada_em_campo, criado_em FROM memoria_skills_voyager WHERE nome = ?",
+                """
+                SELECT skill_id, usos, sucessos, verificada_em_campo,
+                       evidencia_verificacao_sha256, criado_em
+                FROM memoria_skills_voyager
+                WHERE nome = ?
+                """,
                 (nome_s,),
             ).fetchone()
             if row is not None:
                 sid = str(row[0])
                 usos_fin = max(int(row[1]), u_in)
                 suc_fin = max(int(row[2]), s_in)
-                ver_fin = bool(int(row[3])) or ver_flag
-                criado_fin = str(row[4])
+                sha_existente = validar_evidencia_sha256_voyager(row[4])
+                sha_fin = sha_ev or sha_existente
+                ver_fin = (bool(int(row[3])) or ver_flag) and bool(sha_fin)
+                criado_fin = str(row[5])
             else:
                 usos_fin = u_in
                 suc_fin = s_in
+                sha_fin = sha_ev
                 ver_fin = ver_flag
                 criado_fin = agora
+
+            estado_lbl = "VERIFICADA" if ver_fin else "CANDIDATA"
+            prefixo = construir_prefixo_contextual(f"skill:{nome_s}", f"voyager_{dom_s}", estado_lbl)
+            texto_fts = "\n".join(
+                p
+                for p in (
+                    prefixo,
+                    f"Skill: {nome_s} — {desc_s}",
+                    ("Pré-condições: " + " ; ".join(pre_t)) if pre_t else "",
+                    ("Ferramentas: " + ", ".join(ferr_t)) if ferr_t else "",
+                    ("Passos: " + passos_resumo) if passos_resumo else "",
+                    ("Compõe skills: " + ", ".join(comp_t)) if comp_t else "",
+                    f"Verificação: {crit_s}",
+                )
+                if p
+            )
 
             conn.execute(
                 """
@@ -1465,7 +1497,7 @@ class MemoriaColetiva:
                 (
                     sid, nome_s, dom_s, desc_s, _json_dumps_seguro(list(pre_t)),
                     _json_dumps_seguro(list(ferr_t)), _json_dumps_seguro(list(passos_t)),
-                    _json_dumps_seguro(list(comp_t)), crit_s, sha_ev,
+                    _json_dumps_seguro(list(comp_t)), crit_s, sha_fin,
                     1 if ver_fin else 0, usos_fin, suc_fin, imp_f,
                     criado_fin, agora, agora,
                 ),
@@ -1486,7 +1518,7 @@ class MemoriaColetiva:
             passos=passos_t,
             skills_compostas=comp_t,
             criterio_verificacao=crit_s,
-            evidencia_verificacao_sha256=sha_ev,
+            evidencia_verificacao_sha256=sha_fin,
             verificada_em_campo=ver_fin,
             usos=usos_fin,
             sucessos=suc_fin,
@@ -1495,6 +1527,97 @@ class MemoriaColetiva:
             atualizado_em=agora,
             ultimo_acesso_em=agora,
         )
+
+    def reconciliar_rigor_voyager(self) -> Dict[str, Any]:
+        """
+        Auditoria/reconciliação idempotente em transação WAL sobre `memoria_skills_voyager`:
+        rebaixa para `verificada_em_campo = 0` qualquer skill marcada como verificada sem
+        `evidencia_verificacao_sha256` hexadecimal válida (`16..128` hex chars), preservando
+        integralmente skills com prova criptográfica real de campo e atualizando `memoria_skills_fts`.
+        """
+        agora = _agora_utc_iso()
+        avaliadas = 0
+        rebaixadas = 0
+        preservadas = 0
+        ja_candidatas = 0
+        nomes_rebaixadas: List[str] = []
+
+        with self.db_gateway.transacao_escrita() as conn:
+            rows = conn.execute(
+                """
+                SELECT skill_id, nome, dominio, descricao, precondicoes_json,
+                       ferramentas_json, passos_json, skills_compostas_json,
+                       criterio_verificacao, evidencia_verificacao_sha256, verificada_em_campo
+                FROM memoria_skills_voyager
+                ORDER BY skill_id ASC
+                """
+            ).fetchall()
+            for r in rows:
+                avaliadas += 1
+                sid = str(r[0] or "")
+                nome_s = str(r[1] or "")
+                dom_s = str(r[2] or "geral")
+                desc_s = str(r[3] or "")
+                pre_t = _json_loads_lista(r[4])
+                ferr_t = _json_loads_lista(r[5])
+                passos_l = _json_loads_lista(r[6])
+                comp_t = _json_loads_lista(r[7])
+                crit_s = str(r[8] or "")
+                sha_ok = validar_evidencia_sha256_voyager(r[9])
+                ver_atual = bool(int(r[10] or 0))
+
+                if not ver_atual:
+                    ja_candidatas += 1
+                    continue
+                if sha_ok:
+                    preservadas += 1
+                    continue
+
+                # Rebaixa fail-closed para CANDIDATA e reindexa prefixo FTS5
+                conn.execute(
+                    """
+                    UPDATE memoria_skills_voyager
+                    SET verificada_em_campo = 0, atualizado_em = ?
+                    WHERE skill_id = ?
+                    """,
+                    (agora, sid),
+                )
+                passos_resumo = " ; ".join(
+                    f"{p.get('ferramenta', p.get('acao', ''))} {p.get('args', '')}".strip()
+                    for p in passos_l
+                    if isinstance(p, Mapping)
+                )
+                prefixo = construir_prefixo_contextual(f"skill:{nome_s}", f"voyager_{dom_s}", "CANDIDATA")
+                texto_fts = "\n".join(
+                    p
+                    for p in (
+                        prefixo,
+                        f"Skill: {nome_s} — {desc_s}",
+                        ("Pré-condições: " + " ; ".join(str(x) for x in pre_t)) if pre_t else "",
+                        ("Ferramentas: " + ", ".join(str(x) for x in ferr_t)) if ferr_t else "",
+                        ("Passos: " + passos_resumo) if passos_resumo else "",
+                        ("Compõe skills: " + ", ".join(str(x) for x in comp_t)) if comp_t else "",
+                        f"Verificação: {crit_s}",
+                    )
+                    if p
+                )
+                conn.execute("DELETE FROM memoria_skills_fts WHERE skill_id = ?", (sid,))
+                conn.execute(
+                    "INSERT INTO memoria_skills_fts (skill_id, dominio, texto_contextual) VALUES (?, ?, ?)",
+                    (sid, dom_s, texto_fts),
+                )
+                rebaixadas += 1
+                nomes_rebaixadas.append(nome_s)
+
+        return {
+            "ok": True,
+            "cortex_db_path": str(self.cortex_db_path),
+            "avaliadas": avaliadas,
+            "rebaixadas_sem_sha256": rebaixadas,
+            "preservadas_com_sha256": preservadas,
+            "ja_candidatas": ja_candidatas,
+            "nomes_rebaixadas": nomes_rebaixadas[:32],
+        }
 
     def registrar_feedback_utilidade(
         self,
@@ -3068,8 +3191,9 @@ class MemoriaColetiva:
                         precondicoes=prereqs,
                         ferramentas=(ferr,),
                         passos=({"ferramenta": ferr, "args": list(args_l)},),
-                        criterio_verificacao="Execução CLI com returncode=0 e evidência observável não vazia.",
-                        verificada_em_campo=(suc_r >= 2),
+                        criterio_verificacao="Prior hidratado do legado sem prova SHA-256 (hidratada_legado_sem_prova_sha256); requer verificação em campo.",
+                        evidencia_verificacao_sha256="",
+                        verificada_em_campo=False,
                         usos=usos_r,
                         sucessos=suc_r,
                         importancia=0.72,

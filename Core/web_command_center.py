@@ -73,6 +73,7 @@ try:
     from Core.servicos_missao import (
         GerenciadorMissoesWeb,
         aprovar_missao,
+        construir_ssh_configs_de_payload,
         editar_missao,
         fornecer_enunciado_missao,
         iniciar_missao,
@@ -94,6 +95,7 @@ except ImportError:
     from servicos_missao import (  # type: ignore
         GerenciadorMissoesWeb,
         aprovar_missao,
+        construir_ssh_configs_de_payload,
         editar_missao,
         fornecer_enunciado_missao,
         iniciar_missao,
@@ -963,6 +965,23 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                 self._enviar_json(HTTPStatus.OK, dados_m)
                 return
 
+            if rota == "/api/missions/jobs":
+                lim_j = int((qs.get("limit") or ["32"])[0])
+                self._enviar_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "jobs": self.server.gerenciador_missoes.listar_jobs(limite=lim_j)},
+                )
+                return
+
+            if rota.startswith("/api/missions/jobs/"):
+                jid = urllib.parse.unquote(rota[len("/api/missions/jobs/") :].strip("/"))
+                if jid and "/" not in jid:
+                    self._enviar_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "job": self.server.gerenciador_missoes.obter_job(jid)},
+                    )
+                    return
+
             if rota.startswith("/api/missions/"):
                 resto_m = rota[len("/api/missions/") :].strip("/")
                 partes_m = [p for p in resto_m.split("/") if p]
@@ -1185,6 +1204,30 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("timeout_s não pode ser booleano.")
                 timeout_val = float(timeout_raw) if timeout_raw is not None and str(timeout_raw).strip() != "" else None
                 postura_body = str(body.get("postura") or "").strip()
+                sincrono_ini = bool(body.get("sincrono", False))
+                idemp_key = str(self.headers.get("Idempotency-Key") or body.get("idempotency_key") or "").strip() or None
+                cortex_in = str(body.get("cortex_db_path") or "").strip() or None
+                if not sincrono_ini:
+                    res_job_ini = self.server.gerenciador_missoes.submeter_job_iniciar(
+                        url=body.get("url"),
+                        arquivo=body.get("arquivo"),
+                        enunciado=body.get("enunciado"),
+                        enunciado_arquivo=body.get("enunciado_arquivo"),
+                        dossie_id=dossie_id_val,
+                        plano_arquivo=body.get("plano_arquivo"),
+                        confirmar_hash=body.get("confirmar_hash"),
+                        postura=postura_body or "RED",
+                        postura_forcada=bool(postura_body),
+                        somente_ingestao=bool(body.get("somente_ingestao", False)),
+                        ollama_endpoint=body.get("ollama_endpoint") or ctx_m.get("ollama_endpoint"),
+                        modelo=str(body.get("modelo") or ""),
+                        modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
+                        timeout_s=timeout_val,
+                        cortex_db_path=cortex_in,
+                        idempotency_key=idemp_key,
+                    )
+                    self._enviar_json(HTTPStatus.ACCEPTED, res_job_ini)
+                    return
                 res_ini = iniciar_missao(
                     self.server.db_path,
                     url=body.get("url"),
@@ -1201,6 +1244,7 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                     modelo=str(body.get("modelo") or ""),
                     modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
                     timeout_s=timeout_val,
+                    cortex_db_path=cortex_in,
                     publicar_sse=self.server.gerenciador_missoes.publicar_sse,
                 )
                 if res_ini.get("ok"):
@@ -1226,12 +1270,27 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                     mid = urllib.parse.unquote(partes_mp[0])
                     acao_m = partes_mp[1]
                     ctx_m = self.server.obter_contexto_missoes()
+                    idemp_key = str(self.headers.get("Idempotency-Key") or body.get("idempotency_key") or "").strip() or None
 
                     if acao_m == "manual":
                         timeout_raw = body.get("timeout_s")
                         if isinstance(timeout_raw, bool):
                             raise ValueError("timeout_s não pode ser booleano.")
                         timeout_val = float(timeout_raw) if timeout_raw is not None and str(timeout_raw).strip() != "" else None
+                        sincrono_man = bool(body.get("sincrono", False))
+                        if not sincrono_man:
+                            res_job_man = self.server.gerenciador_missoes.submeter_job_manual(
+                                mid,
+                                str(body.get("enunciado") or ""),
+                                somente_ingestao=bool(body.get("somente_ingestao", False)),
+                                ollama_endpoint=body.get("ollama_endpoint") or ctx_m.get("ollama_endpoint"),
+                                modelo=str(body.get("modelo") or ""),
+                                modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
+                                timeout_s=timeout_val,
+                                idempotency_key=idemp_key,
+                            )
+                            self._enviar_json(HTTPStatus.ACCEPTED, res_job_man)
+                            return
                         res_man = fornecer_enunciado_missao(
                             self.server.db_path,
                             mid,
@@ -1278,6 +1337,21 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                         if isinstance(timeout_raw, bool):
                             raise ValueError("timeout_s não pode ser booleano.")
                         timeout_val = float(timeout_raw) if timeout_raw is not None and str(timeout_raw).strip() != "" else None
+                        cortex_rep = str(body.get("cortex_db_path") or "").strip() or None
+                        sincrono_rep = bool(body.get("sincrono", False))
+                        if not sincrono_rep:
+                            res_job_rep = self.server.gerenciador_missoes.submeter_job_replan(
+                                mid,
+                                str(body.get("feedback") or ""),
+                                ollama_endpoint=body.get("ollama_endpoint") or ctx_m.get("ollama_endpoint"),
+                                modelo=str(body.get("modelo") or ""),
+                                modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
+                                timeout_s=timeout_val,
+                                cortex_db_path=cortex_rep,
+                                idempotency_key=idemp_key,
+                            )
+                            self._enviar_json(HTTPStatus.ACCEPTED, res_job_rep)
+                            return
                         res_rep = replanejar_missao(
                             self.server.db_path,
                             mid,
@@ -1286,6 +1360,7 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                             modelo=str(body.get("modelo") or ""),
                             modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
                             timeout_s=timeout_val,
+                            cortex_db_path=cortex_rep,
                             publicar_sse=self.server.gerenciador_missoes.publicar_sse,
                         )
                         self._enviar_json(HTTPStatus.OK, res_rep)
@@ -1309,6 +1384,19 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                         dh_raw = body.get("sondas_host_dir")
                         dw = Path(str(dw_raw)).expanduser().resolve() if dw_raw else None
                         dh = Path(str(dh_raw)).expanduser().resolve() if dh_raw else None
+                        to_llm_raw = body.get("timeout_llm_s")
+                        if isinstance(to_llm_raw, bool):
+                            raise ValueError("timeout_llm_s não pode ser booleano.")
+                        to_llm_val = (
+                            float(to_llm_raw)
+                            if to_llm_raw is not None and str(to_llm_raw).strip() != ""
+                            else None
+                        )
+                        cortex_ex = str(body.get("cortex_db_path") or "").strip() or None
+                        motor_ooda_ex = str(body.get("motor_ooda") or "mothermind").strip().lower()
+                        ssh_map_ex = construir_ssh_configs_de_payload(body)
+                        hab_ooda_ex = bool(body.get("habilitar_ooda_llm", True))
+                        hab_sint_ex = bool(body.get("habilitar_sintetizador", True))
                         res_ex = self.server.gerenciador_missoes.iniciar_execucao(
                             mid,
                             salvar_dossie=salvar_dos,
@@ -1316,6 +1404,17 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                             diretorio_sondas_web=dw,
                             diretorio_sondas_host=dh,
                             coordenador_ml=ctx_m.get("coordenador_ml"),
+                            ollama_endpoint=body.get("ollama_endpoint") or ctx_m.get("ollama_endpoint"),
+                            modelo=str(body.get("modelo") or ""),
+                            modelo_sessao_ativo=str(ctx_m.get("modelo_sessao_ativo") or ""),
+                            timeout_llm_s=to_llm_val,
+                            cortex_db_path=cortex_ex,
+                            dual_model=bool(body.get("dual_model", False)),
+                            motor_ooda=motor_ooda_ex,
+                            ssh_configs_por_alvo=ssh_map_ex or None,
+                            habilitar_ooda_llm=hab_ooda_ex,
+                            habilitar_sintetizador=hab_sint_ex,
+                            idempotency_key=idemp_key,
                         )
                         self._enviar_json(
                             HTTPStatus.OK if sincrono else HTTPStatus.ACCEPTED,

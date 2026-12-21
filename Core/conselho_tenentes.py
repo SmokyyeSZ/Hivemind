@@ -48,6 +48,7 @@ try:
         NUM_CTX_ESTUDO_PADRAO,
         resolver_modelo_estudo,
     )
+    from Core.deadline_context import DeadlineContext
     from Core.logger_operacional import (
         sanitizar_estrutura_operacional,
         sanitizar_texto_operacional,
@@ -75,6 +76,7 @@ except ImportError:
         NUM_CTX_ESTUDO_PADRAO,
         resolver_modelo_estudo,
     )
+    from deadline_context import DeadlineContext  # type: ignore
     from logger_operacional import (  # type: ignore
         sanitizar_estrutura_operacional,
         sanitizar_texto_operacional,
@@ -832,6 +834,7 @@ class TenenteYuki:
         memoria_negativa: Sequence[str] = (),
         estado_situacional: Optional[EstadoSituacionalAlvo] = None,
         timeout_s: float = 90.0,
+        deadline: Optional[DeadlineContext] = None,
     ) -> ParecerYuki:
         t0 = time.monotonic()
         est_sit = estado_situacional or EstadoSituacionalAlvo(
@@ -872,35 +875,45 @@ class TenenteYuki:
                 contrastes_expel.append(f"{hit.prefixo_contextual}: {hit.conteudo[:220]}")
 
         ev_compact = sanitizar_estrutura_operacional(dict(evidencias_atuais or {}))
-        ev_str = json.dumps(ev_compact, ensure_ascii=False)[:1400]
+        ev_str = json.dumps(ev_compact, ensure_ascii=False, sort_keys=True)[:1400]
+        portas_est = sorted(int(p) for p in portas if not isinstance(p, bool))
 
+        # Layout Estático-Primeiro para Prompt Prefix Caching (KV-Cache Reuse em CPU):
+        # [1. CONTEXTO ESTATICO DA MISSAO] -> [2. MEMORIA & PRIORS] -> [3. DADOS DINAMICOS DO TURNO]
         prompt_user = "\n\n".join(
             [
-                # Primazia (topo): objetivo e restrições
-                f"[PRIMAZIA — OBJETIVO & ESCOPO]\nObjetivo: {sanitizar_texto_operacional(objetivo)}\n"
-                f"Alvo: {sanitizar_texto_operacional(alvo) or '-'} | Portas: {list(portas)} | Postura: {postura}\n"
-                f"Servicos observados: {list(servicos_observados)} | Servicos OOD: {diag_ml.get('servicos_ood', [])}\n"
-                f"CRAG atual: {json.dumps(diag_ml.get('avaliacao_crag'), ensure_ascii=False)} | "
-                f"Lacuna epistemica: {diag_ml.get('lacuna_epistemica')}",
-                # Meio: priors estatísticos + memória aberta + contrastes ExpeL
+                # Bloco 1 (Estático entre turnos da mesma missão — 0 timestamps, 0 contadores)
+                f"[PRIMAZIA — CONTEXTO ESTATICO DA MISSAO]\nObjetivo: {sanitizar_texto_operacional(objetivo)}\n"
+                f"Alvo: {sanitizar_texto_operacional(alvo) or '-'} | Portas: {portas_est} | Postura: {postura}",
+                # Bloco 2 (Semi-estático: priors ML + candidatas Voyager/Semântica + contrastes ExpeL)
                 f"[MEMORIA & PRIORS YUKI]\n"
-                f"Taticas nucleo ML: {json.dumps(diag_ml.get('taticas_nucleo', [])[:3], ensure_ascii=False)}\n"
-                f"Candidatas abertas (Voyager/Semantica): {json.dumps(diag_ml.get('candidatas_abertas', [])[:4], ensure_ascii=False)}\n"
-                f"Contrastes ExpeL: {json.dumps(contrastes_expel, ensure_ascii=False)}\n"
-                f"Memoria negativa (nao repetir): {json.dumps(list(memoria_negativa)[-8:], ensure_ascii=False)}",
-                # Recência (base): evidências recentes + decisão requerida
-                f"[RECENCIA — EVIDENCIAS ATUAIS]\n{_DELIM_CAMPO_INI}\n{ev_str}\n{_DELIM_CAMPO_FIM}\n"
+                f"Taticas nucleo ML: {json.dumps(diag_ml.get('taticas_nucleo', [])[:3], ensure_ascii=False, sort_keys=True)}\n"
+                f"Candidatas abertas (Voyager/Semantica): {json.dumps(diag_ml.get('candidatas_abertas', [])[:4], ensure_ascii=False, sort_keys=True)}\n"
+                f"Contrastes ExpeL: {json.dumps(contrastes_expel, ensure_ascii=False)}",
+                # Bloco 3 (Dinâmico do turno — isolado na cauda para preservar prefixo KV-Cache)
+                f"[RECENCIA — DADOS DINAMICOS DO TURNO]\n"
+                f"Servicos observados: {list(servicos_observados)} | Servicos OOD: {diag_ml.get('servicos_ood', [])}\n"
+                f"CRAG atual: {json.dumps(diag_ml.get('avaliacao_crag'), ensure_ascii=False, sort_keys=True)} | "
+                f"Lacuna epistemica: {diag_ml.get('lacuna_epistemica')}\n"
+                f"Memoria negativa (nao repetir): {json.dumps(list(memoria_negativa)[-8:], ensure_ascii=False)}\n"
+                f"{_DELIM_CAMPO_INI}\n{ev_str}\n{_DELIM_CAMPO_FIM}\n"
                 "Produza ParecerYuki priorizando hipoteses de maior ganho epistemico e declarando lacunas_estudo se houver desconhecimento.",
             ]
         )
 
+        to_eff = (
+            deadline.timeout_efetivo_s(timeout_s, piso_s=0.5)
+            if deadline is not None
+            else max(TIMEOUT_CHAMADA_TENENTE_MIN_S, float(timeout_s))
+        )
         try:
             resp = self.ollama_adapter.chamar_chat_schema(
                 _SYSTEM_PROMPT_TENENTE_YUKI,
                 [{"role": "user", "content": prompt_user}],
                 SCHEMA_PARECER_YUKI,
                 modelo_override=self.modelo,
-                timeout_s=max(TIMEOUT_CHAMADA_TENENTE_MIN_S, float(timeout_s)),
+                timeout_s=to_eff,
+                deadline=deadline,
                 num_ctx_override=self.num_ctx,
                 num_predict_override=768,
                 temperature=0.0,
@@ -964,6 +977,7 @@ class TenenteNythral:
         postura: str = "RED",
         hipoteses_yuki: Sequence[Mapping[str, Any]] = (),
         timeout_s: float = 90.0,
+        deadline: Optional[DeadlineContext] = None,
     ) -> ParecerNythral:
         t0 = time.monotonic()
         catalogo_tools = _carregar_catalogo_ferramentas_ro(self.terminal_harness, self.db_legado_gateway)
@@ -1047,7 +1061,7 @@ class TenenteNythral:
         ][:6]
 
         alvo_fmt = sanitizar_texto_operacional(alvo) or "-"
-        portas_lst = [int(p) for p in portas if not isinstance(p, bool)]
+        portas_lst = sorted(int(p) for p in portas if not isinstance(p, bool))
         url_ref = ""
         if alvo_fmt != "-" and portas_lst:
             p0 = portas_lst[0]
@@ -1064,16 +1078,19 @@ class TenenteNythral:
             for h in list(hipoteses_yuki)[:3]
         ]
 
+        # Layout Estático-Primeiro para Prompt Prefix Caching (KV-Cache Reuse em CPU):
+        # [1. CONTEXTO ESTATICO DA MISSAO] -> [2. FERRAMENTAS & SKILLS] -> [3. DADOS DINAMICOS DO TURNO]
         prompt_user = "\n\n".join(
             [
-                f"[PRIMAZIA — HIPOTESES PARA INSTRUMENTACAO]\nObjetivo: {sanitizar_texto_operacional(objetivo)}\n"
-                f"Alvo: {alvo_fmt} | Portas: {portas_lst}{url_ref}\n"
-                f"Hipoteses Yuki: {json.dumps(hips_compact, ensure_ascii=False)}",
-                f"[FERRAMENTAS REAIS (TOP {len(resumo_catalogo)}), LINUCB & SKILLS VOYAGER VERIFICADAS]\n"
-                f"Catalogo (tool_registry): {json.dumps(resumo_catalogo, ensure_ascii=False)[:900]}\n"
-                f"LinUCB (Wilson): {json.dumps(recs_ml_prompt, ensure_ascii=False)[:600]}\n"
-                f"Skills VERIFICADAS: {json.dumps(skills_prompt, ensure_ascii=False)[:520]}",
-                f"[RECENCIA — MANUAIS INDEXADOS & SINTAXE]\n{_DELIM_CAMPO_INI}\n"
+                f"[PRIMAZIA — CONTEXTO ESTATICO DA MISSAO]\nObjetivo: {sanitizar_texto_operacional(objetivo)}\n"
+                f"Alvo: {alvo_fmt} | Portas: {portas_lst}{url_ref} | Postura: {postura}",
+                "[FERRAMENTAS REAIS, LINUCB & SKILLS VOYAGER VERIFICADAS]\n"
+                f"Catalogo (tool_registry) (TOP {MAX_FERRAMENTAS_PROMPT_NYTHRAL}): {json.dumps(resumo_catalogo, ensure_ascii=False, sort_keys=True)[:900]}\n"
+                f"LinUCB (Wilson): {json.dumps(recs_ml_prompt, ensure_ascii=False, sort_keys=True)[:600]}\n"
+                f"Skills VERIFICADAS: {json.dumps(skills_prompt, ensure_ascii=False, sort_keys=True)[:520]}",
+                f"[RECENCIA — HIPOTESES DO TURNO & MANUAIS]\n"
+                f"Hipoteses Yuki: {json.dumps(hips_compact, ensure_ascii=False, sort_keys=True)}\n"
+                f"{_DELIM_CAMPO_INI}\n"
                 + ("\n---\n".join(trechos_manuais) if trechos_manuais else "(sem trechos manuais)")
                 + f"\n{_DELIM_CAMPO_FIM}\n"
                 "Produza ParecerNythral escolhendo ferramentas reais, preservando porta explicita em URLs/-p e flags estritamente validas.",
@@ -1083,13 +1100,19 @@ class TenenteNythral:
         ids_yuki_turno = [str(h.get("id") or "").strip() for h in hips_compact if str(h.get("id") or "").strip()]
         schema_nythral_eff = construir_schema_parecer_nythral_dinamico(ids_yuki_turno)
 
+        to_eff = (
+            deadline.timeout_efetivo_s(timeout_s, piso_s=0.5)
+            if deadline is not None
+            else max(TIMEOUT_CHAMADA_TENENTE_MIN_S, float(timeout_s))
+        )
         try:
             resp = self.ollama_adapter.chamar_chat_schema(
                 _SYSTEM_PROMPT_TENENTE_NYTHRAL,
                 [{"role": "user", "content": prompt_user}],
                 schema_nythral_eff,
                 modelo_override=self.modelo,
-                timeout_s=max(TIMEOUT_CHAMADA_TENENTE_MIN_S, float(timeout_s)),
+                timeout_s=to_eff,
+                deadline=deadline,
                 num_ctx_override=self.num_ctx,
                 num_predict_override=768,
                 temperature=0.0,
@@ -1214,6 +1237,7 @@ class TenenteMurphy:
         planos_nythral: Sequence[Mapping[str, Any]] = (),
         sinais_opsec_campo: Optional[Mapping[str, Any]] = None,
         timeout_s: float = 90.0,
+        deadline: Optional[DeadlineContext] = None,
     ) -> ParecerMurphy:
         t0 = time.monotonic()
         catalogo_tools = _carregar_catalogo_ferramentas_ro(self.terminal_harness, self.db_legado_gateway)
@@ -1303,17 +1327,21 @@ class TenenteMurphy:
             for hid, d in decisoes_ml.items()
         }
 
+        # Layout Estático-Primeiro para Prompt Prefix Caching (KV-Cache Reuse em CPU):
+        # [1. CONTEXTO ESTATICO DA MISSAO] -> [2. POLICY & MODELO OPSEC] -> [3. DADOS DINAMICOS DO TURNO]
+        portas_ord = sorted(portas_norm)
         prompt_user = "\n\n".join(
             [
-                f"[PRIMAZIA — AVALIACAO OPSEC & POLICY REAL]\n"
-                f"Alvo: {sanitizar_texto_operacional(alvo) or '-'} | Portas: {list(portas_norm)} | Postura: {postura}\n"
-                f"PolicyEngine real (deterministico, soberano): {json.dumps(decisoes_policy, ensure_ascii=False)[:700]}\n"
-                f"Planos Nythral: {json.dumps(planos_compact, ensure_ascii=False)[:1100]}",
-                f"[MODELO OPSEC BAYESIANO & ESTIGMERGIA]\n"
-                f"Decisoes ML Murphy: {json.dumps(ml_compact, ensure_ascii=False)[:700]}\n"
-                f"Feromonios repulsivos: {json.dumps(sinais_estig[:3], ensure_ascii=False)[:350]}",
-                f"[RECENCIA — SINAIS DE CAMPO]\n{_DELIM_CAMPO_INI}\n"
-                f"{json.dumps(sanitizar_estrutura_operacional(sinais_op), ensure_ascii=False)[:450]}\n{_DELIM_CAMPO_FIM}\n"
+                f"[PRIMAZIA — CONTEXTO ESTATICO DA MISSAO]\n"
+                f"Alvo: {sanitizar_texto_operacional(alvo) or '-'} | Portas: {portas_ord} | Postura: {postura}",
+                f"[POLICY REAL & MODELO OPSEC BAYESIANO]\n"
+                f"PolicyEngine real (deterministico, soberano): {json.dumps(decisoes_policy, ensure_ascii=False, sort_keys=True)[:700]}\n"
+                f"Decisoes ML Murphy: {json.dumps(ml_compact, ensure_ascii=False, sort_keys=True)[:700]}",
+                f"[RECENCIA — PLANOS DO TURNO, ESTIGMERGIA & SINAIS DE CAMPO]\n"
+                f"Planos Nythral: {json.dumps(planos_compact, ensure_ascii=False, sort_keys=True)[:1100]}\n"
+                f"Feromonios repulsivos: {json.dumps(sinais_estig[:3], ensure_ascii=False, sort_keys=True)[:350]}\n"
+                f"{_DELIM_CAMPO_INI}\n"
+                f"{json.dumps(sanitizar_estrutura_operacional(sinais_op), ensure_ascii=False, sort_keys=True)[:450]}\n{_DELIM_CAMPO_FIM}\n"
                 "Produza ParecerMurphy avaliando risco operacional/cadencia (respeite integralmente PolicyEngine real acima).",
             ]
         )
@@ -1325,13 +1353,19 @@ class TenenteMurphy:
         ids_planos_unicos = list(dict.fromkeys(h for h in ids_planos_turno if h))
         schema_murphy_eff = construir_schema_parecer_murphy_dinamico(ids_planos_unicos)
 
+        to_eff = (
+            deadline.timeout_efetivo_s(timeout_s, piso_s=0.5)
+            if deadline is not None
+            else max(TIMEOUT_CHAMADA_TENENTE_MIN_S, float(timeout_s))
+        )
         try:
             resp = self.ollama_adapter.chamar_chat_schema(
                 _SYSTEM_PROMPT_TENENTE_MURPHY,
                 [{"role": "user", "content": prompt_user}],
                 schema_murphy_eff,
                 modelo_override=self.modelo,
-                timeout_s=max(TIMEOUT_CHAMADA_TENENTE_MIN_S, float(timeout_s)),
+                timeout_s=to_eff,
+                deadline=deadline,
                 num_ctx_override=self.num_ctx,
                 num_predict_override=576,
                 temperature=0.0,
@@ -1560,20 +1594,24 @@ class ConselhoTenentes:
         timeout_total_s: float = TIMEOUT_CONSELHO_COMPLETO_PADRAO_S,
         prazo_global_monotonic: Optional[float] = None,
         etapas_pos_conselho: int = 0,
+        deadline: Optional[DeadlineContext] = None,
     ) -> ResultadoConselhoTenentes:
         """
         Executa deliberação sequencial em CPU sobre o conjunto de Tenentes selecionado.
-        Usa prazo global compartilhado com reserva adaptativa para etapas subsequentes
-        (sem sub-tetos artificiais de divisão igualitária que abortem `qwen3:4b`/`3b`
-        enquanto houver orçamento disponível no `--timeout` global).
+        Propaga um único `DeadlineContext` com cancelamento cooperativo compartilhado e
+        reserva adaptativa para etapas subsequentes.
         """
         t0 = time.monotonic()
         orcamento_s = max(TIMEOUT_CHAMADA_TENENTE_MIN_S, float(timeout_total_s))
-        prazo = (
-            float(prazo_global_monotonic)
-            if prazo_global_monotonic is not None
-            else (t0 + orcamento_s)
-        )
+        if deadline is not None:
+            ctx_dl = deadline
+            prazo = ctx_dl.expires_at
+        elif prazo_global_monotonic is not None:
+            prazo = float(prazo_global_monotonic)
+            ctx_dl = DeadlineContext.de_prazo_monotonic(prazo, origem="conselho_tenentes")
+        else:
+            prazo = t0 + orcamento_s
+            ctx_dl = DeadlineContext.de_prazo_monotonic(prazo, origem="conselho_tenentes")
         etapas_pos = max(0, int(etapas_pos_conselho))
         ativos_norm = tuple(
             t for t in ("yuki", "nythral", "murphy") if t in {str(x).strip().lower() for x in tenentes_ativos}
@@ -1585,19 +1623,22 @@ class ConselhoTenentes:
         p_murphy: Optional[ParecerMurphy] = None
         consultados: List[str] = []
 
-        def _timeout_para_etapa(tenentes_restantes_incluindo_este: int) -> float:
-            rest = max(TIMEOUT_CHAMADA_TENENTE_MIN_S, prazo - time.monotonic())
+        def _sub_deadline_etapa(tenentes_restantes_incluindo_este: int, nome_etapa: str) -> Tuple[float, DeadlineContext]:
+            if ctx_dl.encerrado():
+                mot_e = "ABORTADO_PELO_OPERADOR" if ctx_dl.cancelado() else f"Deadline expirado ({ctx_dl.origem})"
+                raise ErroConselhoLLMIndisponivel(f"Conselho interrompido antes de {nome_etapa}: {mot_e}")
+            rest = max(0.5, ctx_dl.restante_s(respeitar_cancelamento=False))
             apos = max(0, int(tenentes_restantes_incluindo_este) - 1) + etapas_pos
             if apos <= 0:
-                return round(rest, 2)
-            # Reserva adaptativa mínima por etapa futura (teto 45s ou 12% do restante),
-            # permitindo que etapas mais longas (ex.: Nythral em qwen3:4b) usem o orçamento real.
+                return round(rest, 2), ctx_dl.sub_deadline(origem=f"conselho:{nome_etapa}")
             reserva_unit = min(TIMEOUT_CHAMADA_TENENTE_MIN_S, rest * 0.12)
-            orc = rest - (reserva_unit * apos)
-            return round(max(TIMEOUT_CHAMADA_TENENTE_MIN_S, orc), 2)
+            reserva_tot = reserva_unit * apos
+            sub_dl = ctx_dl.sub_deadline(reserva_pos_s=reserva_tot, piso_s=min(TIMEOUT_CHAMADA_TENENTE_MIN_S, rest), origem=f"conselho:{nome_etapa}")
+            return round(max(0.5, sub_dl.restante_s(respeitar_cancelamento=False)), 2), sub_dl
 
         if "yuki" in ativos_norm:
             rest_cnt = len(ativos_norm) - len(consultados)
+            to_y, dl_y = _sub_deadline_etapa(rest_cnt, "yuki")
             p_yuki = self.yuki.deliberar(
                 objetivo=objetivo,
                 alvo=alvo,
@@ -1607,7 +1648,8 @@ class ConselhoTenentes:
                 evidencias_atuais=evidencias_atuais,
                 memoria_negativa=memoria_negativa,
                 estado_situacional=estado_situacional,
-                timeout_s=_timeout_para_etapa(rest_cnt),
+                timeout_s=to_y,
+                deadline=dl_y,
             )
             consultados.append("yuki")
 
@@ -1625,13 +1667,15 @@ class ConselhoTenentes:
 
         if "nythral" in ativos_norm:
             rest_cnt = len(ativos_norm) - len(consultados)
+            to_n, dl_n = _sub_deadline_etapa(rest_cnt, "nythral")
             p_nythral = self.nythral.deliberar(
                 objetivo=objetivo,
                 alvo=alvo,
                 portas=portas,
                 postura=postura,
                 hipoteses_yuki=hips_base,
-                timeout_s=_timeout_para_etapa(rest_cnt),
+                timeout_s=to_n,
+                deadline=dl_n,
             )
             consultados.append("nythral")
 
@@ -1650,13 +1694,15 @@ class ConselhoTenentes:
 
         if "murphy" in ativos_norm:
             rest_cnt = len(ativos_norm) - len(consultados)
+            to_m, dl_m = _sub_deadline_etapa(rest_cnt, "murphy")
             p_murphy = self.murphy.deliberar(
                 alvo=alvo,
                 portas=portas,
                 postura=postura,
                 planos_nythral=planos_base,
                 sinais_opsec_campo=sinais_opsec_campo,
-                timeout_s=_timeout_para_etapa(rest_cnt),
+                timeout_s=to_m,
+                deadline=dl_m,
             )
             consultados.append("murphy")
 

@@ -53,7 +53,91 @@ export class MissionsTabController {
     this.draftTaskEnabled = new Map();
     this.loading = false;
     this.sourceMode = "url";
+    this.activeJobs = new Map();
+    this.jobPollTimers = new Map();
     this._renderSkeleton();
+  }
+
+  _trackAsyncJob(res, operacaoFallback = "") {
+    if (!res || !res.job_id) return false;
+    const jid = String(res.job_id);
+    this.activeJobs.set(jid, {
+      job_id: jid,
+      operacao: String(res.operacao || operacaoFallback || "missao"),
+      missao_id: String(res.missao_id || ""),
+      status: String(res.status || "QUEUED"),
+      erro: "",
+      codigo_erro: "",
+    });
+    this._renderDetail();
+    this._scheduleJobPoll(jid);
+    return true;
+  }
+
+  _scheduleJobPoll(jobId) {
+    if (this.jobPollTimers.has(jobId)) return;
+    const poll = async () => {
+      this.jobPollTimers.delete(jobId);
+      const cur = this.activeJobs.get(jobId);
+      if (!cur || !["QUEUED", "RUNNING"].includes(String(cur.status || ""))) return;
+      try {
+        const resp = await apiRequest(`/api/missions/jobs/${encodeURIComponent(jobId)}`);
+        if (resp && resp.job) {
+          this._applyJobUpdate(resp.job);
+          if (["QUEUED", "RUNNING"].includes(String(resp.job.status || ""))) {
+            const tid = window.setTimeout(poll, 2200);
+            this.jobPollTimers.set(jobId, tid);
+          }
+        }
+      } catch {
+        const tid = window.setTimeout(poll, 4000);
+        this.jobPollTimers.set(jobId, tid);
+      }
+    };
+    const tid = window.setTimeout(poll, 2200);
+    this.jobPollTimers.set(jobId, tid);
+  }
+
+  _applyJobUpdate(job) {
+    if (!job || !job.job_id) return;
+    const jid = String(job.job_id);
+    const prev = this.activeJobs.get(jid);
+    const st = String(job.status || "RUNNING");
+    const mid = String(job.missao_id || (prev && prev.missao_id) || "");
+    this.activeJobs.set(jid, {
+      job_id: jid,
+      operacao: String(job.operacao || (prev && prev.operacao) || ""),
+      missao_id: mid,
+      status: st,
+      erro: String(job.erro || ""),
+      codigo_erro: String(job.codigo_erro || ""),
+    });
+    const isTerminal = !["QUEUED", "RUNNING"].includes(st);
+    if (isTerminal) {
+      const tid = this.jobPollTimers.get(jid);
+      if (tid) {
+        window.clearTimeout(tid);
+        this.jobPollTimers.delete(jid);
+      }
+      if (!prev || prev.status !== st) {
+        if (st === "SUCCEEDED") {
+          showToast(`Job ${job.operacao || "missao"} concluído (${mid || jid}).`, "ok");
+          if (mid) this.activeId = mid;
+          this.load(this.activeId || mid || null);
+        } else if (st === "FAILED") {
+          showToast(
+            `Job ${job.operacao || "missao"} falhou [${job.codigo_erro || "ERRO"}]: ${job.erro || "verifique logs"}`,
+            "err",
+            6000
+          );
+          if (mid) this.load(mid);
+        } else if (st === "CANCELLED") {
+          showToast(`Job ${jid} cancelado.`, "warn");
+          if (mid) this.load(mid);
+        }
+      }
+    }
+    this._renderDetail();
   }
 
   _renderSkeleton() {
@@ -177,11 +261,22 @@ export class MissionsTabController {
   async _createMission(body, submitBtn, inputLine, inputArea) {
     submitBtn.disabled = true;
     const prevTxt = submitBtn.textContent;
-    submitBtn.textContent = "Processando...";
+    submitBtn.textContent = "Enviando...";
     try {
       const res = await apiRequest("/api/missions", { method: "POST", body });
       inputLine.value = "";
       inputArea.value = "";
+      if (res.aceito && res.job_id) {
+        this._trackAsyncJob(res, "iniciar");
+        showToast(
+          res.idempotente_reutilizado
+            ? `Job já ativo reutilizado (${res.job_id}).`
+            : `Planejamento iniciado em segundo plano (${res.job_id}).`,
+          "ok",
+          4500
+        );
+        return;
+      }
       if (res.missao_id) {
         this.activeId = res.missao_id;
       }
@@ -260,6 +355,10 @@ export class MissionsTabController {
     });
     if (this.sseFeed.length > 40) this.sseFeed.pop();
 
+    if (evName === "mission_job_update") {
+      this._applyJobUpdate(payload || {});
+      return;
+    }
     if (evName === "mission_consolidated" && this.onMutated) {
       this.onMutated();
     }
@@ -271,6 +370,9 @@ export class MissionsTabController {
   }
 
   _summarizeSse(evName, p) {
+    if (evName === "mission_job_update") {
+      return `Job ${p.job_id || "?"} (${p.operacao || "?"}) -> ${p.status || "?"}${p.erro ? ` · ${p.erro}` : ""}`;
+    }
     if (evName === "mission_state_change") {
       return `Estado -> ${p.estado_fsm || "?"} (v${p.versao_estrategia || 0}) ${p.detalhe || ""}`.trim();
     }
@@ -331,6 +433,36 @@ export class MissionsTabController {
   _renderDetail() {
     if (!this.detailRootEl) return;
     clearNode(this.detailRootEl);
+
+    // Barra não-bloqueante de jobs assíncronos ativos (202 Accepted)
+    const jobsEmCurso = Array.from(this.activeJobs.values()).filter((j) =>
+      ["QUEUED", "RUNNING"].includes(String(j.status || ""))
+    );
+    if (jobsEmCurso.length > 0) {
+      const jobsBanner = el("div", { className: "panel" });
+      jobsBanner.appendChild(
+        el(
+          "div",
+          { className: "panel-header" },
+          el("span", { className: "panel-title", text: `JOBS ASSÍNCRONOS EM ANDAMENTO (${jobsEmCurso.length})` }),
+          el("span", { className: "status-badge badge-cyan", text: "202 ACCEPTED" })
+        )
+      );
+      const jbBody = el("div", { className: "panel-body" });
+      for (const jb of jobsEmCurso) {
+        jbBody.appendChild(
+          el(
+            "div",
+            { className: "audit-line" },
+            el("span", { className: "mono-strong", text: jb.job_id }),
+            el("span", { className: "status-badge badge-purple", text: `${jb.operacao.toUpperCase()} · ${jb.status}` }),
+            jb.missao_id ? el("span", { className: "mono-dim", text: jb.missao_id }) : null
+          )
+        );
+      }
+      jobsBanner.appendChild(jbBody);
+      this.detailRootEl.appendChild(jobsBanner);
+    }
 
     if (!this.activeDetail) {
       this.detailRootEl.appendChild(
@@ -475,12 +607,17 @@ export class MissionsTabController {
             if (!txt) return showToast("Digite o enunciado manual antes de enviar.", "warn");
             manBtn.disabled = true;
             try {
-              await apiRequest(`/api/missions/${encodeURIComponent(m.missao_id)}/manual`, {
+              const resMan = await apiRequest(`/api/missions/${encodeURIComponent(m.missao_id)}/manual`, {
                 method: "POST",
                 body: { enunciado: txt },
               });
-              showToast("Enunciado manual ingerido e estratégia planejada.", "ok");
-              await this.load(m.missao_id);
+              if (resMan.aceito && resMan.job_id) {
+                this._trackAsyncJob(resMan, "manual");
+                showToast(`Enunciado manual em processamento (${resMan.job_id}).`, "ok");
+              } else {
+                showToast("Enunciado manual ingerido e estratégia planejada.", "ok");
+                await this.load(m.missao_id);
+              }
             } catch (err) {
               showToast(`Erro no handoff manual: ${err.message}`, "err", 5500);
             } finally {
@@ -635,13 +772,18 @@ export class MissionsTabController {
             if (fb.length < 3) return showToast("Informe o feedback de replanejamento.", "warn");
             replanBtn.disabled = true;
             try {
-              await apiRequest(`/api/missions/${encodeURIComponent(m.missao_id)}/replan`, {
+              const resRep = await apiRequest(`/api/missions/${encodeURIComponent(m.missao_id)}/replan`, {
                 method: "POST",
                 body: { feedback: fb },
               });
               replanInput.value = "";
-              showToast("Nova versão de estratégia gerada para revisão.", "ok");
-              await this.load(m.missao_id);
+              if (resRep.aceito && resRep.job_id) {
+                this._trackAsyncJob(resRep, "replan");
+                showToast(`Replanejamento enfileirado (${resRep.job_id}).`, "ok");
+              } else {
+                showToast("Nova versão de estratégia gerada para revisão.", "ok");
+                await this.load(m.missao_id);
+              }
             } catch (err) {
               showToast(`Erro no replanejamento: ${err.message}`, "err", 5500);
             } finally {
@@ -694,8 +836,61 @@ export class MissionsTabController {
         );
       }
 
-      // Despacho de Spores (somente em DESPACHO_SPORES)
+      // Despacho de Spores (somente em DESPACHO_SPORES) — Paridade SSH / Timeout CPU / Córtex
       if (estado === "DESPACHO_SPORES" && !ro) {
+        const sshDestinoIn = el("input", {
+          type: "text",
+          className: "input-field input-sm",
+          id: "mission-exec-ssh-destino",
+          placeholder: "SSH opcional: usuario@host",
+          autocomplete: "off",
+        });
+        const sshPortaIn = el("input", {
+          type: "number",
+          className: "input-field input-sm",
+          id: "mission-exec-ssh-porta",
+          value: "22",
+          min: "1",
+          max: "65535",
+          placeholder: "Porta SSH",
+        });
+        const sshSenhaIn = el("input", {
+          type: "password",
+          className: "input-field input-sm",
+          id: "mission-exec-ssh-senha",
+          placeholder: "Senha SSH (memória volátil; limpa ao enviar)",
+          autocomplete: "new-password",
+        });
+        const sshChaveIn = el("input", {
+          type: "text",
+          className: "input-field input-sm",
+          id: "mission-exec-ssh-chave",
+          placeholder: "Caminho chave privada SSH (opcional)",
+          autocomplete: "off",
+        });
+        const chkSshLegado = el("input", { type: "checkbox", id: "mission-exec-ssh-legado" });
+        const timeoutLlmIn = el("input", {
+          type: "number",
+          className: "input-field input-sm",
+          id: "mission-exec-timeout-llm",
+          value: "600",
+          min: "10",
+          max: "3600",
+          placeholder: "Timeout LLM (s)",
+        });
+        const cortexDbIn = el("input", {
+          type: "text",
+          className: "input-field input-sm",
+          id: "mission-exec-cortex-db",
+          placeholder: "Caminho hivemind_cortex.db (opcional)",
+          autocomplete: "off",
+        });
+        const motorOodaSel = el(
+          "select",
+          { className: "input-select", id: "mission-exec-motor-ooda", "aria-label": "Motor cognitivo OODA" },
+          el("option", { value: "mothermind", text: "Motor OODA: MotherMind + Conselho (Padrão)" }),
+          el("option", { value: "legado_planejador", text: "Motor OODA: Planejador Legado" })
+        );
         const chkDossie = el("input", { type: "checkbox", id: "mission-save-dossier" });
         const execBtn = el("button", {
           type: "button",
@@ -704,12 +899,47 @@ export class MissionsTabController {
           text: this.emExecucao ? "Executando Ondas de Spores..." : "Executar Spores Aprovados",
           onClick: async () => {
             execBtn.disabled = true;
+            const payloadExec = {
+              salvar_dossie: chkDossie.checked,
+              sincrono: false,
+              motor_ooda: motorOodaSel.value,
+            };
+            const toVal = Number(timeoutLlmIn.value);
+            if (Number.isFinite(toVal) && toVal > 0) {
+              payloadExec.timeout_llm_s = toVal;
+            }
+            const cPath = String(cortexDbIn.value || "").trim();
+            if (cPath) {
+              payloadExec.cortex_db_path = cPath;
+            }
+            const sshDest = String(sshDestinoIn.value || "").trim();
+            const sshPass = String(sshSenhaIn.value || "");
+            const sshKey = String(sshChaveIn.value || "").trim();
+            // Limpa senha SSH da memória DOM imediatamente antes do await
+            sshSenhaIn.value = "";
+            if (sshDest) {
+              payloadExec.ssh = {
+                destino: sshDest,
+                porta: Number(sshPortaIn.value || 22),
+                ssh_legado: chkSshLegado.checked,
+              };
+              if (sshKey) payloadExec.ssh.chave_privada = sshKey;
+              else if (sshPass) payloadExec.ssh.senha = sshPass;
+            }
             try {
-              await apiRequest(`/api/missions/${encodeURIComponent(m.missao_id)}/execute`, {
+              const resEx = await apiRequest(`/api/missions/${encodeURIComponent(m.missao_id)}/execute`, {
                 method: "POST",
-                body: { salvar_dossie: chkDossie.checked, sincrono: false },
+                body: payloadExec,
               });
-              showToast("Despacho de Spores iniciado. Acompanhe o stream SSE abaixo.", "ok");
+              if (resEx.job_id) {
+                this._trackAsyncJob(resEx, "executar");
+              }
+              showToast(
+                resEx.idempotente_reutilizado
+                  ? `Execução já ativa reutilizada (${resEx.job_id}).`
+                  : "Despacho de Spores iniciado. Acompanhe o stream SSE abaixo.",
+                "ok"
+              );
               await this.load(m.missao_id);
             } catch (err) {
               showToast(`Falha ao despachar Spores: ${err.message}`, "err", 5500);
@@ -720,9 +950,18 @@ export class MissionsTabController {
         stratBody.appendChild(
           el(
             "div",
-            { className: "mission-exec-bar" },
-            el("label", { className: "mission-check-label" }, chkDossie, el("span", { text: "Salvar resumo no Dossiê (15 colunas)" })),
-            execBtn
+            { className: "mission-review-gate" },
+            el("div", { className: "mono-strong", text: "CONFIGURAÇÃO DE EXECUÇÃO (SSH / TIMEOUT CPU / CÓRTEX)" }),
+            el("div", { className: "mission-inline-form" }, sshDestinoIn, sshPortaIn, timeoutLlmIn),
+            el("div", { className: "mission-inline-form" }, sshSenhaIn, sshChaveIn),
+            el("div", { className: "mission-inline-form" }, cortexDbIn, motorOodaSel),
+            el(
+              "div",
+              { className: "mission-exec-bar" },
+              el("label", { className: "mission-check-label" }, chkSshLegado, el("span", { text: "SSH legado (ssh-rsa)" })),
+              el("label", { className: "mission-check-label" }, chkDossie, el("span", { text: "Salvar resumo no Dossiê (15 colunas)" })),
+              execBtn
+            )
           )
         );
       }

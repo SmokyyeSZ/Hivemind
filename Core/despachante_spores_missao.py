@@ -53,10 +53,12 @@ try:
         normalizar_alvo_web,
     )
     from Core.colonia_viva import DominioOperacional, OrquestradorColoniaViva, TarefaColonia
+    from Core.conselho_tenentes import ErroConselhoLLMIndisponivel
     from Core.coordenador_triade_ml import (
         ContextoFerramentaML,
         EstadoSituacionalAlvo,
     )
+    from Core.deadline_context import DeadlineContext
     from Core.executor_unificado_spore import (
         ContextoExecucaoCampo,
         ExecutorUnificadoSpore,
@@ -122,10 +124,12 @@ except ImportError:
         normalizar_alvo_web,
     )
     from colonia_viva import DominioOperacional, OrquestradorColoniaViva, TarefaColonia  # type: ignore
+    from conselho_tenentes import ErroConselhoLLMIndisponivel  # type: ignore
     from coordenador_triade_ml import (  # type: ignore
         ContextoFerramentaML,
         EstadoSituacionalAlvo,
     )
+    from deadline_context import DeadlineContext  # type: ignore
     from executor_unificado_spore import (  # type: ignore
         ContextoExecucaoCampo,
         ExecutorUnificadoSpore,
@@ -1273,7 +1277,16 @@ class DespachanteSporesMissao:
         diretorio_sondas_host: Optional[Path] = None,
         memoria_coletiva: Optional[Any] = None,
         motor_evolutivo: Optional[MotorEvolutivoGenoma] = None,
+        motor_ooda: str = "mothermind",
+        habilitar_ooda_llm: bool = True,
     ) -> None:
+        motor_ooda_norm = str(motor_ooda or "mothermind").strip().lower()
+        if motor_ooda_norm not in ("mothermind", "legado_planejador"):
+            raise ValueError(
+                f"motor_ooda inválido: {motor_ooda!r} (esperado 'mothermind' ou 'legado_planejador')."
+            )
+        self.motor_ooda: str = motor_ooda_norm
+        self.habilitar_ooda_llm: bool = bool(habilitar_ooda_llm)
         self.policy_engine = policy_engine
         self._colonia_externa = colonia
         self._harness_externo = terminal_harness
@@ -2813,6 +2826,7 @@ class DespachanteSporesMissao:
         fsm: MotorMissaoFSM,
         *,
         stop_event: Optional[threading.Event] = None,
+        deadline: Optional[DeadlineContext] = None,
         callback_evento: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> ResultadoDespachoMissao:
         """
@@ -2828,8 +2842,30 @@ class DespachanteSporesMissao:
         estrategia = fsm.estrategia
         envelope = estrategia.obter_envelope_mandato()
         sha_aprovado = fsm.estrategia_sha256_aprovado
-        stop_ev = stop_event if stop_event is not None else threading.Event()
-        prazo_global = t0_global + float(estrategia.orcamento_global.timeout_total_s)
+        stop_ev = (
+            stop_event
+            if stop_event is not None
+            else (
+                deadline.cancel_event
+                if (deadline is not None and deadline.cancel_event is not None)
+                else threading.Event()
+            )
+        )
+        prazo_estrategia = t0_global + float(estrategia.orcamento_global.timeout_total_s)
+        if deadline is not None:
+            prazo_global = min(prazo_estrategia, float(deadline.expires_at))
+            deadline_missao = DeadlineContext.de_prazo_monotonic(
+                prazo_global,
+                cancel_event=stop_ev,
+                origem=deadline.origem or f"missao:{fsm.missao_id}",
+            )
+        else:
+            prazo_global = prazo_estrategia
+            deadline_missao = DeadlineContext.de_prazo_monotonic(
+                prazo_global,
+                cancel_event=stop_ev,
+                origem=f"missao:{fsm.missao_id}",
+            )
         max_spores_est = max(1, int(estrategia.orcamento_global.max_spores))
         max_ciclos_ooda = max(1, int(envelope.max_ciclos_ooda))
         obj_padrao_id = estrategia.objetivos[0].objetivo_id if estrategia.objetivos else "OBJ1"
@@ -3014,14 +3050,14 @@ class DespachanteSporesMissao:
         try:
             for ciclo_ooda in range(1, teto_ciclos_eff + 1):
                 # 1) Verificação de aborto cooperativo e orçamento temporal global
-                if stop_ev.is_set():
+                if stop_ev.is_set() or deadline_missao.cancelado():
                     abortada = True
                     motivo_aborto = "Aborto cooperativo solicitado pelo operador antes da onda."
                     motivo_parada_ooda = MOTIVO_PARADA_ABORTO
                     _marcar_pendentes_interrompidas(STATUS_TAREFA_ABORTADA, motivo_aborto)
                     break
 
-                if time.monotonic() >= prazo_global:
+                if deadline_missao.expirado() or time.monotonic() >= prazo_global:
                     abortada = True
                     motivo_aborto = f"Orçamento global timeout_total_s={estrategia.orcamento_global.timeout_total_s}s excedido."
                     motivo_parada_ooda = MOTIVO_PARADA_TIMEOUT
@@ -3104,14 +3140,26 @@ class DespachanteSporesMissao:
                     onda_exec_atual = ondas_prontas[0]
                     prontas_pares = [(t, n) for t, n in prontas_pares if int(t.onda) == onda_exec_atual]
 
-                # 4) Fase Orient->Decide adaptativa via LLM (quando plano pronto esgotou e há orçamento OODA)
+                # 4) Fase Orient->Decide adaptativa via MotherMind+Conselho (Strangler Fig — Sprint 0) ou Planejador legado
                 if not prontas_pares:
                     if quadro.listar_bloqueios() and not any(
                         r.status_execucao == STATUS_TAREFA_CONCLUIDA for r in resultados_por_id.values()
                     ):
                         motivo_parada_ooda = MOTIVO_PARADA_GRAFO_ESGOTADO
                         break
-                    if self.planejador_ooda is None or ciclo_ooda > max_ciclos_ooda:
+                    usar_mothermind_ooda = (
+                        self.habilitar_ooda_llm
+                        and self.motor_ooda == "mothermind"
+                        and self.mother_mind is not None
+                        and callable(getattr(self.mother_mind, "deliberar_ciclo_ooda", None))
+                    )
+                    usar_legado_ooda = (
+                        self.habilitar_ooda_llm
+                        and (not usar_mothermind_ooda)
+                        and self.planejador_ooda is not None
+                        and (self.motor_ooda == "legado_planejador" or self.mother_mind is None)
+                    )
+                    if (not usar_mothermind_ooda and not usar_legado_ooda) or ciclo_ooda > max_ciclos_ooda:
                         motivo_parada_ooda = (
                             MOTIVO_PARADA_OBJETIVO_PROVADO
                             if quadro.listar_provas()
@@ -3123,7 +3171,7 @@ class DespachanteSporesMissao:
                         motivo_parada_ooda = MOTIVO_PARADA_SATURACAO_EPISTEMICA
                         break
 
-                    # Briefing compacto da Tríade ML para o LLM OODA
+                    # Briefing compacto da Tríade ML para o ciclo OODA
                     sinais_op_pre = quadro.obter_sinais_opsec()
                     murphy_brief = self._avaliar_murphy_ciclo(
                         alvo_ref=estrategia.tarefas[0].alvo_recurso if estrategia.tarefas else "127.0.0.1",
@@ -3132,8 +3180,10 @@ class DespachanteSporesMissao:
                         max_spores_base=max_spores_est,
                         sinais_opsec=sinais_op_pre,
                     )
+                    motor_rotulo_ooda = "mothermind_conselho" if usar_mothermind_ooda else "planejador_ooda"
                     briefing_triade = {
                         "ciclo": ciclo_ooda,
+                        "motor_cognitivo": motor_rotulo_ooda,
                         "ciclos_sem_ganho_consecutivos": ciclos_sem_ganho_consecutivos,
                         "murphy_perfil": murphy_brief["perfil_murphy"],
                         "murphy_delay_s": murphy_brief["delay_ciclo_s"],
@@ -3141,41 +3191,71 @@ class DespachanteSporesMissao:
                         "taticas_executadas": list(taticas_executadas[-8:]),
                         "total_provas_confirmadas": len(quadro.listar_provas()),
                     }
-                    ctx_mothermind_ooda: Optional[Dict[str, Any]] = None
-                    if self.mother_mind is not None and callable(
-                        getattr(self.mother_mind, "enriquecer_contexto_ooda", None)
-                    ):
-                        try:
-                            obj_resumo_mm = "; ".join(o.descricao for o in estrategia.objetivos[:3])
-                            ctx_mothermind_ooda = self.mother_mind.enriquecer_contexto_ooda(
-                                objetivo=obj_resumo_mm or fsm.missao_id,
-                                evidencias_observadas=quadro.snapshot(),
-                            )
-                        except Exception as exc_mm:
-                            logger.debug("[DESPACHANTE-MISSAO] Enriquecimento MotherMind OODA ignorado: %s", exc_mm)
+                    to_ciclo_ooda = self._resolver_timeout_llm_ooda_s(deadline_missao.restante_s())
+                    sub_dl_ooda = deadline_missao.sub_deadline(
+                        max_timeout_s=to_ciclo_ooda,
+                        origem=f"ooda_c{ciclo_ooda}:{motor_rotulo_ooda}",
+                    )
                     try:
-                        import inspect as _inspect_ooda
+                        if usar_mothermind_ooda:
+                            # Sem fallback silencioso para legado em erro LLM (fail-fast explícito!)
+                            assert self.mother_mind is not None
+                            dec_ooda = self.mother_mind.deliberar_ciclo_ooda(
+                                ciclo_atual=ciclo_ooda,
+                                envelope_mandato=envelope,
+                                objetivos=estrategia.objetivos,
+                                grafo_hipoteses=[n.to_dict() for n in grafo.values()],
+                                evidencias_observadas=quadro.snapshot(),
+                                memoria_negativa=quadro.obter_memoria_negativa(12),
+                                briefing_triade=briefing_triade,
+                                sinais_opsec_campo=sinais_op_pre,
+                                postura=estrategia.postura,
+                                max_propostas=min(3, max_spores_est),
+                                timeout_s=to_ciclo_ooda,
+                                deadline=sub_dl_ooda,
+                                permitir_estudo_crag=True,
+                                destilar_estudo_llm=False,
+                            )
+                        else:
+                            import inspect as _inspect_ooda
 
-                        kwargs_ooda: Dict[str, Any] = {
-                            "ciclo_atual": ciclo_ooda,
-                            "envelope_mandato": envelope,
-                            "objetivos": estrategia.objetivos,
-                            "grafo_hipoteses": [n.to_dict() for n in grafo.values()],
-                            "evidencias_observadas": quadro.snapshot(),
-                            "memoria_negativa": quadro.obter_memoria_negativa(12),
-                            "briefing_triade": briefing_triade,
-                            "max_propostas": min(3, max_spores_est),
-                            "timeout_s": self._resolver_timeout_llm_ooda_s(prazo_global - time.monotonic()),
-                        }
-                        if ctx_mothermind_ooda is not None:
+                            assert self.planejador_ooda is not None
+                            ctx_mothermind_ooda: Optional[Dict[str, Any]] = None
+                            if self.mother_mind is not None and callable(
+                                getattr(self.mother_mind, "enriquecer_contexto_ooda", None)
+                            ):
+                                try:
+                                    obj_resumo_mm = "; ".join(o.descricao for o in estrategia.objetivos[:3])
+                                    ctx_mothermind_ooda = self.mother_mind.enriquecer_contexto_ooda(
+                                        objetivo=obj_resumo_mm or fsm.missao_id,
+                                        evidencias_observadas=quadro.snapshot(),
+                                    )
+                                except Exception as exc_mm:
+                                    logger.debug("[DESPACHANTE-MISSAO] Enriquecimento MotherMind OODA ignorado: %s", exc_mm)
+                            kwargs_ooda: Dict[str, Any] = {
+                                "ciclo_atual": ciclo_ooda,
+                                "envelope_mandato": envelope,
+                                "objetivos": estrategia.objetivos,
+                                "grafo_hipoteses": [n.to_dict() for n in grafo.values()],
+                                "evidencias_observadas": quadro.snapshot(),
+                                "memoria_negativa": quadro.obter_memoria_negativa(12),
+                                "briefing_triade": briefing_triade,
+                                "max_propostas": min(3, max_spores_est),
+                                "timeout_s": to_ciclo_ooda,
+                            }
                             sig_ooda = _inspect_ooda.signature(self.planejador_ooda.propor_acoes_ciclo_ooda)
-                            if "contexto_mothermind" in sig_ooda.parameters or any(
+                            tem_varkw = any(
                                 p.kind == _inspect_ooda.Parameter.VAR_KEYWORD
                                 for p in sig_ooda.parameters.values()
+                            )
+                            if "deadline" in sig_ooda.parameters or tem_varkw:
+                                kwargs_ooda["deadline"] = sub_dl_ooda
+                            if ctx_mothermind_ooda is not None and (
+                                "contexto_mothermind" in sig_ooda.parameters or tem_varkw
                             ):
                                 kwargs_ooda["contexto_mothermind"] = ctx_mothermind_ooda
-                        dec_ooda = self.planejador_ooda.propor_acoes_ciclo_ooda(**kwargs_ooda)
-                    except (ErroLLMPlanejadorIndisponivel, ErroValidacaoEstrategia) as exc_ooda:
+                            dec_ooda = self.planejador_ooda.propor_acoes_ciclo_ooda(**kwargs_ooda)
+                    except (ErroLLMPlanejadorIndisponivel, ErroConselhoLLMIndisponivel, ErroValidacaoEstrategia) as exc_ooda:
                         trace_ooda.append(
                             OODATraceEntry(
                                 ciclo=ciclo_ooda,
@@ -3183,7 +3263,7 @@ class DespachanteSporesMissao:
                                 hipotese_id=f"H-OODA-C{ciclo_ooda}",
                                 hipotese="Expansao adaptativa OODA via LLM",
                                 acao="LLM_OODA_INDISPONIVEL",
-                                casta_ferramenta="planejador_ooda",
+                                casta_ferramenta=motor_rotulo_ooda,
                                 alvo_porta="-",
                                 evidencia_resumo=str(exc_ooda),
                                 evidencia_sha256="",
@@ -3200,6 +3280,14 @@ class DespachanteSporesMissao:
                         )
                         break
 
+                    briefing_triade["motor_cognitivo"] = str(
+                        getattr(dec_ooda, "motor_cognitivo", "") or motor_rotulo_ooda
+                    )
+                    if getattr(dec_ooda, "modo_conselho", ""):
+                        briefing_triade["modo_conselho"] = str(dec_ooda.modo_conselho)
+                    if getattr(dec_ooda, "estudo_crag_executado", False):
+                        briefing_triade["estudo_crag_executado"] = True
+
                     if dec_ooda.decisao_ciclo == "ENCERRAR_SATURADO":
                         for n_st in grafo.values():
                             if n_st.estado == EstadoHipoteseOODA.PENDENTE and not n_st.escalacao_pendente:
@@ -3212,7 +3300,7 @@ class DespachanteSporesMissao:
                                 hipotese_id=f"H-OODA-C{ciclo_ooda}",
                                 hipotese="Encerramento epistêmico proposto pelo ciclo OODA",
                                 acao="PARAR_SATURACAO",
-                                casta_ferramenta="planejador_ooda",
+                                casta_ferramenta=briefing_triade["motor_cognitivo"],
                                 alvo_porta="-",
                                 evidencia_resumo=dec_ooda.racional or "Sem novos vetores dentro do Envelope",
                                 evidencia_sha256="",

@@ -812,7 +812,12 @@ class MotorMissaoFSM:
     # Etapa 2: Interpretação LLM & Montagem de Estratégia (Fail-Fast sem LLM)
     # -------------------------------------------------------------------------
 
-    def interpretar_contexto(self, *, timeout_s: Optional[float] = None) -> SnapshotMissaoFSM:
+    def interpretar_contexto(
+        self,
+        *,
+        timeout_s: Optional[float] = None,
+        deadline: Optional[Any] = None,
+    ) -> SnapshotMissaoFSM:
         """Executa `INTERPRETACAO_LLM` via motor IA ativo; preserva `pacote_contexto` se LLM falhar."""
         if self.estado != EstadoMissaoFSM.INTERPRETACAO_LLM:
             raise ErroTransicaoFSMInvalida(
@@ -822,7 +827,10 @@ class MotorMissaoFSM:
             raise ErroTransicaoFSMInvalida("Nenhum PacoteContextoMissao disponível para interpretação.")
 
         try:
-            interp = self.planejador.interpretar_enunciado(self.pacote_contexto, timeout_s=timeout_s)
+            kwargs_i: Dict[str, Any] = {"timeout_s": timeout_s}
+            if deadline is not None:
+                kwargs_i["deadline"] = deadline
+            interp = self.planejador.interpretar_enunciado(self.pacote_contexto, **kwargs_i)
         except ErroLLMPlanejadorIndisponivel as exc_llm:
             self.diagnostico_leitura = exc_llm.diagnostico
             self.ultimo_erro = f"{CodigoFalhaLeitura.ERRO_MOTOR_LLM_INDISPONIVEL.value}: {exc_llm}"
@@ -839,7 +847,13 @@ class MotorMissaoFSM:
         self._transitar(EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA, f"interpretacao_ok:{interp.modelo_llm}")
         return self.snapshot()
 
-    def planejar_estrategia(self, *, timeout_s: Optional[float] = None) -> SnapshotMissaoFSM:
+    def planejar_estrategia(
+        self,
+        *,
+        timeout_s: Optional[float] = None,
+        deadline: Optional[Any] = None,
+        contexto_memoria_coletiva: Optional[Mapping[str, Any]] = None,
+    ) -> SnapshotMissaoFSM:
         """
         Executa `PLANEJAMENTO_ESTRATEGIA` -> `PRE_FLIGHT_POLICY` -> `REVISAO_OPERADOR`.
         Se o LLM sofrer timeout/indisponibilidade, preserva integralmente `pacote_contexto` e
@@ -856,13 +870,20 @@ class MotorMissaoFSM:
 
         proxima_versao = max(1, self.versao_estrategia + 1)
         try:
+            kwargs_m: Dict[str, Any] = {
+                "versao": proxima_versao,
+                "estrategia_id": self.estrategia.estrategia_id if self.estrategia else "",
+                "postura_forcada": self.postura_soberana,
+                "timeout_s": timeout_s,
+            }
+            if deadline is not None:
+                kwargs_m["deadline"] = deadline
+            if contexto_memoria_coletiva is not None:
+                kwargs_m["contexto_memoria_coletiva"] = contexto_memoria_coletiva
             est = self.planejador.montar_estrategia(
                 self.pacote_contexto,
                 self.interpretacao,
-                versao=proxima_versao,
-                estrategia_id=self.estrategia.estrategia_id if self.estrategia else "",
-                postura_forcada=self.postura_soberana,
-                timeout_s=timeout_s,
+                **kwargs_m,
             )
         except ErroLLMPlanejadorIndisponivel as exc_llm:
             self.diagnostico_leitura = exc_llm.diagnostico
@@ -1321,6 +1342,8 @@ class MotorMissaoFSM:
         feedback_operador: str,
         *,
         timeout_s: Optional[float] = None,
+        deadline: Optional[Any] = None,
+        contexto_memoria_coletiva: Optional[Mapping[str, Any]] = None,
     ) -> SnapshotMissaoFSM:
         """
         Solicita ao LLM uma nova versão (`versao + 1`) incorporando `feedback_operador`,
@@ -1340,15 +1363,22 @@ class MotorMissaoFSM:
         versao_nova = max(1, self.versao_estrategia) + 1
         self._transitar(EstadoMissaoFSM.PLANEJAMENTO_ESTRATEGIA, f"replanejamento_v{versao_nova}")
         try:
+            kwargs_r: Dict[str, Any] = {
+                "versao": versao_nova,
+                "estrategia_id": est_anterior.estrategia_id if est_anterior else "",
+                "feedback_replanejamento": fb,
+                "estrategia_anterior": est_anterior,
+                "postura_forcada": self.postura_soberana,
+                "timeout_s": timeout_s,
+            }
+            if deadline is not None:
+                kwargs_r["deadline"] = deadline
+            if contexto_memoria_coletiva is not None:
+                kwargs_r["contexto_memoria_coletiva"] = contexto_memoria_coletiva
             est_nova = self.planejador.montar_estrategia(
                 self.pacote_contexto,
                 self.interpretacao,
-                versao=versao_nova,
-                estrategia_id=est_anterior.estrategia_id if est_anterior else "",
-                feedback_replanejamento=fb,
-                estrategia_anterior=est_anterior,
-                postura_forcada=self.postura_soberana,
-                timeout_s=timeout_s,
+                **kwargs_r,
             )
         except (ErroLLMPlanejadorIndisponivel, ErroValidacaoEstrategia) as exc:
             if isinstance(exc, ErroLLMPlanejadorIndisponivel):

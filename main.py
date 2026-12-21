@@ -812,6 +812,21 @@ def _cmd_memoria(args: argparse.Namespace) -> int:
                         )
                 return int(CodigoSaidaCLI.SUCESSO)
 
+            if acao == "reconciliar-voyager":
+                res_rv = mem.reconciliar_rigor_voyager()
+                if usar_json:
+                    _emitir_saida(res_rv, usar_json=True)
+                else:
+                    _emitir_saida(
+                        f"[MEMORIA-RECONCILIAR-VOYAGER] cortex={res_rv['cortex_db_path']}\n"
+                        f"  avaliadas={res_rv['avaliadas']} | "
+                        f"rebaixadas_sem_sha256={res_rv['rebaixadas_sem_sha256']} | "
+                        f"preservadas_com_sha256={res_rv['preservadas_com_sha256']} | "
+                        f"ja_candidatas={res_rv['ja_candidatas']}",
+                        usar_json=False,
+                    )
+                return int(CodigoSaidaCLI.SUCESSO)
+
         return _emitir_erro_estruturado(
             "memoria", f"Ação memoria desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
         )
@@ -3030,6 +3045,7 @@ def _cmd_missao(args: argparse.Namespace) -> int:
                 timeout_llm_s=getattr(args, "timeout", None),
                 cortex_db_path=getattr(args, "cortex_db", None),
                 dual_model=bool(getattr(args, "dual_model", False)),
+                motor_ooda=str(getattr(args, "motor_ooda", "mothermind") or "mothermind"),
                 ssh_configs_por_alvo=ssh_map,
                 habilitar_ooda_llm=(not bool(getattr(args, "sem_ooda_llm", False))),
                 habilitar_sintetizador=(not bool(getattr(args, "sem_sintetizador", False))),
@@ -3431,6 +3447,13 @@ def construir_parser() -> argparse.ArgumentParser:
     p_mem_sn.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
     p_mem_sn.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    p_mem_rv = sub_mem.add_parser(
+        "reconciliar-voyager",
+        help="Reconcilia rigor epistêmico Voyager: rebaixa skills sem evidencia_verificacao_sha256 válida.",
+    )
+    p_mem_rv.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_mem_rv.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
     p_policy = sub.add_parser("policy", help="Gestão PAP/PDP completa da PolicyEngine.")
     _registrar_subparsers_policy(p_policy, usar_default_global=True)
 
@@ -3649,6 +3672,13 @@ def construir_parser() -> argparse.ArgumentParser:
     p_m_ex.add_argument("--sem-sintetizador", dest="sem_sintetizador", action="store_true", default=False, help="Desativa síntese de sondas via LLM (executa apenas catálogo declarativo).")
     p_m_ex.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho alternativo do banco isolado hivemind_cortex.db.")
     p_m_ex.add_argument("--dual-model", dest="dual_model", action="store_true", default=False, help="Opt-in: ativa Dual-Model (mothermind:latest L0 + qwen2.5-coder:3b L1).")
+    p_m_ex.add_argument(
+        "--motor-ooda",
+        dest="motor_ooda",
+        choices=("mothermind", "legado_planejador"),
+        default="mothermind",
+        help="Motor cognitivo do ciclo OODA (padrão: mothermind = MotherMind + ConselhoTenentes + CRAG + Reflexion).",
+    )
     _adicionar_flags_comuns_subparser(p_m_ex, False)
 
     p_m_rel = sub_missao.add_parser("relatorio", help="Exibe relatório consolidado, provas SHA-256 e bloqueios (?mode=ro).")

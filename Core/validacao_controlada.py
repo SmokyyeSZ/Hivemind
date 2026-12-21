@@ -40,12 +40,18 @@ import urllib.parse
 
 try:
     from Core.analise_web_superficie import BaselineSoft404, calibrar_baseline_soft404
+    from Core.deadline_context import DeadlineContext
+    from Core.llm_gateway import LLMGateway
+    from Core.opsec_redactor import OPSEC_REDACTOR_CANONICO, OPSEC_REDACTOR_WEB
     from Core.policy_engine import (
         MOTIVO_ERRO_AVALIACAO_POLITICA,
         MOTIVO_POLICY_ENGINE_AUSENTE,
     )
 except ImportError:
     from analise_web_superficie import BaselineSoft404, calibrar_baseline_soft404  # type: ignore
+    from deadline_context import DeadlineContext  # type: ignore
+    from llm_gateway import LLMGateway  # type: ignore
+    from opsec_redactor import OPSEC_REDACTOR_CANONICO, OPSEC_REDACTOR_WEB  # type: ignore
     from policy_engine import (  # type: ignore
         MOTIVO_ERRO_AVALIACAO_POLITICA,
         MOTIVO_POLICY_ENGINE_AUSENTE,
@@ -175,45 +181,27 @@ _RE_PORTA_LOOPBACK = re.compile(r"127\.0\.0\.\d{1,3}:(\d{2,5})")
 
 
 def redigir_canary(valor: str) -> str:
-    """Redige o token canary preservando prefixo e sufixo curtos para exibição segura."""
-    s = str(valor or "").strip()
-    if len(s) <= 18:
-        return s[:6] + "***" if s else ""
-    return f"{s[:16]}...{s[-4:]}"
+    """Redige o token canary preservando prefixo e sufixo curtos via `OpsecRedactor` canônico."""
+    return OPSEC_REDACTOR_WEB.redigir_canary(valor)
 
 
 def redigir_amostra_evidencia(texto: str, limite: int = 84) -> str:
     """
-    Aplica redação OPSEC (Regra 4) sobre amostras de corpo/cabeçalhos antes de persistir:
-    mascara JWTs, Bearer tokens, credenciais/segredos e endereços de e-mail.
+    Aplica redação OPSEC (Regra 4) via `OpsecRedactor` canônico sobre amostras de corpo/cabeçalhos:
+    mascara JWTs, Bearer tokens, cookies, credenciais/segredos e endereços de e-mail.
     """
-    s = " ".join(str(texto or "").split()).strip()
-    if not s:
-        return ""
-    s = _RE_JWT_REDACAO.sub("[JWT_REDIGIDO]", s)
-    s = _RE_BEARER_REDACAO.sub("Bearer [TOKEN_REDIGIDO]", s)
-    s = _RE_COOKIE_INLINE_REDACAO.sub(r"\1[COOKIE_REDIGIDO]", s)
-    s = _RE_SEGREDO_KV_REDACAO.sub(lambda m: f"{m.group(1)}[REDIGIDO]{m.group(3) or ''}", s)
-    s = _RE_EMAIL_REDACAO.sub(r"\1***@\2", s)
-    if len(s) > limite:
-        return s[: max(8, limite - 3)] + "..."
-    return s
+    return OPSEC_REDACTOR_WEB.redigir_texto(
+        texto,
+        limite=limite,
+        colapsar_espacos=True,
+        mascarar_email=True,
+        mascarar_cookie_inline=True,
+    )
 
 
 def redigir_texto_com_segredos(texto: str, segredos: Iterable[str] = ()) -> str:
-    """Remove valores secretos efêmeros conhecidos da sessão (`[REDIGIDO_OPSEC]`) além de regex OPSEC."""
-    s = str(texto or "")
-    if not s:
-        return ""
-    itens = sorted(
-        {str(seg).strip() for seg in (segredos or ()) if seg and len(str(seg).strip()) >= 4},
-        key=len,
-        reverse=True,
-    )
-    for seg in itens:
-        if seg in s:
-            s = s.replace(seg, "[REDIGIDO_OPSEC]")
-    return s
+    """Remove valores secretos efêmeros conhecidos da sessão (`[REDIGIDO_OPSEC]`) via `OpsecRedactor`."""
+    return OPSEC_REDACTOR_CANONICO.redigir_segredos_literais(texto, segredos)
 
 
 def redigir_estrutura_com_segredos(
@@ -222,7 +210,7 @@ def redigir_estrutura_com_segredos(
     *,
     limite_str: int = 1200,
 ) -> Any:
-    """Aplica redação OPSEC estrutural + limpeza literal de segredos de sessão em payloads/traces."""
+    """Aplica redação OPSEC estrutural + limpeza literal de segredos de sessão via `OpsecRedactor`."""
     itens = tuple(
         sorted(
             {str(seg).strip() for seg in (segredos or ()) if seg and len(str(seg).strip()) >= 4},
@@ -231,7 +219,7 @@ def redigir_estrutura_com_segredos(
         )
     )
     if isinstance(obj, str):
-        limpo = redigir_texto_com_segredos(obj, itens)
+        limpo = OPSEC_REDACTOR_CANONICO.redigir_segredos_literais(obj, itens)
         return redigir_amostra_evidencia(limpo, limite=limite_str)
     if isinstance(obj, Mapping):
         out_m: Dict[str, Any] = {}
@@ -242,63 +230,24 @@ def redigir_estrutura_com_segredos(
         return [redigir_estrutura_com_segredos(item, itens, limite_str=limite_str) for item in obj]
     if isinstance(obj, (int, float, bool)) or obj is None:
         return obj
-    return redigir_amostra_evidencia(redigir_texto_com_segredos(str(obj), itens), limite=limite_str)
+    return redigir_amostra_evidencia(OPSEC_REDACTOR_CANONICO.redigir_segredos_literais(str(obj), itens), limite=limite_str)
 
 
 def redigir_estrutura_opsec(obj: Any, *, limite_str: int = 1200) -> Any:
-    """Aplica redação OPSEC recursiva (Regra 4) sobre estruturas JSON de trace/proposta."""
-    if isinstance(obj, str):
-        return redigir_amostra_evidencia(obj, limite=limite_str)
-    if isinstance(obj, Mapping):
-        out: Dict[str, Any] = {}
-        for k, v in obj.items():
-            ks = str(k)
-            kl = ks.lower()
-            if kl == "headers" and isinstance(v, Mapping):
-                out[ks] = {hk: hv for hk, hv in redigir_cabecalhos_opsec({str(a): str(b) for a, b in v.items()})}
-            elif kl in ("authorization", "proxy-authorization"):
-                vs = str(v or "").strip()
-                pref = vs.split(" ", 1)[0] if " " in vs else "Bearer"
-                out[ks] = f"{pref} [TOKEN_REDIGIDO]"
-            elif kl in ("cookie", "set-cookie"):
-                out[ks] = "[COOKIE_REDIGIDO]"
-            elif kl in _HEADERS_SENSIVEIS_REDACAO or any(
-                tok in kl for tok in ("password", "passwd", "pwd", "secret", "api_key", "private_key", "access_token", "auth_token")
-            ):
-                out[ks] = "[REDIGIDO]" if v not in (None, "") else v
-            else:
-                out[ks] = redigir_estrutura_opsec(v, limite_str=limite_str)
-        return out
-    if isinstance(obj, (list, tuple)):
-        return [redigir_estrutura_opsec(item, limite_str=limite_str) for item in obj]
-    if isinstance(obj, (int, float, bool)) or obj is None:
-        return obj
-    return redigir_amostra_evidencia(str(obj), limite=limite_str)
+    """Aplica redação OPSEC recursiva (Regra 4) via `OpsecRedactor` canônico."""
+    return OPSEC_REDACTOR_WEB.redigir_estrutura(
+        obj,
+        limite_str=limite_str,
+        mascarar_email=True,
+        mascarar_cookie_inline=True,
+        colapsar_espacos=True,
+        tratar_headers_dict=True,
+    )
 
 
 def redigir_cabecalhos_opsec(headers: Mapping[str, str]) -> Tuple[Tuple[str, str], ...]:
-    """Redige valores de cabeçalhos sensíveis (Authorization, Cookie, tokens, chaves — Regra 4)."""
-    out: List[Tuple[str, str]] = []
-    for k, v in (headers or {}).items():
-        ks = str(k or "").strip()
-        vs = str(v or "").strip()
-        if not ks:
-            continue
-        kl = ks.lower()
-        if kl == "authorization" or kl == "proxy-authorization":
-            pref = vs.split(" ", 1)[0] if " " in vs else "Bearer"
-            out.append((ks, f"{pref} [TOKEN_REDIGIDO]"))
-        elif kl in ("cookie", "set-cookie"):
-            nomes_ck = [p.split("=", 1)[0].strip() for p in vs.split(";") if "=" in p]
-            if nomes_ck:
-                out.append((ks, "; ".join(f"{n}=[COOKIE_REDIGIDO]" for n in nomes_ck[:6])))
-            else:
-                out.append((ks, "[COOKIE_REDIGIDO]"))
-        elif kl in _HEADERS_SENSIVEIS_REDACAO or any(tok in kl for tok in ("token", "secret", "key", "auth", "session")):
-            out.append((ks, "[REDIGIDO]"))
-        else:
-            out.append((ks, redigir_amostra_evidencia(vs, limite=120)))
-    return tuple(out)
+    """Redige valores de cabeçalhos sensíveis via `OpsecRedactor` canônico (Regra 4)."""
+    return OPSEC_REDACTOR_WEB.redigir_cabecalhos(headers)
 
 
 def calcular_sha256_texto(texto: str) -> str:
@@ -3759,42 +3708,44 @@ def preaquecer_modelos_ollama(
     keep_alive: str = "15m",
     assincrono: bool = True,
     timeout_s: float = 45.0,
+    llm_gateway: Optional[LLMGateway] = None,
+    deadline: Optional[DeadlineContext] = None,
 ) -> Dict[str, Any]:
     """
-    Pré-aquece o modelo leve local (`qwen2.5-coder:3b` via `/api/tags`) aproveitando
-    `OLLAMA_MAX_LOADED_MODELS=2` sem travar o boot/execução (ADR-036).
+    Pré-aquece o modelo leve local via `OllamaAdapter` (`LLMGateway`) aproveitando
+    `OLLAMA_MAX_LOADED_MODELS=2` sem travar o boot/execução (ADR-036 / Sprint 0).
 
-    Consulta `/api/ps` antes de disparar `POST /api/chat` (`num_predict=1`, `keep_alive="15m"`),
+    Consulta `/api/ps` antes de disparar o warmup (`num_predict=1`, `keep_alive="15m"`),
     pulando modelos já residentes em RAM (0 ms de sobrecarga).
     """
+    try:
+        from Core.ollama_adapter import OllamaAdapter
+    except ImportError:
+        from ollama_adapter import OllamaAdapter  # type: ignore
+
     host = str(ollama_host or "127.0.0.1").strip() or "127.0.0.1"
     porta = int(ollama_porta or 11434)
     t0 = time.perf_counter()
 
-    carregados: List[str] = []
-    conn_ps: Optional[http.client.HTTPConnection] = None
+    gw_ps_own: Optional[OllamaAdapter] = None
+    gw_ps: Any = llm_gateway
+    if gw_ps is None:
+        gw_ps_own = OllamaAdapter(
+            endpoint_url=f"http://{host}:{porta}",
+            timeout_segundos=max(2.0, float(timeout_s)),
+            keep_alive=str(keep_alive or "15m"),
+            max_tentativas=1,
+            usar_urllib=True,
+            auditoria_interna=False,
+        )
+        gw_ps = gw_ps_own
     try:
-        conn_ps = http.client.HTTPConnection(host, porta, timeout=2.0)
-        conn_ps.request("GET", "/api/ps", headers={"Accept": "application/json", "Connection": "close"})
-        resp_ps = conn_ps.getresponse()
-        raw_ps = resp_ps.read(65536).decode("utf-8", errors="replace")
-        if resp_ps.status != 200:
-            return {
-                "online": False,
-                "disparado": False,
-                "assincrono": bool(assincrono),
-                "ja_carregados": [],
-                "modelos_alvo": [],
-                "aquecidos": [],
-                "erros": [f"HTTP {resp_ps.status} em /api/ps"],
-                "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
-        dados_ps = json.loads(raw_ps) if raw_ps else {}
-        for item in (dados_ps.get("models") or []):
-            if isinstance(item, Mapping) and str(item.get("name") or "").strip():
-                carregados.append(str(item["name"]).strip())
-    except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_ps:
-        logger.debug("[PREWARM-OLLAMA] Ollama indisponível em %s:%d: %s", host, porta, exc_ps)
+        online_ps, carregados, erro_ps = gw_ps.listar_modelos_carregados(timeout_s=2.0)
+    finally:
+        if gw_ps_own is not None:
+            gw_ps_own.fechar()
+
+    if not online_ps:
         return {
             "online": False,
             "disparado": False,
@@ -3802,15 +3753,9 @@ def preaquecer_modelos_ollama(
             "ja_carregados": [],
             "modelos_alvo": [],
             "aquecidos": [],
-            "erros": [str(exc_ps)],
+            "erros": [str(erro_ps or "Ollama indisponível em /api/ps")],
             "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
-    finally:
-        if conn_ps is not None:
-            try:
-                conn_ps.close()
-            except OSError as exc_c:
-                logger.debug("[PREWARM-OLLAMA] Fechamento /api/ps ignorado: %s", exc_c)
 
     if modelos is None:
         mod_leve, _ = selecionar_modelo_leve_ollama(host, porta, consultar_api_ps=False, timeout_s=2.0)
@@ -3839,48 +3784,45 @@ def preaquecer_modelos_ollama(
     def _aquecer_lista(lista_mods: Sequence[str]) -> Tuple[List[str], List[str]]:
         aquecidos_l: List[str] = []
         erros_l: List[str] = []
-        for mod_m in lista_mods:
-            chave = (host, porta, _normalizar_nome_modelo_ollama(mod_m))
-            with _LOCK_PREWARM_OLLAMA:
-                if chave in _PREWARM_EM_CURSO:
-                    continue
-                _PREWARM_EM_CURSO.add(chave)
-            conn_w: Optional[http.client.HTTPConnection] = None
-            try:
-                corpo = json.dumps(
-                    {
-                        "model": mod_m,
-                        "stream": False,
-                        "keep_alive": str(keep_alive or "15m"),
-                        "messages": [{"role": "user", "content": "ok"}],
-                        "options": {"num_predict": 1, "temperature": 0.0},
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                conn_w = http.client.HTTPConnection(host, porta, timeout=float(timeout_s))
-                conn_w.request(
-                    "POST",
-                    "/api/chat",
-                    body=corpo,
-                    headers={"Content-Type": "application/json", "Connection": "close"},
-                )
-                resp_w = conn_w.getresponse()
-                resp_w.read(16384)
-                if resp_w.status == 200:
-                    aquecidos_l.append(mod_m)
-                else:
-                    erros_l.append(f"{mod_m}: HTTP {resp_w.status}")
-            except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_w:
-                logger.debug("[PREWARM-OLLAMA] Falha ao aquecer %s: %s", mod_m, exc_w)
-                erros_l.append(f"{mod_m}: {exc_w}")
-            finally:
-                if conn_w is not None:
-                    try:
-                        conn_w.close()
-                    except OSError as exc_cw:
-                        logger.debug("[PREWARM-OLLAMA] Fechamento warmup ignorado: %s", exc_cw)
+        gw_w_own: Optional[OllamaAdapter] = None
+        gw_w: Any = llm_gateway
+        if gw_w is None:
+            gw_w_own = OllamaAdapter(
+                endpoint_url=f"http://{host}:{porta}",
+                timeout_segundos=max(2.0, float(timeout_s)),
+                keep_alive=str(keep_alive or "15m"),
+                max_tentativas=1,
+                usar_urllib=True,
+                auditoria_interna=False,
+            )
+            gw_w = gw_w_own
+        try:
+            for mod_m in lista_mods:
+                chave = (host, porta, _normalizar_nome_modelo_ollama(mod_m))
                 with _LOCK_PREWARM_OLLAMA:
-                    _PREWARM_EM_CURSO.discard(chave)
+                    if chave in _PREWARM_EM_CURSO:
+                        continue
+                    _PREWARM_EM_CURSO.add(chave)
+                try:
+                    res_w = gw_w.preaquecer_modelo(
+                        modelo_override=mod_m,
+                        keep_alive=str(keep_alive or "15m"),
+                        timeout_s=float(timeout_s),
+                        deadline=deadline,
+                    )
+                    if res_w.get("ok"):
+                        aquecidos_l.append(mod_m)
+                    else:
+                        erros_l.append(f"{mod_m}: {res_w.get('erro') or 'falha warmup'}")
+                except Exception as exc_w:
+                    logger.debug("[PREWARM-OLLAMA] Falha ao aquecer %s: %s", mod_m, exc_w)
+                    erros_l.append(f"{mod_m}: {exc_w}")
+                finally:
+                    with _LOCK_PREWARM_OLLAMA:
+                        _PREWARM_EM_CURSO.discard(chave)
+        finally:
+            if gw_w_own is not None:
+                gw_w_own.fechar()
         return aquecidos_l, erros_l
 
     if assincrono:
@@ -4390,6 +4332,7 @@ class SintetizadorSondasOllama:
         self,
         llm_adapter: Optional[Any] = None,
         *,
+        llm_gateway: Optional[LLMGateway] = None,
         ollama_host: str = "127.0.0.1",
         ollama_porta: int = 11434,
         modelo: str = "qwen2.5-coder:3b",
@@ -4404,6 +4347,9 @@ class SintetizadorSondasOllama:
         timeout_s: Optional[float] = None,
     ) -> None:
         self.llm_adapter = llm_adapter
+        self.llm_gateway: Optional[LLMGateway] = llm_gateway if llm_gateway is not None else (
+            llm_adapter if isinstance(llm_adapter, LLMGateway) else None
+        )
         self.ollama_host = str(ollama_host or "127.0.0.1").strip()
         self.ollama_porta = int(ollama_porta or 11434)
         self.modelo_fallback = str(modelo_fallback or "qwen2.5-coder:3b").strip()
@@ -4491,78 +4437,64 @@ class SintetizadorSondasOllama:
         *,
         temperature: float = 0.1,
         num_predict: int = 450,
+        deadline: Optional[DeadlineContext] = None,
     ) -> Optional[Dict[str, Any]]:
+        try:
+            from Core.ollama_adapter import OllamaAdapter
+        except ImportError:
+            from ollama_adapter import OllamaAdapter  # type: ignore
+
         self._ultimo_erro_ollama_direto = ""
         self.ultimo_format_schema_usado = False
         modelo_eff = self.resolver_modelo_efetivo()
         if isinstance(prompt_ou_mensagens, str):
-            msgs_env = [
-                {"role": "system", "content": self._SYSTEM_PROMPT_SINTESE},
-                {"role": "user", "content": prompt_ou_mensagens},
-            ]
+            msgs_user = [{"role": "user", "content": prompt_ou_mensagens}]
         else:
-            msgs_env = [{"role": "system", "content": self._SYSTEM_PROMPT_SINTESE}] + list(prompt_ou_mensagens)
+            msgs_user = [dict(m) for m in prompt_ou_mensagens]
         temp_eff = round(max(0.0, min(1.0, float(temperature))), 2)
         np_eff = max(120, min(1024, int(num_predict or 450)))
 
-        def _post_chat_sintese(fmt_spec: Any, to_s: float) -> Tuple[Optional[Dict[str, Any]], int, str]:
-            conn: Optional[http.client.HTTPConnection] = None
-            try:
-                payload = json.dumps(
-                    {
-                        "model": modelo_eff,
-                        "stream": False,
-                        "think": False,
-                        "format": fmt_spec,
-                        "keep_alive": self.keep_alive,
-                        "messages": msgs_env,
-                        "options": {"temperature": temp_eff, "num_predict": np_eff},
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                conn = http.client.HTTPConnection(self.ollama_host, self.ollama_porta, timeout=float(to_s))
-                conn.request("POST", "/api/chat", body=payload, headers={"Content-Type": "application/json", "Connection": "close"})
-                resp = conn.getresponse()
-                raw = resp.read(65536).decode("utf-8", errors="replace")
-                if resp.status != 200 or not raw:
-                    return None, int(resp.status), f"HTTP {resp.status}"
-                envelope = json.loads(raw)
-                conteudo = str((envelope.get("message") or {}).get("content") or "").strip()
-                if not conteudo:
-                    return None, 200, "resposta vazia do Ollama"
-                obj_p = json.loads(conteudo)
-                if not isinstance(obj_p, dict):
-                    return None, 200, "payload JSON nao e objeto"
-                return obj_p, 200, ""
-            except (TimeoutError, socket.timeout) as exc_to:
-                logger.debug("[SINTESE-SONDAS] Timeout ao consultar Ollama local (%s, %.2fs): %s", modelo_eff, float(to_s), exc_to)
-                return None, 0, f"timeout apos {float(to_s):.2f}s"
-            except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
-                logger.debug("[SINTESE-SONDAS] Falha ao consultar Ollama local (%s): %s", modelo_eff, exc)
-                return None, 0, str(exc) or type(exc).__name__
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except OSError as exc_c:
-                        logger.debug("[SINTESE-SONDAS] Fechamento de conexao Ollama ignorado: %s", exc_c)
+        gw_own: Optional[OllamaAdapter] = None
+        gw_eff: Any = self.llm_gateway
+        if gw_eff is None:
+            gw_own = OllamaAdapter(
+                endpoint_url=f"http://{self.ollama_host}:{self.ollama_porta}",
+                modelo=modelo_eff,
+                timeout_segundos=max(0.5, float(timeout_s)),
+                keep_alive=self.keep_alive,
+                max_tentativas=1,
+                usar_urllib=True,
+                auditoria_interna=False,
+            )
+            gw_eff = gw_own
 
-        t0_sint = time.monotonic()
-        obj, status_http, err_msg = _post_chat_sintese(self._SCHEMA_SINTESE_SONDAS, float(timeout_s))
-        if obj is not None:
-            self.ultimo_format_schema_usado = True
-            return obj
-
-        if status_http in (200, 400, 422, 500):
-            restante = max(0.5, float(timeout_s) - (time.monotonic() - t0_sint))
-            obj_fb, _, err_fb = _post_chat_sintese("json", restante)
-            if obj_fb is not None:
-                self.ultimo_format_schema_usado = False
-                return obj_fb
-            err_msg = err_fb or err_msg
-
-        self._ultimo_erro_ollama_direto = err_msg
-        return None
+        try:
+            resp = gw_eff.chamar_chat_schema(
+                self._SYSTEM_PROMPT_SINTESE,
+                msgs_user,
+                self._SCHEMA_SINTESE_SONDAS,
+                modelo_override=modelo_eff,
+                timeout_s=max(0.5, float(timeout_s)),
+                deadline=deadline,
+                num_predict_override=np_eff,
+                temperature=temp_eff,
+                think=False,
+                keep_alive_override=self.keep_alive,
+                tipo_auditoria="sintese_sondas_ollama",
+            )
+            self.ultimo_format_schema_usado = bool(resp.get("constrained_decoding_schema", False))
+            dados = resp.get("dados")
+            if isinstance(dados, dict):
+                return dados
+            self._ultimo_erro_ollama_direto = "payload JSON nao e objeto"
+            return None
+        except Exception as exc_gw:
+            logger.debug("[SINTESE-SONDAS] Falha via LLMGateway/OllamaAdapter (%s): %s", modelo_eff, exc_gw)
+            self._ultimo_erro_ollama_direto = str(exc_gw) or type(exc_gw).__name__
+            return None
+        finally:
+            if gw_own is not None:
+                gw_own.fechar()
 
     def _invocar_modelo(
         self,

@@ -569,6 +569,7 @@ class TestOODAAntiAlucinacaoEPersistencia(unittest.TestCase):
                     diretorio_sondas_host=dir_host,
                     ollama_endpoint=f"http://127.0.0.1:{srv_ol.porta}",
                     timeout_llm_s=30.0,
+                    motor_ooda="legado_planejador",
                     habilitar_sintetizador=False,
                 )
                 self.assertTrue(res_exec["escalada_operador"])

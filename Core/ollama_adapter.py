@@ -37,6 +37,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+try:
+    from Core.deadline_context import DeadlineContext
+except ImportError:
+    from deadline_context import DeadlineContext  # type: ignore
+
 logger = logging.getLogger("Hivemind.OllamaAdapter")
 
 try:
@@ -537,6 +542,7 @@ class OllamaAdapter(BaseLLMAdapter):
         options_extra: Optional[Dict[str, Any]] = None,
         modelo_override: Optional[str] = None,
         think_override: Optional[bool] = None,
+        keep_alive_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         modelo_eff = str(modelo_override or "").strip() or self.modelo
         payload: Dict[str, Any] = {
@@ -544,8 +550,9 @@ class OllamaAdapter(BaseLLMAdapter):
             "messages": [dict(m) for m in messages],
             "stream": bool(stream),
         }
-        if self.keep_alive:
-            payload["keep_alive"] = self.keep_alive
+        ka_eff = str(keep_alive_override).strip() if keep_alive_override is not None else self.keep_alive
+        if ka_eff:
+            payload["keep_alive"] = ka_eff
         desativar_think = self.desativar_thinking if think_override is None else (not bool(think_override))
         if desativar_think:
             payload["think"] = False
@@ -601,6 +608,123 @@ class OllamaAdapter(BaseLLMAdapter):
     def limpar_aborto_inferencia(self) -> None:
         """Limpa o sinal de aborto cooperativo para o próximo turno de inferência."""
         self._aborto_ativo.clear()
+
+    def solicitar_aborto(self) -> None:
+        """Alias do protocolo `LLMGateway` para ativação de aborto cooperativo."""
+        self.solicitar_aborto_inferencia()
+
+    def resetar_aborto(self) -> None:
+        """Alias do protocolo `LLMGateway` para limpar sinal de aborto cooperativo."""
+        self.limpar_aborto_inferencia()
+
+    def _get_json_ollama(self, caminho: str, *, timeout_s: float = 2.0) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+        """Executa GET JSON leve (`/api/ps` ou `/api/tags`) respeitando loopback e zero vazamento de socket."""
+        url = f"{self.endpoint_url}/{str(caminho).lstrip('/')}"
+        loopback = self._eh_loopback(url)
+        to = max(0.2, float(timeout_s))
+        try:
+            if TEM_REQUESTS and requests is not None and not self.usar_urllib:
+                with requests.Session() as sessao:
+                    if loopback:
+                        sessao.trust_env = False
+                    with sessao.get(url, timeout=to, headers={"Accept": "application/json"}) as resp:
+                        if resp.status_code != 200:
+                            return False, None, f"HTTP {resp.status_code} em {caminho}"
+                        dados = resp.json()
+                        return isinstance(dados, dict), (dados if isinstance(dados, dict) else None), None
+            req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                if loopback
+                else urllib.request.build_opener()
+            )
+            try:
+                with opener.open(req, timeout=to) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    if status != 200:
+                        return False, None, f"HTTP {status} em {caminho}"
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    dados = json.loads(raw) if raw else {}
+                    return isinstance(dados, dict), (dados if isinstance(dados, dict) else None), None
+            except urllib.error.HTTPError as exc:
+                try:
+                    return False, None, f"HTTP {getattr(exc, 'code', 500)} em {caminho}"
+                finally:
+                    if hasattr(exc, "close"):
+                        exc.close()
+        except Exception as exc:
+            return False, None, f"{type(exc).__name__}: {exc}"
+
+    def listar_modelos_carregados(self, *, timeout_s: float = 2.0) -> Tuple[bool, List[str], Optional[str]]:
+        """Consulta `GET /api/ps` retornando `(online, nomes_carregados, erro)`."""
+        ok, dados, erro = self._get_json_ollama("/api/ps", timeout_s=timeout_s)
+        if not ok or not isinstance(dados, dict):
+            return False, [], erro or "Resposta inválida em /api/ps"
+        nomes: List[str] = []
+        for item in (dados.get("models") or []):
+            if isinstance(item, Mapping):
+                nm = str(item.get("name") or item.get("model") or "").strip()
+                if nm and nm not in nomes:
+                    nomes.append(nm)
+        return True, nomes, None
+
+    def listar_modelos_instalados(self, *, timeout_s: float = 2.0) -> Tuple[bool, List[str], Optional[str]]:
+        """Consulta `GET /api/tags` retornando `(online, nomes_instalados, erro)`."""
+        ok, dados, erro = self._get_json_ollama("/api/tags", timeout_s=timeout_s)
+        if not ok or not isinstance(dados, dict):
+            return False, [], erro or "Resposta inválida em /api/tags"
+        nomes: List[str] = []
+        for item in (dados.get("models") or []):
+            if isinstance(item, Mapping):
+                nm = str(item.get("name") or item.get("model") or "").strip()
+                if nm and nm not in nomes:
+                    nomes.append(nm)
+        return True, nomes, None
+
+    def preaquecer_modelo(
+        self,
+        *,
+        modelo_override: Optional[str] = None,
+        keep_alive: str = "15m",
+        timeout_s: float = 45.0,
+        deadline: Optional[DeadlineContext] = None,
+    ) -> Dict[str, Any]:
+        """Pré-aquece o modelo via `POST /api/chat` (`num_predict=1`) sob `OllamaAdapter` sem afetar CB."""
+        t0 = time.perf_counter()
+        mod_eff = str(modelo_override or "").strip() or self.modelo
+        to_eff = (
+            deadline.timeout_efetivo_s(timeout_s, piso_s=0.5)
+            if deadline is not None
+            else max(0.5, float(timeout_s))
+        )
+        if to_eff <= 0.0:
+            return {
+                "ok": False,
+                "modelo": mod_eff,
+                "erro": "DEADLINE_EXPIRADO_OU_CANCELADO",
+                "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        payload = {
+            "model": mod_eff,
+            "stream": False,
+            "keep_alive": str(keep_alive or self.keep_alive or "15m"),
+            "messages": [{"role": "user", "content": "ok"}],
+            "options": {"num_predict": 1, "temperature": 0.0},
+        }
+        dados, _, lat_ms, erro, _ = self._executar_requisicao_unica_threaded(
+            payload,
+            to_eff,
+            registrar_metricas=False,
+            deadline=deadline,
+        )
+        ok = (erro is None) and (dados is not None)
+        return {
+            "ok": ok,
+            "modelo": mod_eff,
+            "erro": str(erro or ""),
+            "latencia_ms": int(lat_ms),
+            "duracao_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
 
     def aborto_inferencia_ativo(self) -> bool:
         """Indica se há um aborto cooperativo armado no adaptador."""
@@ -1277,13 +1401,17 @@ class OllamaAdapter(BaseLLMAdapter):
         timeout: float,
         callback_progresso: Optional[Callable[[float, int], None]] = None,
         registrar_metricas: bool = True,
+        deadline: Optional[DeadlineContext] = None,
+        api_path: str = "/api/chat",
     ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool]:
-        """Executa 1 tentativa POST /api/chat usando pool thread-local e watchdog de stream NDJSON."""
+        """Executa 1 tentativa POST no Ollama usando pool thread-local e watchdog de stream NDJSON."""
         dados, tokens, latencia, erro, retentavel, _ = self._executar_requisicao_unica_detalhada(
             payload,
             timeout,
             callback_progresso=callback_progresso,
             registrar_metricas=registrar_metricas,
+            deadline=deadline,
+            api_path=api_path,
         )
         return dados, tokens, latencia, erro, retentavel
 
@@ -1293,17 +1421,34 @@ class OllamaAdapter(BaseLLMAdapter):
         timeout: float,
         callback_progresso: Optional[Callable[[float, int], None]] = None,
         registrar_metricas: bool = True,
+        deadline: Optional[DeadlineContext] = None,
+        api_path: str = "/api/chat",
     ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool, bool]:
         """
-        Executa 1 tentativa POST /api/chat retornando `(dados, tokens, latencia_ms, erro, retentavel, contar_cb)`.
-        Separa política anti-retry de stream (stall/timeout não repete cegamente) da contabilidade
-        do Circuit Breaker (stalls/timeouts de servidor contam no CB; apenas 4xx != 429 fica fora do CB).
+        Executa 1 tentativa POST (`/api/chat` ou `/api/generate`) retornando
+        `(dados, tokens, latencia_ms, erro, retentavel, contar_cb)`.
+        Respeita cancelamento cooperativo tanto via `_aborto_ativo` quanto via `deadline.cancel_event`.
         """
-        if self._aborto_ativo.is_set():
+        def _cancelado_agora() -> bool:
+            return self._aborto_ativo.is_set() or (deadline is not None and deadline.cancelado())
+
+        if _cancelado_agora():
             return None, 0, 1, "ABORTADO_PELO_OPERADOR", False, False
+        if deadline is not None and deadline.expirado():
+            return None, 0, 1, f"Deadline expirado antes da chamada Ollama ({deadline.origem})", False, False
+
+        timeout_eff = (
+            deadline.timeout_efetivo_s(timeout, piso_s=0.1)
+            if deadline is not None
+            else max(0.1, float(timeout))
+        )
+        if timeout_eff <= 0.0:
+            mot_zero = "ABORTADO_PELO_OPERADOR" if _cancelado_agora() else "Deadline expirado na chamada Ollama"
+            return None, 0, 1, mot_zero, False, False
 
         resultado_q: queue.Queue = queue.Queue()
-        url = f"{self.endpoint_url}/api/chat"
+        caminho_norm = "/" + str(api_path or "/api/chat").lstrip("/")
+        url = f"{self.endpoint_url}{caminho_norm}"
         loopback = self._eh_loopback(url)
         eh_stream = bool(payload.get("stream"))
         timed_out_evt = threading.Event()
@@ -1312,12 +1457,12 @@ class OllamaAdapter(BaseLLMAdapter):
         modo_watchdog = bool(
             eh_stream
             and (
-                float(timeout) >= 10.0
+                float(timeout_eff) >= 10.0
                 or self.timeout_prefill_s is not None
                 or self.timeout_stream_total_max_s is not None
             )
         )
-        inatividade_s = float(timeout)
+        inatividade_s = float(timeout_eff)
         prefill_s = (
             float(self.timeout_prefill_s)
             if self.timeout_prefill_s is not None
@@ -1328,10 +1473,14 @@ class OllamaAdapter(BaseLLMAdapter):
             if self.timeout_stream_total_max_s is not None
             else (max(inatividade_s * 8.0, 900.0) if modo_watchdog else inatividade_s)
         )
+        if deadline is not None:
+            rest_dl = max(0.1, deadline.restante_s(respeitar_cancelamento=False))
+            total_max_s = min(total_max_s, rest_dl)
+            prefill_s = min(prefill_s, rest_dl)
         timeout_http_requests: Any = (
-            (min(inatividade_s, 15.0), min(prefill_s, total_max_s)) if modo_watchdog else timeout
+            (min(inatividade_s, 15.0), min(prefill_s, total_max_s)) if modo_watchdog else timeout_eff
         )
-        timeout_http_urllib: float = min(prefill_s, total_max_s) if modo_watchdog else timeout
+        timeout_http_urllib: float = min(prefill_s, total_max_s) if modo_watchdog else timeout_eff
 
         stream_lock = threading.Lock()
         t_inicio_mono = time.monotonic()
@@ -1508,9 +1657,15 @@ class OllamaAdapter(BaseLLMAdapter):
                         finally:
                             if hasattr(exc, "close"):
                                 exc.close()
+            except (TimeoutError, socket.timeout) as exc_to:
+                t_total = int((time.perf_counter() - t0) * 1000)
+                resultado_q.put((None, t_total, f"Timeout na chamada Ollama após {timeout_eff:.2f}s: {exc_to}", True))
             except Exception as exc:
                 t_total = int((time.perf_counter() - t0) * 1000)
-                resultado_q.put((None, t_total, str(exc), True))
+                msg_ex = str(exc)
+                if "timed out" in msg_ex.lower() and "timeout" not in msg_ex.lower():
+                    msg_ex = f"Timeout na chamada Ollama após {timeout_eff:.2f}s: {msg_ex}"
+                resultado_q.put((None, t_total, msg_ex, True))
             finally:
                 if eh_stream:
                     self._atualizar_progresso_ativo(None)
@@ -1522,13 +1677,15 @@ class OllamaAdapter(BaseLLMAdapter):
         motivo_timeout: Optional[str] = None
         if modo_watchdog:
             while not concluido_evt.is_set():
-                if self._aborto_ativo.is_set():
+                if _cancelado_agora():
                     break
                 agora_w = time.monotonic()
                 with stream_lock:
                     primeiro_chunk = bool(estado_stream["primeiro_chunk"])
                     ultimo_evento = float(estado_stream["ultimo_evento"])
                 restante_total = (t_inicio_mono + total_max_s) - agora_w
+                if deadline is not None:
+                    restante_total = min(restante_total, deadline.expires_at - agora_w)
                 limite_fase = (
                     (ultimo_evento + inatividade_s)
                     if primeiro_chunk
@@ -1557,9 +1714,11 @@ class OllamaAdapter(BaseLLMAdapter):
                 )
                 concluido_evt.wait(timeout=max(0.005, passo_wait))
         else:
-            deadline_nw = t_inicio_mono + float(timeout) + 1.0
+            deadline_nw = t_inicio_mono + float(timeout_eff) + 1.0
+            if deadline is not None:
+                deadline_nw = min(deadline_nw, deadline.expires_at + 0.05)
             while not concluido_evt.is_set():
-                if self._aborto_ativo.is_set():
+                if _cancelado_agora():
                     break
                 rest_nw = deadline_nw - time.monotonic()
                 if rest_nw <= 0.0:
@@ -1567,7 +1726,7 @@ class OllamaAdapter(BaseLLMAdapter):
                     break
                 concluido_evt.wait(timeout=min(0.15, max(0.005, rest_nw)))
 
-        if self._aborto_ativo.is_set():
+        if _cancelado_agora():
             timed_out_evt.set()
             with stream_lock:
                 resp_ativa = estado_stream["resp"]
@@ -1595,7 +1754,7 @@ class OllamaAdapter(BaseLLMAdapter):
 
         t.join(timeout=0.5)
 
-        if self._aborto_ativo.is_set():
+        if _cancelado_agora():
             decorrido_ms = int((time.monotonic() - t_inicio_mono) * 1000)
             return None, 0, max(1, decorrido_ms), "ABORTADO_PELO_OPERADOR", False, False
 
@@ -1630,6 +1789,8 @@ class OllamaAdapter(BaseLLMAdapter):
         timeout: float,
         tentativas: int,
         callback_progresso: Optional[Callable[[float, int], None]] = None,
+        deadline: Optional[DeadlineContext] = None,
+        api_path: str = "/api/chat",
     ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool, bool]:
         ultimo_resultado: Tuple[Optional[Dict[str, Any]], int, int, Optional[str], bool, bool] = (
             None,
@@ -1642,15 +1803,21 @@ class OllamaAdapter(BaseLLMAdapter):
         eh_stream = bool(payload.get("stream"))
         total = max(1, tentativas)
         for idx in range(1, total + 1):
-            if self._aborto_ativo.is_set():
+            if self._aborto_ativo.is_set() or (deadline is not None and deadline.cancelado()):
                 return None, 0, 1, "ABORTADO_PELO_OPERADOR", False, False
+            if deadline is not None and deadline.expirado():
+                return None, 0, 1, f"Deadline expirado antes da tentativa {idx} ({deadline.origem})", False, False
             dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_requisicao_unica_detalhada(
-                payload, timeout, callback_progresso=callback_progresso
+                payload,
+                timeout,
+                callback_progresso=callback_progresso,
+                deadline=deadline,
+                api_path=api_path,
             )
             ultimo_resultado = (dados, tokens, latencia, erro, retentavel, contar_cb)
             if not erro and dados is not None:
                 return ultimo_resultado
-            if self._aborto_ativo.is_set() or erro == "ABORTADO_PELO_OPERADOR":
+            if self._aborto_ativo.is_set() or (deadline is not None and deadline.cancelado()) or erro == "ABORTADO_PELO_OPERADOR":
                 return ultimo_resultado
             if not retentavel:
                 return ultimo_resultado
@@ -1659,7 +1826,11 @@ class OllamaAdapter(BaseLLMAdapter):
             ) and ("timeout" in erro.lower() or "timed out" in erro.lower()):
                 return ultimo_resultado
             if idx < total:
-                time.sleep(min(0.05 * idx, 0.2))
+                if deadline is not None:
+                    if deadline.aguardar(min(0.05 * idx, 0.2)):
+                        break
+                else:
+                    time.sleep(min(0.05 * idx, 0.2))
         return ultimo_resultado
 
     def _executar_requisicao_threaded(
@@ -1668,9 +1839,11 @@ class OllamaAdapter(BaseLLMAdapter):
         timeout: float,
         callback_progresso: Optional[Callable[[float, int], None]] = None,
         tentativas_override: Optional[int] = None,
+        deadline: Optional[DeadlineContext] = None,
+        api_path: str = "/api/chat",
     ) -> Tuple[Optional[Dict[str, Any]], int, int, Optional[str]]:
         """
-        Executa POST /api/chat protegido por Circuit Breaker e política anti-retry para 4xx.
+        Executa POST no Ollama protegido por Circuit Breaker, `DeadlineContext` e política anti-retry para 4xx.
         """
         max_tent_eff = (
             max(1, int(tentativas_override))
@@ -1692,14 +1865,24 @@ class OllamaAdapter(BaseLLMAdapter):
                     sondagem_agora = self._cb_estado == EstadoCircuitBreaker.SEMI_ABERTO
                 tentativas = 1 if sondagem_agora else max_tent_eff
                 dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_tentativas(
-                    payload, timeout, tentativas, callback_progresso=callback_progresso
+                    payload,
+                    timeout,
+                    tentativas,
+                    callback_progresso=callback_progresso,
+                    deadline=deadline,
+                    api_path=api_path,
                 )
                 sucesso = (erro is None) and (dados is not None)
                 self._registrar_resultado_cb(sucesso, erro, retentavel, contar_falha_cb=contar_cb)
                 return dados, tokens, latencia, erro
 
         dados, tokens, latencia, erro, retentavel, contar_cb = self._executar_tentativas(
-            payload, timeout, max_tent_eff, callback_progresso=callback_progresso
+            payload,
+            timeout,
+            max_tent_eff,
+            callback_progresso=callback_progresso,
+            deadline=deadline,
+            api_path=api_path,
         )
         sucesso = (erro is None) and (dados is not None)
         self._registrar_resultado_cb(sucesso, erro, retentavel, contar_falha_cb=contar_cb)
@@ -1966,6 +2149,7 @@ class OllamaAdapter(BaseLLMAdapter):
         callback_progresso: Optional[Callable[[float, int], None]] = None,
         num_predict_override: Optional[int] = None,
         temperature_override: Optional[float] = None,
+        deadline: Optional[DeadlineContext] = None,
     ) -> Dict[str, Any]:
         """
         Invoca `POST /api/chat` com `format='json'`, `temperature=0.1` e
@@ -1974,7 +2158,10 @@ class OllamaAdapter(BaseLLMAdapter):
         informado. Realiza no máximo 1 tentativa de reparo em JSON malformado;
         falha explicitamente com `RuntimeError` em erro HTTP/CB/parse (zero fallback simbólico).
         """
-        to = self.timeout_segundos if timeout_s is None else max(0.2, float(timeout_s))
+        to_base = self.timeout_segundos if timeout_s is None else max(0.2, float(timeout_s))
+        to = deadline.timeout_efetivo_s(to_base, piso_s=0.2) if deadline is not None else to_base
+        if to <= 0.0:
+            raise RuntimeError("Deadline expirado ou operação cancelada antes de planejar_passo_cognitivo.")
         msgs_norm: List[Dict[str, str]] = [{"role": "system", "content": str(system_prompt)}]
         for m in mensagens:
             role = str(m.get("role", "user")).strip() or "user"
@@ -2020,7 +2207,7 @@ class OllamaAdapter(BaseLLMAdapter):
                 options_extra=opts_extra,
             )
             dados, tokens, latencia, erro = self._executar_requisicao_threaded(
-                payload, to, callback_progresso=callback_progresso
+                payload, to, callback_progresso=callback_progresso, deadline=deadline
             )
             if erro or not dados:
                 erro_str = str(erro or "Resposta HTTP vazia do Ollama")
@@ -2049,10 +2236,13 @@ class OllamaAdapter(BaseLLMAdapter):
         *,
         modelo_override: Optional[str] = None,
         timeout_s: Optional[float] = None,
+        deadline: Optional[DeadlineContext] = None,
         num_ctx_override: Optional[int] = None,
         num_predict_override: Optional[int] = None,
         temperature: float = 0.0,
         think: bool = False,
+        keep_alive_override: Optional[str] = None,
+        fallback_generate: bool = False,
         tipo_auditoria: str = "hierarquia_cognitiva",
         callback_progresso: Optional[Callable[[float, int], None]] = None,
     ) -> Dict[str, Any]:
@@ -2060,11 +2250,16 @@ class OllamaAdapter(BaseLLMAdapter):
         Invoca `POST /api/chat` com Constrained Decoding nativo via JSON Schema no campo
         `format` (JSONSchemaBench — Geng et al., 2025), `temperature=0.0` padrão e `think=False`.
 
-        Em caso de servidor Ollama antigo que retorne HTTP 400 ao objeto schema, degrada
-        explicitamente para `format="json"` mantendo validação estrita posterior. Falha de
-        forma explícita (`RuntimeError`) quando o Ollama está indisponível ou retorna JSON inválido.
+        Em caso de servidor Ollama antigo que retorne HTTP 400/422/500 ao objeto schema, degrada
+        explicitamente para `format="json"` mantendo validação estrita posterior. Se
+        `fallback_generate=True` e `/api/chat` responder 404/405, tenta `POST /api/generate`.
+        Respeita `DeadlineContext` e cancelamento cooperativo.
         """
-        to = self.timeout_segundos if timeout_s is None else max(0.5, float(timeout_s))
+        if deadline is not None and deadline.encerrado():
+            mot_enc = "ABORTADO_PELO_OPERADOR" if deadline.cancelado() else f"Deadline expirado ({deadline.origem})"
+            raise RuntimeError(f"Falha HTTP/CB em chamar_chat_schema ({self.endpoint_url}): {mot_enc}")
+        to_base = self.timeout_segundos if timeout_s is None else max(0.5, float(timeout_s))
+        to = deadline.timeout_efetivo_s(to_base, piso_s=0.2) if deadline is not None else to_base
         modelo_eff = str(modelo_override or "").strip() or self.modelo
         msgs_norm: List[Dict[str, str]] = [{"role": "system", "content": str(system_prompt)}]
         for m in mensagens:
@@ -2089,10 +2284,11 @@ class OllamaAdapter(BaseLLMAdapter):
             opts_extra["num_predict"] = int(num_predict_override)
 
         usar_stream = callback_progresso is not None
-        usou_schema = True
-        fmt_ativo: Any = dict(json_schema)
+        eh_schema_dict = isinstance(json_schema, Mapping) and bool(json_schema)
+        usou_schema = eh_schema_dict
+        fmt_ativo: Any = dict(json_schema) if eh_schema_dict else "json"
         ultimo_raw = ""
-        prazo_chamada = time.monotonic() + to
+        prazo_chamada = min(time.monotonic() + to, deadline.expires_at) if deadline is not None else (time.monotonic() + to)
         tent_http = 1 if to >= 15.0 else None
 
         load_ms_acum = 0.0
@@ -2105,11 +2301,19 @@ class OllamaAdapter(BaseLLMAdapter):
         latencia_acum = 0
 
         chaves_obrigatorias = tuple(
-            str(k) for k in (json_schema.get("required") or ()) if str(k).strip()
+            str(k) for k in ((json_schema.get("required") or ()) if isinstance(json_schema, Mapping) else ())
+            if str(k).strip()
         )
+        re_http_schema_rej = re.compile(r"HTTP(?:\s+Status)?\s+(?:400|422|500)\b", re.IGNORECASE)
+        re_http_chat_nao_suportado = re.compile(r"HTTP(?:\s+Status)?\s+(?:404|405)\b", re.IGNORECASE)
 
         for tentativa_parse in range(2):
-            restante_tent = max(1.0, prazo_chamada - time.monotonic())
+            if deadline is not None and deadline.encerrado():
+                mot_dl = "ABORTADO_PELO_OPERADOR" if deadline.cancelado() else f"Deadline expirado ({deadline.origem})"
+                raise RuntimeError(
+                    f"Falha HTTP/CB em chamar_chat_schema ({self.endpoint_url}, modelo={modelo_eff}): {mot_dl}"
+                )
+            restante_tent = max(0.3, prazo_chamada - time.monotonic())
             msgs_envio = list(msgs_norm)
             opts_tent = dict(opts_extra)
             if tentativa_parse == 1:
@@ -2133,18 +2337,20 @@ class OllamaAdapter(BaseLLMAdapter):
                 options_extra=opts_tent,
                 modelo_override=modelo_eff,
                 think_override=bool(think),
+                keep_alive_override=keep_alive_override,
             )
             dados, tokens, latencia, erro = self._executar_requisicao_threaded(
                 payload,
                 restante_tent,
                 callback_progresso=callback_progresso,
                 tentativas_override=tent_http,
+                deadline=deadline,
             )
-            # Fallback controlado apenas se o endpoint rejeitou objeto JSON Schema com HTTP 400
-            if (erro or not dados) and usou_schema and erro and "HTTP 400" in str(erro):
+            # Fallback controlado quando o endpoint rejeita objeto JSON Schema com HTTP 400/422/500
+            if (erro or not dados) and usou_schema and erro and re_http_schema_rej.search(str(erro)):
                 usou_schema = False
                 fmt_ativo = "json"
-                restante_fb = max(1.0, prazo_chamada - time.monotonic())
+                restante_fb = max(0.3, prazo_chamada - time.monotonic())
                 payload_fb = self._construir_payload_chat(
                     messages=msgs_envio,
                     stream=usar_stream,
@@ -2152,12 +2358,43 @@ class OllamaAdapter(BaseLLMAdapter):
                     options_extra=opts_tent,
                     modelo_override=modelo_eff,
                     think_override=bool(think),
+                    keep_alive_override=keep_alive_override,
                 )
                 dados, tokens, latencia, erro = self._executar_requisicao_threaded(
                     payload_fb,
                     restante_fb,
                     callback_progresso=callback_progresso,
                     tentativas_override=tent_http,
+                    deadline=deadline,
+                )
+
+            # Fallback controlado para /api/generate apenas quando habilitado e /api/chat responder 404/405
+            usou_generate = False
+            if (erro or not dados) and fallback_generate and erro and re_http_chat_nao_suportado.search(str(erro)):
+                usou_schema = False
+                usou_generate = True
+                restante_gen = max(0.3, prazo_chamada - time.monotonic())
+                prompt_usr = "\n\n".join(
+                    str(m.get("content") or "") for m in msgs_envio[1:] if str(m.get("content") or "").strip()
+                )
+                payload_gen: Dict[str, Any] = {
+                    "model": modelo_eff,
+                    "stream": False,
+                    "format": "json",
+                    "system": str(system_prompt),
+                    "prompt": prompt_usr,
+                    "options": opts_tent,
+                }
+                ka_gen = str(keep_alive_override).strip() if keep_alive_override is not None else self.keep_alive
+                if ka_gen:
+                    payload_gen["keep_alive"] = ka_gen
+                dados, tokens, latencia, erro = self._executar_requisicao_threaded(
+                    payload_gen,
+                    restante_gen,
+                    callback_progresso=None,
+                    tentativas_override=1,
+                    deadline=deadline,
+                    api_path="/api/generate",
                 )
 
             if erro or not dados:
@@ -2177,7 +2414,11 @@ class OllamaAdapter(BaseLLMAdapter):
             tokens_acum += int(tokens or 0)
             latencia_acum += int(latencia or 0)
 
-            conteudo_raw = str(dados.get("message", {}).get("content", "") or "").strip()
+            conteudo_raw = (
+                str(dados.get("response", "") or "").strip()
+                if usou_generate
+                else str(dados.get("message", {}).get("content", "") or "").strip()
+            )
             ultimo_raw = conteudo_raw
             parsed: Optional[Dict[str, Any]] = None
             try:
@@ -2235,6 +2476,41 @@ class OllamaAdapter(BaseLLMAdapter):
         self._auditar_em_sqlite(tipo_auditoria, ctx_hash, ultimo_raw[:4096], -1.0, 0, 0)
         raise RuntimeError(
             f"JSON estruturado inválido retornado por '{modelo_eff}' após 1 tentativa de reparo: {ultimo_raw[:200]!r}"
+        )
+
+    def chamar_chat_json(
+        self,
+        system_prompt: str,
+        mensagens: Sequence[Dict[str, str]],
+        *,
+        modelo_override: Optional[str] = None,
+        timeout_s: Optional[float] = None,
+        deadline: Optional[DeadlineContext] = None,
+        num_ctx_override: Optional[int] = None,
+        num_predict_override: Optional[int] = None,
+        temperature: float = 0.1,
+        think: bool = False,
+        keep_alive_override: Optional[str] = None,
+        fallback_generate: bool = False,
+        tipo_auditoria: str = "json_estruturado",
+        callback_progresso: Optional[Callable[[float, int], None]] = None,
+    ) -> Dict[str, Any]:
+        """Invoca `POST /api/chat` com `format='json'` sob `LLMGateway`, Circuit Breaker e `DeadlineContext`."""
+        return self.chamar_chat_schema(
+            system_prompt=system_prompt,
+            mensagens=mensagens,
+            json_schema={},
+            modelo_override=modelo_override,
+            timeout_s=timeout_s,
+            deadline=deadline,
+            num_ctx_override=num_ctx_override,
+            num_predict_override=num_predict_override,
+            temperature=temperature,
+            think=think,
+            keep_alive_override=keep_alive_override,
+            fallback_generate=fallback_generate,
+            tipo_auditoria=tipo_auditoria,
+            callback_progresso=callback_progresso,
         )
 
     def responder_consulta_natural(

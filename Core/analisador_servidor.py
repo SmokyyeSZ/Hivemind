@@ -5846,35 +5846,13 @@ class CorrelatorExternoInterno:
         )
 
 
-_RE_CURL_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
-_RE_CURL_BEARER = re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"']+")
-_RE_CURL_COOKIE_HDR = re.compile(r"(?i)((?:Cookie|Set-Cookie)\s*:\s*)([^\"'\r\n]+)")
-_RE_CURL_SECRET_KV = re.compile(
-    r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?id)\"?\s*[:=]\s*\"?)([^\"',\s&}\]]{3,})"
-)
-_RE_CURL_EMAIL = re.compile(r"\b([A-Za-z0-9._%+-]{2})[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
-
-
 def sanitizar_comando_curl_opsec(cmd: str) -> str:
-    """Aplica redação OPSEC (Regra 4) sobre comandos `curl` reprodutíveis antes de persistir no dossiê."""
-    s = " ".join(str(cmd or "").split()).strip()
-    if not s:
-        return ""
-    s = _RE_CURL_JWT.sub("[JWT_REDIGIDO]", s)
-    s = _RE_CURL_BEARER.sub(r"\1[TOKEN_REDIGIDO]", s)
-
-    def _red_cookie(m: re.Match[str]) -> str:
-        pref = m.group(1)
-        corpo = m.group(2)
-        pares = [p.split("=", 1)[0].strip() for p in corpo.split(";") if "=" in p]
-        if pares:
-            return pref + "; ".join(f"{n}=[COOKIE_REDIGIDO]" for n in pares[:6])
-        return pref + "[COOKIE_REDIGIDO]"
-
-    s = _RE_CURL_COOKIE_HDR.sub(_red_cookie, s)
-    s = _RE_CURL_SECRET_KV.sub(r"\1[REDIGIDO]", s)
-    s = _RE_CURL_EMAIL.sub(r"\1***@\2", s)
-    return s
+    """Aplica redação OPSEC (Regra 4) sobre comandos `curl` reprodutíveis via `OpsecRedactor` canônico."""
+    try:
+        from Core.opsec_redactor import OPSEC_REDACTOR_WEB
+    except ImportError:
+        from opsec_redactor import OPSEC_REDACTOR_WEB  # type: ignore
+    return OPSEC_REDACTOR_WEB.redigir_comando_curl(cmd)
 
 
 def _classificar_ficha_redteam_prova(pv: Mapping[str, Any]) -> Tuple[str, int, str, str]:

@@ -37,6 +37,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -56,6 +57,7 @@ try:
         TIMEOUT_CHAMADA_TENENTE_MIN_S,
         TIMEOUT_CONSELHO_COMPLETO_PADRAO_S,
     )
+    from Core.deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S
     from Core.logger_operacional import (
         sanitizar_estrutura_operacional,
         sanitizar_texto_operacional,
@@ -87,6 +89,7 @@ except ImportError:
         TIMEOUT_CHAMADA_TENENTE_MIN_S,
         TIMEOUT_CONSELHO_COMPLETO_PADRAO_S,
     )
+    from deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S  # type: ignore
     from logger_operacional import (  # type: ignore
         sanitizar_estrutura_operacional,
         sanitizar_texto_operacional,
@@ -272,12 +275,17 @@ class MontadorContextoHierarquico:
         sinais_estigmergia: Sequence[Mapping[str, Any]],
         estudo_acionado: Optional[Mapping[str, Any]] = None,
     ) -> str:
-        # 1. Primazia (topo — alta atenção, ~260 chars)
-        env_s = json.dumps(sanitizar_estrutura_operacional(dict(envelope_resumo)), ensure_ascii=False)[:220]
+        # 1. Primazia estática (topo — alta atenção + KV-Cache prefix reuse entre turnos da mesma missão)
+        env_s = json.dumps(
+            sanitizar_estrutura_operacional(dict(envelope_resumo)),
+            ensure_ascii=False,
+            sort_keys=True,
+        )[:220]
+        portas_ord = sorted(int(p) for p in portas if not isinstance(p, bool))
         bloco_primazia = (
             "[1. PRIMAZIA — OBJETIVO & ENVELOPE]\n"
             f"Objetivo: {sanitizar_texto_operacional(objetivo)[:180]}\n"
-            f"Alvo: {sanitizar_texto_operacional(alvo) or '-'} | Portas: {list(portas)} | Postura: {postura} | Envelope: {env_s}"
+            f"Alvo: {sanitizar_texto_operacional(alvo) or '-'} | Portas: {portas_ord} | Postura: {postura} | Envelope: {env_s}"
         )
 
         # 2. Meio-Superior: memória reordenada em U (Liu et al., 2024, ~480 chars)
@@ -669,18 +677,32 @@ class MotherMindSoberana:
         destilar_estudo_llm: bool = False,
         forcar_conselho_completo: bool = False,
         timeout_total_s: Optional[float] = None,
+        deadline: Optional[DeadlineContext] = None,
     ) -> DecisaoMotherMind:
         """
         Executa o ciclo cognitivo completo Nível 0 -> Nível 1:
           Percepção -> Portão CRAG (+ Estudo Sob Demanda) -> Conselho dos 3 Tenentes
-          -> Arbitragem Soberana sob Constrained Decoding -> Telemetria/Estigmergia.
+          -> Arbitragem Soberana sob Constrained Decoding -> Reflexion Unificado -> Estigmergia.
         """
         t0 = time.monotonic()
-        orc_total = max(
-            TIMEOUT_CHAMADA_TENENTE_MIN_S,
-            float(timeout_total_s if timeout_total_s is not None else self.timeout_padrao_s),
-        )
-        prazo = t0 + orc_total
+        if deadline is not None:
+            ctx_dl = (
+                deadline.sub_deadline(max_timeout_s=float(timeout_total_s), origem="mothermind_deliberacao")
+                if timeout_total_s is not None
+                else deadline
+            )
+            prazo = ctx_dl.expires_at
+        else:
+            orc_total = max(
+                TIMEOUT_CHAMADA_TENENTE_MIN_S,
+                float(timeout_total_s if timeout_total_s is not None else self.timeout_padrao_s),
+            )
+            ctx_dl = DeadlineContext.criar(orc_total, origem="mothermind_deliberacao")
+            prazo = ctx_dl.expires_at
+
+        if ctx_dl.encerrado():
+            mot_enc = "ABORTADO_PELO_OPERADOR" if ctx_dl.cancelado() else f"Deadline expirado ({ctx_dl.origem})"
+            raise ErroConselhoLLMIndisponivel(f"MotherMind interrompida antes da percepção: {mot_enc}")
 
         # 1. Percepção: sincroniza sinais passivos da SentinelaVigilia -> consulta híbrida CoALA + Estigmergia ambiental
         if hasattr(self.memoria_coletiva, "sincronizar_estigmergia_vigilia"):
@@ -710,12 +732,20 @@ class MotherMindSoberana:
             consulta_mem.avaliacao_crag.estado == EstadoCRAG.INCORRECT or bool(servicos_ood)
         ):
             tema_est = " ".join(servicos_ood) if servicos_ood else objetivo
+            rest_est = max(1.0, ctx_dl.restante_s(respeitar_cancelamento=False))
+            sub_dl_est = ctx_dl.sub_deadline(
+                max_timeout_s=max(1.0, rest_est * 0.35),
+                origem="mothermind:estudo_crag",
+            )
             res_est = self.biblioteca_estudo.estudar_tema(
                 tema_est,
                 destilar_llm=bool(destilar_estudo_llm),
+                ollama_endpoint=self.ollama_adapter.endpoint_url,
                 modelo=self.modelo_tenentes,
                 dual_model=self.dual_model,
-                timeout_llm_s=max(TIMEOUT_CHAMADA_TENENTE_MIN_S, (prazo - time.monotonic()) * 0.35),
+                timeout_llm_s=max(1.0, sub_dl_est.restante_s(respeitar_cancelamento=False)),
+                llm_gateway=self.ollama_adapter,
+                deadline=sub_dl_est,
             )
             estudo_info = {
                 "tema": tema_est,
@@ -734,7 +764,7 @@ class MotherMindSoberana:
             memoria_negativa=memoria_negativa,
             forcar_completo=forcar_conselho_completo,
         )
-        orc_conselho = max(TIMEOUT_CHAMADA_TENENTE_MIN_S * len(tenentes_sel), prazo - time.monotonic())
+        orc_conselho = max(0.5, ctx_dl.restante_s(respeitar_cancelamento=False))
         res_conselho = self.conselho.deliberar(
             objetivo=objetivo,
             alvo=alvo,
@@ -748,6 +778,7 @@ class MotherMindSoberana:
             timeout_total_s=orc_conselho,
             prazo_global_monotonic=prazo,
             etapas_pos_conselho=1,
+            deadline=ctx_dl,
         )
 
         # 4. Arbitragem Soberana (Nível 0 — Anti-Lost-in-the-Middle + Constrained Decoding Dinâmico)
@@ -787,7 +818,7 @@ class MotherMindSoberana:
         )
 
         t_arb = time.monotonic()
-        timeout_arb = max(TIMEOUT_CHAMADA_TENENTE_MIN_S, prazo - time.monotonic())
+        timeout_arb = max(0.5, ctx_dl.restante_s(respeitar_cancelamento=False))
         try:
             resp_arb = self.ollama_adapter.chamar_chat_schema(
                 _SYSTEM_PROMPT_ARBITRAGEM_MOTHERMIND,
@@ -795,6 +826,7 @@ class MotherMindSoberana:
                 schema_arb_eff,
                 modelo_override=self.modelo_mothermind,
                 timeout_s=timeout_arb,
+                deadline=ctx_dl,
                 num_ctx_override=self.num_ctx_mothermind,
                 num_predict_override=768,
                 temperature=0.0,
@@ -816,10 +848,9 @@ class MotherMindSoberana:
         cached_tokens_arb = int(resp_arb.get("cached_tokens") or 0)
         eval_tokens_arb = int(resp_arb.get("eval_tokens") or 0)
 
-        # Calibração Onda 4 (Reflexion — Shinn et al., 2023):
-        # Distingue ausência de conhecimento (CRAG != CORRECT) de ausência inicial de evidências de campo
-        # (evidencias_atuais == {}). Se CRAG == CORRECT e Murphy aprovou plano(s) (policy=ALLOW e opsec=OK)
-        # mas o SLM ainda devolveu ESTUDAR_ANTES, faz no máximo 1 retry de Reflexion (nunca sobrescreve por if/else).
+        # Reflexion Unificado (Shinn et al., 2023 — no máximo 1 retry por turno):
+        # Caso A: conservadorismo ESTUDAR_ANTES sob CRAG==CORRECT + evidencias=={} + Murphy ALLOW/OK;
+        # Caso B: decisao==EXECUTAR com ação fora do envelope_mandato sem requer_escalacao_envelope=True.
         planos_aprovados_murphy: List[str] = []
         if res_conselho.parecer_murphy is not None and res_conselho.parecer_nythral is not None:
             ids_ny = {
@@ -837,18 +868,58 @@ class MotherMindSoberana:
                 ):
                     planos_aprovados_murphy.append(hid_m)
 
-        restante_refl = prazo - time.monotonic()
+        alvos_env_set = {
+            str(a).strip().lower()
+            for a in (envelope_res.get("alvos_autorizados") or envelope_res.get("alvos") or ())
+            if str(a).strip()
+        }
+        portas_env_set = {
+            int(p)
+            for p in (envelope_res.get("portas_autorizadas") or envelope_res.get("portas") or ())
+            if not isinstance(p, bool) and str(p).isdigit()
+        }
+        erros_env_arb: List[str] = []
+        if (
+            decisao_str == "EXECUTAR"
+            and (alvos_env_set or portas_env_set)
+            and not bool(dados_arb.get("requer_escalacao_envelope", False))
+        ):
+            for ac_v in (dados_arb.get("acoes_aprovadas") or ()):
+                if not isinstance(ac_v, Mapping):
+                    continue
+                al_raw = str(ac_v.get("alvo") or "").strip().lower()
+                host_v = al_raw
+                porta_v: Optional[int] = None
+                if "://" in al_raw:
+                    try:
+                        import urllib.parse as _up_env
+                        p_u = _up_env.urlsplit(al_raw)
+                        host_v = str(p_u.hostname or "").strip().lower()
+                        porta_v = int(p_u.port) if p_u.port is not None else None
+                    except ValueError as exc_up:
+                        logger.debug("[MOTHERMIND] URL em alvo de arbitragem ignorada: %s", exc_up)
+                elif ":" in al_raw and not al_raw.startswith("["):
+                    h_part, p_part = al_raw.rsplit(":", 1)
+                    if p_part.isdigit():
+                        host_v = h_part.strip().lower()
+                        porta_v = int(p_part)
+                if porta_v is None:
+                    p_ac = ac_v.get("porta")
+                    if p_ac is not None and not isinstance(p_ac, bool) and str(p_ac).isdigit():
+                        porta_v = int(p_ac)
+                if alvos_env_set and host_v and host_v not in alvos_env_set:
+                    erros_env_arb.append(f"ALVO_FORA_ENVELOPE:{host_v}")
+                if portas_env_set and porta_v is not None and porta_v not in portas_env_set:
+                    erros_env_arb.append(f"PORTA_FORA_ENVELOPE:{porta_v}")
+
+        msg_refl = ""
         if (
             decisao_str == "ESTUDAR_ANTES"
             and consulta_mem.avaliacao_crag.estado == EstadoCRAG.CORRECT
             and not bool(evidencias_atuais)
             and not servicos_ood
             and bool(planos_aprovados_murphy)
-            and restante_refl >= 2.0
         ):
-            reflexion_acionado = True
-            t_refl = time.monotonic()
-            msg_prev = json.dumps(dados_arb, ensure_ascii=False, separators=(",", ":"))[:900]
             msg_refl = (
                 f"Contradicao logica detectada (Reflexion): CRAG=CORRECT confirma conhecimento suficiente "
                 f"na Memoria Coletiva e Murphy aprovou os planos {planos_aprovados_murphy} (policy=ALLOW, opsec=OK). "
@@ -856,6 +927,19 @@ class MotherMindSoberana:
                 "Reavalie: se os planos aprovados coletam as primeiras evidencias do alvo, responda decisao='EXECUTAR' "
                 "com acoes_aprovadas; caso contrario, mantenha decisao='ESTUDAR_ANTES' apenas se houver lacuna tecnica real em temas_estudo_crag."
             )
+        elif erros_env_arb:
+            msg_refl = (
+                f"Violacao de Envelope detectada (Reflexion): suas acoes violaram o envelope_mandato ({erros_env_arb}) "
+                f"sem intencao explicita de escalacao. Alvos autorizados: {sorted(alvos_env_set)}. "
+                "Corrija para usar apenas alvos autorizados, ou responda decisao='ENCERRAR_SATURADO', "
+                "ou defina decisao='ESCALAR_OPERADOR' com requer_escalacao_envelope=true e justificativa_escalacao factual."
+            )
+
+        restante_refl = ctx_dl.restante_s(respeitar_cancelamento=True)
+        if msg_refl and restante_refl >= 2.0 and not ctx_dl.encerrado():
+            reflexion_acionado = True
+            t_refl = time.monotonic()
+            msg_prev = json.dumps(dados_arb, ensure_ascii=False, separators=(",", ":"))[:900]
             try:
                 resp_refl = self.ollama_adapter.chamar_chat_schema(
                     _SYSTEM_PROMPT_ARBITRAGEM_MOTHERMIND,
@@ -867,6 +951,7 @@ class MotherMindSoberana:
                     schema_arb_eff,
                     modelo_override=self.modelo_mothermind,
                     timeout_s=restante_refl,
+                    deadline=ctx_dl,
                     num_ctx_override=self.num_ctx_mothermind,
                     num_predict_override=768,
                     temperature=0.0,
@@ -1049,6 +1134,268 @@ class MotherMindSoberana:
             "lacuna_sinalizada": estudo_acionado,
             "evidencias_campo_chaves": sorted(str(k) for k in evidencias_observadas.keys())[:16],
         }
+
+    def deliberar_ciclo_ooda(
+        self,
+        *,
+        ciclo_atual: int,
+        envelope_mandato: Any,
+        objetivos: Sequence[Any],
+        grafo_hipoteses: Sequence[Mapping[str, Any]],
+        evidencias_observadas: Mapping[str, Any],
+        memoria_negativa: Sequence[str] = (),
+        briefing_triade: Optional[Mapping[str, Any]] = None,
+        sinais_opsec_campo: Optional[Mapping[str, Any]] = None,
+        postura: str = "RED",
+        max_propostas: int = 3,
+        timeout_s: Optional[float] = None,
+        deadline: Optional[DeadlineContext] = None,
+        permitir_estudo_crag: bool = True,
+        destilar_estudo_llm: bool = False,
+    ) -> Any:
+        """
+        Ponte Strangler Fig de Unificação Cognitiva (Sprint 0 — Eixo 1):
+        Executa o ciclo Orient->Decide de uma missão integralmente sobre
+        `MotherMindSoberana.deliberar_objetivo()` + `ConselhoTenentes` + CRAG sob demanda
+        + Reflexion unificado, projetando `DecisaoMotherMind` no contrato
+        `ResultadoDecisaoCicloOODA` consumido pelo `DespachanteSporesMissao`.
+        """
+        try:
+            from Core.planejador_estrategia_missao import (
+                CastaSporeMissao,
+                NivelPrivilegioMandato,
+                OrcamentoTarefa,
+                PropostaAcaoOODA,
+                ResultadoDecisaoCicloOODA,
+                inferir_nivel_privilegio_tarefa,
+            )
+        except ImportError:
+            from planejador_estrategia_missao import (  # type: ignore
+                CastaSporeMissao,
+                NivelPrivilegioMandato,
+                OrcamentoTarefa,
+                PropostaAcaoOODA,
+                ResultadoDecisaoCicloOODA,
+                inferir_nivel_privilegio_tarefa,
+            )
+
+        env_d = envelope_mandato.to_dict() if hasattr(envelope_mandato, "to_dict") else dict(envelope_mandato or {})
+        alvos_env = list(env_d.get("alvos_autorizados") or ())
+        portas_env = [int(p) for p in (env_d.get("portas_autorizadas") or ()) if not isinstance(p, bool)]
+        alvo_primario = str(alvos_env[0]) if alvos_env else "127.0.0.1"
+
+        obj_desc = "; ".join(
+            str(getattr(o, "descricao", o.get("descricao", "") if isinstance(o, Mapping) else o)).strip()
+            for o in list(objetivos)[:3]
+        ).strip() or "Executar ciclo OODA dentro do Envelope autorizado."
+
+        # Infere serviços observados reais a partir do quadro de evidências e portas
+        servs: List[str] = []
+        if any(bool(v) for v in ((evidencias_observadas or {}).get("rotas_web_por_alvo") or {}).values()):
+            servs.append("http")
+        if any(p in (80, 3000, 5000, 8000, 8080) for p in portas_env) and "http" not in servs:
+            servs.append("http")
+        if any(p in (443, 8443) for p in portas_env):
+            servs.append("https")
+        if 22 in portas_env:
+            servs.append("ssh")
+
+        ev_compacto: Dict[str, Any] = dict(evidencias_observadas or {})
+        if grafo_hipoteses:
+            ev_compacto["grafo_estados"] = [
+                {
+                    "id": str(g.get("hipotese_id") or g.get("tarefa_id") or ""),
+                    "estado": str(g.get("estado") or ""),
+                    "ferramenta": str(g.get("ferramenta_ou_modo") or ""),
+                }
+                for g in list(grafo_hipoteses)[:8]
+                if isinstance(g, Mapping)
+            ]
+
+        dec_mm = self.deliberar_objetivo(
+            objetivo=obj_desc,
+            alvo=alvo_primario,
+            portas=tuple(portas_env),
+            postura=str(postura or "RED").upper(),
+            servicos_observados=tuple(servs),
+            evidencias_atuais=ev_compacto,
+            memoria_negativa=tuple(memoria_negativa or ()),
+            sinais_opsec_campo=sinais_opsec_campo or (briefing_triade or {}),
+            envelope_mandato=env_d,
+            permitir_estudo_crag=bool(permitir_estudo_crag),
+            destilar_estudo_llm=bool(destilar_estudo_llm),
+            timeout_total_s=timeout_s,
+            deadline=deadline,
+        )
+
+        # Mapa de descrições das hipóteses da Yuki para enriquecer o trace OODA
+        desc_por_hid: Dict[str, str] = {}
+        if dec_mm.conselho.parecer_yuki is not None:
+            for h_y in dec_mm.conselho.parecer_yuki.hipoteses_priorizadas:
+                hid_y = str(h_y.get("id") or "").strip()
+                if hid_y:
+                    desc_por_hid[hid_y] = str(h_y.get("descricao") or "").strip()
+
+        def _extrair_porta_de_acao(ac: Mapping[str, Any], args_l: Sequence[str], alvo_ac: str) -> Optional[int]:
+            p_raw = ac.get("porta")
+            if p_raw is not None and not isinstance(p_raw, bool):
+                try:
+                    p_i = int(p_raw)
+                    if 1 <= p_i <= 65535:
+                        return p_i
+                except (TypeError, ValueError) as exc_p:
+                    logger.debug("[MOTHERMIND-OODA] Porta não inteira ignorada (%r): %s", p_raw, exc_p)
+            # Extrai porta de `alvo:porta`, URL ou flags `-p <N>` nos argumentos
+            m_al = re.search(r":(\d{1,5})(?:/|$)", str(alvo_ac or ""))
+            if m_al:
+                p_m = int(m_al.group(1))
+                if 1 <= p_m <= 65535:
+                    return p_m
+            for idx_a, arg in enumerate(args_l):
+                m_u = re.search(r":(\d{1,5})(?:/|$)", str(arg))
+                if m_u:
+                    p_u = int(m_u.group(1))
+                    if 1 <= p_u <= 65535:
+                        return p_u
+                if str(arg) == "-p" and idx_a + 1 < len(args_l) and str(args_l[idx_a + 1]).isdigit():
+                    p_f = int(args_l[idx_a + 1])
+                    if 1 <= p_f <= 65535:
+                        return p_f
+            if portas_env:
+                return int(portas_env[0])
+            return None
+
+        def _mapear_casta_e_params(
+            ferr_raw: str,
+            args_l: Sequence[str],
+            ac: Mapping[str, Any],
+        ) -> Tuple[CastaSporeMissao, str, Dict[str, Any]]:
+            ferr_low = Path(str(ferr_raw or "nmap")).stem.lower()
+            params_ac = dict(ac.get("parametros") or {}) if isinstance(ac.get("parametros"), Mapping) else {}
+            if ferr_low in ("web_sonda", "superficie_web", "analise_web_superficie"):
+                params_ac.setdefault("modo_web", "rapida")
+                rotas_ex = [str(a) for a in args_l if str(a).startswith("/")]
+                if rotas_ex and "rotas_extras" not in params_ac:
+                    params_ac["rotas_extras"] = rotas_ex[:12]
+                return CastaSporeMissao.SPORE_WEB_SUPERFICIE, "web_sonda", params_ac
+            if ferr_low in ("validador_ofensivo", "probe_runner", "validacao_controlada"):
+                params_ac.setdefault("declarativo", True)
+                rotas_ex = [str(a) for a in args_l if str(a).startswith("/")]
+                if rotas_ex and "rotas_extras" not in params_ac:
+                    params_ac["rotas_extras"] = rotas_ex[:12]
+                return CastaSporeMissao.SPORE_WEB_VALIDACAO, "validador_ofensivo", params_ac
+            if ferr_low in ("host_declarativo", "host_probe_runner", "motor_host_declarativo"):
+                return CastaSporeMissao.SPORE_HOST_LPE, "host_declarativo", params_ac
+            argv_cli = [ferr_low] + [str(a) for a in args_l if str(a).strip()]
+            if argv_cli and argv_cli[0] == ferr_low and len(argv_cli) > 1 and argv_cli[1] == ferr_low:
+                argv_cli = argv_cli[1:]
+            params_ac.setdefault("argv", argv_cli)
+            return CastaSporeMissao.SPORE_CLI_RECON, ferr_low, params_ac
+
+        propostas: List[PropostaAcaoOODA] = []
+        teto_prop = max(1, min(6, int(max_propostas or 3)))
+
+        if dec_mm.decisao == "EXECUTAR" and dec_mm.acoes_aprovadas:
+            for ac in list(dec_mm.acoes_aprovadas)[:teto_prop]:
+                hid_a = str(ac.get("hipotese_id") or "").strip()
+                args_a = [str(x).strip() for x in (ac.get("argumentos") or ()) if str(x).strip()]
+                alvo_a = str(ac.get("alvo") or alvo_primario).strip() or alvo_primario
+                porta_a = _extrair_porta_de_acao(ac, args_a, alvo_a)
+                # Normaliza alvo removendo sufixo `:porta` se houver
+                if ":" in alvo_a and not alvo_a.startswith(("http://", "https://")):
+                    h_part, p_part = alvo_a.rsplit(":", 1)
+                    if p_part.isdigit():
+                        alvo_a = h_part
+                        porta_a = int(p_part)
+                casta_a, ferr_a, params_a = _mapear_casta_e_params(
+                    str(ac.get("ferramenta") or "nmap"), args_a, ac
+                )
+                hip_txt = desc_por_hid.get(hid_a) or str(ac.get("criterio_evidencia") or dec_mm.racional)[:200] or f"Executar {ferr_a}"
+                priv_req = inferir_nivel_privilegio_tarefa(casta_a, params_a)
+                propostas.append(
+                    PropostaAcaoOODA(
+                        hipotese=hip_txt,
+                        casta_spore=casta_a,
+                        alvo_recurso=alvo_a,
+                        porta=porta_a,
+                        ferramenta_ou_modo=ferr_a,
+                        parametros=params_a,
+                        nivel_privilegio_requerido=priv_req,
+                        criterio_evidencia=str(ac.get("criterio_evidencia") or "Evidencia verificavel em campo")[:220],
+                        orcamento=OrcamentoTarefa(timeout_s=30.0, max_passos=2),
+                        requer_escalacao_envelope=bool(dec_mm.requer_escalacao_envelope),
+                        justificativa_escalacao=str(dec_mm.justificativa_escalacao or ""),
+                    )
+                )
+            dec_ciclo = "APROFUNDAR" if propostas else "ENCERRAR_SATURADO"
+        elif dec_mm.decisao == "ESCALAR_OPERADOR" or dec_mm.requer_escalacao_envelope:
+            # Extrai a proposta pendente de escalação de `acoes_aprovadas` ou dos planos da Nythral
+            candidatos_esc: List[Mapping[str, Any]] = list(dec_mm.acoes_aprovadas)
+            if not candidatos_esc and dec_mm.conselho.parecer_nythral is not None:
+                candidatos_esc = list(dec_mm.conselho.parecer_nythral.planos_execucao)
+            just_esc = str(dec_mm.justificativa_escalacao or dec_mm.racional or "Escalacao requerida pela MotherMind.").strip()
+            if candidatos_esc:
+                ac0 = candidatos_esc[0]
+                args_e = [
+                    str(x).strip()
+                    for x in (ac0.get("argumentos") or ac0.get("argumentos_estruturados") or ())
+                    if str(x).strip()
+                ]
+                alvo_e = str(ac0.get("alvo") or alvo_primario).strip() or alvo_primario
+                porta_e = _extrair_porta_de_acao(ac0, args_e, alvo_e)
+                if ":" in alvo_e and not alvo_e.startswith(("http://", "https://")):
+                    h_e, p_e = alvo_e.rsplit(":", 1)
+                    if p_e.isdigit():
+                        alvo_e = h_e
+                        porta_e = int(p_e)
+                casta_e, ferr_e, params_e = _mapear_casta_e_params(
+                    str(ac0.get("ferramenta") or "web_sonda"), args_e, ac0
+                )
+                hid_e = str(ac0.get("hipotese_id") or "").strip()
+                hip_e = desc_por_hid.get(hid_e) or just_esc[:200]
+            else:
+                # Extrai eventual porta citada na justificativa se não houve plano explícito
+                m_pe = re.search(r"(?:porta|port|:)\s*(\d{2,5})", just_esc, re.IGNORECASE)
+                porta_e = int(m_pe.group(1)) if m_pe and 1 <= int(m_pe.group(1)) <= 65535 else None
+                alvo_e = alvo_primario
+                casta_e = CastaSporeMissao.SPORE_WEB_SUPERFICIE if porta_e is not None else CastaSporeMissao.SPORE_CLI_RECON
+                ferr_e = "web_sonda" if porta_e is not None else "nmap"
+                params_e = {"modo_web": "rapida"} if ferr_e == "web_sonda" else {}
+                hip_e = just_esc[:200]
+            propostas.append(
+                PropostaAcaoOODA(
+                    hipotese=hip_e,
+                    casta_spore=casta_e,
+                    alvo_recurso=alvo_e,
+                    porta=porta_e,
+                    ferramenta_ou_modo=ferr_e,
+                    parametros=params_e,
+                    nivel_privilegio_requerido=NivelPrivilegioMandato.PADRAO,
+                    criterio_evidencia="Aprovacao explicita do operador por SHA-256.",
+                    orcamento=OrcamentoTarefa(timeout_s=30.0, max_passos=2),
+                    requer_escalacao_envelope=True,
+                    justificativa_escalacao=just_esc,
+                )
+            )
+            dec_ciclo = "PIVOTAR"
+        else:
+            dec_ciclo = "ENCERRAR_SATURADO"
+
+        return ResultadoDecisaoCicloOODA(
+            decisao_ciclo=dec_ciclo,
+            racional=dec_mm.racional or f"Decisao MotherMind={dec_mm.decisao}",
+            propostas=tuple(propostas),
+            propostas_rejeitadas_esquema=(),
+            modelo_llm=dec_mm.modelo_mothermind,
+            latencia_ms=dec_mm.latencia_total_ms,
+            format_schema_usado=bool(dec_mm.constrained_decoding_schema),
+            retry_reflexion_usado=bool(dec_mm.reflexion_conservadorismo_acionado),
+            motivos_retry_reflexion=("mothermind_reflexion",) if dec_mm.reflexion_conservadorismo_acionado else (),
+            motor_cognitivo="mothermind_conselho",
+            modo_conselho=dec_mm.conselho.modo_deliberacao,
+            estudo_crag_executado=bool(dec_mm.estudo_sob_demanda is not None),
+            decisao_mothermind=dec_mm.to_dict(),
+        )
 
     def registrar_reflexion_e_portao_voyager(
         self,

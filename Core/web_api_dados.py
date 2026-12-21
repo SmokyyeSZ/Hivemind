@@ -1905,9 +1905,13 @@ def obter_status_hmas_ro(
         "memoria_semantica": 0,
         "memoria_episodica": 0,
         "memoria_skills_voyager": 0,
+        "skills_verificadas_em_campo": 0,
+        "skills_candidatas_ou_legadas": 0,
         "estigmergia_sinais": 0,
+        "biblioteca_documentos": 0,
         "biblioteca_fontes": 0,
         "biblioteca_chunks": 0,
+        "linhagens_genoma_spores": 0,
         "genoma_linhagens": 0,
     }
     skills_top: List[Dict[str, Any]] = []
@@ -1915,6 +1919,17 @@ def obter_status_hmas_ro(
     linhagens_top: List[Dict[str, Any]] = []
     cortex_disponivel = False
     journal_mode = ""
+
+    try:
+        from Core.memoria_coletiva import (
+            calcular_wilson_lower_bound,
+            calcular_wilson_upper_bound,
+        )
+    except ImportError:
+        from memoria_coletiva import (  # type: ignore
+            calcular_wilson_lower_bound,
+            calcular_wilson_upper_bound,
+        )
 
     if cand_cortex.is_file():
         conn_c: Optional[sqlite3.Connection] = None
@@ -1928,79 +1943,143 @@ def obter_status_hmas_ro(
                 str(r[0])
                 for r in conn_c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
-            for tab_nm in list(contagens.keys()):
+            for tab_nm in (
+                "memoria_semantica",
+                "memoria_episodica",
+                "memoria_skills_voyager",
+                "estigmergia_sinais",
+                "biblioteca_documentos",
+                "biblioteca_chunks",
+                "linhagens_genoma_spores",
+            ):
                 if tab_nm in tabs_c:
                     cnt_r = conn_c.execute(f"SELECT COUNT(*) FROM {tab_nm}").fetchone()
                     contagens[tab_nm] = int(cnt_r[0] or 0) if cnt_r else 0
+            # Aliases retrocompatíveis para consumidores anteriores
+            contagens["biblioteca_fontes"] = contagens["biblioteca_documentos"]
+            contagens["genoma_linhagens"] = contagens["linhagens_genoma_spores"]
 
             if "memoria_skills_voyager" in tabs_c:
-                for r in conn_c.execute(
-                    """
-                    SELECT skill_id, nome, dominio, verificada_em_campo, usos, sucessos, wilson_lower_bound
-                    FROM memoria_skills_voyager
-                    ORDER BY verificada_em_campo DESC, wilson_lower_bound DESC, sucessos DESC
-                    LIMIT 8
-                    """
-                ).fetchall():
-                    skills_top.append(
+                cols_sk = {
+                    str(r[1])
+                    for r in conn_c.execute("PRAGMA table_info(memoria_skills_voyager)").fetchall()
+                }
+                tem_sha_col = "evidencia_verificacao_sha256" in cols_sk
+                sql_sk = (
+                    "SELECT skill_id, nome, dominio, verificada_em_campo, "
+                    + ("evidencia_verificacao_sha256, " if tem_sha_col else "'', ")
+                    + "usos, sucessos FROM memoria_skills_voyager"
+                )
+                skills_candidatas: List[Dict[str, Any]] = []
+                n_verif_campo = 0
+                n_cand_leg = 0
+                for r in conn_c.execute(sql_sk).fetchall():
+                    ver_b = bool(int(r[3] or 0))
+                    sha_sk = str(r[4] or "").strip()
+                    usos_sk = int(r[5] or 0)
+                    suc_sk = int(r[6] or 0)
+                    if ver_b:
+                        n_verif_campo += 1
+                    else:
+                        n_cand_leg += 1
+                    w_lb = round(float(calcular_wilson_lower_bound(suc_sk, usos_sk)), 4)
+                    skills_candidatas.append(
                         {
                             "skill_id": str(r[0] or ""),
                             "nome": str(r[1] or ""),
                             "dominio": str(r[2] or ""),
-                            "verificada_em_campo": bool(r[3]),
-                            "usos": int(r[4] or 0),
-                            "sucessos": int(r[5] or 0),
-                            "wilson_lower_bound": round(float(r[6] or 0.0), 4),
+                            "verificada_em_campo": ver_b,
+                            "evidencia_verificacao_sha256": sha_sk[:16] if sha_sk else "",
+                            "usos": usos_sk,
+                            "sucessos": suc_sk,
+                            "wilson_lower_bound": w_lb,
                         }
                     )
+                contagens["skills_verificadas_em_campo"] = n_verif_campo
+                contagens["skills_candidatas_ou_legadas"] = n_cand_leg
+                skills_candidatas.sort(
+                    key=lambda item: (
+                        1 if item["verificada_em_campo"] else 0,
+                        float(item["wilson_lower_bound"]),
+                        int(item["sucessos"]),
+                    ),
+                    reverse=True,
+                )
+                skills_top = skills_candidatas[:8]
 
             if "estigmergia_sinais" in tabs_c:
+                cols_st = {
+                    str(r[1])
+                    for r in conn_c.execute("PRAGMA table_info(estigmergia_sinais)").fetchall()
+                }
+                col_int = "intensidade" if "intensidade" in cols_st else "intensidade_base"
+                col_evap = "taxa_evaporacao_h" if "taxa_evaporacao_h" in cols_st else "0.0"
+                col_ord = "atualizado_em" if "atualizado_em" in cols_st else "criado_em"
                 for r in conn_c.execute(
-                    """
-                    SELECT escopo, categoria, chave, emissor, intensidade_base, criado_em
+                    f"""
+                    SELECT escopo, categoria, chave, emissor, {col_int}, {col_evap}, {col_ord}
                     FROM estigmergia_sinais
-                    WHERE categoria != 'meta_decisao'
-                    ORDER BY id DESC
+                    WHERE categoria != 'meta_decisao' AND chave NOT LIKE 'deliberacao:%'
+                    ORDER BY {col_ord} DESC
                     LIMIT 12
                     """
                 ).fetchall():
+                    int_v = round(float(r[4] or 0.0), 3)
+                    ts_v = str(r[6] or "")
                     sinais_ativos.append(
                         {
                             "escopo": str(r[0] or ""),
                             "categoria": str(r[1] or ""),
                             "chave": str(r[2] or ""),
                             "emissor": str(r[3] or ""),
-                            "intensidade_base": round(float(r[4] or 0.0), 3),
-                            "criado_em": str(r[5] or ""),
+                            "intensidade": int_v,
+                            "intensidade_base": int_v,
+                            "taxa_evaporacao_h": round(float(r[5] or 0.0), 3),
+                            "atualizado_em": ts_v,
+                            "criado_em": ts_v,
                         }
                     )
 
-            if "genoma_linhagens" in tabs_c:
+            if "linhagens_genoma_spores" in tabs_c:
                 cols_g = {
                     str(r[1])
-                    for r in conn_c.execute("PRAGMA table_info(genoma_linhagens)").fetchall()
+                    for r in conn_c.execute("PRAGMA table_info(linhagens_genoma_spores)").fetchall()
                 }
-                if {"linhagem_id", "nicho", "geracao", "usos_linhagem", "fitness_wilson"}.issubset(cols_g):
+                if {"linhagem_id", "dominio_nicho", "geracao", "usos_linhagem", "fitness_wilson"}.issubset(cols_g):
+                    where_at = "WHERE ativa = 1" if "ativa" in cols_g else ""
+                    col_ruido = "ruido_medio" if "ruido_medio" in cols_g else "0.0"
+                    col_gjson = "genoma_json" if "genoma_json" in cols_g else "'{}'"
                     for r in conn_c.execute(
-                        """
-                        SELECT linhagem_id, nicho, geracao, usos_linhagem, sucessos_epistemicos,
-                               fitness_wilson, perfil_opsec, genoma_json
-                        FROM genoma_linhagens
+                        f"""
+                        SELECT linhagem_id, dominio_nicho, geracao, usos_linhagem, sucessos_epistemicos,
+                               fitness_wilson, {col_ruido}, {col_gjson}
+                        FROM linhagens_genoma_spores
+                        {where_at}
                         ORDER BY fitness_wilson DESC, geracao DESC
                         LIMIT 10
                         """
                     ).fetchall():
+                        usos_g = int(r[3] or 0)
+                        suc_g = int(r[4] or 0)
+                        ruido_g = float(r[6] or 0.0)
                         g_obj = _json_loads_seguro(r[7], {})
                         ferrs_g = g_obj.get("ferramentas_habilitadas", []) if isinstance(g_obj, dict) else []
+                        perfil_g = str(g_obj.get("perfil_opsec") or "NORMAL") if isinstance(g_obj, dict) else "NORMAL"
+                        w_ub = float(calcular_wilson_upper_bound(suc_g, usos_g))
+                        score_ucb = round(max(0.0, min(1.0, w_ub - 0.15 * ruido_g)), 4)
+                        dom_nicho = str(r[1] or "")
                         linhagens_top.append(
                             {
                                 "linhagem_id": str(r[0] or ""),
-                                "nicho": str(r[1] or ""),
+                                "dominio_nicho": dom_nicho,
+                                "nicho": dom_nicho,
                                 "geracao": int(r[2] or 1),
-                                "usos_linhagem": int(r[3] or 0),
-                                "sucessos_epistemicos": int(r[4] or 0),
+                                "usos_linhagem": usos_g,
+                                "sucessos_epistemicos": suc_g,
                                 "fitness_wilson": round(float(r[5] or 0.0), 4),
-                                "perfil_opsec": str(r[6] or "NORMAL"),
+                                "ruido_medio": round(ruido_g, 4),
+                                "score_selecao_ucb_wilson": score_ucb,
+                                "perfil_opsec": perfil_g,
                                 "ferramentas_habilitadas": list(ferrs_g)[:8],
                             }
                         )
@@ -2010,17 +2089,29 @@ def obter_status_hmas_ro(
             if conn_c is not None:
                 conn_c.close()
 
-    vigilia_snap: Dict[str, Any] = {"ativa": False, "portas_escuta": [], "containers": []}
+    vigilia_snap: Dict[str, Any] = {
+        "ativa": False,
+        "daemon_ativo": False,
+        "atualizado_em": "",
+        "total_portas_escuta": 0,
+        "total_containers": 0,
+        "portas_escuta": [],
+        "containers": [],
+    }
     try:
         vg = ler_estado_vigilia_readonly(estado_path=vigilia_estado_path)
         if isinstance(vg, Mapping):
+            snap_disp = bool(vg.get("snapshot_disponivel", vg.get("disponivel", False)))
+            portas_esc = list(vg.get("portas_escuta") or vg.get("ecossistemas_loopback") or ())[:12]
+            conts = list(vg.get("containers") or ())[:8]
             vigilia_snap = {
-                "ativa": bool(vg.get("disponivel", False)),
+                "ativa": snap_disp,
+                "daemon_ativo": bool(vg.get("daemon_ativo", False)),
                 "atualizado_em": str(vg.get("atualizado_em") or ""),
-                "total_portas_escuta": len(vg.get("portas_escuta") or ()),
-                "total_containers": len(vg.get("containers") or ()),
-                "portas_escuta": list(vg.get("portas_escuta") or ())[:12],
-                "containers": list(vg.get("containers") or ())[:8],
+                "total_portas_escuta": int(vg.get("portas_listen_qtd") or len(portas_esc)),
+                "total_containers": int(vg.get("containers_ativos") or len(conts)),
+                "portas_escuta": portas_esc,
+                "containers": conts,
             }
     except Exception as exc_vg:
         logger.debug("[WEB-HMAS] Snapshot passivo da SentinelaVigilia indisponível: %s", exc_vg)
@@ -2034,7 +2125,7 @@ def obter_status_hmas_ro(
         "contagens_coala": contagens,
         "skills_voyager_top": skills_top,
         "sinais_estigmergia": sinais_ativos,
-        "total_linhagens_genoma": contagens["genoma_linhagens"],
+        "total_linhagens_genoma": contagens["linhagens_genoma_spores"],
         "linhagens_genoma_top": linhagens_top,
         "vigilia": vigilia_snap,
     }

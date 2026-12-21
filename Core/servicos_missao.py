@@ -23,12 +23,18 @@ Responsabilidades:
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import ipaddress
+import json
 import logging
 from pathlib import Path
 import threading
+import time
 import urllib.parse
+import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
@@ -38,6 +44,7 @@ try:
         formatar_trace_ooda_ascii,
     )
     from Core.coordenador_triade_ml import CoordenadorTriadeML
+    from Core.deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S
     from Core.despachante_spores_missao import (
         DespachanteSporesMissao,
         ResultadoDespachoMissao,
@@ -52,6 +59,7 @@ try:
         LeitorContextoMissao,
         ResultadoLeituraContexto,
     )
+    from Core.llm_gateway import LLMGateway
     from Core.ml_murphy_opsec import MotorMLOpsecMurphy
     from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
     from Core.ml_yuki_taticas import MotorMLTaticasYuki
@@ -64,6 +72,8 @@ try:
         MotorMissaoFSM,
         SnapshotMissaoFSM,
     )
+    from Core.ollama_adapter import OllamaAdapter
+    from Core.opsec_redactor import OPSEC_REDACTOR_CANONICO
     from Core.planejador_estrategia_missao import (
         CastaSporeMissao,
         ErroLLMPlanejadorIndisponivel,
@@ -81,6 +91,7 @@ except ImportError:
         formatar_trace_ooda_ascii,
     )
     from coordenador_triade_ml import CoordenadorTriadeML  # type: ignore
+    from deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S  # type: ignore
     from despachante_spores_missao import (  # type: ignore
         DespachanteSporesMissao,
         ResultadoDespachoMissao,
@@ -95,6 +106,7 @@ except ImportError:
         LeitorContextoMissao,
         ResultadoLeituraContexto,
     )
+    from llm_gateway import LLMGateway  # type: ignore
     from ml_murphy_opsec import MotorMLOpsecMurphy  # type: ignore
     from ml_nythral_ferramentas import MotorMLFerramentasNythral  # type: ignore
     from ml_yuki_taticas import MotorMLTaticasYuki  # type: ignore
@@ -107,6 +119,8 @@ except ImportError:
         MotorMissaoFSM,
         SnapshotMissaoFSM,
     )
+    from ollama_adapter import OllamaAdapter  # type: ignore
+    from opsec_redactor import OPSEC_REDACTOR_CANONICO  # type: ignore
     from planejador_estrategia_missao import (  # type: ignore
         CastaSporeMissao,
         ErroLLMPlanejadorIndisponivel,
@@ -121,6 +135,9 @@ except ImportError:
 logger = logging.getLogger("Hivemind.ServicosMissao")
 
 MAX_BYTES_ARQUIVO_ENUNCIADO: int = 256 * 1024
+MAX_JOBS_MISSAO_HISTORICO: int = 64
+MAX_WORKERS_MISSOES_WEB: int = 4
+TTL_IDEMPOTENCIA_WEB_S: float = 120.0
 
 EVENTOS_SSE_MISSAO: Tuple[str, ...] = (
     "mission_state_change",
@@ -128,6 +145,7 @@ EVENTOS_SSE_MISSAO: Tuple[str, ...] = (
     "mission_strategy_ready",
     "mission_spore_update",
     "mission_consolidated",
+    "mission_job_update",
 )
 
 
@@ -148,6 +166,128 @@ class _PortadorTriadeMissao:
 def _construir_triade_ml_para_gateway(gateway: GerenciadorSQLiteWAL) -> CoordenadorTriadeML:
     """Instancia `CoordenadorTriadeML` real (< 5 ms CPU, 100% stdlib, sem carregar MotherMind/LLM)."""
     return CoordenadorTriadeML(_PortadorTriadeMissao(gateway))
+
+
+def construir_ssh_configs_de_payload(body: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Constrói mapa `alvo -> ConfigConexaoSSH` estritamente em memória a partir de payload JSON
+    Web (`ssh` ou `ssh_configs_por_alvo`). Credenciais nunca são gravadas em SQLite,
+    em `EstadoJobMissaoWeb` nem publicadas em eventos SSE (OPSEC Regra 4).
+    """
+    if not isinstance(body, Mapping):
+        return {}
+    ssh_raw = body.get("ssh")
+    mapa_raw = body.get("ssh_configs_por_alvo")
+    if not ssh_raw and not mapa_raw:
+        return {}
+
+    try:
+        from Core.analisador_servidor import ConfigConexaoSSH, validar_spec_conexao_ssh
+    except ImportError:
+        from analisador_servidor import ConfigConexaoSSH, validar_spec_conexao_ssh  # type: ignore
+
+    def _montar_item(item: Mapping[str, Any], chave_alvo: str = "") -> Tuple[str, Any]:
+        destino = str(item.get("destino") or item.get("host") or chave_alvo or "").strip()
+        if not destino:
+            raise ValueError("Objeto SSH exige 'destino' (ex.: usuario@host) ou 'host'.")
+        usr_in = str(item.get("usuario") or "").strip()
+        if "@" in destino:
+            usr_dest, host_s = destino.split("@", 1)
+            usr_eff = usr_in or usr_dest.strip()
+        else:
+            usr_eff = usr_in
+            host_s = destino
+        porta_raw = item.get("porta", 22)
+        if isinstance(porta_raw, bool):
+            raise ValueError("Porta SSH não pode ser booleana.")
+        porta_eff = int(porta_raw) if porta_raw is not None and str(porta_raw).strip() != "" else 22
+        if not host_s.startswith("[") and host_s.count(":") == 1 and host_s.split(":", 1)[1].isdigit():
+            host_s, p_inline = host_s.split(":", 1)
+            porta_eff = int(p_inline)
+        if not (1 <= porta_eff <= 65535):
+            raise ValueError(f"Porta SSH fora da faixa [1, 65535]: {porta_eff}")
+        chave_priv = str(item.get("chave_privada") or item.get("chave_ssh") or "").strip() or None
+        senha_val = item.get("senha")
+        senha_str = str(senha_val) if (senha_val is not None and str(senha_val) != "") else None
+        senha_arq = str(item.get("senha_arquivo") or "").strip() or None
+        if chave_priv and (senha_str is not None or senha_arq is not None):
+            raise ValueError("Informe chave_privada OU senha/senha_arquivo SSH, não ambos.")
+        if senha_str is not None and senha_arq is not None:
+            raise ValueError("Campos SSH 'senha' e 'senha_arquivo' são mutuamente exclusivos.")
+        cfg = validar_spec_conexao_ssh(
+            ConfigConexaoSSH(
+                host=host_s.strip(),
+                usuario=usr_eff,
+                porta=porta_eff,
+                chave_privada=chave_priv,
+                senha_ssh=senha_str,
+                senha_arquivo=senha_arq,
+                ssh_legado=bool(item.get("ssh_legado", False)),
+            )
+        )
+        return (chave_alvo or cfg.host), cfg
+
+    saida: Dict[str, Any] = {}
+    if ssh_raw is not None:
+        if not isinstance(ssh_raw, Mapping):
+            raise ValueError("Campo 'ssh' deve ser um objeto JSON.")
+        if any(
+            str(ssh_raw.get(k) or "").strip()
+            for k in ("destino", "host", "usuario", "chave_privada", "chave_ssh", "senha", "senha_arquivo")
+        ):
+            k_s, cfg_s = _montar_item(ssh_raw)
+            saida[k_s] = cfg_s
+    if mapa_raw is not None:
+        if not isinstance(mapa_raw, Mapping):
+            raise ValueError("Campo 'ssh_configs_por_alvo' deve ser um objeto JSON.")
+        for alvo_k, item_v in mapa_raw.items():
+            if not isinstance(item_v, Mapping):
+                raise ValueError(f"Configuração SSH inválida para alvo {alvo_k!r}.")
+            k_m, cfg_m = _montar_item(item_v, chave_alvo=str(alvo_k or "").strip())
+            saida[k_m] = cfg_m
+    return saida
+
+
+def _coletar_contexto_memoria_se_existir(
+    db_path: str,
+    cortex_db_path: Optional[str],
+    consulta: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Consulta contexto cumulativo CoALA/CRAG no `hivemind_cortex.db` apenas se o arquivo já
+    existir em disco (sem jamais criar um novo arquivo durante ingestão/planejamento).
+    """
+    q = str(consulta or "").strip()
+    if not q:
+        return None
+    cand = _resolver_cortex_db_para_missao(db_path, cortex_db_path)
+    if not cand or cand == ":memory:" or not Path(cand).is_file():
+        return None
+    try:
+        try:
+            from Core.memoria_coletiva import MemoriaColetiva
+        except ImportError:
+            from memoria_coletiva import MemoriaColetiva  # type: ignore
+
+        with MemoriaColetiva(cortex_db_path=cand) as mem:
+            res = mem.buscar_hibrido(q[:240], limite=4)
+            if not res.resultados:
+                return None
+            return {
+                "crag_estado": res.avaliacao_crag.estado.value,
+                "hits": [
+                    {
+                        "camada": h.camada,
+                        "titulo": h.prefixo_contextual[:80],
+                        "wilson_lb": round(float(h.wilson_lower_bound), 3),
+                        "resumo": h.conteudo[:160],
+                    }
+                    for h in res.resultados[:3]
+                ],
+            }
+    except Exception as exc_mem:
+        logger.debug("[SERVICOS-MISSAO] Consulta opcional de MemoriaColetiva ignorada: %s", exc_mem)
+        return None
 
 
 def _normalizar_mapa_ssh_missao(
@@ -249,6 +389,7 @@ def construir_planejador_missao(
     modelo: str = "",
     modelo_sessao_ativo: str = "",
     timeout_s: Optional[float] = None,
+    llm_gateway: Optional[LLMGateway] = None,
 ) -> PlanejadorEstrategiaMissao:
     """Constrói `PlanejadorEstrategiaMissao` apontando exclusivamente para Ollama loopback."""
     host, porta = parsear_endpoint_ollama_loopback(ollama_endpoint)
@@ -260,6 +401,7 @@ def construir_planejador_missao(
         modelo=str(modelo or "").strip(),
         modelo_sessao_ativo=str(modelo_sessao_ativo or "").strip(),
         timeout_s=float(timeout_s) if timeout_s is not None else None,
+        llm_gateway=llm_gateway,
     )
 
 
@@ -691,6 +833,8 @@ def iniciar_missao(
     modelo: str = "",
     modelo_sessao_ativo: str = "",
     timeout_s: Optional[float] = None,
+    deadline: Optional[DeadlineContext] = None,
+    cortex_db_path: Optional[str] = None,
     publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
     callback_progresso: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -831,11 +975,20 @@ def iniciar_missao(
             }
 
         _log(f"[MISSAO] Interpretando contexto via LLM local ({fsm.missao_id})...")
-        snap = fsm.interpretar_contexto(timeout_s=timeout_s)
+        snap = fsm.interpretar_contexto(timeout_s=timeout_s, deadline=deadline)
         _emitir_estado_sse(publicar_sse, snap, detalhe="interpretacao_concluida")
 
+        ctx_mem = _coletar_contexto_memoria_se_existir(
+            db_path,
+            cortex_db_path,
+            fsm.interpretacao.resumo_objetivo if fsm.interpretacao is not None else "",
+        )
         _log(f"[MISSAO] Montando estratégia DAG + Pre-Flight PolicyEngine ({fsm.missao_id})...")
-        snap = fsm.planejar_estrategia(timeout_s=timeout_s)
+        snap = fsm.planejar_estrategia(
+            timeout_s=timeout_s,
+            deadline=deadline,
+            contexto_memoria_coletiva=ctx_mem,
+        )
         _emitir_estrategia_pronta_sse(publicar_sse, snap)
         _emitir_estado_sse(publicar_sse, snap, detalhe="estrategia_pronta_para_revisao")
 
@@ -862,6 +1015,7 @@ def fornecer_enunciado_missao(
     modelo: str = "",
     modelo_sessao_ativo: str = "",
     timeout_s: Optional[float] = None,
+    deadline: Optional[DeadlineContext] = None,
     publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
     callback_progresso: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -921,11 +1075,11 @@ def fornecer_enunciado_missao(
             }
 
         _log(f"[MISSAO] Interpretando enunciado manual via LLM local ({fsm.missao_id})...")
-        snap = fsm.interpretar_contexto(timeout_s=timeout_s)
+        snap = fsm.interpretar_contexto(timeout_s=timeout_s, deadline=deadline)
         _emitir_estado_sse(publicar_sse, snap, detalhe="interpretacao_concluida")
 
         _log(f"[MISSAO] Montando estratégia DAG + Pre-Flight PolicyEngine ({fsm.missao_id})...")
-        snap = fsm.planejar_estrategia(timeout_s=timeout_s)
+        snap = fsm.planejar_estrategia(timeout_s=timeout_s, deadline=deadline)
         _emitir_estrategia_pronta_sse(publicar_sse, snap)
         _emitir_estado_sse(publicar_sse, snap, detalhe="estrategia_pronta_para_revisao")
 
@@ -1036,6 +1190,8 @@ def replanejar_missao(
     modelo: str = "",
     modelo_sessao_ativo: str = "",
     timeout_s: Optional[float] = None,
+    deadline: Optional[DeadlineContext] = None,
+    cortex_db_path: Optional[str] = None,
     publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
     callback_progresso: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -1060,9 +1216,15 @@ def replanejar_missao(
         except FileNotFoundError as exc:
             raise LookupError(str(exc)) from exc
 
+        ctx_mem = _coletar_contexto_memoria_se_existir(db_path, cortex_db_path, feedback_operador)
         if callback_progresso is not None:
             callback_progresso(f"[MISSAO] Replanejando estratégia de {fsm.missao_id} via LLM local...")
-        snap = fsm.replanejar_estrategia(feedback_operador, timeout_s=timeout_s)
+        snap = fsm.replanejar_estrategia(
+            feedback_operador,
+            timeout_s=timeout_s,
+            deadline=deadline,
+            contexto_memoria_coletiva=ctx_mem,
+        )
         _emitir_estrategia_pronta_sse(publicar_sse, snap)
         _emitir_estado_sse(publicar_sse, snap, detalhe=f"replanejado_v{snap.versao_estrategia}")
         return {
@@ -1179,6 +1341,7 @@ def executar_missao(
     diretorio_sondas_web: Optional[Path] = None,
     diretorio_sondas_host: Optional[Path] = None,
     stop_event: Optional[threading.Event] = None,
+    deadline: Optional[DeadlineContext] = None,
     coordenador_ml: Optional[Any] = None,
     colonia: Optional[Any] = None,
     ollama_endpoint: Optional[str] = None,
@@ -1187,6 +1350,7 @@ def executar_missao(
     timeout_llm_s: Optional[float] = None,
     cortex_db_path: Optional[str] = None,
     dual_model: bool = False,
+    motor_ooda: str = "mothermind",
     planejador_ooda: Optional[Any] = None,
     sintetizador_llm: Optional[Any] = None,
     llm_adapter_react_host: Optional[Any] = None,
@@ -1199,13 +1363,19 @@ def executar_missao(
     """
     Executa o ciclo OODA e ondas de Spores de uma missão estritamente aprovada
     (`DESPACHO_SPORES` + SHA-256 íntegro), sob comando hierárquico de `MotherMindSoberana`
+    + `ConselhoTenentes` (padrão `motor_ooda="mothermind"`, zero fallback silencioso)
     + Tríade ML (Yuki/Nythral/Murphy) + `MemoriaColetiva` (`hivemind_cortex.db`),
-    injetando `planejador_ooda`, `sintetizador_llm`, `llm_adapter_react_host` e
-    `ssh_configs_por_alvo`, e consolidando evidências com guarda anti-contradição,
-    contraste ExpeL e Portão Voyager (ADR-050 / ADR-052b / Onda 2).
+    compartilhando um único `OllamaAdapter` (`LLMGateway`) e um único `DeadlineContext`,
+    e consolidando evidências com guarda anti-contradição, contraste ExpeL e Portão Voyager.
     """
+    motor_ooda_norm = str(motor_ooda or "mothermind").strip().lower()
+    if motor_ooda_norm not in ("mothermind", "legado_planejador"):
+        raise ValueError(
+            f"motor_ooda inválido: {motor_ooda!r} (esperado 'mothermind' ou 'legado_planejador')."
+        )
     gw = GerenciadorSQLiteWAL(db_path)
     mother_mind: Optional[MotherMindSoberana] = None
+    ollama_compartilhado: Optional[OllamaAdapter] = None
     try:
         gw.inicializar_tabelas_missoes()
         pe = PolicyEngine(gw)
@@ -1240,6 +1410,38 @@ def executar_missao(
         if timeout_llm_s is not None and isinstance(timeout_llm_s, bool):
             raise ValueError("timeout_llm_s não pode ser booleano.")
         timeout_llm_eff = float(timeout_llm_s) if timeout_llm_s is not None else None
+        timeout_estrategia_s = (
+            float(fsm.estrategia.orcamento_global.timeout_total_s)
+            if fsm.estrategia is not None
+            else float(TIMEOUT_MISSAO_CPU_PADRAO_S)
+        )
+        stop_ev_eff = (
+            stop_event
+            if stop_event is not None
+            else (
+                deadline.cancel_event
+                if (deadline is not None and deadline.cancel_event is not None)
+                else threading.Event()
+            )
+        )
+        deadline_missao = (
+            deadline
+            if deadline is not None
+            else DeadlineContext.criar(
+                timeout_estrategia_s,
+                cancel_event=stop_ev_eff,
+                origem=f"executar_missao:{fsm.missao_id}",
+            )
+        )
+
+        # Único OllamaAdapter (LLMGateway) compartilhado pela missão inteira (Circuit Breaker + aborto cooperativo)
+        ollama_compartilhado = OllamaAdapter(
+            db_gateway=gw,
+            endpoint_url=ep_eff,
+            modelo=mod_eff or "qwen2.5-coder:3b",
+            timeout_segundos=float(timeout_llm_eff) if timeout_llm_eff is not None else float(TIMEOUT_MISSAO_CPU_PADRAO_S),
+            max_tentativas=1,
+        )
 
         cortex_eff = _resolver_cortex_db_para_missao(db_path, cortex_db_path)
         mother_mind = MotherMindSoberana(
@@ -1249,10 +1451,15 @@ def executar_missao(
             ml_yuki=yuki_eff,
             ml_nythral=nythral_eff,
             ml_murphy=murphy_eff,
+            ollama_adapter=ollama_compartilhado,
             ollama_endpoint=ep_eff,
             modelo=mod_eff or None,
             dual_model=bool(dual_model),
-            timeout_padrao_s=float(timeout_llm_eff) if timeout_llm_eff is not None else 240.0,
+            timeout_padrao_s=(
+                float(timeout_llm_eff)
+                if timeout_llm_eff is not None
+                else min(float(TIMEOUT_MISSAO_CPU_PADRAO_S), max(120.0, timeout_estrategia_s))
+            ),
         )
 
         plan_ooda_eff = planejador_ooda
@@ -1262,6 +1469,7 @@ def executar_missao(
                 modelo=mod_eff,
                 modelo_sessao_ativo=mod_eff,
                 timeout_s=timeout_llm_eff,
+                llm_gateway=ollama_compartilhado,
             )
 
         sint_eff = sintetizador_llm
@@ -1274,6 +1482,7 @@ def executar_missao(
                 modo_divergente=True,
                 nythral_ml=nythral_eff,
                 timeout_s=timeout_llm_eff,
+                llm_gateway=ollama_compartilhado,
             )
 
         tarefas_est = fsm.estrategia.tarefas if fsm.estrategia is not None else ()
@@ -1312,8 +1521,8 @@ def executar_missao(
         if callback_progresso is not None:
             callback_progresso(
                 f"[MISSAO] Despachando ciclo OODA para {fsm.missao_id} "
-                f"(sha256={fsm.estrategia_sha256_aprovado[:12]}, ooda_llm={'ON' if plan_ooda_eff else 'OFF'}, "
-                f"ssh_alvos={len(ssh_map_eff)})..."
+                f"(sha256={fsm.estrategia_sha256_aprovado[:12]}, motor_ooda={motor_ooda_norm}, "
+                f"ooda_llm={'ON' if habilitar_ooda_llm else 'OFF'}, ssh_alvos={len(ssh_map_eff)})..."
             )
 
         despachante = DespachanteSporesMissao(
@@ -1324,7 +1533,9 @@ def executar_missao(
             planejador_ooda=plan_ooda_eff,
             mother_mind=mother_mind,
             memoria_coletiva=mother_mind.memoria_coletiva,
-            llm_adapter_react_host=llm_adapter_react_host,
+            llm_adapter_react_host=(
+                llm_adapter_react_host if llm_adapter_react_host is not None else ollama_compartilhado
+            ),
             ollama_host_react=host_ol,
             ollama_porta_react=porta_ol,
             timeout_llm_s=timeout_llm_eff,
@@ -1333,10 +1544,13 @@ def executar_missao(
             ssh_configs_por_alvo=ssh_map_eff,
             diretorio_sondas_web=diretorio_sondas_web,
             diretorio_sondas_host=diretorio_sondas_host,
+            motor_ooda=motor_ooda_norm,
+            habilitar_ooda_llm=bool(habilitar_ooda_llm),
         )
         despacho: ResultadoDespachoMissao = despachante.despachar(
             fsm,
-            stop_event=stop_event,
+            stop_event=stop_ev_eff,
+            deadline=deadline_missao,
             callback_evento=_cb_despacho,
         )
 
@@ -1393,6 +1607,7 @@ def executar_missao(
             "bloqueado_total_politica": bloqueado_total_politica,
             "abortada": bool(despacho.abortada),
             "mother_mind_ativa": True,
+            "motor_ooda": motor_ooda_norm,
             "contexto_colonia_tipo": despachante.ultimo_contexto_colonia_tipo,
             "skills_voyager_promovidas": int(cons.skills_voyager_promovidas),
             "despacho": despacho.to_dict(),
@@ -1402,36 +1617,643 @@ def executar_missao(
     finally:
         if mother_mind is not None:
             mother_mind.fechar()
+        if ollama_compartilhado is not None:
+            ollama_compartilhado.fechar()
         gw.fechar()
+
+
+@dataclass
+class EstadoJobMissaoWeb:
+    """Registro OPSEC-redigido de job assíncrono (`202 Accepted`) da aba Missões Web."""
+
+    job_id: str
+    operacao: str
+    missao_id: str = ""
+    status: str = "QUEUED"
+    criado_em: str = ""
+    iniciado_em: str = ""
+    concluido_em: str = ""
+    erro: str = ""
+    codigo_erro: str = ""
+    http_status_resultado: int = 202
+    resultado: Optional[Dict[str, Any]] = None
+    chave_idempotencia: str = ""
+    idempotencia_explicita: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "operacao": self.operacao,
+            "missao_id": self.missao_id,
+            "status": self.status,
+            "criado_em": self.criado_em,
+            "iniciado_em": self.iniciado_em,
+            "concluido_em": self.concluido_em,
+            "erro": self.erro,
+            "codigo_erro": self.codigo_erro,
+            "http_status_resultado": int(self.http_status_resultado),
+            "resultado": self.resultado,
+            "status_url": f"/api/missions/jobs/{self.job_id}",
+        }
+
+
+def _classificar_erro_job_missao(exc: BaseException) -> Tuple[int, str]:
+    if isinstance(exc, ErroAprovacaoEstrategia):
+        return 403, "APPROVAL_OR_POLICY_REJECTED"
+    if isinstance(exc, ErroLLMPlanejadorIndisponivel):
+        return 503, "LLM_UNAVAILABLE"
+    if isinstance(exc, ErroTransicaoFSMInvalida):
+        return 409, "INVALID_FSM_TRANSITION"
+    if isinstance(exc, (ErroValidacaoEstrategia, ValueError)):
+        return 400, "STRATEGY_VALIDATION_ERROR"
+    if isinstance(exc, (LookupError, FileNotFoundError)):
+        return 404, "NOT_FOUND"
+    if isinstance(exc, TimeoutError):
+        return 504, "DEADLINE_EXCEEDED"
+    return 500, "INTERNAL_JOB_ERROR"
 
 
 class GerenciadorMissoesWeb:
     """
-    Coordenador thread-safe de execuções de missões no Command Center Web (ADR-050):
-    - Mantém registro de workers ativos e `stop_event` cooperativo por `missao_id`;
-    - Publica transições, ondas e consolidação via `sse.publicar(...)`;
-    - Garante `join()` limpo em `encerrar()` sem vazamento de threads nem `ResourceWarning`.
+    Coordenador de concorrência estruturada (`ThreadPoolExecutor`) e Async Request-Reply
+    (`202 Accepted`) para missões no Command Center Web (ADR-050 / Sprint 0):
+    - Pool limitado de workers + `DeadlineContext` próprio por job;
+    - Deduplicação idempotente (`Idempotency-Key` explícita ou chave determinística de
+      operação/missão/SHA-256) prevenindo disparos duplicados por duplo clique/reconexão;
+    - Publicação SSE (`mission_job_update` + eventos da FSM) 100% redigida sob OPSEC Regra 4;
+    - `encerrar()` dispara `cancel_event.set()` em todos os `DeadlineContext` ativos e
+      drena o `ThreadPoolExecutor` com zero threads zumbis e `0 ResourceWarning`.
     """
 
-    def __init__(self, *, db_path: str, sse: Any) -> None:
+    def __init__(
+        self,
+        *,
+        db_path: str,
+        sse: Any,
+        max_workers: int = MAX_WORKERS_MISSOES_WEB,
+    ) -> None:
         self.db_path = str(db_path)
         self.sse = sse
+        self._max_workers = max(1, int(max_workers))
         self._lock = threading.Lock()
-        self._ativas: Dict[str, Tuple[threading.Thread, threading.Event]] = {}
+        self._executor = ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix="HivemindMissaoJob",
+        )
+        self._encerrado: bool = False
+        self._jobs: Dict[str, EstadoJobMissaoWeb] = {}
+        self._ordem_jobs: List[str] = []
+        self._jobs_ativos: Dict[str, Tuple[Future[Any], DeadlineContext]] = {}
+        self._ativas_por_missao: Dict[str, str] = {}
+        self._idempotencia: Dict[str, Tuple[str, float, bool]] = {}
         self._ultimos_erros: Dict[str, str] = {}
 
     def publicar_sse(self, evento: str, payload: Mapping[str, Any]) -> None:
         if self.sse is not None and hasattr(self.sse, "publicar"):
             self.sse.publicar(evento, payload)
 
+    def _publicar_job_sse(self, job: EstadoJobMissaoWeb) -> None:
+        self.publicar_sse(
+            "mission_job_update",
+            {
+                "job_id": job.job_id,
+                "operacao": job.operacao,
+                "missao_id": job.missao_id,
+                "status": job.status,
+                "erro": job.erro,
+                "codigo_erro": job.codigo_erro,
+                "http_status_resultado": int(job.http_status_resultado),
+                "status_url": f"/api/missions/jobs/{job.job_id}",
+                "timestamp": _agora_iso(),
+            },
+        )
+
+    def _podar_historico_jobs_locked(self) -> None:
+        while len(self._ordem_jobs) > MAX_JOBS_MISSAO_HISTORICO:
+            removido = False
+            for idx, jid in enumerate(self._ordem_jobs):
+                if jid not in self._jobs_ativos:
+                    self._ordem_jobs.pop(idx)
+                    self._jobs.pop(jid, None)
+                    removido = True
+                    break
+            if not removido:
+                break
+        agora_m = time.monotonic()
+        expiradas = [
+            k
+            for k, (jid, ts_m, _) in self._idempotencia.items()
+            if (jid not in self._jobs_ativos and (agora_m - ts_m) > TTL_IDEMPOTENCIA_WEB_S)
+            or (jid not in self._jobs)
+        ]
+        for k in expiradas:
+            self._idempotencia.pop(k, None)
+
+    @staticmethod
+    def _hash_chave_idempotencia(partes: Mapping[str, Any]) -> str:
+        bruto = json.dumps(partes, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(bruto.encode("utf-8")).hexdigest()[:32]
+
+    def _buscar_job_idempotente_locked(
+        self,
+        chave: str,
+        *,
+        explicita: bool,
+        reutilizar_concluido: bool,
+    ) -> Optional[EstadoJobMissaoWeb]:
+        if not chave:
+            return None
+        reg = self._idempotencia.get(chave)
+        if reg is None:
+            return None
+        jid, ts_m, _ = reg
+        job = self._jobs.get(jid)
+        if job is None:
+            self._idempotencia.pop(chave, None)
+            return None
+        if job.status in ("QUEUED", "RUNNING"):
+            return job
+        if (explicita or reutilizar_concluido) and job.status == "SUCCEEDED":
+            if (time.monotonic() - ts_m) <= TTL_IDEMPOTENCIA_WEB_S:
+                return job
+        return None
+
+    def _submeter_job_async(
+        self,
+        *,
+        operacao: str,
+        missao_id: str,
+        fn: Callable[[DeadlineContext], Dict[str, Any]],
+        timeout_s: float,
+        chave_idempotencia: str,
+        idempotencia_explicita: bool,
+        reutilizar_concluido: bool = False,
+        exigir_exclusividade_missao: bool = False,
+    ) -> Dict[str, Any]:
+        mid = str(missao_id or "").strip()
+        with self._lock:
+            if self._encerrado:
+                raise RuntimeError("GerenciadorMissoesWeb já está encerrado.")
+            dup = self._buscar_job_idempotente_locked(
+                chave_idempotencia,
+                explicita=idempotencia_explicita,
+                reutilizar_concluido=reutilizar_concluido,
+            )
+            if dup is not None:
+                return {
+                    "ok": True,
+                    "aceito": True,
+                    "idempotente_reutilizado": True,
+                    "job_id": dup.job_id,
+                    "operacao": dup.operacao,
+                    "missao_id": dup.missao_id,
+                    "status": dup.status,
+                    "status_url": f"/api/missions/jobs/{dup.job_id}",
+                    "em_execucao": dup.status in ("QUEUED", "RUNNING"),
+                }
+            if exigir_exclusividade_missao and mid:
+                jid_ativo = self._ativas_por_missao.get(mid)
+                if jid_ativo and jid_ativo in self._jobs_ativos:
+                    raise RuntimeError(f"Missão '{mid}' já possui job ativo ({jid_ativo}).")
+
+            jid = f"JOB-{datetime.now().strftime('%Y%m%d_%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+            job = EstadoJobMissaoWeb(
+                job_id=jid,
+                operacao=operacao,
+                missao_id=mid,
+                status="QUEUED",
+                criado_em=_agora_iso(),
+                chave_idempotencia=chave_idempotencia,
+                idempotencia_explicita=idempotencia_explicita,
+            )
+            cancel_ev = threading.Event()
+            dl_job = DeadlineContext.criar(
+                max(5.0, float(timeout_s)),
+                cancel_event=cancel_ev,
+                origem=f"web_job:{operacao}:{jid}",
+            )
+            self._jobs[jid] = job
+            self._ordem_jobs.append(jid)
+            if chave_idempotencia:
+                self._idempotencia[chave_idempotencia] = (jid, time.monotonic(), idempotencia_explicita)
+            if mid:
+                self._ativas_por_missao[mid] = jid
+            self._podar_historico_jobs_locked()
+
+            def _runner() -> None:
+                with self._lock:
+                    job.status = "RUNNING"
+                    job.iniciado_em = _agora_iso()
+                self._publicar_job_sse(job)
+                try:
+                    res_fn = fn(dl_job)
+                    res_limpo = OPSEC_REDACTOR_CANONICO.redigir_estrutura(res_fn)
+                    if not isinstance(res_limpo, dict):
+                        res_limpo = {"ok": True}
+                    with self._lock:
+                        if res_limpo.get("missao_id"):
+                            job.missao_id = str(res_limpo["missao_id"])
+                        if dl_job.cancelado():
+                            job.status = "CANCELLED"
+                            job.http_status_resultado = 499
+                        elif operacao == "iniciar" and res_limpo.get("bloqueado_politica_local"):
+                            job.status = "FAILED"
+                            job.codigo_erro = "POLITICA_LOCAL_BLOQUEADA"
+                            job.erro = "Leitura bloqueada pela política local do PolicyEngine."
+                            job.http_status_resultado = 403
+                        else:
+                            job.status = "SUCCEEDED"
+                            job.http_status_resultado = 201 if (operacao == "iniciar" and res_limpo.get("ok")) else 200
+                        job.resultado = res_limpo
+                        job.concluido_em = _agora_iso()
+                        if chave_idempotencia and chave_idempotencia in self._idempotencia:
+                            self._idempotencia[chave_idempotencia] = (jid, time.monotonic(), idempotencia_explicita)
+                except Exception as exc:
+                    http_st, cod_err = _classificar_erro_job_missao(exc)
+                    msg_err = OPSEC_REDACTOR_CANONICO.redigir_texto(
+                        f"{type(exc).__name__}: {exc}", limite=260, colapsar_linhas=True
+                    )
+                    logger.error("[WEB-MISSAO-JOB] Falha no job %s (%s): %s", jid, operacao, msg_err)
+                    with self._lock:
+                        job.status = "CANCELLED" if dl_job.cancelado() else "FAILED"
+                        job.erro = msg_err
+                        job.codigo_erro = "JOB_CANCELLED" if dl_job.cancelado() else cod_err
+                        job.http_status_resultado = 499 if dl_job.cancelado() else http_st
+                        job.concluido_em = _agora_iso()
+                        if job.missao_id:
+                            self._ultimos_erros[job.missao_id] = msg_err
+                    if operacao == "executar":
+                        self.publicar_sse(
+                            "mission_spore_update",
+                            {
+                                "missao_id": job.missao_id,
+                                "tipo": "erro_execucao",
+                                "status": "FALHA_EXECUCAO",
+                                "erro": msg_err,
+                                "timestamp": _agora_iso(),
+                            },
+                        )
+                finally:
+                    with self._lock:
+                        self._jobs_ativos.pop(jid, None)
+                        if mid and self._ativas_por_missao.get(mid) == jid:
+                            self._ativas_por_missao.pop(mid, None)
+                        if job.missao_id and self._ativas_por_missao.get(job.missao_id) == jid:
+                            self._ativas_por_missao.pop(job.missao_id, None)
+                    self._publicar_job_sse(job)
+
+            fut = self._executor.submit(_runner)
+            self._jobs_ativos[jid] = (fut, dl_job)
+
+        self._publicar_job_sse(job)
+        return {
+            "ok": True,
+            "aceito": True,
+            "idempotente_reutilizado": False,
+            "job_id": jid,
+            "operacao": operacao,
+            "missao_id": mid,
+            "status": job.status,
+            "status_url": f"/api/missions/jobs/{jid}",
+            "em_execucao": True,
+        }
+
+    def obter_job(self, job_id: str) -> Dict[str, Any]:
+        jid = str(job_id or "").strip()
+        with self._lock:
+            job = self._jobs.get(jid)
+            if job is None:
+                raise LookupError(f"Job de missão '{jid}' não encontrado.")
+            return job.to_dict()
+
+    def listar_jobs(self, *, limite: int = 32) -> List[Dict[str, Any]]:
+        lim = max(1, min(MAX_JOBS_MISSAO_HISTORICO, int(limite or 32)))
+        with self._lock:
+            ids_rec = list(reversed(self._ordem_jobs))[:lim]
+            return [self._jobs[jid].to_dict() for jid in ids_rec if jid in self._jobs]
+
     def listar_ativas(self) -> List[str]:
         with self._lock:
-            return [mid for mid, (th, _) in self._ativas.items() if th.is_alive()]
+            return [
+                mid
+                for mid, jid in self._ativas_por_missao.items()
+                if jid in self._jobs_ativos
+            ]
 
     def esta_em_execucao(self, missao_id: str) -> bool:
         with self._lock:
-            item = self._ativas.get(str(missao_id))
-            return bool(item is not None and item[0].is_alive())
+            jid = self._ativas_por_missao.get(str(missao_id))
+            return bool(jid is not None and jid in self._jobs_ativos)
+
+    def submeter_job_iniciar(
+        self,
+        *,
+        url: Optional[str] = None,
+        arquivo: Optional[str] = None,
+        enunciado: Optional[str] = None,
+        enunciado_arquivo: Optional[str] = None,
+        dossie_id: Optional[int] = None,
+        plano_arquivo: Optional[str] = None,
+        confirmar_hash: Optional[str] = None,
+        postura: str = "RED",
+        postura_forcada: bool = False,
+        somente_ingestao: bool = False,
+        ollama_endpoint: Optional[str] = None,
+        modelo: str = "",
+        modelo_sessao_ativo: str = "",
+        timeout_s: Optional[float] = None,
+        cortex_db_path: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        # Pré-validação síncrona barata (400/403 imediato antes do 202 Accepted)
+        if dossie_id is not None and isinstance(dossie_id, bool):
+            raise ValueError("dossie_id não pode ser booleano.")
+        if timeout_s is not None and isinstance(timeout_s, bool):
+            raise ValueError("timeout_s não pode ser booleano.")
+        tem_plano = bool(str(plano_arquivo or "").strip())
+        tem_hash = bool(str(confirmar_hash or "").strip())
+        if tem_plano != tem_hash:
+            raise ErroAprovacaoEstrategia(
+                "O modo não-interativo exige obrigatoriamente plano_arquivo junto de confirmar_hash."
+            )
+        fontes = [
+            nm
+            for nm, val in (
+                ("url", url),
+                ("arquivo", arquivo),
+                ("enunciado", enunciado),
+                ("enunciado_arquivo", enunciado_arquivo),
+                ("dossie_id", dossie_id),
+            )
+            if val is not None and str(val).strip() != ""
+        ]
+        if tem_plano and fontes:
+            raise ValueError(f"Não combine plano_arquivo com fontes de ingestão ({', '.join(fontes)}).")
+        if not tem_plano and len(fontes) != 1:
+            raise ValueError("Informe exatamente uma fonte: url, arquivo, enunciado, enunciado_arquivo ou dossie_id.")
+        parsear_endpoint_ollama_loopback(ollama_endpoint)
+
+        idemp_exp = bool(str(idempotency_key or "").strip())
+        chave_idemp = (
+            f"exp:iniciar:{str(idempotency_key).strip()}"
+            if idemp_exp
+            else "det:iniciar:" + self._hash_chave_idempotencia(
+                {
+                    "url": url,
+                    "arquivo": arquivo,
+                    "enunciado": enunciado,
+                    "enunciado_arquivo": enunciado_arquivo,
+                    "dossie_id": dossie_id,
+                    "plano_arquivo": plano_arquivo,
+                    "confirmar_hash": confirmar_hash,
+                    "postura": postura,
+                    "somente_ingestao": bool(somente_ingestao),
+                }
+            )
+        )
+        to_job = float(timeout_s) if timeout_s is not None else float(TIMEOUT_MISSAO_CPU_PADRAO_S)
+        return self._submeter_job_async(
+            operacao="iniciar",
+            missao_id="",
+            timeout_s=to_job,
+            chave_idempotencia=chave_idemp,
+            idempotencia_explicita=idemp_exp,
+            reutilizar_concluido=False,
+            exigir_exclusividade_missao=False,
+            fn=lambda dl: iniciar_missao(
+                self.db_path,
+                url=url,
+                arquivo=arquivo,
+                enunciado=enunciado,
+                enunciado_arquivo=enunciado_arquivo,
+                dossie_id=dossie_id,
+                plano_arquivo=plano_arquivo,
+                confirmar_hash=confirmar_hash,
+                postura=postura,
+                postura_forcada=postura_forcada,
+                somente_ingestao=somente_ingestao,
+                ollama_endpoint=ollama_endpoint,
+                modelo=modelo,
+                modelo_sessao_ativo=modelo_sessao_ativo,
+                timeout_s=timeout_s,
+                deadline=dl,
+                cortex_db_path=cortex_db_path,
+                publicar_sse=self.publicar_sse,
+            ),
+        )
+
+    def submeter_job_manual(
+        self,
+        missao_id: str,
+        texto_manual: str,
+        *,
+        somente_ingestao: bool = False,
+        ollama_endpoint: Optional[str] = None,
+        modelo: str = "",
+        modelo_sessao_ativo: str = "",
+        timeout_s: Optional[float] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        mid = str(missao_id or "").strip()
+        if not str(texto_manual or "").strip():
+            raise ValueError("Campo 'enunciado' obrigatório para handoff manual.")
+        if timeout_s is not None and isinstance(timeout_s, bool):
+            raise ValueError("timeout_s não pode ser booleano.")
+        parsear_endpoint_ollama_loopback(ollama_endpoint)
+        # Pré-validação síncrona de existência e estado FSM (404 / 409)
+        dados_ro = obter_missao_ro(self.db_path, mid)["missao"]
+        est_atual = str(dados_ro.get("estado_fsm") or "")
+        if est_atual not in (
+            EstadoMissaoFSM.AGUARDANDO_ENUNCIADO_MANUAL.value,
+            EstadoMissaoFSM.INGESTAO_CONTEXTO.value,
+        ):
+            raise ErroTransicaoFSMInvalida(
+                f"fornecer_enunciado_manual exige estado AGUARDANDO_ENUNCIADO_MANUAL ou INGESTAO_CONTEXTO (atual: {est_atual})."
+            )
+
+        idemp_exp = bool(str(idempotency_key or "").strip())
+        chave_idemp = (
+            f"exp:manual:{mid}:{str(idempotency_key).strip()}"
+            if idemp_exp
+            else f"det:manual:{mid}:" + self._hash_chave_idempotencia({"enunciado": texto_manual})
+        )
+        to_job = float(timeout_s) if timeout_s is not None else float(TIMEOUT_MISSAO_CPU_PADRAO_S)
+        return self._submeter_job_async(
+            operacao="manual",
+            missao_id=mid,
+            timeout_s=to_job,
+            chave_idempotencia=chave_idemp,
+            idempotencia_explicita=idemp_exp,
+            reutilizar_concluido=False,
+            exigir_exclusividade_missao=True,
+            fn=lambda dl: fornecer_enunciado_missao(
+                self.db_path,
+                mid,
+                texto_manual,
+                somente_ingestao=somente_ingestao,
+                ollama_endpoint=ollama_endpoint,
+                modelo=modelo,
+                modelo_sessao_ativo=modelo_sessao_ativo,
+                timeout_s=timeout_s,
+                deadline=dl,
+                publicar_sse=self.publicar_sse,
+            ),
+        )
+
+    def submeter_job_replan(
+        self,
+        missao_id: str,
+        feedback_operador: str,
+        *,
+        ollama_endpoint: Optional[str] = None,
+        modelo: str = "",
+        modelo_sessao_ativo: str = "",
+        timeout_s: Optional[float] = None,
+        cortex_db_path: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        mid = str(missao_id or "").strip()
+        if len(str(feedback_operador or "").strip()) < 3:
+            raise ErroValidacaoEstrategia("feedback_operador obrigatório para replanejamento.")
+        if timeout_s is not None and isinstance(timeout_s, bool):
+            raise ValueError("timeout_s não pode ser booleano.")
+        parsear_endpoint_ollama_loopback(ollama_endpoint)
+        dados_ro = obter_missao_ro(self.db_path, mid)["missao"]
+        est_atual = str(dados_ro.get("estado_fsm") or "")
+        if est_atual != EstadoMissaoFSM.REVISAO_OPERADOR.value:
+            raise ErroTransicaoFSMInvalida(
+                f"replanejar_estrategia exige estado REVISAO_OPERADOR (atual: {est_atual})."
+            )
+
+        idemp_exp = bool(str(idempotency_key or "").strip())
+        chave_idemp = (
+            f"exp:replan:{mid}:{str(idempotency_key).strip()}"
+            if idemp_exp
+            else f"det:replan:{mid}:" + self._hash_chave_idempotencia(
+                {"feedback": feedback_operador, "versao": dados_ro.get("versao_estrategia")}
+            )
+        )
+        to_job = float(timeout_s) if timeout_s is not None else float(TIMEOUT_MISSAO_CPU_PADRAO_S)
+        return self._submeter_job_async(
+            operacao="replan",
+            missao_id=mid,
+            timeout_s=to_job,
+            chave_idempotencia=chave_idemp,
+            idempotencia_explicita=idemp_exp,
+            reutilizar_concluido=False,
+            exigir_exclusividade_missao=True,
+            fn=lambda dl: replanejar_missao(
+                self.db_path,
+                mid,
+                feedback_operador,
+                ollama_endpoint=ollama_endpoint,
+                modelo=modelo,
+                modelo_sessao_ativo=modelo_sessao_ativo,
+                timeout_s=timeout_s,
+                deadline=dl,
+                cortex_db_path=cortex_db_path,
+                publicar_sse=self.publicar_sse,
+            ),
+        )
+
+    def submeter_job_executar(
+        self,
+        missao_id: str,
+        *,
+        salvar_dossie: bool = False,
+        diretorio_sondas_web: Optional[Path] = None,
+        diretorio_sondas_host: Optional[Path] = None,
+        coordenador_ml: Optional[Any] = None,
+        ollama_endpoint: Optional[str] = None,
+        modelo: str = "",
+        modelo_sessao_ativo: str = "",
+        timeout_llm_s: Optional[float] = None,
+        cortex_db_path: Optional[str] = None,
+        dual_model: bool = False,
+        motor_ooda: str = "mothermind",
+        planejador_ooda: Optional[Any] = None,
+        sintetizador_llm: Optional[Any] = None,
+        llm_adapter_react_host: Optional[Any] = None,
+        ssh_configs_por_alvo: Optional[Mapping[str, Any]] = None,
+        habilitar_ooda_llm: bool = True,
+        habilitar_sintetizador: bool = True,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        mid = str(missao_id or "").strip()
+        if timeout_llm_s is not None and isinstance(timeout_llm_s, bool):
+            raise ValueError("timeout_llm_s não pode ser booleano.")
+        if ollama_endpoint:
+            parsear_endpoint_ollama_loopback(ollama_endpoint)
+        # Verifica dedup idempotente antes de rejeitar por transição se já executou o mesmo SHA-256
+        idemp_exp = bool(str(idempotency_key or "").strip())
+        if idemp_exp:
+            chave_exp = f"exp:executar:{mid}:{str(idempotency_key).strip()}"
+            with self._lock:
+                dup_exp = self._buscar_job_idempotente_locked(
+                    chave_exp, explicita=True, reutilizar_concluido=True
+                )
+            if dup_exp is not None:
+                return {
+                    "ok": True,
+                    "aceito": True,
+                    "idempotente_reutilizado": True,
+                    "job_id": dup_exp.job_id,
+                    "operacao": dup_exp.operacao,
+                    "missao_id": dup_exp.missao_id,
+                    "status": dup_exp.status,
+                    "status_url": f"/api/missions/jobs/{dup_exp.job_id}",
+                    "em_execucao": dup_exp.status in ("QUEUED", "RUNNING"),
+                    "estado_fsm": EstadoMissaoFSM.DESPACHO_SPORES.value,
+                }
+
+        snap_val = validar_missao_pronta_para_execucao(self.db_path, mid)
+        sha_ap = str(snap_val.estrategia_sha256_aprovado or "")
+        chave_idemp = (
+            f"exp:executar:{mid}:{str(idempotency_key).strip()}"
+            if idemp_exp
+            else f"det:executar:{mid}:{sha_ap}"
+        )
+        timeout_est = (
+            float(snap_val.estrategia.orcamento_global.timeout_total_s)
+            if snap_val.estrategia is not None
+            else float(TIMEOUT_MISSAO_CPU_PADRAO_S)
+        )
+        to_job = max(timeout_est, float(timeout_llm_s)) if timeout_llm_s is not None else timeout_est
+        res_job = self._submeter_job_async(
+            operacao="executar",
+            missao_id=mid,
+            timeout_s=to_job,
+            chave_idempotencia=chave_idemp,
+            idempotencia_explicita=idemp_exp,
+            reutilizar_concluido=True,
+            exigir_exclusividade_missao=True,
+            fn=lambda dl: executar_missao(
+                self.db_path,
+                mid,
+                salvar_dossie=salvar_dossie,
+                diretorio_sondas_web=diretorio_sondas_web,
+                diretorio_sondas_host=diretorio_sondas_host,
+                stop_event=dl.cancel_event,
+                deadline=dl,
+                coordenador_ml=coordenador_ml,
+                ollama_endpoint=ollama_endpoint,
+                modelo=modelo,
+                modelo_sessao_ativo=modelo_sessao_ativo,
+                timeout_llm_s=timeout_llm_s,
+                cortex_db_path=cortex_db_path,
+                dual_model=dual_model,
+                motor_ooda=motor_ooda,
+                planejador_ooda=planejador_ooda,
+                sintetizador_llm=sintetizador_llm,
+                llm_adapter_react_host=llm_adapter_react_host,
+                ssh_configs_por_alvo=ssh_configs_por_alvo,
+                habilitar_ooda_llm=habilitar_ooda_llm,
+                habilitar_sintetizador=habilitar_sintetizador,
+                publicar_sse=self.publicar_sse,
+            ),
+        )
+        res_job.setdefault("estado_fsm", EstadoMissaoFSM.DESPACHO_SPORES.value)
+        return res_job
 
     def iniciar_execucao(
         self,
@@ -1446,24 +2268,20 @@ class GerenciadorMissoesWeb:
         modelo: str = "",
         modelo_sessao_ativo: str = "",
         timeout_llm_s: Optional[float] = None,
+        cortex_db_path: Optional[str] = None,
+        dual_model: bool = False,
+        motor_ooda: str = "mothermind",
         planejador_ooda: Optional[Any] = None,
         sintetizador_llm: Optional[Any] = None,
         llm_adapter_react_host: Optional[Any] = None,
         ssh_configs_por_alvo: Optional[Mapping[str, Any]] = None,
         habilitar_ooda_llm: bool = True,
         habilitar_sintetizador: bool = True,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         mid = str(missao_id or "").strip()
-        # Valida sincronamente existência + DESPACHO_SPORES + SHA-256 íntegro antes de qualquer thread
-        validar_missao_pronta_para_execucao(self.db_path, mid)
-
-        if sincrono:
-            with self._lock:
-                existente = self._ativas.get(mid)
-                if existente is not None and existente[0].is_alive():
-                    raise RuntimeError(f"Missão '{mid}' já está em execução.")
-            return executar_missao(
-                self.db_path,
+        if not sincrono:
+            return self.submeter_job_executar(
                 mid,
                 salvar_dossie=salvar_dossie,
                 diretorio_sondas_web=diretorio_sondas_web,
@@ -1473,87 +2291,59 @@ class GerenciadorMissoesWeb:
                 modelo=modelo,
                 modelo_sessao_ativo=modelo_sessao_ativo,
                 timeout_llm_s=timeout_llm_s,
+                cortex_db_path=cortex_db_path,
+                dual_model=dual_model,
+                motor_ooda=motor_ooda,
                 planejador_ooda=planejador_ooda,
                 sintetizador_llm=sintetizador_llm,
                 llm_adapter_react_host=llm_adapter_react_host,
                 ssh_configs_por_alvo=ssh_configs_por_alvo,
                 habilitar_ooda_llm=habilitar_ooda_llm,
                 habilitar_sintetizador=habilitar_sintetizador,
-                publicar_sse=self.publicar_sse,
+                idempotency_key=idempotency_key,
             )
 
-        stop_ev = threading.Event()
+        validar_missao_pronta_para_execucao(self.db_path, mid)
         with self._lock:
-            existente = self._ativas.get(mid)
-            if existente is not None and existente[0].is_alive():
+            jid_ativo = self._ativas_por_missao.get(mid)
+            if jid_ativo and jid_ativo in self._jobs_ativos:
                 raise RuntimeError(f"Missão '{mid}' já está em execução.")
-
-            def _worker() -> None:
-                try:
-                    executar_missao(
-                        self.db_path,
-                        mid,
-                        salvar_dossie=salvar_dossie,
-                        diretorio_sondas_web=diretorio_sondas_web,
-                        diretorio_sondas_host=diretorio_sondas_host,
-                        stop_event=stop_ev,
-                        coordenador_ml=coordenador_ml,
-                        ollama_endpoint=ollama_endpoint,
-                        modelo=modelo,
-                        modelo_sessao_ativo=modelo_sessao_ativo,
-                        timeout_llm_s=timeout_llm_s,
-                        planejador_ooda=planejador_ooda,
-                        sintetizador_llm=sintetizador_llm,
-                        llm_adapter_react_host=llm_adapter_react_host,
-                        ssh_configs_por_alvo=ssh_configs_por_alvo,
-                        habilitar_ooda_llm=habilitar_ooda_llm,
-                        habilitar_sintetizador=habilitar_sintetizador,
-                        publicar_sse=self.publicar_sse,
-                    )
-                except Exception as exc:
-                    msg_err = redigir_evidencia_host_opsec(
-                        f"{type(exc).__name__}: {exc}", limite=240, colapsar_linhas=True
-                    )
-                    logger.error("[WEB-MISSAO] Falha na execução assíncrona de %s: %s", mid, msg_err)
-                    with self._lock:
-                        self._ultimos_erros[mid] = msg_err
-                    self.publicar_sse(
-                        "mission_spore_update",
-                        {
-                            "missao_id": mid,
-                            "tipo": "erro_execucao",
-                            "status": "FALHA_EXECUCAO",
-                            "erro": msg_err,
-                            "timestamp": _agora_iso(),
-                        },
-                    )
-                finally:
-                    with self._lock:
-                        atual = self._ativas.get(mid)
-                        if atual is not None and atual[1] is stop_ev:
-                            self._ativas.pop(mid, None)
-
-            th = threading.Thread(target=_worker, name=f"HivemindMissao-{mid[-6:]}", daemon=True)
-            self._ativas[mid] = (th, stop_ev)
-            th.start()
-
-        return {
-            "ok": True,
-            "missao_id": mid,
-            "em_execucao": True,
-            "estado_fsm": EstadoMissaoFSM.DESPACHO_SPORES.value,
-        }
+        return executar_missao(
+            self.db_path,
+            mid,
+            salvar_dossie=salvar_dossie,
+            diretorio_sondas_web=diretorio_sondas_web,
+            diretorio_sondas_host=diretorio_sondas_host,
+            coordenador_ml=coordenador_ml,
+            ollama_endpoint=ollama_endpoint,
+            modelo=modelo,
+            modelo_sessao_ativo=modelo_sessao_ativo,
+            timeout_llm_s=timeout_llm_s,
+            cortex_db_path=cortex_db_path,
+            dual_model=dual_model,
+            motor_ooda=motor_ooda,
+            planejador_ooda=planejador_ooda,
+            sintetizador_llm=sintetizador_llm,
+            llm_adapter_react_host=llm_adapter_react_host,
+            ssh_configs_por_alvo=ssh_configs_por_alvo,
+            habilitar_ooda_llm=habilitar_ooda_llm,
+            habilitar_sintetizador=habilitar_sintetizador,
+            publicar_sse=self.publicar_sse,
+        )
 
     def solicitar_aborto(self, missao_id: str, *, motivo: str = "Cancelado pelo operador") -> Dict[str, Any]:
         mid = str(missao_id or "").strip()
-        th_ativo: Optional[threading.Thread] = None
+        fut_ativo: Optional[Future[Any]] = None
         with self._lock:
-            item = self._ativas.get(mid)
-            if item is not None:
-                th_ativo, stop_ev = item
-                stop_ev.set()
-        if th_ativo is not None and th_ativo.is_alive():
-            th_ativo.join(timeout=3.0)
+            jid = self._ativas_por_missao.get(mid)
+            if jid and jid in self._jobs_ativos:
+                fut_ativo, dl_ativo = self._jobs_ativos[jid]
+                dl_ativo.cancelar()
+        if fut_ativo is not None:
+            try:
+                fut_ativo.result(timeout=3.0)
+            except Exception as exc_ab:
+                logger.debug("[WEB-MISSAO] Aguardar aborto cooperativo de %s finalizado: %s", mid, exc_ab)
         return abortar_missao(
             self.db_path,
             mid,
@@ -1562,23 +2352,36 @@ class GerenciadorMissoesWeb:
         )
 
     def encerrar(self, aguardar_s: float = 5.0) -> None:
+        """Graceful shutdown: cancela todos os `DeadlineContext` ativos e drena o `ThreadPoolExecutor`."""
         with self._lock:
-            itens = list(self._ativas.values())
-        for _, stop_ev in itens:
-            stop_ev.set()
-        for th, _ in itens:
-            if th.is_alive():
-                th.join(timeout=max(0.2, float(aguardar_s)))
+            self._encerrado = True
+            ativos = list(self._jobs_ativos.values())
+        for _, dl in ativos:
+            dl.cancelar()
+        prazo = time.monotonic() + max(0.2, float(aguardar_s))
+        for fut, _ in ativos:
+            rest = max(0.05, prazo - time.monotonic())
+            try:
+                fut.result(timeout=rest)
+            except Exception as exc_sh:
+                logger.debug("[WEB-MISSAO] Encerramento de future de job: %s", exc_sh)
+        try:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        except Exception as exc_ex:
+            logger.debug("[WEB-MISSAO] Shutdown do ThreadPoolExecutor: %s", exc_ex)
         with self._lock:
-            self._ativas.clear()
+            self._jobs_ativos.clear()
+            self._ativas_por_missao.clear()
 
 
 __all__ = [
     "EVENTOS_SSE_MISSAO",
+    "EstadoJobMissaoWeb",
     "GerenciadorMissoesWeb",
     "abortar_missao",
     "aprovar_missao",
     "construir_planejador_missao",
+    "construir_ssh_configs_de_payload",
     "editar_missao",
     "executar_missao",
     "fornecer_enunciado_missao",

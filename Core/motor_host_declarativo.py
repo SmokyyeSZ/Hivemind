@@ -42,6 +42,9 @@ import unicodedata
 import urllib.parse
 
 try:
+    from Core.deadline_context import DeadlineContext
+    from Core.llm_gateway import LLMGateway
+    from Core.opsec_redactor import OPSEC_REDACTOR_CANONICO
     from Core.policy_engine import (
         MOTIVO_ERRO_AVALIACAO_POLITICA,
         MOTIVO_POLICY_ENGINE_AUSENTE,
@@ -54,6 +57,9 @@ try:
         TerminalToolHarness,
     )
 except ImportError:
+    from deadline_context import DeadlineContext  # type: ignore
+    from llm_gateway import LLMGateway  # type: ignore
+    from opsec_redactor import OPSEC_REDACTOR_CANONICO  # type: ignore
     from policy_engine import (  # type: ignore
         MOTIVO_ERRO_AVALIACAO_POLITICA,
         MOTIVO_POLICY_ENGINE_AUSENTE,
@@ -383,41 +389,14 @@ def redigir_evidencia_host_opsec(
     colapsar_linhas: bool = False,
 ) -> str:
     """
-    Aplica redação OPSEC obrigatória (Regra 4) sobre qualquer amostra, linha de saída ou
-    detalhe de sonda de host antes de armazenar em memória de prova ou serializar em JSON.
-
-    Garante idempotência estrita (`f(f(x)) == f(x)`), preserva diretivas `NOPASSWD:` de
-    `sudoers` e marcadores já redigidos (`[JWT_REDIGIDO_OPSEC]`, `[REDIGIDO_OPSEC]`, etc.).
-
-    Remove/mascara:
-    - Blocos de chave privada PEM (`-----BEGIN ... PRIVATE KEY-----`) completos ou truncados;
-    - Tokens JWT (`eyJ...`);
-    - Cabeçalhos `Bearer`/`Basic`;
-    - Chaves AWS (`AKIA*`, `ASIA*`, `AWS_SECRET_ACCESS_KEY=...`);
-    - Atribuições sensíveis (`PASSWORD=`, `SECRET=`, `TOKEN=`, `API_KEY=`, `PRIVATE_KEY=`, etc.);
-    - Credenciais embutidas em URLs (`proto://user:pass@host`);
-    - Hashes criptográficos de `/etc/shadow` (`$6$`, `$y$`, `$5$`, `$2b$`, `$1$`).
+    Aplica redação OPSEC obrigatória (Regra 4) via `OpsecRedactor` canônico sobre qualquer
+    amostra, linha de saída ou detalhe de sonda de host (idempotente `f(f(x)) == f(x)`).
     """
-    s = str(texto or "")
-    if not s:
-        return ""
-    s = _RE_PEM_BLOCO_COMPLETO.sub("[CHAVE_PRIVADA_REDIGIDA_OPSEC]", s)
-    s = _RE_PEM_BLOCO_TRUNCADO.sub("[CHAVE_PRIVADA_REDIGIDA_OPSEC]", s)
-    s = _RE_JWT_OPSEC.sub("[JWT_REDIGIDO_OPSEC]", s)
-    s = _RE_AUTH_HEADER_OPSEC.sub(r"\1 [TOKEN_REDIGIDO_OPSEC]", s)
-    s = _RE_URL_CRED_OPSEC.sub(
-        lambda m: m.group(0) if _valor_ja_redigido_opsec(m.group(2)) else f"{m.group(1)}[REDIGIDO_OPSEC]{m.group(3)}",
-        s,
+    return OPSEC_REDACTOR_CANONICO.redigir_texto(
+        texto,
+        limite=limite,
+        colapsar_linhas=colapsar_linhas,
     )
-    s = _RE_SHADOW_HASH_OPSEC.sub("[HASH_SHADOW_REDIGIDO_OPSEC]", s)
-    s = _RE_ENV_LINHA_SEGREDO.sub(_substituir_env_linha_opsec, s)
-    s = _RE_KV_INLINE_SEGREDO.sub(_substituir_kv_inline_opsec, s)
-    s = _RE_AWS_KEY_ID_OPSEC.sub("[AWS_KEY_REDIGIDO_OPSEC]", s)
-    if colapsar_linhas:
-        s = " | ".join(ln.strip() for ln in s.splitlines() if ln.strip())
-    if limite is not None and limite > 0 and len(s) > limite:
-        return s[: max(12, limite - 3)] + "..."
-    return s
 
 
 def _contem_metacaractere_shell(valor: str) -> Optional[str]:
@@ -2898,6 +2877,7 @@ class HostReactInvestigator:
         runner: HostProbeRunner,
         *,
         llm_adapter: Optional[Any] = None,
+        llm_gateway: Optional[LLMGateway] = None,
         ollama_host: str = "127.0.0.1",
         ollama_porta: int = 11434,
         modelo: str = "auto",
@@ -2908,6 +2888,9 @@ class HostReactInvestigator:
     ) -> None:
         self.runner = runner
         self.llm_adapter = llm_adapter
+        self.llm_gateway: Optional[LLMGateway] = llm_gateway if llm_gateway is not None else (
+            llm_adapter if isinstance(llm_adapter, LLMGateway) else None
+        )
         self.ollama_host = str(ollama_host or "127.0.0.1").strip() or "127.0.0.1"
         self.ollama_porta = int(ollama_porta or 11434)
         self.modelo_fallback = str(modelo_fallback or "qwen2.5-coder:3b").strip()
@@ -2934,7 +2917,7 @@ class HostReactInvestigator:
             "confirmar_prova": {"type": "boolean"},
             "conclusao_final": {"type": "string"},
         },
-        "required": ["acao", "raciocinio"],
+        "required": ["acao"],
     }
 
     def _resolver_timeout_llm_s(self) -> float:
@@ -2980,8 +2963,13 @@ class HostReactInvestigator:
         mensagens: Sequence[Mapping[str, str]],
         *,
         timeout_s: float,
+        deadline: Optional[DeadlineContext] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        if self.llm_adapter is not None and hasattr(self.llm_adapter, "planejar_passo_cognitivo"):
+        if (
+            self.llm_adapter is not None
+            and not isinstance(self.llm_adapter, LLMGateway)
+            and hasattr(self.llm_adapter, "planejar_passo_cognitivo")
+        ):
             self._resolver_modelo_efetivo()
             try:
                 obj_raw = self.llm_adapter.planejar_passo_cognitivo(
@@ -2997,74 +2985,53 @@ class HostReactInvestigator:
             except (RuntimeError, ValueError, OSError, TypeError) as exc_adp:
                 return None, redigir_evidencia_host_opsec(str(exc_adp), limite=180, colapsar_linhas=True)
 
+        try:
+            from Core.ollama_adapter import OllamaAdapter
+        except ImportError:
+            from ollama_adapter import OllamaAdapter  # type: ignore
+
         self.ultimo_format_schema_usado = False
         modelo_eff = self._resolver_modelo_efetivo()
-        msgs_env = [{"role": "system", "content": self._SYSTEM_PROMPT_REACT_HOST}] + [
-            dict(m) for m in mensagens
-        ]
+        msgs_user = [dict(m) for m in mensagens]
 
-        def _post_chat_host(fmt_spec: Any, to_s: float) -> Tuple[Optional[Dict[str, Any]], int, Optional[str]]:
-            conn: Optional[http.client.HTTPConnection] = None
-            try:
-                payload = json.dumps(
-                    {
-                        "model": modelo_eff,
-                        "stream": False,
-                        "think": False,
-                        "format": fmt_spec,
-                        "keep_alive": self.keep_alive,
-                        "messages": msgs_env,
-                        "options": {"temperature": 0.0, "num_predict": 420},
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                conn = http.client.HTTPConnection(
-                    self.ollama_host,
-                    self.ollama_porta,
-                    timeout=max(0.2, float(to_s)),
-                )
-                conn.request(
-                    "POST",
-                    "/api/chat",
-                    body=payload,
-                    headers={"Content-Type": "application/json", "Connection": "close"},
-                )
-                resp = conn.getresponse()
-                raw = resp.read(65536).decode("utf-8", errors="replace")
-                if resp.status != 200 or not raw:
-                    return None, int(resp.status), f"Ollama HTTP {resp.status}"
-                env_js = json.loads(raw)
-                conteudo = str((env_js.get("message") or {}).get("content") or "").strip()
-                if not conteudo:
-                    return None, 200, "Resposta vazia do Ollama"
-                obj_p = json.loads(conteudo)
-                if not isinstance(obj_p, dict):
-                    return None, 200, "Payload JSON do Ollama nao e objeto"
-                return obj_p, 200, None
-            except (TimeoutError, socket.timeout):
-                return None, 0, f"timeout apos {float(to_s):.2f}s"
-            except (OSError, http.client.HTTPException, ValueError, TypeError) as exc_ol:
-                return None, 0, redigir_evidencia_host_opsec(str(exc_ol), limite=180, colapsar_linhas=True)
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except OSError as exc_c:
-                        logger.debug("[HOST-REACT] Fechamento conexao Ollama ignorado: %s", exc_c)
+        gw_own: Optional[OllamaAdapter] = None
+        gw_eff: Any = self.llm_gateway
+        if gw_eff is None:
+            gw_own = OllamaAdapter(
+                endpoint_url=f"http://{self.ollama_host}:{self.ollama_porta}",
+                modelo=modelo_eff,
+                timeout_segundos=max(0.2, float(timeout_s)),
+                keep_alive=self.keep_alive,
+                max_tentativas=1,
+                usar_urllib=True,
+                auditoria_interna=False,
+            )
+            gw_eff = gw_own
 
-        t0_h = time.monotonic()
-        obj, st_http, err_h = _post_chat_host(self._SCHEMA_REACT_HOST_PASSO, float(timeout_s))
-        if obj is not None:
-            self.ultimo_format_schema_usado = True
-            return obj, None
-        if st_http in (200, 400, 422, 500):
-            restante = max(0.3, float(timeout_s) - (time.monotonic() - t0_h))
-            obj_fb, _, err_fb = _post_chat_host("json", restante)
-            if obj_fb is not None:
-                self.ultimo_format_schema_usado = False
-                return obj_fb, None
-            err_h = err_fb or err_h
-        return None, err_h
+        try:
+            resp = gw_eff.chamar_chat_schema(
+                self._SYSTEM_PROMPT_REACT_HOST,
+                msgs_user,
+                self._SCHEMA_REACT_HOST_PASSO,
+                modelo_override=modelo_eff,
+                timeout_s=max(0.2, float(timeout_s)),
+                deadline=deadline,
+                num_predict_override=420,
+                temperature=0.0,
+                think=False,
+                keep_alive_override=self.keep_alive,
+                tipo_auditoria="host_react_passo",
+            )
+            self.ultimo_format_schema_usado = bool(resp.get("constrained_decoding_schema", False))
+            dados = resp.get("dados")
+            if isinstance(dados, Mapping):
+                return dict(dados), None
+            return None, "Payload JSON do Ollama nao e objeto"
+        except Exception as exc_gw:
+            return None, redigir_evidencia_host_opsec(str(exc_gw), limite=180, colapsar_linhas=True)
+        finally:
+            if gw_own is not None:
+                gw_own.fechar()
 
     def _verificar_politica_acao(
         self,

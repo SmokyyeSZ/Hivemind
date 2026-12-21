@@ -45,6 +45,7 @@ import unicodedata
 import urllib.parse
 
 try:
+    from Core.deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S
     from Core.leitor_contexto_missao import (
         AcaoRecomendadaLeitura,
         CodigoFalhaLeitura,
@@ -58,15 +59,18 @@ try:
         construir_bloco_isolado_llm,
         normalizar_e_detectar_prompt_injection_contexto,
     )
+    from Core.llm_gateway import LLMGateway
     from Core.motor_host_declarativo import (
         redigir_evidencia_host_opsec,
         validar_argv_sonda_host,
     )
+    from Core.ollama_adapter import OllamaAdapter
     from Core.validacao_controlada import (
         consultar_modelos_carregados_ollama,
         selecionar_modelo_leve_ollama,
     )
 except ImportError:
+    from deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S  # type: ignore
     from leitor_contexto_missao import (  # type: ignore
         AcaoRecomendadaLeitura,
         CodigoFalhaLeitura,
@@ -80,10 +84,12 @@ except ImportError:
         construir_bloco_isolado_llm,
         normalizar_e_detectar_prompt_injection_contexto,
     )
+    from llm_gateway import LLMGateway  # type: ignore
     from motor_host_declarativo import (  # type: ignore
         redigir_evidencia_host_opsec,
         validar_argv_sonda_host,
     )
+    from ollama_adapter import OllamaAdapter  # type: ignore
     from validacao_controlada import (  # type: ignore
         consultar_modelos_carregados_ollama,
         selecionar_modelo_leve_ollama,
@@ -911,11 +917,11 @@ class TarefaSporePlanejada:
 
 @dataclass(frozen=True)
 class OrcamentoGlobalMissao:
-    """Orçamento global de concorrência, ondas e tempo de execução da missão."""
+    """Orçamento global de concorrência, ondas e tempo de execução da missão (CPU-ready 600s padrão)."""
 
     max_spores: int = 3
     max_ondas: int = 4
-    timeout_total_s: float = 300.0
+    timeout_total_s: float = TIMEOUT_MISSAO_CPU_PADRAO_S
     max_tarefas: int = 12
 
     def to_dict(self) -> Dict[str, Any]:
@@ -936,7 +942,7 @@ class OrcamentoGlobalMissao:
             max_spores=_validar_int_estrito(raw.get("max_spores", 3), "orcamento_global.max_spores", 1, MAX_SPORES_LIMITE),
             max_ondas=_validar_int_estrito(raw.get("max_ondas", 4), "orcamento_global.max_ondas", 1, MAX_ONDAS_LIMITE),
             timeout_total_s=_validar_float_estrito(
-                raw.get("timeout_total_s", 300.0),
+                raw.get("timeout_total_s", TIMEOUT_MISSAO_CPU_PADRAO_S),
                 "orcamento_global.timeout_total_s",
                 TIMEOUT_GLOBAL_MIN_S,
                 TIMEOUT_GLOBAL_MAX_S,
@@ -1939,7 +1945,7 @@ def avaliar_coerencia_proposta_ooda(
 
 @dataclass(frozen=True)
 class ResultadoDecisaoCicloOODA:
-    """Decisão estruturada retornada pelo LLM no passo Orient->Decide de um ciclo OODA."""
+    """Decisão estruturada retornada no passo Orient->Decide de um ciclo OODA (MotherMind ou Planejador)."""
 
     decisao_ciclo: str  # APROFUNDAR | PIVOTAR | ENCERRAR_SATURADO
     racional: str
@@ -1950,6 +1956,10 @@ class ResultadoDecisaoCicloOODA:
     format_schema_usado: bool = False
     retry_reflexion_usado: bool = False
     motivos_retry_reflexion: Tuple[str, ...] = ()
+    motor_cognitivo: str = "planejador_ooda"
+    modo_conselho: str = ""
+    estudo_crag_executado: bool = False
+    decisao_mothermind: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1962,6 +1972,10 @@ class ResultadoDecisaoCicloOODA:
             "format_schema_usado": bool(self.format_schema_usado),
             "retry_reflexion_usado": bool(self.retry_reflexion_usado),
             "motivos_retry_reflexion": list(self.motivos_retry_reflexion),
+            "motor_cognitivo": self.motor_cognitivo,
+            "modo_conselho": self.modo_conselho,
+            "estudo_crag_executado": bool(self.estudo_crag_executado),
+            "decisao_mothermind": dict(self.decisao_mothermind) if isinstance(self.decisao_mothermind, Mapping) else None,
         }
 
 
@@ -2031,6 +2045,7 @@ class PlanejadorEstrategiaMissao:
         timeout_s: Optional[float] = None,
         keep_alive: str = "15m",
         llm_adapter: Optional[Any] = None,
+        llm_gateway: Optional[LLMGateway] = None,
     ) -> None:
         self.ollama_host = str(ollama_host or "127.0.0.1").strip() or "127.0.0.1"
         if isinstance(ollama_porta, bool):
@@ -2041,6 +2056,9 @@ class PlanejadorEstrategiaMissao:
         self._timeout_instancia = timeout_s
         self.keep_alive = str(keep_alive or "15m")
         self.llm_adapter = llm_adapter
+        self.llm_gateway: Optional[LLMGateway] = llm_gateway if llm_gateway is not None else (
+            llm_adapter if isinstance(llm_adapter, LLMGateway) else None
+        )
         self.ultimo_modelo_usado: str = ""
         self.ultima_origem_modelo: str = ""
         self.ultimo_timeout_efetivo_s: float = 0.0
@@ -2064,36 +2082,31 @@ class PlanejadorEstrategiaMissao:
         )
 
     def _consultar_tags_ollama(self, timeout_s: float = 2.0) -> Tuple[bool, Tuple[str, ...], str]:
-        conn: Optional[http.client.HTTPConnection] = None
+        gw_own: Optional[OllamaAdapter] = None
+        gw_eff: Any = self.llm_gateway
+        if gw_eff is None:
+            gw_own = OllamaAdapter(
+                endpoint_url=f"http://{self.ollama_host}:{self.ollama_porta}",
+                timeout_segundos=max(0.5, float(timeout_s)),
+                max_tentativas=1,
+                usar_urllib=True,
+                auditoria_interna=False,
+            )
+            gw_eff = gw_own
         try:
-            conn = http.client.HTTPConnection(self.ollama_host, self.ollama_porta, timeout=max(0.2, float(timeout_s)))
-            conn.request("GET", "/api/tags", headers={"Accept": "application/json", "Connection": "close"})
-            resp = conn.getresponse()
-            raw = resp.read(131072).decode("utf-8", errors="replace")
-            if resp.status != 200:
-                return False, (), f"/api/tags HTTP {resp.status}"
-            dados = json.loads(raw) if raw else {}
-            modelos_raw = dados.get("models") if isinstance(dados, Mapping) else None
-            nomes: List[str] = []
-            if isinstance(modelos_raw, list):
-                for item in modelos_raw:
-                    if isinstance(item, Mapping):
-                        nm = str(item.get("name") or item.get("model") or "").strip()
-                        if nm and nm not in nomes:
-                            nomes.append(nm)
-            return True, tuple(nomes), ""
-        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
-            return False, (), f"{type(exc).__name__}: {exc}"
+            ok, nomes, erro = gw_eff.listar_modelos_instalados(timeout_s=max(0.2, float(timeout_s)))
+            return ok, tuple(nomes), str(erro or "")
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError as exc_c:
-                    logger.debug("[PLANEJADOR-MISSAO] Fechamento /api/tags ignorado: %s", exc_c)
+            if gw_own is not None:
+                gw_own.fechar()
 
     def verificar_motor_llm_ativo(self, *, timeout_probe_s: float = 2.0) -> Tuple[bool, str, str]:
         """Valida Fail-Fast se o motor de IA local está online e resolve o modelo efetivo via `/api/ps`."""
-        if self.llm_adapter is not None and callable(getattr(self.llm_adapter, "planejar_passo_cognitivo", None)):
+        if (
+            self.llm_adapter is not None
+            and not isinstance(self.llm_adapter, LLMGateway)
+            and callable(getattr(self.llm_adapter, "planejar_passo_cognitivo", None))
+        ):
             nome_adp = str(getattr(self.llm_adapter, "modelo", "") or self.modelo_explicito or "llm_adapter")
             return True, nome_adp, "llm_adapter"
 
@@ -2133,11 +2146,18 @@ class PlanejadorEstrategiaMissao:
         num_predict: int = 900,
         temperature: float = 0.1,
         format_schema: Optional[Mapping[str, Any]] = None,
+        deadline: Optional[DeadlineContext] = None,
     ) -> Tuple[Dict[str, Any], str, str, float]:
         t0 = time.monotonic()
         timeout_eff, orig_to = resolver_timeout_planejador_s(
             timeout_s, timeout_instancia=self._timeout_instancia
         )
+        if deadline is not None:
+            if deadline.encerrado():
+                mot_dl = "ABORTADO_PELO_OPERADOR" if deadline.cancelado() else f"Deadline expirado ({deadline.origem})"
+                raise ErroLLMPlanejadorIndisponivel(mot_dl, self._diagnostico_llm_offline(mot_dl))
+            timeout_eff = deadline.timeout_efetivo_s(timeout_eff, piso_s=0.2)
+            orig_to = f"{orig_to}+deadline"
         self.ultimo_timeout_efetivo_s = timeout_eff
         self.ultima_origem_timeout = orig_to
         self.ultimo_format_schema_usado = False
@@ -2153,7 +2173,11 @@ class PlanejadorEstrategiaMissao:
         self.ultimo_modelo_usado = modelo_eff
         self.ultima_origem_modelo = origem_mod
 
-        if self.llm_adapter is not None and callable(getattr(self.llm_adapter, "planejar_passo_cognitivo", None)):
+        if (
+            self.llm_adapter is not None
+            and not isinstance(self.llm_adapter, LLMGateway)
+            and callable(getattr(self.llm_adapter, "planejar_passo_cognitivo", None))
+        ):
             try:
                 resp_adp = self.llm_adapter.planejar_passo_cognitivo(
                     system_prompt=system_prompt,
@@ -2170,171 +2194,60 @@ class PlanejadorEstrategiaMissao:
             det_inv = "llm_adapter não retornou objeto JSON."
             raise ErroLLMPlanejadorIndisponivel(det_inv, self._diagnostico_llm_offline(det_inv))
 
-        format_spec: Any = dict(format_schema) if isinstance(format_schema, Mapping) else "json"
-        obj_chat, erro_chat, status_chat = self._post_ollama_chat(
-            modelo_eff=modelo_eff,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            timeout_s=timeout_eff,
-            num_predict=num_predict,
-            temperature=temp_eff,
-            format_spec=format_spec,
-        )
-        if obj_chat is not None:
-            self.ultimo_format_schema_usado = isinstance(format_spec, dict)
-            return obj_chat, modelo_eff, origem_mod, (time.monotonic() - t0) * 1000.0
-
-        # Fallback seguro para format="json" se o servidor rejeitar schema estruturado (400/422/500) ou parse vazio
-        if isinstance(format_spec, dict) and status_chat in (200, 400, 422, 500):
-            restante_fb = max(0.5, timeout_eff - (time.monotonic() - t0))
-            logger.debug(
-                "[PLANEJADOR-MISSAO] Fallback format=schema -> format='json' após HTTP %s (%s).",
-                status_chat,
-                erro_chat,
+        gw_own: Optional[OllamaAdapter] = None
+        gw_eff: Any = self.llm_gateway
+        if gw_eff is None:
+            gw_own = OllamaAdapter(
+                endpoint_url=f"http://{self.ollama_host}:{self.ollama_porta}",
+                modelo=modelo_eff,
+                timeout_segundos=max(0.5, float(timeout_eff)),
+                keep_alive=self.keep_alive,
+                max_tentativas=1,
+                usar_urllib=True,
+                auditoria_interna=False,
             )
-            obj_fb, erro_fb, status_fb = self._post_ollama_chat(
-                modelo_eff=modelo_eff,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                timeout_s=restante_fb,
-                num_predict=num_predict,
-                temperature=temp_eff,
-                format_spec="json",
-            )
-            if obj_fb is not None:
-                self.ultimo_format_schema_usado = False
-                return obj_fb, modelo_eff, origem_mod, (time.monotonic() - t0) * 1000.0
-            erro_chat = erro_fb or erro_chat
-            status_chat = status_fb
+            gw_eff = gw_own
 
-        # Fallback limpo para /api/generate apenas quando servidor responder 404/405 em /api/chat
-        if status_chat in (404, 405):
-            restante_gen = max(0.5, timeout_eff - (time.monotonic() - t0))
-            obj_gen, erro_gen = self._post_ollama_generate(
-                modelo_eff=modelo_eff,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                timeout_s=restante_gen,
-                num_predict=num_predict,
-                temperature=temp_eff,
-                format_spec="json",
-            )
-            if obj_gen is not None:
-                self.ultimo_format_schema_usado = False
-                return obj_gen, modelo_eff, origem_mod, (time.monotonic() - t0) * 1000.0
-            erro_final = erro_gen or erro_chat
-        else:
-            erro_final = erro_chat
-
-        raise ErroLLMPlanejadorIndisponivel(
-            erro_final,
-            self._diagnostico_llm_offline(erro_final),
-        )
-
-    def _post_ollama_chat(
-        self,
-        *,
-        modelo_eff: str,
-        system_prompt: str,
-        user_prompt: str,
-        timeout_s: float,
-        num_predict: int,
-        temperature: float = 0.1,
-        format_spec: Any = "json",
-    ) -> Tuple[Optional[Dict[str, Any]], str, Optional[int]]:
-        conn: Optional[http.client.HTTPConnection] = None
         try:
-            payload = json.dumps(
-                {
-                    "model": modelo_eff,
-                    "stream": False,
-                    "think": False,
-                    "format": format_spec,
-                    "keep_alive": self.keep_alive,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "options": {"temperature": float(temperature), "num_predict": int(num_predict)},
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            conn = http.client.HTTPConnection(self.ollama_host, self.ollama_porta, timeout=float(timeout_s))
-            conn.request("POST", "/api/chat", body=payload, headers={"Content-Type": "application/json", "Connection": "close"})
-            resp = conn.getresponse()
-            raw = resp.read(262_144).decode("utf-8", errors="replace")
-            if resp.status != 200:
-                return None, f"Ollama /api/chat retornou HTTP {resp.status}", int(resp.status)
-            env = json.loads(raw) if raw else {}
-            conteudo = str((env.get("message") or {}).get("content") or "").strip() if isinstance(env, Mapping) else ""
-            obj = _extrair_json_resposta_llm(conteudo)
-            if obj is None:
-                return None, "Ollama /api/chat retornou payload JSON vazio ou malformado.", 200
-            return obj, "", 200
-        except (TimeoutError, socket.timeout):
-            return None, f"Timeout do Ollama /api/chat após {float(timeout_s):.2f}s (modelo={modelo_eff}).", None
-        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
-            return None, f"Erro de comunicação com Ollama /api/chat: {type(exc).__name__}: {exc}", None
+            schema_arg: Mapping[str, Any] = dict(format_schema) if isinstance(format_schema, Mapping) else {}
+            resp_gw = gw_eff.chamar_chat_schema(
+                system_prompt,
+                [{"role": "user", "content": user_prompt}],
+                schema_arg,
+                modelo_override=modelo_eff,
+                timeout_s=max(0.5, float(timeout_eff)),
+                deadline=deadline,
+                num_predict_override=int(num_predict),
+                temperature=temp_eff,
+                think=False,
+                keep_alive_override=self.keep_alive,
+                fallback_generate=True,
+                tipo_auditoria="planejador_estrategia_missao",
+            )
+            self.ultimo_format_schema_usado = bool(resp_gw.get("constrained_decoding_schema", False))
+            dados_obj = resp_gw.get("dados")
+            if isinstance(dados_obj, Mapping):
+                return dict(dados_obj), modelo_eff, origem_mod, (time.monotonic() - t0) * 1000.0
+            det_vazio = "LLMGateway retornou payload JSON vazio ou malformado."
+            raise ErroLLMPlanejadorIndisponivel(det_vazio, self._diagnostico_llm_offline(det_vazio))
+        except ErroLLMPlanejadorIndisponivel:
+            raise
+        except Exception as exc_gw:
+            det_err = str(exc_gw) or type(exc_gw).__name__
+            raise ErroLLMPlanejadorIndisponivel(
+                det_err,
+                self._diagnostico_llm_offline(det_err),
+            ) from exc_gw
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError as exc_c:
-                    logger.debug("[PLANEJADOR-MISSAO] Fechamento /api/chat ignorado: %s", exc_c)
-
-    def _post_ollama_generate(
-        self,
-        *,
-        modelo_eff: str,
-        system_prompt: str,
-        user_prompt: str,
-        timeout_s: float,
-        num_predict: int,
-        temperature: float = 0.1,
-        format_spec: Any = "json",
-    ) -> Tuple[Optional[Dict[str, Any]], str]:
-        conn: Optional[http.client.HTTPConnection] = None
-        try:
-            payload = json.dumps(
-                {
-                    "model": modelo_eff,
-                    "stream": False,
-                    "format": format_spec,
-                    "keep_alive": self.keep_alive,
-                    "system": system_prompt,
-                    "prompt": user_prompt,
-                    "options": {"temperature": float(temperature), "num_predict": int(num_predict)},
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            conn = http.client.HTTPConnection(self.ollama_host, self.ollama_porta, timeout=float(timeout_s))
-            conn.request("POST", "/api/generate", body=payload, headers={"Content-Type": "application/json", "Connection": "close"})
-            resp = conn.getresponse()
-            raw = resp.read(262_144).decode("utf-8", errors="replace")
-            if resp.status != 200:
-                return None, f"Ollama /api/generate retornou HTTP {resp.status}"
-            env = json.loads(raw) if raw else {}
-            conteudo = str(env.get("response") or "").strip() if isinstance(env, Mapping) else ""
-            obj = _extrair_json_resposta_llm(conteudo)
-            if obj is None:
-                return None, "Ollama /api/generate retornou payload JSON vazio ou malformado."
-            return obj, ""
-        except (TimeoutError, socket.timeout):
-            return None, f"Timeout do Ollama /api/generate após {float(timeout_s):.2f}s (modelo={modelo_eff})."
-        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
-            return None, f"Erro de comunicação com Ollama /api/generate: {type(exc).__name__}: {exc}"
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError as exc_c:
-                    logger.debug("[PLANEJADOR-MISSAO] Fechamento /api/generate ignorado: %s", exc_c)
+            if gw_own is not None:
+                gw_own.fechar()
 
     def interpretar_enunciado(
         self,
         pacote: PacoteContextoMissao,
         *,
         timeout_s: Optional[float] = None,
+        deadline: Optional[DeadlineContext] = None,
     ) -> InterpretacaoEnunciado:
         """Executa a etapa `INTERPRETACAO_LLM` usando exclusivamente o bloco isolado da ADR-047."""
         if not isinstance(pacote, PacoteContextoMissao):
@@ -2355,6 +2268,7 @@ class PlanejadorEstrategiaMissao:
             system_prompt=_SYSTEM_PROMPT_INTERPRETACAO_MISSAO,
             user_prompt=prompt_u,
             timeout_s=timeout_s,
+            deadline=deadline,
             num_predict=700,
             temperature=0.0,
             format_schema=SCHEMA_INTERPRETACAO_MISSAO,
@@ -2378,6 +2292,7 @@ class PlanejadorEstrategiaMissao:
         postura_forcada: Optional[str] = None,
         contexto_memoria_coletiva: Optional[Mapping[str, Any]] = None,
         timeout_s: Optional[float] = None,
+        deadline: Optional[DeadlineContext] = None,
     ) -> EstrategiaMissao:
         """Executa a etapa `PLANEJAMENTO_ESTRATEGIA` (ou replanejamento `versao + 1`) via LLM ativo."""
         if not isinstance(pacote, PacoteContextoMissao):
@@ -2428,6 +2343,7 @@ class PlanejadorEstrategiaMissao:
             system_prompt=_SYSTEM_PROMPT_ESTRATEGIA_MISSAO,
             user_prompt=prompt_u,
             timeout_s=timeout_s,
+            deadline=deadline,
             num_predict=1100,
             temperature=0.0,
             format_schema=SCHEMA_ESTRATEGIA_MISSAO,
@@ -2544,6 +2460,7 @@ class PlanejadorEstrategiaMissao:
         contexto_mothermind: Optional[Mapping[str, Any]] = None,
         max_propostas: int = 3,
         timeout_s: Optional[float] = None,
+        deadline: Optional[DeadlineContext] = None,
     ) -> ResultadoDecisaoCicloOODA:
         """
         Executa decisão adaptativa Orient->Decide via LLM ativo local (100% Fail-Fast,
@@ -2606,6 +2523,7 @@ class PlanejadorEstrategiaMissao:
             num_predict=750,
             temperature=0.0,
             format_schema=schema_ooda,
+            deadline=deadline,
         )
         schema_usado = bool(self.ultimo_format_schema_usado)
         dec_raw, racional, validas, rejeitadas = self._parsear_decisao_ciclo_ooda(
@@ -2648,6 +2566,7 @@ class PlanejadorEstrategiaMissao:
                     num_predict=750,
                     temperature=0.0,
                     format_schema=schema_ooda,
+                    deadline=deadline,
                 )
                 dec_r, rac_r, val_r, rej_r = self._parsear_decisao_ciclo_ooda(
                     obj_r, ciclo_atual=ciclo_atual, teto_prop=teto_prop

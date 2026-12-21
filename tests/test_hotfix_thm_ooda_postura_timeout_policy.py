@@ -320,6 +320,7 @@ class TestHotfixThmOodaPosturaTimeoutPolicy(unittest.TestCase):
                     mid_c,
                     ollama_endpoint=f"http://127.0.0.1:{srv_ollama.porta}",
                     timeout_llm_s=240.0,
+                    motor_ooda="legado_planejador",
                     planejador_ooda=plan_ooda_srv,
                     habilitar_sintetizador=False,
                 )

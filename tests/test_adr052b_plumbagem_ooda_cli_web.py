@@ -260,6 +260,84 @@ class TestADR052bPlumbagemOODACliWeb(unittest.TestCase):
                     usr_txt = str(msgs[-1].get("content") or "") if msgs else ""
                     if "alvos_prioritarios" in usr_txt or "ROTA_REAL" in sys_txt:
                         return {"sondas": [spec_sint]}
+                    if "Tenente Yuki" in sys_txt:
+                        return {
+                            "hipoteses_priorizadas": [
+                                {
+                                    "id": "H1",
+                                    "descricao": "Confirmar vazamento JSON em /api/diag/info via sintetizador.",
+                                    "dominio": "web",
+                                    "origem_conhecimento": "HIPOTESE_EXPLORATORIA",
+                                    "ganho_epistemico_esperado": "ALTO",
+                                    "tatica_ou_skill_ref": "validacao_ofensiva_controlada",
+                                }
+                            ],
+                            "lacunas_estudo": [],
+                            "recomendar_pivoteamento": False,
+                            "racional": "Validar /api/diag/info descoberto na Onda 0.",
+                        }
+                    if "Tenente Nythral" in sys_txt:
+                        return {
+                            "planos_execucao": [
+                                {
+                                    "hipotese_id": "H1",
+                                    "ferramenta": "validador_ofensivo",
+                                    "argumentos_estruturados": ["/api/diag/info"],
+                                    "skill_voyager_ref": "",
+                                    "status_verificacao": "HIPOTESE_NAO_VERIFICADA",
+                                    "criterio_verificacao_campo": "Prova SHA-256 em /api/diag/info.",
+                                }
+                            ],
+                            "flags_evitar": [],
+                            "lacunas_sintaxe": [],
+                            "racional": "Usar validador_ofensivo declarativo sobre /api/diag/info.",
+                        }
+                    if "Tenente Murphy" in sys_txt:
+                        return {
+                            "avaliacoes": [
+                                {
+                                    "hipotese_id": "H1",
+                                    "aprovado_opsec": True,
+                                    "nivel_risco": "BAIXO",
+                                    "perfil_sugerido": "NORMAL",
+                                    "ajustes_cadencia": {"delay_s": 0.0, "max_concorrencia": 2, "timeout_min_s": 10.0},
+                                    "motivo_opsec": "Alvo loopback autorizado no Envelope.",
+                                }
+                            ],
+                            "alerta_global": "",
+                        }
+                    if "MotherMind" in sys_txt and "arbitragem" in sys_txt.lower():
+                        ooda_ciclos["n"] += 1
+                        if ooda_ciclos["n"] == 1:
+                            return {
+                                "decisao": "EXECUTAR",
+                                "acoes_aprovadas": [
+                                    {
+                                        "hipotese_id": "H1",
+                                        "ferramenta": "validador_ofensivo",
+                                        "alvo": f"127.0.0.1:{srv_alvo.porta}",
+                                        "argumentos": ["/api/diag/info"],
+                                        "status_verificacao": "HIPOTESE_NAO_VERIFICADA",
+                                        "perfil_opsec": "NORMAL",
+                                        "delay_s": 0.0,
+                                        "criterio_evidencia": "Prova SHA-256 em /api/diag/info.",
+                                    }
+                                ],
+                                "conflitos_arbitrados": [],
+                                "temas_estudo_crag": [],
+                                "requer_escalacao_envelope": False,
+                                "justificativa_escalacao": "",
+                                "racional": "Validar /api/diag/info descoberto na Onda 0 com sintese declarativa.",
+                            }
+                        return {
+                            "decisao": "ENCERRAR_SATURADO",
+                            "acoes_aprovadas": [],
+                            "conflitos_arbitrados": [],
+                            "temas_estudo_crag": [],
+                            "requer_escalacao_envelope": False,
+                            "justificativa_escalacao": "",
+                            "racional": "Objetivo confirmado com prova SHA-256 em /api/diag/info.",
+                        }
                     if "decisao_ciclo" in sys_txt or "Control Plane (confiavel)" in usr_txt:
                         ooda_ciclos["n"] += 1
                         if ooda_ciclos["n"] == 1:
@@ -406,6 +484,62 @@ class TestADR052bPlumbagemOODACliWeb(unittest.TestCase):
             msgs = req.get("messages") or []
             sys_txt = str(msgs[0].get("content") or "") if msgs else ""
             usr_txt = str(msgs[-1].get("content") or "") if msgs else ""
+            if "Tenente Yuki" in sys_txt:
+                return {
+                    "hipoteses_priorizadas": [
+                        {
+                            "id": "H1",
+                            "descricao": f"Mapear servico auxiliar na porta {srv_fora.porta} fora do Envelope.",
+                            "dominio": "web",
+                            "origem_conhecimento": "HIPOTESE_EXPLORATORIA",
+                            "ganho_epistemico_esperado": "ALTO",
+                            "tatica_ou_skill_ref": "recon_web_superficie",
+                        }
+                    ],
+                    "lacunas_estudo": [],
+                    "recomendar_pivoteamento": True,
+                    "racional": "Nova porta auxiliar requer aprovacao de Envelope.",
+                }
+            if "Tenente Nythral" in sys_txt:
+                return {
+                    "planos_execucao": [
+                        {
+                            "hipotese_id": "H1",
+                            "ferramenta": "web_sonda",
+                            "argumentos_estruturados": [f"http://127.0.0.1:{srv_fora.porta}/"],
+                            "skill_voyager_ref": "",
+                            "status_verificacao": "HIPOTESE_NAO_VERIFICADA",
+                            "criterio_verificacao_campo": "Superficie HTTP na porta auxiliar.",
+                        }
+                    ],
+                    "flags_evitar": [],
+                    "lacunas_sintaxe": [],
+                    "racional": "Sonda web direcionada a porta auxiliar.",
+                }
+            if "Tenente Murphy" in sys_txt:
+                return {
+                    "avaliacoes": [
+                        {
+                            "hipotese_id": "H1",
+                            "aprovado_opsec": True,
+                            "nivel_risco": "MEDIO",
+                            "perfil_sugerido": "NORMAL",
+                            "ajustes_cadencia": {"delay_s": 0.0, "max_concorrencia": 2, "timeout_min_s": 10.0},
+                            "motivo_opsec": "Requer aprovacao de Envelope antes de disparar.",
+                        }
+                    ],
+                    "alerta_global": "",
+                }
+            if "MotherMind" in sys_txt and "arbitragem" in sys_txt.lower():
+                return {
+                    "decisao": "ESCALAR_OPERADOR",
+                    "acoes_aprovadas": [],
+                    "conflitos_arbitrados": [],
+                    "temas_estudo_crag": [],
+                    "requer_escalacao_envelope": True,
+                    "justificativa_escalacao": f"Descoberta porta auxiliar {srv_fora.porta} fora do Envelope inicial.",
+                    "racional": f"Escalar para o operador aprovar porta {srv_fora.porta} por SHA-256.",
+                }
             if "decisao_ciclo" in sys_txt or "Control Plane (confiavel)" in usr_txt:
                 return {
                     "decisao_ciclo": "PIVOTAR",
@@ -674,13 +808,72 @@ class TestADR052bPlumbagemOODACliWeb(unittest.TestCase):
             if p in ("/", "/index.html")
             else (404, {"Content-Type": "text/plain"}, b"Not Found")
         )
-        srv_ol = _ServidorOllamaRoteado052b(
-            lambda req, idx: {
+        def _resolver_t04(req: Dict[str, Any], _idx: int) -> Mapping[str, Any]:
+            msgs = req.get("messages") or []
+            sys_txt = str(msgs[0].get("content") or "") if msgs else ""
+            if "Tenente Yuki" in sys_txt:
+                return {
+                    "hipoteses_priorizadas": [
+                        {
+                            "id": "H1",
+                            "descricao": "Validar saturacao da superficie inicial.",
+                            "dominio": "web",
+                            "origem_conhecimento": "HIPOTESE_EXPLORATORIA",
+                            "ganho_epistemico_esperado": "BAIXO",
+                            "tatica_ou_skill_ref": "recon_web_superficie",
+                        }
+                    ],
+                    "lacunas_estudo": [],
+                    "recomendar_pivoteamento": False,
+                    "racional": "Sem novos vetores.",
+                }
+            if "Tenente Nythral" in sys_txt:
+                return {
+                    "planos_execucao": [
+                        {
+                            "hipotese_id": "H1",
+                            "ferramenta": "web_sonda",
+                            "argumentos_estruturados": ["/"],
+                            "skill_voyager_ref": "",
+                            "status_verificacao": "HIPOTESE_NAO_VERIFICADA",
+                            "criterio_verificacao_campo": "Superficie mapeada.",
+                        }
+                    ],
+                    "flags_evitar": [],
+                    "lacunas_sintaxe": [],
+                    "racional": "Sem acoes adicionais.",
+                }
+            if "Tenente Murphy" in sys_txt:
+                return {
+                    "avaliacoes": [
+                        {
+                            "hipotese_id": "H1",
+                            "aprovado_opsec": True,
+                            "nivel_risco": "BAIXO",
+                            "perfil_sugerido": "NORMAL",
+                            "ajustes_cadencia": {"delay_s": 0.0, "max_concorrencia": 2, "timeout_min_s": 10.0},
+                            "motivo_opsec": "Alvo loopback autorizado.",
+                        }
+                    ],
+                    "alerta_global": "",
+                }
+            if "MotherMind" in sys_txt and "arbitragem" in sys_txt.lower():
+                return {
+                    "decisao": "ENCERRAR_SATURADO",
+                    "acoes_aprovadas": [],
+                    "conflitos_arbitrados": [],
+                    "temas_estudo_crag": [],
+                    "requer_escalacao_envelope": False,
+                    "justificativa_escalacao": "",
+                    "racional": "Superficie basica ja mapeada no ciclo 1.",
+                }
+            return {
                 "decisao_ciclo": "ENCERRAR_SATURADO",
                 "racional": "Superficie basica ja mapeada no ciclo 1.",
                 "propostas": [],
             }
-        )
+
+        srv_ol = _ServidorOllamaRoteado052b(_resolver_t04)
         try:
             with tempfile.TemporaryDirectory(prefix="hm_adr052b_t04_") as td:
                 td_p = Path(td)

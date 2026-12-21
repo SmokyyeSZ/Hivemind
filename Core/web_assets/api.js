@@ -92,8 +92,15 @@ export function svgEl(tag, attrs = null, ...children) {
 }
 
 /** Wrapper fetch autenticado com injeção automática de X-Hivemind-CSRF. */
-export async function apiRequest(path, { method = "GET", body = undefined } = {}) {
+export async function apiRequest(path, { method = "GET", body = undefined, headers: extraHeaders = null } = {}) {
   const headers = { Accept: "application/json" };
+  if (extraHeaders && typeof extraHeaders === "object") {
+    for (const [hk, hv] of Object.entries(extraHeaders)) {
+      if (hv !== undefined && hv !== null && String(hv).trim() !== "") {
+        headers[String(hk)] = String(hv);
+      }
+    }
+  }
   const upper = String(method || "GET").toUpperCase();
   if (upper !== "GET" && upper !== "HEAD") {
     headers["X-Hivemind-CSRF"] = stateSession.csrfToken || "";
@@ -179,6 +186,7 @@ export function conectarSSE(handlers = {}) {
       "mission_strategy_ready",
       "mission_spore_update",
       "mission_consolidated",
+      "mission_job_update",
     ]) {
       es.addEventListener(evName, (evt) => {
         let parsed = {};

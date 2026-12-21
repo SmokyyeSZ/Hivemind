@@ -43,11 +43,13 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from urllib.parse import urlparse
 
 try:
+    from Core.deadline_context import DeadlineContext
     from Core.leitor_contexto_missao import (
         FonteContextoMissao,
         LeitorContextoMissao,
         TipoFonteContexto,
     )
+    from Core.llm_gateway import LLMGateway
     from Core.logger_operacional import sanitizar_texto_operacional
     from Core.memoria_coletiva import (
         AvaliacaoCRAG,
@@ -61,15 +63,18 @@ try:
         construir_prefixo_contextual,
         ordenar_anti_lost_in_the_middle,
     )
+    from Core.ollama_adapter import OllamaAdapter
     from Core.policy_engine import EfeitoPolitica, PolicyEngine
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
     from Core.terminal_harness import TerminalToolHarness
 except ImportError:
+    from deadline_context import DeadlineContext  # type: ignore
     from leitor_contexto_missao import (  # type: ignore
         FonteContextoMissao,
         LeitorContextoMissao,
         TipoFonteContexto,
     )
+    from llm_gateway import LLMGateway  # type: ignore
     from logger_operacional import sanitizar_texto_operacional  # type: ignore
     from memoria_coletiva import (  # type: ignore
         AvaliacaoCRAG,
@@ -83,6 +88,7 @@ except ImportError:
         construir_prefixo_contextual,
         ordenar_anti_lost_in_the_middle,
     )
+    from ollama_adapter import OllamaAdapter  # type: ignore
     from policy_engine import EfeitoPolitica, PolicyEngine  # type: ignore
     from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
     from terminal_harness import TerminalToolHarness  # type: ignore
@@ -740,11 +746,13 @@ def _chamar_ollama_destilacao_card(
     dual_model: bool = False,
     num_ctx: int = NUM_CTX_ESTUDO_PADRAO,
     timeout_s: float = TIMEOUT_OLLAMA_ESTUDO_PADRAO_S,
+    llm_gateway: Optional[LLMGateway] = None,
+    deadline: Optional[DeadlineContext] = None,
 ) -> Dict[str, Any]:
     """
-    Invoca Ollama `/api/chat` em loopback IPv4 com Constrained Decoding (JSON Schema),
-    `temperature=0.0`, `num_ctx=3072` e `think=False` para destilar até 4 chunks
-    previamente ordenados anti-Lost-in-the-Middle. Fail-fast honesto se indisponível.
+    Invoca Ollama via `LLMGateway` / `OllamaAdapter` em loopback IPv4 com Constrained
+    Decoding (JSON Schema), `temperature=0.0`, `num_ctx=3072` e `think=False` para destilar
+    até 4 chunks previamente ordenados anti-Lost-in-the-Middle. Fail-fast honesto se indisponível.
     """
     t0 = time.monotonic()
     host, porta = parsear_endpoint_ollama(ollama_endpoint)
@@ -764,76 +772,54 @@ def _chamar_ollama_destilacao_card(
     )
     prompt_user = "\n\n".join(partes_user)
 
-    def _enviar(fmt_spec: Any) -> Tuple[int, str]:
-        payload = {
-            "model": mod_eff,
-            "stream": False,
-            "keep_alive": "15m",
-            "think": False,
-            "format": fmt_spec,
-            "options": {
-                "temperature": 0.0,
-                "num_ctx": max(1024, int(num_ctx)),
-                "num_predict": NUM_PREDICT_CARD_PADRAO,
-            },
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT_DESTILACAO_CARD},
-                {"role": "user", "content": prompt_user},
-            ],
-        }
-        corpo = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        conn = http.client.HTTPConnection(host, porta, timeout=max(3.0, float(timeout_s)))
-        try:
-            conn.request(
-                "POST",
-                "/api/chat",
-                body=corpo,
-                headers={"Content-Type": "application/json", "Connection": "close"},
-            )
-            resp = conn.getresponse()
-            raw_txt = resp.read().decode("utf-8", errors="replace")
-            return int(resp.status), raw_txt
-        finally:
-            conn.close()
+    gw_proprio: Optional[OllamaAdapter] = None
+    gw_eff: LLMGateway
+    if llm_gateway is not None:
+        gw_eff = llm_gateway
+    else:
+        gw_proprio = OllamaAdapter(
+            endpoint_url=f"http://{host}:{porta}",
+            modelo=mod_eff,
+            timeout_segundos=max(3.0, float(timeout_s)),
+            keep_alive="15m",
+            num_ctx=max(1024, int(num_ctx)),
+            num_predict=NUM_PREDICT_CARD_PADRAO,
+            max_tentativas=1,
+            usar_urllib=True,
+            auditoria_interna=False,
+        )
+        gw_eff = gw_proprio
 
-    usou_schema = True
     try:
-        status, raw_body = _enviar(SCHEMA_CARD_ESTUDO_JSON)
-        if status == 400:
-            usou_schema = False
-            status, raw_body = _enviar("json")
-    except (OSError, socket.timeout, TimeoutError, http.client.HTTPException) as exc_net:
+        resp_gw = gw_eff.chamar_chat_schema(
+            _SYSTEM_PROMPT_DESTILACAO_CARD,
+            [{"role": "user", "content": prompt_user}],
+            SCHEMA_CARD_ESTUDO_JSON,
+            modelo_override=mod_eff,
+            timeout_s=max(3.0, float(timeout_s)),
+            deadline=deadline,
+            num_ctx_override=max(1024, int(num_ctx)),
+            num_predict_override=NUM_PREDICT_CARD_PADRAO,
+            temperature=0.0,
+            think=False,
+            keep_alive_override="15m",
+            tipo_auditoria="destilacao_card_estudo",
+        )
+    except Exception as exc_gw:
         return {
             "ok": False,
-            "erro": f"Ollama indisponível em {host}:{porta}: {type(exc_net).__name__}: {exc_net}",
+            "erro": f"Ollama indisponível ou resposta inválida em {host}:{porta}: {exc_gw}",
             "modelo": mod_eff,
-            "constrained_decoding_schema": usou_schema,
+            "constrained_decoding_schema": True,
             "latencia_ms": round((time.monotonic() - t0) * 1000.0, 2),
         }
+    finally:
+        if gw_proprio is not None:
+            gw_proprio.fechar()
 
     lat_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    if status != 200:
-        return {
-            "ok": False,
-            "erro": f"Ollama retornou HTTP {status}: {raw_body[:240]}",
-            "modelo": mod_eff,
-            "constrained_decoding_schema": usou_schema,
-            "latencia_ms": lat_ms,
-        }
-
-    try:
-        envelope = json.loads(raw_body)
-        conteudo = str((envelope.get("message") or {}).get("content") or "").strip()
-        parsed_card = json.loads(conteudo)
-    except (ValueError, TypeError, AttributeError) as exc_json:
-        return {
-            "ok": False,
-            "erro": f"JSON inválido na destilação LLM: {exc_json}",
-            "modelo": mod_eff,
-            "constrained_decoding_schema": usou_schema,
-            "latencia_ms": lat_ms,
-        }
-
+    usou_schema = bool(resp_gw.get("constrained_decoding_schema", True))
+    parsed_card = resp_gw.get("dados")
     card_ok, erros_val = _validar_card_destilado(parsed_card)
     if card_ok is None:
         return {
@@ -1373,6 +1359,8 @@ class MotorEstudoBiblioteca:
         modelo: Optional[str] = None,
         dual_model: bool = False,
         timeout_llm_s: float = TIMEOUT_OLLAMA_ESTUDO_PADRAO_S,
+        llm_gateway: Optional[LLMGateway] = None,
+        deadline: Optional[DeadlineContext] = None,
     ) -> Dict[str, Any]:
         """
         Primitiva adaptativa guiada por CRAG (Yan et al., 2024):
@@ -1431,6 +1419,8 @@ class MotorEstudoBiblioteca:
                     modelo=modelo,
                     dual_model=dual_model,
                     timeout_s=timeout_llm_s,
+                    llm_gateway=llm_gateway,
+                    deadline=deadline,
                 )
                 out["destilacao_llm"] = dest
                 if dest.get("ok") and isinstance(dest.get("card_json"), Mapping):

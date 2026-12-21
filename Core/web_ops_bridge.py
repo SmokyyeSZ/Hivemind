@@ -29,6 +29,7 @@ from typing import Any, Deque, Dict, List, Mapping, Optional, Tuple
 try:
     from Core.colonia_viva import OrquestradorColoniaViva, SlotSporeEstado, TelemetriaColonia
     from Core.coordenador_triade_ml import CoordenadorTriadeML
+    from Core.deadline_context import DeadlineContext
     from Core.executor_unificado_spore import (
         ExecutorUnificadoSpore,
         RegistroExecutoresSpore,
@@ -56,6 +57,7 @@ try:
 except ImportError:
     from colonia_viva import OrquestradorColoniaViva, SlotSporeEstado, TelemetriaColonia  # type: ignore
     from coordenador_triade_ml import CoordenadorTriadeML  # type: ignore
+    from deadline_context import DeadlineContext  # type: ignore
     from executor_unificado_spore import (  # type: ignore
         ExecutorUnificadoSpore,
         RegistroExecutoresSpore,
@@ -827,6 +829,11 @@ class BridgeOperacionalWeb:
         )
 
         # 3) Ciclo Cognitivo Nível 0 -> Nível 1 (Percepção -> CRAG -> Conselho -> Arbitragem)
+        dl_turno = DeadlineContext.criar(
+            self._timeout_deliberacao_s,
+            cancel_event=self._abort_turno_evt,
+            origem=f"web_ops_turno:{tid}",
+        )
         try:
             dec: DecisaoMotherMind = self._mother.deliberar_objetivo(
                 texto,
@@ -836,6 +843,7 @@ class BridgeOperacionalWeb:
                 permitir_estudo_crag=True,
                 destilar_estudo_llm=False,
                 timeout_total_s=self._timeout_deliberacao_s,
+                deadline=dl_turno,
             )
         except Exception as exc_d:
             if self._abort_turno_evt.is_set():
