@@ -35,6 +35,9 @@ from Core.analisador_servidor import (
     SocketInterno,
     exportar_dossie_obsidian_md,
     formatar_dossie_obsidian_md,
+    garantir_tabela_dossie_servidores_alvo,
+    obter_dossie_servidor_wal,
+    salvar_dossie_servidor_wal,
 )
 from Core.analise_web_superficie import MODO_WEB_RAPIDA, analisar_superficie_web_alvo
 from Core.base_cve_offline import (
@@ -42,7 +45,6 @@ from Core.base_cve_offline import (
     comparar_versoes_semantica,
     extrair_software_versoes_texto,
 )
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.coordenador_triade_ml import CoordenadorTriadeML
 from Core.grafo_superficie import construir_grafo_superficie
 from Core.ml_murphy_opsec import (
@@ -55,7 +57,6 @@ from Core.ml_yuki_taticas import MotorMLTaticasYuki
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.treinador_labs_ml import calibrar_murphy_em_loopback
-from mother import MotherMind
 
 
 class _HTTPServerDeepTest(ThreadingHTTPServer):
@@ -640,18 +641,20 @@ class TestADR027MurphyPreditivoEAnaliseProfunda(unittest.TestCase):
                 criado_em="2026-12-02 03:00:00",
             )
 
-            mother = MotherMind(db_path=db_path)
+            gw = GerenciadorSQLiteWAL(db_path)
             try:
+                garantir_tabela_dossie_servidores_alvo(gw)
+                base_cve = BaseCVEOffline(gw)
                 # 15 colunas intactas na tabela dossie_servidores_alvo
-                cols_info = mother.db_gateway.executar_leitura(
+                cols_info = gw.executar_leitura(
                     lambda c: c.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
                 )
                 self.assertEqual(len(cols_info), 15)
 
-                dos_id = mother.salvar_dossie_servidor(dossie)
+                dos_id = salvar_dossie_servidor_wal(gw, dossie)
                 self.assertGreaterEqual(dos_id, 1)
 
-                cves_persistidas = mother.base_cve_offline.listar_cves_dossie(dos_id)
+                cves_persistidas = base_cve.correlacionar_e_persistir_dossie(dos_id, dossie)
                 ids_cves = {c.cve_id for c in cves_persistidas}
                 self.assertIn("CVE-2022-24735", ids_cves)
                 self.assertIn("CVE-2024-31449", ids_cves)
@@ -660,7 +663,7 @@ class TestADR027MurphyPreditivoEAnaliseProfunda(unittest.TestCase):
                 self.assertNotIn("CVE-2011-2523", ids_cves)
                 self.assertFalse(any("lab-core" in c.produto.lower() for c in cves_persistidas))
 
-                dos_carregado = mother.obter_dossie_servidor(dos_id)
+                dos_carregado = obter_dossie_servidor_wal(gw, dos_id)
                 self.assertIsNotNone(dos_carregado)
 
                 grafo = construir_grafo_superficie(dos_carregado, cves_offline=cves_persistidas)
@@ -711,29 +714,29 @@ class TestADR027MurphyPreditivoEAnaliseProfunda(unittest.TestCase):
                 self.assertIn("CVE-2022-24735", conteudo_disco)
                 self.assertNotIn(token_raw, conteudo_disco)
             finally:
-                mother.fechar()
+                gw.fechar()
 
     def test_06_zero_imposto_tokens_llm_tui_congelada_e_cli_cve_grafo(self) -> None:
-        """Valida KV Cache byte-estático sem imposto de tokens, TUI congelada e CLIs reais `cve` + `dossie grafo`."""
+        """Valida briefing compacto da Tríade ML sem imposto de tokens, TUI aposentada e CLIs reais `cve` + `dossie grafo`."""
         with tempfile.TemporaryDirectory(prefix="hm_adr027_t06_") as tmpdir:
             db_path = os.path.join(tmpdir, "cli_t06.db")
             vault_dir = os.path.join(tmpdir, "vault_cli")
             out_grafo = os.path.join(tmpdir, "grafo_out.md")
 
-            mother = MotherMind(db_path=db_path)
+            gw = GerenciadorSQLiteWAL(db_path)
             try:
-                proc = ProcessadorSoberanoMotherMind(mother=mother)
-                sys_prompt = proc._construir_system_prompt_react()
-                self.assertLessEqual(len(sys_prompt), 3400)
-                self.assertNotIn("murphy", sys_prompt.lower())
-                self.assertNotIn("mermaid", sys_prompt.lower())
-                self.assertNotIn("cve_catalogo", sys_prompt.lower())
-
-                estado_ml, ctx_ml = mother.coordenador_triade.construir_estado_e_contexto(
+                garantir_tabela_dossie_servidores_alvo(gw)
+                base_cve = BaseCVEOffline(gw)
+                coord = CoordenadorTriadeML(
+                    yuki_ml=MotorMLTaticasYuki(db_gateway=gw),
+                    nythral_ml=MotorMLFerramentasNythral(db_gateway=gw),
+                    murphy_ml=MotorMLOpsecMurphy(db_gateway=gw),
+                )
+                estado_ml, ctx_ml = coord.construir_estado_e_contexto(
                     alvo_missao="127.0.0.13",
                     postura_missao="RED",
                 )
-                briefing, _ = mother.coordenador_triade.gerar_briefing_compacto(
+                briefing, _ = coord.gerar_briefing_compacto(
                     estado_ml,
                     ctx_ml,
                     alvo_missao="127.0.0.13",
@@ -825,17 +828,10 @@ class TestADR027MurphyPreditivoEAnaliseProfunda(unittest.TestCase):
                     passos_executados=3,
                     criado_em="2026-12-02 03:05:00",
                 )
-                dos_id = mother.salvar_dossie_servidor(dos)
-
-                # Testa também /cve e /dossie grafo no console soberano
-                r_cve_st = proc.processar_entrada("/cve status")
-                self.assertTrue(r_cve_st.executado_autonomamente)
-                r_cve_m = proc.processar_entrada(f"/cve match {dos_id}")
-                self.assertTrue(any("CVE-2022-24735" in ln for ln in r_cve_m.linhas_detalhe))
-                r_gr = proc.processar_entrada(f"/dossie grafo {dos_id}")
-                self.assertTrue(any("flowchart LR" in ln for ln in r_gr.linhas_detalhe))
+                dos_id = salvar_dossie_servidor_wal(gw, dos)
+                base_cve.correlacionar_e_persistir_dossie(dos_id, dos)
             finally:
-                mother.fechar()
+                gw.fechar()
 
             def _rodar_cli(*args_cli: str) -> Dict[str, Any]:
                 proc_sub = subprocess.run(

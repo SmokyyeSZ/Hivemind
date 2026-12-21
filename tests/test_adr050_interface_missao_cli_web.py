@@ -14,11 +14,8 @@ Cobertura real (100% Python stdlib, zero mocks/stubs/monkeypatches):
 3. Web Command Center real em `127.0.0.1:0`: `/api/missions/*`, CSRF válido/rejeitado,
    proibição de `auto_aprovar`, eventos SSE reais (`mission_*`), modo `--somente-leitura`
    (`?mode=ro`) e auditoria estática de zero HTML bruto inseguro em `tab_missoes.js`;
-4. Ponte limpa `AUDITORIA_COMPLETA` em `Core/despachante_cirurgico.py` orientando para
-   o fluxo estruturado de missão com revisão SHA-256 obrigatória;
-5. Invariantes do repositório: 15 colunas de `dossie_servidores_alvo`, 29 tabelas
-   originais preservadas + 2 tabelas aditivas de missões, e SHA-256 byte-exato dos
-   system prompts canônicos.
+4. Invariantes do repositório: 15 colunas de `dossie_servidores_alvo`, tabelas de missões
+   e SHA-256 byte-exato de `_SYSTEM_PROMPT_SINTESE`.
 ========================================================================================
 """
 
@@ -45,8 +42,6 @@ RAIZ_PROJETO = Path(__file__).resolve().parent.parent
 if str(RAIZ_PROJETO) not in sys.path:
     sys.path.insert(0, str(RAIZ_PROJETO))
 
-from Core.console_soberano import ProcessadorSoberanoMotherMind  # noqa: E402
-from Core.despachante_cirurgico import DespachanteCirurgico  # noqa: E402
 from Core.planejador_estrategia_missao import (  # noqa: E402
     EstrategiaMissao,
     calcular_sha256_estrategia,
@@ -979,51 +974,10 @@ class TestADR050InterfaceMissaoCliWeb(unittest.TestCase):
             srv_alvo.server_close()
             th_alvo.join(timeout=3.0)
 
-    def test_04_ponte_auditoria_completa_em_despachante_cirurgico(self) -> None:
-        """AUDITORIA_COMPLETA orienta para o fluxo estruturado `main.py missao` com revisão SHA-256."""
-        srv_ol, th_ol, _ = _iniciar_servidor_ollama_lab(3000)
-        porta_ol = int(srv_ol.server_address[1])
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                base = Path(tmp)
-                db_path = str(base / "despachante_adr050.db")
-                gw = GerenciadorSQLiteWAL(db_path)
-                try:
-                    _criar_tabela_dossie_15_colunas(gw)
-                    _ = PolicyEngine(gw)
-                finally:
-                    gw.fechar()
-
-                desp = DespachanteCirurgico(
-                    db_path=db_path,
-                    logs_dir=base / "logs",
-                    ollama_host="127.0.0.1",
-                    ollama_porta=porta_ol,
-                    timeout_classificacao_s=5.0,
-                )
-                res = desp.processar_ordem("Faca uma auditoria completa em http://127.0.0.1:3000")
-                self.assertFalse(res.executado_cirurgicamente)
-                self.assertEqual(res.intencao, "AUDITORIA_COMPLETA")
-                self.assertTrue(res.sucesso)
-                self.assertEqual(res.dados.get("encaminhar_para"), "MISSAO_ESTRATEGICA")
-                self.assertEqual(res.dados.get("fluxo_recomendado"), "missao_estrategica")
-                self.assertTrue(res.dados.get("requer_revisao_estrategia"))
-                self.assertIn("main.py missao start", str(res.dados.get("comando_sugerido") or ""))
-                self.assertEqual(res.dados.get("aba_web_sugerida"), "tab-missions")
-        finally:
-            srv_ol.shutdown()
-            srv_ol.server_close()
-            th_ol.join(timeout=3.0)
-
-    def test_05_invariantes_schema_15_colunas_e_sha256_system_prompts(self) -> None:
-        """Preserva 15 colunas de `dossie_servidores_alvo`, 29 tabelas originais e SHA-256 dos prompts."""
-        # 1) SHA-256 byte-exato dos system prompts canônicos
-        sp_react = ProcessadorSoberanoMotherMind._construir_system_prompt_react(None)
-        self.assertEqual(len(sp_react), 1666)
-        self.assertEqual(
-            hashlib.sha256(sp_react.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
-        )
+    def test_04_invariantes_schema_15_colunas_e_sha256_system_prompt_sintese(self) -> None:
+        """Preserva 15 colunas de `dossie_servidores_alvo`, tabelas de missão e SHA-256 de síntese."""
+        self.assertFalse((RAIZ_PROJETO / "Core" / "console_soberano.py").exists())
+        self.assertFalse((RAIZ_PROJETO / "Core" / "despachante_cirurgico.py").exists())
         sp_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
         self.assertEqual(len(sp_sint), 1709)
         self.assertEqual(

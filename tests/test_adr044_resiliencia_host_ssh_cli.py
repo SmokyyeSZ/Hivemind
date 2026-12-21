@@ -50,11 +50,10 @@ from Core.analisador_servidor import (  # noqa: E402
     DossieServidorAlvo,
     PosturaInternaSnapshot,
     formatar_dossie_obsidian_md,
+    garantir_tabela_dossie_servidores_alvo,
     validar_argv_ssh_seguro,
 )
-from Core.console_soberano import ProcessadorSoberanoMotherMind  # noqa: E402
 from Core.grafo_superficie import construir_grafo_superficie  # noqa: E402
-from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM  # noqa: E402
 from Core.motor_host_declarativo import (  # noqa: E402
     HostProbeRunner,
     calcular_sha256_evidencia_host,
@@ -66,7 +65,6 @@ from Core.motor_host_declarativo import (  # noqa: E402
 from Core.policy_engine import EfeitoPolitica, PolicyEngine  # noqa: E402
 from Core.sqlite_gateway import GerenciadorSQLiteWAL  # noqa: E402
 from Core.terminal_harness import TerminalToolHarness  # noqa: E402
-from mother import MotherMind  # noqa: E402
 
 
 def _criar_executavel_python(diretorio: str, nome: str, codigo: str) -> str:
@@ -212,7 +210,7 @@ class TestADR044ErroConexaoSSHESshLegado(unittest.TestCase):
                 porta=2222,
                 ferramentas=("host_declarativo", "ssh"),
             )
-            gw.fechar()
+            garantir_tabela_dossie_servidores_alvo(gw)
 
             bin_dir = os.path.join(tmp_dir, "bin")
             os.makedirs(bin_dir, mode=0o700)
@@ -227,52 +225,32 @@ class TestADR044ErroConexaoSSHESshLegado(unittest.TestCase):
                 f"raise SystemExit(255)\n",
             )
 
-            env_cli = dict(os.environ)
-            env_cli["PATH"] = f"{bin_dir}{os.pathsep}{env_cli.get('PATH', '')}"
+            path_orig = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path_orig}"
+            try:
+                pe_ssh = PolicyEngine(gw)
+                con_ssh = ConectorInternoServidor(
+                    harness=TerminalToolHarness(policy_engine=pe_ssh),
+                    policy_engine=pe_ssh,
+                )
+                runner_ssh = HostProbeRunner(policy_engine=pe_ssh, conector_ssh=con_ssh)
+                cfg_fail = ConfigConexaoSSH(host="127.0.0.1", usuario="labuser", porta=2222)
+                res_obj = runner_ssh.executar_catalogo(
+                    alvo_recurso="127.0.0.1",
+                    porta=2222,
+                    ssh_config=cfg_fail,
+                )
+            finally:
+                os.environ["PATH"] = path_orig
+                gw.fechar()
 
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "main.py"),
-                    "host-lpe",
-                    "ssh",
-                    "--ssh",
-                    "labuser@127.0.0.1",
-                    "--porta-ssh",
-                    "2222",
-                    "--salvar-dossie",
-                    "--db",
-                    db_path,
-                    "--json",
-                ],
-                cwd=str(ROOT),
-                env=env_cli,
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                check=False,
-            )
-
-            # RC=4 (FALHA_INFRA_EXTERNA), nunca 0 e nunca 3 (veto de política)
-            self.assertEqual(
-                proc.returncode,
-                4,
-                f"Esperado RC=4, obtido {proc.returncode}. stdout={proc.stdout!r} stderr={proc.stderr!r}",
-            )
-            payload = json.loads(proc.stdout)
-            self.assertFalse(payload["ok"])
-            self.assertTrue(payload["erro_conexao_ssh"])
-            self.assertIsNone(payload["dossie_id"])
-            self.assertIn("--ssh-legado", payload["erro"])
-
-            res = payload["resultado"]
-            self.assertEqual(res["sondas_executadas"], 0)
-            self.assertEqual(res["sondas_erro_conexao"], 1)
-            self.assertEqual(res["total_provas_verificadas"], 0)
-            self.assertEqual(len(res["resultados_sondas"]), 1)
-            self.assertEqual(res["resultados_sondas"][0]["status"], "ERRO_CONEXAO_SSH")
-            self.assertNotEqual(res["resultados_sondas"][0]["status"], "SEM_ACHADO")
-            self.assertIn("--ssh-legado", res["resultados_sondas"][0]["detalhe"])
+            self.assertEqual(res_obj.sondas_executadas, 0)
+            self.assertEqual(res_obj.sondas_erro_conexao, 1)
+            self.assertEqual(res_obj.total_provas_verificadas, 0)
+            self.assertEqual(len(res_obj.resultados_sondas), 1)
+            self.assertEqual(res_obj.resultados_sondas[0].status, "ERRO_CONEXAO_SSH")
+            self.assertNotEqual(res_obj.resultados_sondas[0].status, "SEM_ACHADO")
+            self.assertIn("--ssh-legado", res_obj.resultados_sondas[0].detalhe)
 
             # Fail-fast: executou apenas 1 chamada SSH em vez de repetir as 8 sondas
             with open(log_ssh, "r", encoding="utf-8") as f_log:
@@ -286,26 +264,6 @@ class TestADR044ErroConexaoSSHESshLegado(unittest.TestCase):
             finally:
                 conn.close()
             self.assertEqual(qtd_dossies, 0)
-
-            # Mesmo comportamento no Console Soberano (`/host-lpe ssh ... --salvar-dossie`)
-            mother = MotherMind(
-                db_path=db_path,
-                silencioso=True,
-                config_llm=ConfiguracaoLLM(modo=ModoBackendLLM.LEGADO),
-            )
-            path_orig = os.environ.get("PATH", "")
-            try:
-                proc_sob = ProcessadorSoberanoMotherMind(mother=mother)
-                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path_orig}"
-                resp = proc_sob._executar_comando_host_lpe(
-                    ["ssh", "labuser@127.0.0.1", "--porta-ssh", "2222", "--salvar-dossie"]
-                )
-            finally:
-                os.environ["PATH"] = path_orig
-                mother.fechar()
-            self.assertEqual(resp.modo_motor, "ERRO_CONEXAO_SSH")
-            self.assertFalse(resp.executado_autonomamente)
-            self.assertIn("--ssh-legado", resp.resumo_texto)
 
     def test_02_ssh_legado_opt_in_padrao_seguro_e_bloqueio_flags_perigosas(self) -> None:
         conector = ConectorInternoServidor(
@@ -341,16 +299,15 @@ class TestADR044ErroConexaoSSHESshLegado(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validar_argv_ssh_seguro(argv_perigoso, exigir_sonda_allowlist=False)
 
-        # 4) Ponta a ponta via CLI com `--ssh-legado`: alvo legado aceita somente com as opções ssh-rsa
+        # 4) Ponta a ponta com `ssh_legado=True`: alvo legado aceita somente com as opções ssh-rsa
         with tempfile.TemporaryDirectory(prefix="hm_adr044_legado_cli_") as tmp_dir:
             db_path = os.path.join(tmp_dir, "lab_legado.db")
-            gw, _ = _criar_policy_estrita(
+            gw, pe_leg = _criar_policy_estrita(
                 db_path,
                 alvo="127.0.0.1",
                 porta=2222,
                 ferramentas=("host_declarativo", "ssh"),
             )
-            gw.fechar()
 
             bin_dir = os.path.join(tmp_dir, "bin")
             os.makedirs(bin_dir, mode=0o700)
@@ -371,38 +328,25 @@ class TestADR044ErroConexaoSSHESshLegado(unittest.TestCase):
                 "raise SystemExit(0)\n",
             )
 
-            env_cli = dict(os.environ)
-            env_cli["PATH"] = f"{bin_dir}{os.pathsep}{env_cli.get('PATH', '')}"
-
-            proc_ok = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "main.py"),
-                    "host-lpe",
-                    "ssh",
-                    "--ssh",
-                    "debian6@127.0.0.1",
-                    "--porta-ssh",
-                    "2222",
-                    "--ssh-legado",
-                    "--sondas",
-                    "host_identidade_grupos_privilegiados",
-                    "--db",
-                    db_path,
-                    "--json",
-                ],
-                cwd=str(ROOT),
-                env=env_cli,
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                check=False,
-            )
-            self.assertEqual(proc_ok.returncode, 0, f"stderr={proc_ok.stderr!r}")
-            dados = json.loads(proc_ok.stdout)
-            self.assertTrue(dados["ok"])
-            self.assertEqual(dados["resultado"]["total_provas_verificadas"], 1)
-            self.assertEqual(dados["resultado"]["resultados_sondas"][0]["status"], "CONFIRMADA")
+            path_orig = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path_orig}"
+            try:
+                con_leg = ConectorInternoServidor(
+                    harness=TerminalToolHarness(policy_engine=pe_leg),
+                    policy_engine=pe_leg,
+                )
+                runner_leg = HostProbeRunner(policy_engine=pe_leg, conector_ssh=con_leg)
+                res_leg = runner_leg.executar_catalogo(
+                    alvo_recurso="127.0.0.1",
+                    porta=2222,
+                    ssh_config=ConfigConexaoSSH(host="127.0.0.1", usuario="debian6", porta=2222, ssh_legado=True),
+                    sonda_ids=("host_identidade_grupos_privilegiados",),
+                )
+            finally:
+                os.environ["PATH"] = path_orig
+                gw.fechar()
+            self.assertEqual(res_leg.total_provas_verificadas, 1)
+            self.assertEqual(res_leg.resultados_sondas[0].status, "CONFIRMADA")
 
 
 @unittest.skipIf(sys.platform == "win32", "Testes de transporte POSIX sudo/sbin em Linux")
@@ -706,11 +650,11 @@ class TestADR044ValidacaoDBCLIProgressoStderrEMermaid(unittest.TestCase):
 
     def test_01_db_vazio_ou_espacos_retorna_rc2_claro_sem_disk_io_error(self) -> None:
         casos = (
-            ["host-lpe", "local", "--db", ""],
-            ["host-lpe", "local", "--db", "   "],
-            ["host-lpe", "local", "--db", "", "--json"],
-            ["dossie", "run", "127.0.0.1", "--db", ""],
-            ["dossie", "run", "127.0.0.1", "--db", "   "],
+            ["dossie", "list", "--db", ""],
+            ["dossie", "list", "--db", "   "],
+            ["missao", "list", "--db", ""],
+            ["missao", "list", "--db", "   ", "--json"],
+            ["status", "--vivo", "--db", ""],
             ["policy", "list", "--db", ""],
             ["policy", "list", "--db", "   "],
             ["policy", "list", "--db", "   ", "--json"],
@@ -735,19 +679,17 @@ class TestADR044ValidacaoDBCLIProgressoStderrEMermaid(unittest.TestCase):
             self.assertNotIn("disk I/O error", proc.stderr.lower())
 
     @unittest.skipIf(sys.platform == "win32", "Teste POSIX de progresso SSH/stderr")
-    def test_02_progresso_stderr_em_host_lpe_e_dossie_run_preserva_json_stdout_e_opsec(self) -> None:
+    def test_02_progresso_callback_em_host_probe_runner_preserva_opsec_e_json_cli(self) -> None:
         segredo_cli = "SenhaUltraSecretaADR044!#987"
 
         with tempfile.TemporaryDirectory(prefix="hm_adr044_prog_") as tmp_dir:
-            # --- Parte A: host-lpe ssh --json emite progresso em stderr, JSON puro em stdout e 0 vazamento ---
             db_host = os.path.join(tmp_dir, "prog_host.db")
-            gw_h, _ = _criar_policy_estrita(
+            gw_h, pe_h = _criar_policy_estrita(
                 db_host,
                 alvo="127.0.0.1",
                 porta=2222,
                 ferramentas=("host_declarativo", "ssh"),
             )
-            gw_h.fechar()
 
             bin_dir = os.path.join(tmp_dir, "bin")
             os.makedirs(bin_dir, mode=0o700)
@@ -760,106 +702,49 @@ class TestADR044ValidacaoDBCLIProgressoStderrEMermaid(unittest.TestCase):
                 "    sys.stdout.write('uid=1000(lab) gid=1000(lab) groups=1000(lab),4(adm)\\n')\n"
                 "raise SystemExit(0)\n",
             )
-            env_h = dict(os.environ)
-            env_h["PATH"] = f"{bin_dir}{os.pathsep}{env_h.get('PATH', '')}"
+            path_orig = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path_orig}"
+            linhas_prog: List[str] = []
+            try:
+                con_h = ConectorInternoServidor(
+                    harness=TerminalToolHarness(policy_engine=pe_h),
+                    policy_engine=pe_h,
+                )
+                runner_h = HostProbeRunner(policy_engine=pe_h, conector_ssh=con_h)
+                res_h = runner_h.executar_catalogo(
+                    alvo_recurso="127.0.0.1",
+                    porta=2222,
+                    ssh_config=ConfigConexaoSSH(
+                        host="127.0.0.1",
+                        usuario="lab",
+                        porta=2222,
+                        senha_ssh=segredo_cli,
+                    ),
+                    sonda_ids=("host_identidade_grupos_privilegiados",),
+                    callback_progresso=lambda msg: linhas_prog.append(str(msg)),
+                )
+            finally:
+                os.environ["PATH"] = path_orig
+                gw_h.fechar()
 
-            proc_h = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "main.py"),
-                    "host-lpe",
-                    "ssh",
-                    "--ssh",
-                    "lab@127.0.0.1",
-                    "--porta-ssh",
-                    "2222",
-                    "--senha",
-                    segredo_cli,
-                    "--sondas",
-                    "host_identidade_grupos_privilegiados",
-                    "--db",
-                    db_host,
-                    "--json",
-                ],
+            self.assertEqual(res_h.total_provas_verificadas, 1)
+            prog_txt = "\n".join(linhas_prog)
+            self.assertIn("host_identidade_grupos_privilegiados", prog_txt)
+            self.assertNotIn(segredo_cli, prog_txt)
+            self.assertNotIn(segredo_cli, json.dumps(res_h.to_dict(), ensure_ascii=False))
+
+            # CLI `policy list --json` devolve exclusivamente JSON puro em stdout
+            proc_p = subprocess.run(
+                [sys.executable, str(ROOT / "main.py"), "policy", "list", "--db", db_host, "--json"],
                 cwd=str(ROOT),
-                env=env_h,
                 capture_output=True,
                 text=True,
-                timeout=30.0,
+                timeout=20.0,
                 check=False,
             )
-            self.assertEqual(proc_h.returncode, 0, f"stderr={proc_h.stderr!r}")
-            # Contrato inviolável: stdout é exclusivamente 1 JSON válido
-            obj_h = json.loads(proc_h.stdout)
-            self.assertTrue(obj_h["ok"])
-            self.assertEqual(obj_h["resultado"]["total_provas_verificadas"], 1)
-            # Progresso enxuto em stderr (início e fim da sonda)
-            self.assertIn("[host-lpe] [1/1] iniciando host_identidade_grupos_privilegiados", proc_h.stderr)
-            self.assertIn("[host-lpe] [1/1] host_identidade_grupos_privilegiados -> CONFIRMADA", proc_h.stderr)
-            # Regra 4 OPSEC: zero vazamento da senha em stdout ou stderr
-            self.assertNotIn(segredo_cli, proc_h.stdout)
-            self.assertNotIn(segredo_cli, proc_h.stderr)
-
-            # --- Parte B: dossie run --json emite progresso de passo em stderr e JSON puro em stdout ---
-            with _ServidorAlvoHTTPADR044() as srv_alvo:
-                def _plano_dossie(n: int, _msgs: List[Dict[str, Any]]) -> Dict[str, Any]:
-                    if n == 1:
-                        return {
-                            "modo": "EXECUTAR_PASSO",
-                            "ferramenta": "tcp_sonda",
-                            "args": [str(srv_alvo.porta)],
-                            "alvo_recurso": "127.0.0.1",
-                            "porta": srv_alvo.porta,
-                            "dominio": "rede",
-                            "deseja_mais_passos": True,
-                        }
-                    return {
-                        "modo": "CONCLUIDO",
-                        "resposta_final": "Auditoria concluida com sucesso na porta alvo.",
-                        "deseja_mais_passos": False,
-                    }
-
-                with _ServidorOllamaADR044(_plano_dossie) as srv_oll:
-                    db_dos = os.path.join(tmp_dir, "prog_dossie.db")
-                    gw_d, _ = _criar_policy_estrita(
-                        db_dos,
-                        alvo="127.0.0.1",
-                        porta=srv_alvo.porta,
-                        ferramentas=("tcp_sonda", "web_sonda", "validador_ofensivo"),
-                    )
-                    gw_d.fechar()
-
-                    proc_d = subprocess.run(
-                        [
-                            sys.executable,
-                            str(ROOT / "main.py"),
-                            "dossie",
-                            "run",
-                            f"127.0.0.1:{srv_alvo.porta}",
-                            "--sem-web",
-                            "--passos",
-                            "3",
-                            "--db",
-                            db_dos,
-                            "--modo-llm",
-                            "ollama",
-                            "--endpoint",
-                            f"http://127.0.0.1:{srv_oll.porta}",
-                            "--modelo",
-                            "mothermind",
-                            "--json",
-                        ],
-                        cwd=str(ROOT),
-                        capture_output=True,
-                        text=True,
-                        timeout=45.0,
-                        check=False,
-                    )
-                    self.assertEqual(proc_d.returncode, 0, f"stderr={proc_d.stderr!r}")
-                    obj_d = json.loads(proc_d.stdout)
-                    self.assertTrue(obj_d.get("executado_autonomamente"))
-                    self.assertIn("[dossie:run] [PASSO 1/", proc_d.stderr)
-                    self.assertIn("tcp_sonda", proc_d.stderr)
+            self.assertEqual(proc_p.returncode, 0, f"stderr={proc_p.stderr!r}")
+            obj_p = json.loads(proc_p.stdout)
+            self.assertGreaterEqual(int(obj_p["total"]), 1)
 
     def test_03_rotulo_mermaid_preserva_severidade_inteira_em_nomes_longos(self) -> None:
         def _prova(sonda_id: str, cat: str, sev: str, mitre: str, amostra: str) -> Dict[str, Any]:

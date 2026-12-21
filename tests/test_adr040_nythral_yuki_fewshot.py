@@ -651,16 +651,15 @@ class TestADR040NythralYukiFewShot(unittest.TestCase):
             finally:
                 gw.fechar()
 
-    def test_05_invariantes_adr040_etapa4_prompt_react_e_zero_falsos_positivos_catalogo(self) -> None:
-        from Core.console_soberano import ProcessadorSoberanoMotherMind
-
-        inst_proc = object.__new__(ProcessadorSoberanoMotherMind)
-        prompt_react = inst_proc._construir_system_prompt_react()
-        self.assertEqual(len(prompt_react), 1666)
-        sha_react = hashlib.sha256(prompt_react.encode("utf-8")).hexdigest()
+    def test_05_invariantes_adr040_etapa4_prompt_sintese_e_zero_falsos_positivos_catalogo(self) -> None:
+        # Invariante Onda 4: Core/console_soberano.py aposentada em favor do HMAS
+        raiz = Path(__file__).resolve().parent.parent
+        self.assertFalse((raiz / "Core" / "console_soberano.py").exists())
+        p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
+        self.assertEqual(len(p_sint), 1709)
         self.assertEqual(
-            sha_react,
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
+            hashlib.sha256(p_sint.encode("utf-8")).hexdigest(),
+            "f246a657d7d29c2aec87eeec24e3186fa9ecd19d5062e3fdfa834f20b0e1af67",
         )
 
         # Nenhuma receita legítima do catálogo base pode disparar falso positivo de prompt-injection

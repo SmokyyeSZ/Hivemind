@@ -1436,6 +1436,23 @@ class ResultadoCorrelacao:
             for a in (ach_cls_raw or ())
             if isinstance(a, Mapping)
         )
+        tel_decl_raw = (
+            dict(raw["telemetria_declarativa"])
+            if isinstance(raw.get("telemetria_declarativa"), Mapping)
+            else None
+        )
+        if tel_decl_raw is None:
+            trace_ooda_raw = raw.get("trace_ooda")
+            if isinstance(trace_ooda_raw, list) and trace_ooda_raw:
+                sondas_tr = 0
+                for tr_item in trace_ooda_raw:
+                    if isinstance(tr_item, Mapping):
+                        ev_res = str(tr_item.get("evidencia_resumo", "") or "")
+                        m_tr = re.search(r"\bsondas_executadas\s*=\s*(\d+)\b", ev_res)
+                        if m_tr:
+                            sondas_tr += int(m_tr.group(1))
+                if sondas_tr > 0:
+                    tel_decl_raw = {"sondas_executadas": sondas_tr}
         return cls(
             expostos=tuple(AchadoCorrelacao.from_dict(a) for a in raw.get("expostos", ())),
             loopback_ocultos=tuple(
@@ -1452,11 +1469,7 @@ class ResultadoCorrelacao:
             achados_classificados=ach_cls_norm,
             score_postura=float(raw.get("score_postura", 0.0)),
             score_impacto=float(raw.get("score_impacto", 0.0)),
-            telemetria_declarativa=(
-                dict(raw["telemetria_declarativa"])
-                if isinstance(raw.get("telemetria_declarativa"), Mapping)
-                else None
-            ),
+            telemetria_declarativa=tel_decl_raw,
             session_id=str(raw.get("session_id", "") or "").strip(),
         )
 
@@ -6027,8 +6040,24 @@ def _construir_secao_relatorio_redteam(
                     bundles_set.append(orig_ej)
 
     tel_decl = dossie.correlacao.telemetria_declarativa if isinstance(dossie.correlacao.telemetria_declarativa, Mapping) else {}
+    res_hd_rt = (
+        dossie.postura_interna.resumo_host_declarativo
+        if isinstance(getattr(dossie.postura_interna, "resumo_host_declarativo", None), Mapping)
+        else {}
+    )
     sondas_exec = int(tel_decl.get("sondas_executadas", 0) or 0)
+    if sondas_exec == 0:
+        sondas_exec = int(res_hd_rt.get("sondas_executadas", 0) or 0)
     sondas_aprov = [str(s) for s in (tel_decl.get("sondas_aprovadas") or ()) if str(s).strip()]
+    if not sondas_aprov:
+        for ph_a in provas_host_impacto_md:
+            nm_h = str(ph_a.get("sonda_id") or ph_a.get("endpoint_ou_sonda") or ph_a.get("vetor") or "").strip()
+            if nm_h and nm_h not in sondas_aprov:
+                sondas_aprov.append(nm_h)
+        for pv_a in provas_verif_md:
+            nm_w = str(pv_a.get("vetor") or pv_a.get("categoria") or pv_a.get("endpoint_ou_sonda") or "").strip()
+            if nm_w and nm_w not in sondas_aprov:
+                sondas_aprov.append(nm_w)
     receitas_pers = [
         str(s)
         for s in (tel_decl.get("receitas_persistidas") or tel_decl.get("sondas_sintetizadas_salvas") or ())
@@ -6037,8 +6066,14 @@ def _construir_secao_relatorio_redteam(
     sondas_sint_geradas = int(tel_decl.get("sondas_sintetizadas_geradas", 0) or 0)
     sondas_sint_aprov = [str(s) for s in (tel_decl.get("sondas_sintetizadas_aprovadas") or ()) if str(s).strip()]
     modelo_sint = str(tel_decl.get("modelo_sintetizador", "") or "").strip()
-    if sondas_exec == 0 and provas_verif_md:
-        sondas_exec = len({str(p.get("vetor", p.get("prova_id", ""))) for p in provas_verif_md})
+    if sondas_exec == 0 and (provas_verif_md or provas_host_impacto_md):
+        sondas_exec = len({
+            str(p.get("vetor") or p.get("endpoint_ou_sonda") or p.get("prova_id") or "")
+            for p in provas_verif_md
+        }) + len({
+            str(p.get("sonda_id") or p.get("endpoint_ou_sonda") or p.get("prova_id") or "")
+            for p in provas_host_impacto_md
+        })
 
     metodos_resumo_partes = [f"{m}={metodos_cont[m]}" for m in ("GET", "POST", "PUT", "DELETE", "PATCH")]
     for m_ex, c_ex in sorted(outros_metodos.items()):
@@ -6096,15 +6131,15 @@ def _construir_secao_relatorio_redteam(
 
     for idx_f, pv in enumerate(fichas_ord[:12], start=1):
         sev, _, impacto, recomendacao = _classificar_ficha_redteam_prova(pv)
-        vetor_s = _sanitizar_celula_md(pv.get("vetor", "verificacao"), 64)
-        endpoint_s = _sanitizar_celula_md(pv.get("endpoint", "/"), 100)
+        vetor_s = _sanitizar_celula_md(pv.get("vetor") or pv.get("categoria") or "verificacao", 64)
+        endpoint_s = _sanitizar_celula_md(pv.get("endpoint") or pv.get("endpoint_ou_sonda") or "/", 100)
         alvo_v = _sanitizar_celula_md(pv.get("alvo") or dossie.alvo_canonico, 64)
         porta_v = int(pv.get("porta", 0) or 0)
         esquema = "https" if (bool(pv.get("usar_tls", False)) or porta_v in (443, 8443, 9443)) else "http"
         ativo_fmt = f"{esquema}://{alvo_v}:{porta_v}{endpoint_s}" if porta_v > 0 else f"{esquema}://{alvo_v}{endpoint_s}"
         sha_pref = _sanitizar_celula_md(str(pv.get("evidencia_sha256", ""))[:16], 16)
         status_h = int(pv.get("status_http", 0) or 0)
-        amostra_r = _sanitizar_celula_md(pv.get("canary_redigido", "-"), 90)
+        amostra_r = _sanitizar_celula_md(pv.get("canary_redigido") or pv.get("amostra_redigida") or "-", 90)
         curl_cmd = _montar_comando_curl_reproducao(pv, dossie.alvo_canonico)
         etapas_ex = pv.get("etapas_executadas") if isinstance(pv.get("etapas_executadas"), (list, tuple)) else ()
 
@@ -6138,14 +6173,16 @@ def _construir_secao_relatorio_redteam(
                 _ORDEM_SEVERIDADE_HOST_DECLARATIVO.get(
                     str(ph.get("severidade") or "MEDIA").strip().upper(), 2
                 ),
-                str(ph.get("sonda_id") or ph.get("vetor") or ""),
+                str(ph.get("sonda_id") or ph.get("endpoint_ou_sonda") or ph.get("vetor") or ""),
                 str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or ""),
             ),
         )
         for idx_h, ph in enumerate(fichas_host_ord[:12], start=1):
             sev_h = str(ph.get("severidade") or "ALTA").strip().upper()
-            sonda_h = _sanitizar_celula_md(ph.get("sonda_id") or ph.get("vetor") or f"host_{idx_h}", 64)
-            cat_h = _sanitizar_celula_md(ph.get("categoria_lpe") or "POSTURA_SISTEMA", 36)
+            sonda_h = _sanitizar_celula_md(
+                ph.get("sonda_id") or ph.get("endpoint_ou_sonda") or ph.get("vetor") or f"host_{idx_h}", 64
+            )
+            cat_h = _sanitizar_celula_md(ph.get("categoria_lpe") or ph.get("categoria") or "POSTURA_SISTEMA", 36)
             mitre_h = _sanitizar_celula_md(ph.get("tecnica_mitre") or "-", 16)
             alvo_h = _sanitizar_celula_md(ph.get("alvo") or dossie.alvo_canonico, 64)
             modo_h = _sanitizar_celula_md(ph.get("modo_execucao") or dossie.modo_interno, 24)
@@ -6153,7 +6190,11 @@ def _construir_secao_relatorio_redteam(
                 str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or "")[:16], 16
             )
             amostra_h = _sanitizar_celula_md(
-                _redigir_host_rt(str(ph.get("amostra_evidencia") or "-"), limite=140, colapsar_linhas=True),
+                _redigir_host_rt(
+                    str(ph.get("amostra_evidencia") or ph.get("amostra_redigida") or "-"),
+                    limite=140,
+                    colapsar_linhas=True,
+                ),
                 140,
             )
             cmd_h = _redigir_host_rt(
@@ -6291,8 +6332,15 @@ def formatar_dossie_obsidian_md(
     ])
     if post.resumo_host_declarativo or post.provas_host_declarativas:
         r_hd = post.resumo_host_declarativo if isinstance(post.resumo_host_declarativo, Mapping) else {}
+        tel_corr = corr.telemetria_declarativa if isinstance(corr.telemetria_declarativa, Mapping) else {}
+        sondas_hd_exec = (
+            int(r_hd.get("sondas_executadas", 0) or 0)
+            or int(tel_corr.get("sondas_host_executadas", 0) or 0)
+            or int(tel_corr.get("sondas_executadas", 0) or 0)
+            or len(post.provas_host_declarativas)
+        )
         linhas.extend([
-            f"- **Motor Declarativo de Host (ADR-041):** `{int(r_hd.get('sondas_executadas', 0))}` sonda(s) executada(s), "
+            f"- **Motor Declarativo de Host (ADR-041):** `{sondas_hd_exec}` sonda(s) executada(s), "
             f"`{len(post.provas_host_declarativas)}` prova(s) verificada(s) SHA-256, "
             f"`{int(r_hd.get('sondas_bloqueadas_politica', 0))}` bloqueio(s) de política",
         ])
@@ -6310,17 +6358,20 @@ def formatar_dossie_obsidian_md(
             ])
             for ph in post.provas_host_declarativas[:16]:
                 if isinstance(ph, Mapping):
+                    sonda_lbl = ph.get("sonda_id") or ph.get("endpoint_ou_sonda") or ph.get("vetor") or ""
+                    cat_lbl = ph.get("categoria_lpe") or ph.get("categoria") or ""
+                    sha_lbl = str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or "")[:16]
                     amostra_seg = _redigir_host_md(
-                        str(ph.get("amostra_evidencia", "") or ""),
+                        str(ph.get("amostra_evidencia") or ph.get("amostra_redigida") or ""),
                         limite=120,
                         colapsar_linhas=True,
                     )
                     linhas.append(
-                        f"| `{_sanitizar_celula_md(ph.get('sonda_id', ''), 48)}` | "
-                        f"`{_sanitizar_celula_md(ph.get('categoria_lpe', ''), 32)}` | "
+                        f"| `{_sanitizar_celula_md(sonda_lbl, 48)}` | "
+                        f"`{_sanitizar_celula_md(cat_lbl, 32)}` | "
                         f"**{_sanitizar_celula_md(ph.get('severidade', 'MEDIA'), 16)}** | "
                         f"`{_sanitizar_celula_md(ph.get('tecnica_mitre', '-'), 16)}` | "
-                        f"`{_sanitizar_celula_md(str(ph.get('sha256_evidencia', ''))[:16], 20)}` | "
+                        f"`{_sanitizar_celula_md(sha_lbl, 20)}` | "
                         f"`{_sanitizar_celula_md(amostra_seg, 120)}` |"
                     )
         inv_react_md = r_hd.get("investigacao_react") if isinstance(r_hd.get("investigacao_react"), Mapping) else None
@@ -6594,7 +6645,7 @@ def formatar_dossie_obsidian_md(
             _ORDEM_SEVERIDADE_HOST_DECLARATIVO.get(
                 str(ph.get("severidade") or "MEDIA").strip().upper(), 2
             ),
-            str(ph.get("sonda_id") or ph.get("vetor") or ""),
+            str(ph.get("sonda_id") or ph.get("endpoint_ou_sonda") or ph.get("vetor") or ""),
             str(ph.get("sha256_evidencia") or ph.get("evidencia_sha256") or ""),
         ),
     )
@@ -6606,10 +6657,10 @@ def formatar_dossie_obsidian_md(
         ])
         for pv in provas_verif_md[:12]:
             linhas.append(
-                f"| **{_sanitizar_celula_md(pv.get('categoria_no', 'POC_VALIDADA'))}** | "
-                f"`{_sanitizar_celula_md(pv.get('vetor', ''), 60)}` | "
-                f"`{_sanitizar_celula_md(pv.get('endpoint', ''), 90)}` | "
-                f"`{_sanitizar_celula_md(pv.get('canary_redigido', '-'), 48)}` | "
+                f"| **{_sanitizar_celula_md(pv.get('categoria_no') or pv.get('categoria') or 'POC_VALIDADA')}** | "
+                f"`{_sanitizar_celula_md(pv.get('vetor') or pv.get('categoria') or pv.get('endpoint_ou_sonda') or '', 60)}` | "
+                f"`{_sanitizar_celula_md(pv.get('endpoint') or pv.get('endpoint_ou_sonda') or '', 90)}` | "
+                f"`{_sanitizar_celula_md(pv.get('canary_redigido') or pv.get('amostra_redigida') or '-', 48)}` | "
                 f"`{_sanitizar_celula_md(str(pv.get('evidencia_sha256', ''))[:16])}` | "
                 f"`{int(pv.get('status_http', 0) or 0)}` |"
             )
@@ -6626,14 +6677,15 @@ def formatar_dossie_obsidian_md(
             "| :--- | :--- | :--- | :--- | :--- | :--- |",
         ])
         for ph in provas_host_impacto_md[:12]:
+            sonda_imp = ph.get("sonda_id") or ph.get("endpoint_ou_sonda") or ph.get("vetor") or ""
             amostra_h_seg = _redigir_host_imp(
-                str(ph.get("amostra_evidencia") or ""),
+                str(ph.get("amostra_evidencia") or ph.get("amostra_redigida") or ""),
                 limite=120,
                 colapsar_linhas=True,
             )
             linhas.append(
                 f"| **HOST_LPE_VERIFICADO** | "
-                f"`{_sanitizar_celula_md(ph.get('sonda_id', ph.get('vetor', '')), 56)}` | "
+                f"`{_sanitizar_celula_md(sonda_imp, 56)}` | "
                 f"**{_sanitizar_celula_md(str(ph.get('severidade', 'ALTA')).upper(), 16)}** | "
                 f"`{_sanitizar_celula_md(ph.get('tecnica_mitre', '-'), 16)}` | "
                 f"`{_sanitizar_celula_md(str(ph.get('sha256_evidencia') or ph.get('evidencia_sha256') or '')[:16])}` | "
@@ -6727,3 +6779,116 @@ def exportar_dossie_obsidian_md(
     with open(destino, "w", encoding="utf-8", newline="\n") as f:
         f.write(conteudo)
     return destino
+
+
+_DDL_DOSSIE_SERVIDORES_ALVO_15_COLS: str = """
+CREATE TABLE IF NOT EXISTS dossie_servidores_alvo (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    alvo_canonico           TEXT    NOT NULL,
+    modo_interno            TEXT    NOT NULL DEFAULT 'INDISPONIVEL',
+    host_ssh                TEXT    NOT NULL DEFAULT '',
+    status_externo          TEXT    NOT NULL DEFAULT 'OK',
+    status_interno          TEXT    NOT NULL DEFAULT 'INDISPONIVEL',
+    superficie_externa_json TEXT    NOT NULL CHECK(json_valid(superficie_externa_json)),
+    postura_interna_json    TEXT    NOT NULL CHECK(json_valid(postura_interna_json)),
+    correlacao_json         TEXT    NOT NULL CHECK(json_valid(correlacao_json)),
+    sintese_llm             TEXT    NOT NULL DEFAULT '',
+    modelo_llm              TEXT    NOT NULL DEFAULT '',
+    risco_score             REAL    NOT NULL DEFAULT 0.0,
+    paranoia_media          REAL    NOT NULL DEFAULT 0.0,
+    passos_executados       INTEGER NOT NULL DEFAULT 0,
+    criado_em               TEXT    NOT NULL
+)
+"""
+
+
+def garantir_tabela_dossie_servidores_alvo(gw: Any) -> None:
+    """Garante idempotentemente a tabela `dossie_servidores_alvo` (exatamente 15 colunas)."""
+    with gw.transacao_escrita() as conn:
+        conn.execute(_DDL_DOSSIE_SERVIDORES_ALVO_15_COLS)
+
+
+def salvar_dossie_servidor_wal(
+    gw: Any,
+    dossie: DossieServidorAlvo,
+    *,
+    session_id: str = "",
+) -> int:
+    """Persiste `DossieServidorAlvo` em SQLite WAL preservando o schema canônico de 15 colunas."""
+    garantir_tabela_dossie_servidores_alvo(gw)
+    sup_json = json.dumps([e.to_dict() for e in dossie.superficie_externa], ensure_ascii=False)
+    post_json = json.dumps(dossie.postura_interna.to_dict(), ensure_ascii=False)
+    corr_dict = dossie.correlacao.to_dict()
+    if session_id and not corr_dict.get("session_id"):
+        corr_dict["session_id"] = str(session_id)
+    corr_json = json.dumps(corr_dict, ensure_ascii=False)
+    criado = str(dossie.criado_em or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+    def _ins(conn: Any) -> int:
+        cur = conn.execute(
+            """
+            INSERT INTO dossie_servidores_alvo (
+                alvo_canonico, modo_interno, host_ssh, status_externo, status_interno,
+                superficie_externa_json, postura_interna_json, correlacao_json,
+                sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados,
+                criado_em
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(dossie.alvo_canonico),
+                str(dossie.modo_interno),
+                str(dossie.host_ssh),
+                str(dossie.status_externo),
+                str(dossie.status_interno),
+                sup_json,
+                post_json,
+                corr_json,
+                str(dossie.sintese_llm),
+                str(dossie.modelo_llm),
+                float(dossie.risco_score),
+                float(dossie.paranoia_media),
+                int(dossie.passos_executados),
+                criado,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    with gw.transacao_escrita() as conn:
+        return _ins(conn)
+
+
+def obter_dossie_servidor_wal(gw: Any, dossie_id: int) -> Optional[DossieServidorAlvo]:
+    """Lê e reconstrói `DossieServidorAlvo` a partir de `dossie_servidores_alvo` (15 colunas)."""
+    row = gw.executar_leitura(
+        lambda conn: conn.execute(
+            """
+            SELECT id, alvo_canonico, modo_interno, host_ssh, status_externo, status_interno,
+                   superficie_externa_json, postura_interna_json, correlacao_json,
+                   sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados, criado_em
+            FROM dossie_servidores_alvo WHERE id = ?
+            """,
+            (int(dossie_id),),
+        ).fetchone()
+    )
+    if row is None:
+        return None
+    sup_raw = json.loads(row[6] or "[]")
+    post_raw = json.loads(row[7] or "{}")
+    corr_raw = json.loads(row[8] or "{}")
+    return DossieServidorAlvo(
+        id=int(row[0]),
+        alvo_canonico=str(row[1]),
+        modo_interno=str(row[2]),
+        host_ssh=str(row[3]),
+        status_externo=str(row[4]),
+        status_interno=str(row[5]),
+        superficie_externa=tuple(EndpointExterno.from_dict(x) for x in sup_raw if isinstance(x, Mapping)),
+        postura_interna=PosturaInternaSnapshot.from_dict(post_raw if isinstance(post_raw, Mapping) else {}),
+        correlacao=ResultadoCorrelacao.from_dict(corr_raw if isinstance(corr_raw, Mapping) else {}),
+        sintese_llm=str(row[9] or ""),
+        modelo_llm=str(row[10] or ""),
+        risco_score=float(row[11] or 0.0),
+        paranoia_media=float(row[12] or 0.0),
+        passos_executados=int(row[13] or 0),
+        criado_em=str(row[14] or ""),
+    )

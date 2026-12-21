@@ -52,12 +52,11 @@ try:
         analisar_superficie_web_alvo,
         normalizar_alvo_web,
     )
-    from Core.colonia_viva import OrquestradorColoniaViva, TarefaColonia
+    from Core.colonia_viva import DominioOperacional, OrquestradorColoniaViva, TarefaColonia
     from Core.coordenador_triade_ml import (
         ContextoFerramentaML,
         EstadoSituacionalAlvo,
     )
-    from Core.escudo_simplex import DominioOperacional
     from Core.executor_unificado_spore import (
         ContextoExecucaoCampo,
         ExecutorUnificadoSpore,
@@ -122,12 +121,11 @@ except ImportError:
         analisar_superficie_web_alvo,
         normalizar_alvo_web,
     )
-    from colonia_viva import OrquestradorColoniaViva, TarefaColonia  # type: ignore
+    from colonia_viva import DominioOperacional, OrquestradorColoniaViva, TarefaColonia  # type: ignore
     from coordenador_triade_ml import (  # type: ignore
         ContextoFerramentaML,
         EstadoSituacionalAlvo,
     )
-    from escudo_simplex import DominioOperacional  # type: ignore
     from executor_unificado_spore import (  # type: ignore
         ContextoExecucaoCampo,
         ExecutorUnificadoSpore,

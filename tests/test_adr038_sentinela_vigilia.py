@@ -11,8 +11,8 @@ Valida, exclusivamente sobre sensores, arquivos, processos e sockets reais (zero
 3. Ciclo de vida CLI (`main.py vigilia ciclo|status|start --daemon|stop|instalar-systemd`),
    footprint RSS `< 30 MB` e isolamento zero-SQLite/zero-ML no processo daemon residente;
 4. Integração passiva read-only em `main.py status --vivo --json` (`Core/introspecao_cognitiva.py`),
-   contexto passivo no `DespachanteCirurgico` (ADR-036) e preservação de invariantes (Regra 5,
-   prompt byte-estático, `Core/tui_colonia.py` intocada e 15 colunas em `dossie_servidores_alvo`).
+   projeção estigmérgica em `Core/memoria_coletiva.py` e preservação de invariantes (Regra 5,
+   zero imports pesados em `Core/sentinela_vigilia.py` e 15 colunas em `dossie_servidores_alvo`).
 """
 
 from __future__ import annotations
@@ -42,9 +42,12 @@ if str(RAIZ_PROJETO) not in sys.path:
     sys.path.insert(0, str(RAIZ_PROJETO))
 
 import main as cli_main
-from Core.console_soberano import ProcessadorSoberanoMotherMind
-from Core.despachante_cirurgico import DespachanteCirurgico
+from Core.analisador_servidor import garantir_tabela_dossie_servidores_alvo
 from Core.introspecao_cognitiva import obter_status_vivo
+from Core.memoria_coletiva import MemoriaColetiva
+from Core.ml_murphy_opsec import MotorMLOpsecMurphy
+from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
+from Core.ml_yuki_taticas import MotorMLTaticasYuki
 from Core.sentinela_vigilia import (
     VERSAO_ESQUEMA_VIGILIA,
     SentinelaVigilia,
@@ -56,7 +59,7 @@ from Core.sentinela_vigilia import (
     ler_sensor_proc_arp,
     ler_sensor_proc_tcp,
 )
-from mother import MotherMind
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
 
 
 def _codificar_ipv4_proc_hex(ip: str, porta: int) -> str:
@@ -306,8 +309,11 @@ class TestADR038SentinelaVigilia(unittest.TestCase):
     def test_02_deteccao_deltas_atomicidade_0600_rotacao_opsec_e_zero_escrita_db(self) -> None:
         """Valida todos os eventos de delta, chmod 0600, rotação de JSONL, redação OPSEC e zero escrita no DB."""
         # Cria banco SQLite real para provar ausência absoluta de escrita/mtime
-        mother = MotherMind(db_path=self.db_path, silencioso=True)
-        mother.fechar()
+        gw_t2 = GerenciadorSQLiteWAL(self.db_path)
+        try:
+            garantir_tabela_dossie_servidores_alvo(gw_t2)
+        finally:
+            gw_t2.fechar()
         sha_db_antes = hashlib.sha256(Path(self.db_path).read_bytes()).hexdigest()
 
         # Baseline (Ciclo 1): apenas porta 11434, 1 vizinho ARP, 0 containers
@@ -550,10 +556,16 @@ class TestADR038SentinelaVigilia(unittest.TestCase):
         self.assertIn("UMask=0077", txt_unit)
         self.assertIn("-m Core.sentinela_vigilia run", txt_unit)
 
-    def test_04_integracao_status_vivo_console_e_despachante_cirurgico(self) -> None:
-        """Valida leitura read-only em `status --vivo --json`, `/vigilia` e contexto passivo no Despachante."""
-        mother = MotherMind(db_path=self.db_path, silencioso=True)
-        mother.fechar()
+    def test_04_integracao_status_vivo_console_e_estigmergia_hmas(self) -> None:
+        """Valida leitura read-only em `status --vivo --json`, `/vigilia` e projeção estigmérgica HMAS."""
+        gw_t4 = GerenciadorSQLiteWAL(self.db_path)
+        try:
+            garantir_tabela_dossie_servidores_alvo(gw_t4)
+            _ = MotorMLTaticasYuki(db_gateway=gw_t4)
+            _ = MotorMLFerramentasNythral(db_gateway=gw_t4)
+            _ = MotorMLOpsecMurphy(db_gateway=gw_t4)
+        finally:
+            gw_t4.fechar()
 
         # Produz snapshot real de vigília com container em 127.0.0.1:3000
         self.proc_tcp.write_text(
@@ -640,40 +652,19 @@ class TestADR038SentinelaVigilia(unittest.TestCase):
         self.assertIn("[VIGILIA]", res_vc)
         self.assertTrue(any("127.0.0.1:3000" in ln for ln in lin_vc))
 
-        # 3) Contexto passivo da Vigília no DespachanteCirurgico
+        # 3) Contexto passivo da Vigília e sincronização estigmérgica no córtex CoALA
         ctx_v = construir_contexto_passivo_vigilia(self.estado_path)
         self.assertTrue(ctx_v["disponivel"])
         self.assertIn("127.0.0.1:3000", ctx_v["texto_compacto"])
 
-        srv_ol = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HandlerOllamaContextoVigiliaReal)
-        porta_ol = int(srv_ol.server_address[1])
-        t_ol = threading.Thread(target=srv_ol.serve_forever, daemon=True)
-        t_ol.start()
+        cortex_db = str(Path(self.db_path).parent / "cortex_adr038.db")
+        mem_c = MemoriaColetiva(cortex_db_path=cortex_db)
         try:
-            desp = DespachanteCirurgico(
-                db_path=self.db_path,
-                logs_dir=self.logs_dir,
-                ollama_host="127.0.0.1",
-                ollama_porta=porta_ol,
-                modelo="qwen2.5-coder:3b",
-                vigilia_estado_path=self.estado_path,
-            )
-            res_p = desp.processar_ordem("audite o lab que acabou de subir")
-            self.assertEqual(res_p.intencao, "AUDITORIA_COMPLETA")
-            self.assertEqual(res_p.classificacao.alvo, "127.0.0.1:3000")
-            self.assertEqual(res_p.classificacao.porta, 3000)
-            self.assertIn("contexto_vigilia", res_p.dados)
-            user_prompt_enviado = " ".join(
-                str(m.get("content") or "")
-                for m in _HandlerOllamaContextoVigiliaReal.ultimas_mensagens
-                if m.get("role") == "user"
-            )
-            self.assertIn("127.0.0.1:3000", user_prompt_enviado)
-            self.assertIn("lab-recente", user_prompt_enviado)
+            res_sync = mem_c.sincronizar_estigmergia_vigilia(self.estado_path)
+            self.assertTrue(res_sync["sincronizado"])
+            self.assertGreaterEqual(int(res_sync["emitidos"]), 1)
         finally:
-            srv_ol.shutdown()
-            srv_ol.server_close()
-            t_ol.join(timeout=2.0)
+            mem_c.fechar()
 
         # Leitura read-only isolada de vigilia_estado.json leva < 5ms
         t_ro0 = time.perf_counter()
@@ -683,14 +674,14 @@ class TestADR038SentinelaVigilia(unittest.TestCase):
         self.assertLess(lat_ro_ms, 50.0)
         self.assertGreaterEqual(time.perf_counter() - t0, 0.0)
 
-    def test_05_invariantes_adr038_zero_imports_pesados_regra5_prompt_estatico_e_15_colunas(self) -> None:
+    def test_05_invariantes_adr038_zero_imports_pesados_regra5_e_15_colunas(self) -> None:
         """Audita via AST que `Core/sentinela_vigilia.py` não importa SQLite/ML/LLM e preserva invariantes."""
         src = (RAIZ_PROJETO / "Core" / "sentinela_vigilia.py").read_text(encoding="utf-8")
         arvore = ast.parse(src, filename="Core/sentinela_vigilia.py")
         proibidos = {
             "sqlite3",
-            "mother",
-            "Core.console_soberano",
+            "Core.mother_mind",
+            "Core.conselho_tenentes",
             "Core.coordenador_triade_ml",
             "Core.ml_yuki_taticas",
             "Core.ml_nythral_ferramentas",
@@ -698,7 +689,6 @@ class TestADR038SentinelaVigilia(unittest.TestCase):
             "Core.sqlite_gateway",
             "Core.validacao_controlada",
             "Core.llm_factory",
-            "Core.tui_colonia",
         }
         encontrados: List[str] = []
         for node in ast.walk(arvore):
@@ -712,7 +702,7 @@ class TestADR038SentinelaVigilia(unittest.TestCase):
                     encontrados.append(mod)
         self.assertEqual(encontrados, [], f"Imports proibidos em sentinela_vigilia.py: {encontrados}")
 
-        # Valida em subprocesso limpo que importar Core.sentinela_vigilia NÃO carrega sqlite3 nem mother e fica < 30 MB RSS
+        # Valida em subprocesso limpo que importar Core.sentinela_vigilia NÃO carrega sqlite3 nem mother_mind e fica < 30 MB RSS
         proc = subprocess.run(
             [
                 sys.executable,
@@ -720,7 +710,7 @@ class TestADR038SentinelaVigilia(unittest.TestCase):
                 (
                     "import json, sys; import Core.sentinela_vigilia as sv; "
                     "print(json.dumps({'sqlite3': 'sqlite3' in sys.modules, "
-                    "'mother': 'mother' in sys.modules, "
+                    "'mother_mind': 'Core.mother_mind' in sys.modules, "
                     "'rss_mb': sv.obter_rss_mb_processo()}))"
                 ),
             ],
@@ -732,29 +722,23 @@ class TestADR038SentinelaVigilia(unittest.TestCase):
         )
         info_imp = json.loads(proc.stdout.strip())
         self.assertFalse(info_imp["sqlite3"])
-        self.assertFalse(info_imp["mother"])
+        self.assertFalse(info_imp["mother_mind"])
         if info_imp["rss_mb"] is not None:
             self.assertLess(float(info_imp["rss_mb"]), 30.0)
 
-        # Prompt ReAct byte-estático intacto
-        sp = ProcessadorSoberanoMotherMind._construir_system_prompt_react("RED")
-        self.assertEqual(
-            hashlib.sha256(sp.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
-        )
-
         # dossie_servidores_alvo mantém exatamente 15 colunas
-        mother = MotherMind(db_path=self.db_path, silencioso=True)
+        gw_inv = GerenciadorSQLiteWAL(self.db_path)
         try:
+            garantir_tabela_dossie_servidores_alvo(gw_inv)
             cols = [
                 r[1]
-                for r in mother.db_gateway.conexao.execute(
-                    "PRAGMA table_info(dossie_servidores_alvo)"
-                ).fetchall()
+                for r in gw_inv.executar_leitura(
+                    lambda c: c.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
+                )
             ]
             self.assertEqual(len(cols), 15)
         finally:
-            mother.fechar()
+            gw_inv.fechar()
 
 
 if __name__ == "__main__":

@@ -33,7 +33,6 @@ if str(RAIZ_PROJETO) not in sys.path:
     sys.path.insert(0, str(RAIZ_PROJETO))
 
 import main as cli_main
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.conselho_tenentes import (
     TenenteMurphy,
     TenenteNythral,
@@ -1273,12 +1272,9 @@ class TestOnda3GenomaECampo(unittest.TestCase):
         self.assertIn("estigmergia_sync", obj_v)
         self.assertTrue(obj_v["estigmergia_sync"]["sincronizado"])
 
-        # 3) Invariante SHA-256 do system prompt canônico
-        sp = ProcessadorSoberanoMotherMind._construir_system_prompt_react("RED")
-        self.assertEqual(
-            hashlib.sha256(sp.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
-        )
+        # 3) Invariante Onda 4: Core/console_soberano.py aposentada e arquitetura HMAS ativa
+        self.assertFalse((RAIZ_PROJETO / "Core" / "console_soberano.py").exists())
+        self.assertTrue((RAIZ_PROJETO / "Core" / "mother_mind.py").is_file())
 
 
 if __name__ == "__main__":

@@ -44,10 +44,10 @@ from Core.analisador_servidor import (
     DossieServidorAlvo,
     EndpointExterno,
     formatar_dossie_obsidian_md,
+    garantir_tabela_dossie_servidores_alvo,
     postura_indisponivel_padrao,
+    salvar_dossie_servidor_wal,
 )
-from Core.console_soberano import ProcessadorSoberanoMotherMind
-from Core.despachante_cirurgico import DespachanteCirurgico
 from Core.introspecao_cognitiva import (
     explicar_dossie,
     formatar_explicacao_terminal,
@@ -59,6 +59,7 @@ from Core.ml_nythral_ferramentas import (
     MotorMLFerramentasNythral,
     normalizar_assinatura_estrutural_sonda,
 )
+from Core.ml_yuki_taticas import MotorMLTaticasYuki
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
@@ -71,7 +72,6 @@ from Core.validacao_controlada import (
     extrair_assinatura_estrutural_sonda,
     validar_esquema_sonda_declarativa,
 )
-from mother import MotherMind
 
 
 def _token_sessao_teste(sub: str, uid: int) -> str:
@@ -838,8 +838,12 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
             finally:
                 gw.fechar()
 
-            mother = MotherMind(db_path=db_mig, silencioso=True)
+            gw_m = GerenciadorSQLiteWAL(db_mig)
             try:
+                garantir_tabela_dossie_servidores_alvo(gw_m)
+                _ = MotorMLTaticasYuki(db_gateway=gw_m)
+                ny_m = MotorMLFerramentasNythral(db_gateway=gw_m)
+                mu_m = MotorMLOpsecMurphy(db_gateway=gw_m)
                 st_vivo = obter_status_vivo(db_mig, ollama_endpoint="http://127.0.0.1:1", logs_dir=logs_dir, timeout_ollama_s=0.3)
                 self.assertGreaterEqual(int(st_vivo["triade_ml"]["nythral"]["padroes_sondas_autenticados"]), 1)
 
@@ -861,8 +865,8 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
                         diretorio_sondas=Path(tmpdir),
                         sintetizador_llm=sint_r,
                         persistir_sintetizadas=False,
-                        nythral_ml=mother.nythral.ml_ferramentas,
-                        murphy_ml=mother.murphy.ml_opsec,
+                        nythral_ml=ny_m,
+                        murphy_ml=mu_m,
                     )
                     self.assertIn("sint_auth_form_chain", res_r.sondas_sintetizadas_aprovadas)
                     tr_r = dict(res_r.trace_sintetizador or {})
@@ -884,7 +888,8 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
                             session_id=log_op.session_id,
                             telemetria_declarativa={"sondas_executadas": res_r.sondas_executadas, "trace_sintetizador": tr_r},
                         )
-                        did = mother.salvar_dossie_servidor(
+                        did = salvar_dossie_servidor_wal(
+                            gw_m,
                             DossieServidorAlvo(
                                 id=None,
                                 alvo_canonico="127.0.0.1",
@@ -901,7 +906,7 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
                                 paranoia_media=0.0,
                                 passos_executados=1,
                                 criado_em=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            )
+                            ),
                         )
                     rel_d = explicar_dossie(db_mig, dossie_id=did, logs_dir=logs_dir)
                     self.assertTrue(any(c.get("usa_autenticacao") for c in rel_d["diagnostico_validacao_declarativa"]["conselho_candidatas"]))
@@ -911,9 +916,9 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
                     for seg in (srv_app.csrf_token_form, srv_app.cookie_form, srv_app.token_form_opaque):
                         self.assertNotIn(seg, dump_exp)
             finally:
-                mother.fechar()
+                gw_m.fechar()
 
-    def test_05_invariantes_regra5_zero_hardcoding_prompt_estatico_e_15_colunas(self) -> None:
+    def test_05_invariantes_regra5_zero_hardcoding_prompt_sintese_e_15_colunas(self) -> None:
         raiz = Path(__file__).resolve().parent.parent
         proibidos_regra5 = (
             "/rest/basket",
@@ -931,9 +936,7 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
             "validacao_controlada.py",
             "ml_nythral_ferramentas.py",
             "introspecao_cognitiva.py",
-            "despachante_cirurgico.py",
             "analisador_servidor.py",
-            "console_soberano.py",
         }
         for arq in sorted((raiz / "Core").glob("*.py")):
             fonte = arq.read_text(encoding="utf-8", errors="replace")
@@ -959,23 +962,23 @@ class TestADR039ExploracaoAutenticadaEAcesso(unittest.TestCase):
             for termo in proibidos_regra5:
                 self.assertNotIn(termo.lower(), low_j, f"Violação Regra 5 em {arq_json.name}: {termo}")
 
-        inst = object.__new__(ProcessadorSoberanoMotherMind)
-        prompt_react = inst._construir_system_prompt_react()
-        self.assertEqual(len(prompt_react), 1666)
+        self.assertFalse((raiz / "Core" / "console_soberano.py").exists())
+        p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
         self.assertEqual(
-            hashlib.sha256(prompt_react.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
+            hashlib.sha256(p_sint.encode("utf-8")).hexdigest(),
+            "f246a657d7d29c2aec87eeec24e3186fa9ecd19d5062e3fdfa834f20b0e1af67",
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_inv = os.path.join(tmpdir, "adr039_inv.db")
-            mother = MotherMind(db_path=db_inv, silencioso=True)
+            gw_inv = GerenciadorSQLiteWAL(db_inv)
             try:
+                garantir_tabela_dossie_servidores_alvo(gw_inv)
                 with contextlib.closing(sqlite3.connect(db_inv)) as conn:
                     cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
                     self.assertEqual(len(cols), 15)
             finally:
-                mother.fechar()
+                gw_inv.fechar()
 
 
 if __name__ == "__main__":

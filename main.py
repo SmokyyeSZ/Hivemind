@@ -1,19 +1,28 @@
 """
 ========================================================================================
-HIVEMIND — ENTRYPOINT CLI PORTÁTIL DE OPERAÇÃO, RECONHECIMENTO E META-CÓRTEX
+HIVEMIND — ENTRYPOINT CLI UNIFICADO HMAS (Nível 0 + Conselho + Memória CoALA + Campo)
 Arquivo: main.py (Raiz do repositório HIVEMIND)
 Ambiente: FACOM / UFU — Laboratório de Redes, Segurança e Sistemas
 
-Subcomandos canônicos:
-  - status : Inspeção read-only (`?mode=ro`) do banco SQLite WAL sem criar fantasmas.
-  - meta   : Gestão do Meta-Córtex (`skills`, `dataset`, `curar`).
-  - policy : CRUD PAP/PDP de regras e configurações da Colônia Viva.
-  - tool   : Registro, aprendizado (`--help`/PEP) e execução de ferramentas CLI.
-  - swarm  : Orquestração contínua em lote limitada por `max_spores`.
-  - db     : Portabilidade SQLite WAL (`checkpoint`, `snapshot`, `integrity`).
-  - dossie : Auditoria completa Externa+Interna (`list`, `show`, `run`).
-  - missao : Fluxo estratégico estruturado (ingestão -> revisão SHA-256 -> Spores -> relatório).
-  - web    : HIVEMIND Command Center Web Local Air-Gapped em `127.0.0.1` (alias `studio`).
+Subcomandos centrais HMAS:
+  - missao   : Control Plane de Missões Estratégicas (ingestão -> revisão SHA-256 -> OODA -> relatório).
+  - conselho : Deliberação cognitiva hierárquica (MotherMind + Yuki/Nythral/Murphy + CRAG).
+  - estudar  : Motor de Estudo contextualizado FTS5/CRAG (`ferramentas`, `biblioteca`, `url`, `tema`, `buscar`).
+  - memoria  : Memória Coletiva CoALA em `hivemind_cortex.db` (`status`, `hidratar`, `buscar`, `skills`, `sinais`).
+  - genoma   : Auditoria das linhagens evolutivas (`linhagens` — Wilson LB/UB).
+  - vigilia  : Sentinela de Vigília Residente passiva Zero-WAL (`status`, `ciclo`, `start`, `stop`, `instalar-systemd`).
+  - policy   : Gestão PAP/PDP fail-closed de regras e configuração da Colônia.
+  - db       : Portabilidade SQLite WAL (`checkpoint`, `snapshot`, `integrity`).
+  - web      : HIVEMIND Command Center Web Local Air-Gapped em `127.0.0.1` (alias `studio`).
+  - status   : Inspeção read-only (`?mode=ro`) do banco SQLite WAL (`--vivo`).
+
+Utilitários ativos de observabilidade e suporte:
+  - explicar : Introspecção cognitiva read-only de dossiês e sessões (`--dossie`, `--ultima`).
+  - tool     : Catálogo, aprendizado `--help` e execução governada via `TerminalToolHarness`.
+  - ml       : Inspeção, saúde, checkpoints, rollback e calibração Murphy ML.
+  - cve      : Base CVE Offline air-gapped (`status`, `search`, `import`, `match-dossie`).
+  - logs     : Trilhas operacionais forenses (`list`, `show`, `tail`).
+  - dossie   : Consulta e exportação read-only (`list`, `show`, `export-md`/`export`, `grafo`).
 ========================================================================================
 """
 
@@ -21,7 +30,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
-from datetime import datetime
 from enum import IntEnum
 import json
 import logging
@@ -32,7 +40,6 @@ import shutil
 import signal
 import sqlite3
 import sys
-import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 RAIZ_REPOSITORIO = os.path.dirname(os.path.abspath(__file__))
@@ -42,21 +49,14 @@ if RAIZ_REPOSITORIO not in sys.path:
 from Core.analisador_servidor import (
     ConfigConexaoSSH,
     exportar_dossie_obsidian_md,
+    formatar_dossie_obsidian_md,
     resolver_diretorio_vault_hivemind,
     validar_spec_conexao_ssh,
 )
-from Core.colonia_viva import OrquestradorColoniaViva, TarefaColonia
-from Core.console_soberano import ProcessadorSoberanoMotherMind
-from Core.escudo_simplex import DominioOperacional
-from Core.llm_factory import ConfiguracaoLLM, ModoBackendLLM
-from Core.logger_operacional import LoggerOperacionalSessao
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
-from Core.skill_registry import SkillRegistry
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.terminal_harness import CausaErroTerminal, TerminalToolHarness
-from Core.training_pipeline import TrainingPipeline
-from mother import MotherMind
-from yuki_e_nythral import PERFIS_CASTA_CANONICOS
+from Core.web_api_dados import _row_para_dossie_servidor
 
 logger = logging.getLogger("Hivemind.CLI")
 
@@ -168,91 +168,107 @@ def _emitir_progresso_stderr(
         print(txt_seg, file=sys.stderr, flush=True)
 
 
-def _construir_config_llm(args: argparse.Namespace) -> ConfiguracaoLLM:
-    modo_str = str(getattr(args, "modo_llm", "legado")).strip().lower()
-    gguf_path = getattr(args, "gguf", None)
-    if gguf_path is not None and str(gguf_path).strip() and modo_str in (
-        ModoBackendLLM.OLLAMA.value,
-        ModoBackendLLM.LEGADO.value,
-    ):
-        modo_str = ModoBackendLLM.LLAMACPP.value
-    if modo_str == ModoBackendLLM.LEGADO.value:
-        return ConfiguracaoLLM(modo=ModoBackendLLM.LEGADO)
-    if modo_str == ModoBackendLLM.OLLAMA.value:
-        timeout_llm = float(getattr(args, "timeout_llm", 120.0))
-        if timeout_llm <= 0.0:
-            raise ValueError(f"--timeout-llm deve ser maior que zero (recebido: {timeout_llm}).")
-        num_ctx_raw = getattr(args, "num_ctx", 6144)
-        num_ctx = int(num_ctx_raw) if num_ctx_raw is not None else 6144
-        if num_ctx <= 0:
-            raise ValueError(f"--num-ctx deve ser maior que zero (recebido: {num_ctx}).")
-        num_predict_raw = getattr(args, "num_predict", 320)
-        num_predict = int(num_predict_raw) if num_predict_raw is not None else 320
-        if num_predict <= 0:
-            raise ValueError(f"--num-predict deve ser maior que zero (recebido: {num_predict}).")
-        keep_alive = str(getattr(args, "keep_alive", "30m") or "").strip() or "30m"
-        num_thread_raw = getattr(args, "num_thread", None)
-        num_thread = int(num_thread_raw) if num_thread_raw is not None else None
-        if num_thread is not None and num_thread < 0:
-            raise ValueError(f"--num-thread deve ser >= 0 (recebido: {num_thread}).")
-        timeout_prefill_raw = getattr(args, "timeout_prefill", None)
-        timeout_prefill = float(timeout_prefill_raw) if timeout_prefill_raw is not None else None
-        if timeout_prefill is not None and timeout_prefill <= 0.0:
-            raise ValueError(f"--timeout-prefill deve ser maior que zero (recebido: {timeout_prefill}).")
-        return ConfiguracaoLLM(
-            modo=ModoBackendLLM.OLLAMA,
-            endpoint_url=getattr(args, "endpoint", "http://127.0.0.1:11434"),
-            modelo=getattr(args, "modelo", "mothermind"),
-            modelo_planejador=getattr(args, "modelo_planejador", None),
-            timeout_segundos=timeout_llm,
-            exigir_disponibilidade=True,
-            validar_tags_boot=True,
-            keep_alive=keep_alive,
-            num_ctx=num_ctx,
-            num_predict=num_predict,
-            num_thread=num_thread,
-            timeout_prefill_s=timeout_prefill,
-        )
-    if modo_str == ModoBackendLLM.LLAMACPP.value:
-        return ConfiguracaoLLM(
-            modo=ModoBackendLLM.LLAMACPP,
-            caminho_modelo_gguf=gguf_path,
-            exigir_disponibilidade=True,
-        )
-    raise ValueError(f"Modo LLM CLI inválido: {modo_str!r}")
+def _construir_config_llm(args: argparse.Namespace) -> Any:
+    """Constrói e valida `ConfiguracaoLLM` a partir dos argumentos CLI (timeout padrão 120s)."""
+    from Core.llm_factory import ConfiguracaoLLM
+
+    timeout_raw = getattr(args, "timeout_llm", None)
+    timeout_s = 120.0 if timeout_raw is None else float(timeout_raw)
+    if timeout_s <= 0.0:
+        raise ValueError(f"--timeout-llm deve ser > 0 (recebido: {timeout_s}).")
+    modo_raw = str(getattr(args, "modo_llm", "ollama") or "ollama").strip().lower()
+    endpoint = str(getattr(args, "endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434").strip()
+    modelo = str(getattr(args, "modelo", "qwen2.5-coder:3b") or "qwen2.5-coder:3b").strip()
+    return ConfiguracaoLLM(
+        modo=modo_raw,
+        endpoint_url=endpoint,
+        modelo=modelo,
+        timeout_segundos=timeout_s,
+    )
 
 
-def _instanciar_mothermind_cli(
+def _instanciar_mothermind_soberana_cli(
     args: argparse.Namespace,
     subcomando: str,
-    silencioso: bool,
-) -> tuple[Optional[MotherMind], int]:
-    """Instancia `MotherMind` para comandos CLI mapeando falhas para `CodigoSaidaCLI`."""
+    *,
+    exigir_ollama: bool = True,
+) -> Tuple[Optional[GerenciadorSQLiteWAL], Optional[Any], int]:
+    """
+    Instancia `GerenciadorSQLiteWAL` + `PolicyEngine` + `MotherMindSoberana` (Nível 0 HMAS),
+    validando prontidão do Ollama em modo fail-fast quando `exigir_ollama=True`.
+    """
+    from Core.mother_mind import MotherMindSoberana
+    from Core.servicos_missao import _resolver_cortex_db_para_missao, parsear_endpoint_ollama_loopback
+
     cod_db_inv = _validar_db_cli(args, subcomando)
     if cod_db_inv is not None:
-        return None, cod_db_inv
+        return None, None, cod_db_inv
     usar_json = bool(getattr(args, "json", False))
+    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+    endpoint_raw = str(getattr(args, "endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434").strip()
+    modelo_arg = getattr(args, "modelo", None)
+    if modelo_arg is not None and str(modelo_arg).strip().lower() in ("", "mothermind"):
+        modelo_arg = None
+    dual_model = bool(getattr(args, "dual_model", False))
+    num_ctx_raw = getattr(args, "num_ctx", None)
+    num_ctx = int(num_ctx_raw) if (num_ctx_raw is not None and int(num_ctx_raw) > 0) else 3072
+    timeout_raw = getattr(args, "timeout_llm", None)
+    timeout_s = float(timeout_raw) if (timeout_raw is not None and float(timeout_raw) > 0.0) else 360.0
+
+    gw: Optional[GerenciadorSQLiteWAL] = None
+    mother: Optional[MotherMindSoberana] = None
     try:
-        cfg_llm = _construir_config_llm(args)
-        mother = MotherMind(
-            db_path=args.db,
-            silencioso=silencioso,
-            config_llm=cfg_llm,
+        host_ol, porta_ol = parsear_endpoint_ollama_loopback(endpoint_raw)
+        endpoint_ok = f"http://{host_ol}:{porta_ol}"
+        gw = GerenciadorSQLiteWAL(db_path)
+        pe = PolicyEngine(gw)
+        cortex_path = _resolver_cortex_db_para_missao(db_path, getattr(args, "cortex_db", None))
+        mother = MotherMindSoberana(
+            db_gateway=gw,
+            policy_engine=pe,
+            cortex_db_path=cortex_path,
+            ollama_endpoint=endpoint_ok,
+            modelo=str(modelo_arg).strip() if modelo_arg else None,
+            dual_model=dual_model,
+            num_ctx=num_ctx,
+            timeout_padrao_s=timeout_s,
         )
-        if getattr(mother, "aviso_dual_model", None) and not usar_json:
-            sys.stderr.write(f"{mother.aviso_dual_model}\n")
-        return mother, int(CodigoSaidaCLI.SUCESSO)
+        if exigir_ollama:
+            pront = mother.ollama_adapter.verificar_prontidao_boot()
+            if not pront.disponivel:
+                msg_err = (
+                    f"Motor LLM Ollama indisponível/sem modelo em '{endpoint_ok}': "
+                    f"{pront.mensagem_diagnostico}"
+                )
+                mother.fechar()
+                gw.fechar()
+                return None, None, _emitir_erro_estruturado(
+                    subcomando, msg_err, usar_json, CodigoSaidaCLI.FALHA_INFRA_EXTERNA
+                )
+        return gw, mother, int(CodigoSaidaCLI.SUCESSO)
     except ValueError as exc:
-        return None, _emitir_erro_estruturado(
+        if mother is not None:
+            mother.fechar()
+        if gw is not None:
+            gw.fechar()
+        return None, None, _emitir_erro_estruturado(
             subcomando, str(exc), usar_json, CodigoSaidaCLI.ERRO_USO
         )
     except (RuntimeError, FileNotFoundError) as exc:
-        return None, _emitir_erro_estruturado(
+        if mother is not None:
+            mother.fechar()
+        if gw is not None:
+            gw.fechar()
+        return None, None, _emitir_erro_estruturado(
             subcomando, str(exc), usar_json, CodigoSaidaCLI.FALHA_INFRA_EXTERNA
         )
     except (sqlite3.Error, OSError) as exc:
-        return None, _emitir_erro_estruturado(
-            subcomando, str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=str(args.db)
+        if mother is not None:
+            mother.fechar()
+        if gw is not None:
+            gw.fechar()
+        return None, None, _emitir_erro_estruturado(
+            subcomando, str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
         )
 
 
@@ -360,73 +376,6 @@ def _cmd_explicar(args: argparse.Namespace) -> int:
             CodigoSaidaCLI.ERRO_OPERACIONAL,
             db_path=db_path,
         )
-
-
-def _cmd_pedir(args: argparse.Namespace) -> int:
-    """Modo Parceira / Despachante Cirúrgico Ad-Hoc via modelo leve local (ADR-036)."""
-    from urllib.parse import urlsplit
-
-    from Core.despachante_cirurgico import DespachanteCirurgico, formatar_resultado_cirurgico_terminal
-
-    ordem_partes = getattr(args, "ordem", ()) or ()
-    ordem = (
-        " ".join(str(p) for p in ordem_partes).strip()
-        if isinstance(ordem_partes, (list, tuple))
-        else str(ordem_partes).strip()
-    )
-    usar_json = bool(getattr(args, "json", False))
-    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
-    logs_dir = getattr(args, "logs_dir", None)
-    endpoint = str(getattr(args, "endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434").strip()
-    if "://" not in endpoint:
-        endpoint = f"http://{endpoint}"
-    parsed = urlsplit(endpoint)
-    ol_host = parsed.hostname or "127.0.0.1"
-    ol_porta = int(parsed.port or 11434)
-    modelo = str(getattr(args, "modelo", "auto") or "auto").strip()
-    persistir_s = bool(getattr(args, "persistir_sondas", False))
-
-    if not ordem:
-        return _emitir_erro_estruturado(
-            "pedir",
-            'Informe uma ordem em linguagem natural. Ex.: python3 main.py pedir "explique o achado V01 do dossie 48"',
-            usar_json,
-            CodigoSaidaCLI.ERRO_USO,
-        )
-
-    gw: Optional[GerenciadorSQLiteWAL] = None
-    policy: Optional[PolicyEngine] = None
-    try:
-        if os.path.isfile(db_path):
-            gw = GerenciadorSQLiteWAL(db_path)
-            policy = PolicyEngine(gw)
-        desp = DespachanteCirurgico(
-            db_path=db_path,
-            logs_dir=logs_dir,
-            policy_engine=policy,
-            ollama_host=ol_host,
-            ollama_porta=ol_porta,
-            modelo=modelo,
-        )
-        res = desp.processar_ordem(ordem, persistir_sintetizadas=persistir_s)
-        if usar_json:
-            _emitir_saida(res.to_dict(), usar_json=True)
-        else:
-            _emitir_saida(formatar_resultado_cirurgico_terminal(res), usar_json=False)
-        if res.bloqueado_politica:
-            return int(CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA)
-        return int(CodigoSaidaCLI.SUCESSO) if res.sucesso else int(CodigoSaidaCLI.ERRO_OPERACIONAL)
-    except (FileNotFoundError, sqlite3.Error, OSError, ValueError) as exc:
-        return _emitir_erro_estruturado(
-            "pedir",
-            str(exc),
-            usar_json,
-            CodigoSaidaCLI.ERRO_OPERACIONAL,
-            db_path=db_path,
-        )
-    finally:
-        if gw is not None:
-            gw.fechar()
 
 
 def _cmd_vigilia(args: argparse.Namespace) -> int:
@@ -872,272 +821,6 @@ def _cmd_memoria(args: argparse.Namespace) -> int:
         )
 
 
-def _cmd_meta(args: argparse.Namespace) -> int:
-    acao = str(args.acao_meta)
-    db_path = str(args.db)
-    usar_json = bool(args.json)
-
-    if acao in ("skills", "dataset"):
-        gw: Optional[GerenciadorSQLiteWAL] = None
-        try:
-            gw = GerenciadorSQLiteWAL(db_path)
-            if acao == "skills":
-                reg = SkillRegistry(gw.conexao, db_lock=gw.lock, db_gateway=gw)
-                skills = reg.listar_skills()
-                if usar_json:
-                    _emitir_saida({"total": len(skills), "skills": skills}, usar_json=True)
-                else:
-                    nomes = ", ".join(s["nome"] for s in skills)
-                    _emitir_saida(f"[META-SKILLS] Total={len(skills)} | {nomes}", usar_json=False)
-            else:
-                tp = TrainingPipeline(gw.conexao, db_lock=gw.lock, db_gateway=gw)
-                stats = tp.estatisticas()
-                if usar_json:
-                    _emitir_saida(stats, usar_json=True)
-                else:
-                    _emitir_saida(f"[META-DATASET] {stats}", usar_json=False)
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            return _emitir_erro_estruturado(
-                f"meta:{acao}",
-                str(exc),
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-        finally:
-            if gw is not None:
-                gw.fechar()
-
-    if acao == "curar":
-        mother: Optional[MotherMind] = None
-        try:
-            mother = MotherMind(db_path=db_path, silencioso=True)
-            perfis_curados: List[Dict[str, Any]] = []
-            perfis_persistidos: List[str] = []
-            for perfil in PERFIS_CASTA_CANONICOS:
-                carregado = mother.carregar_sinapses_yuki(perfil)
-                if carregado is not None:
-                    recorde, pesos, opcodes_sintetizados = carregado
-                    mother.yuki.recorde_recompensa[perfil] = recorde
-                    mother.yuki.cerebros_mestre[perfil] = pesos
-                    rel = mother.supervisionar_e_curar_yuki(
-                        mother.yuki, perfil, mother.nythral.montar_skill(perfil)
-                    )
-                    perfis_curados.append(asdict(rel))
-                    if rel.delirios_corrigidos > 0 or rel.sinapses_amortecidas > 0:
-                        mother.salvar_sinapses_yuki(
-                            perfil=perfil,
-                            recorde=recorde,
-                            pesos=mother.yuki.cerebros_mestre[perfil],
-                            opcodes_sintetizados=opcodes_sintetizados,
-                        )
-                        perfis_persistidos.append(perfil)
-            payload = {
-                "epigenetica_total": len(mother.extrair_epigenetica()),
-                "perfis_inspecionados": perfis_curados,
-                "perfis_persistidos": perfis_persistidos,
-            }
-            if usar_json:
-                _emitir_saida(payload, usar_json=True)
-            else:
-                _emitir_saida(
-                    f"[META-CURAR] Anticorpos={payload['epigenetica_total']} "
-                    f"PerfisCurados={len(perfis_curados)} Persistidos={len(perfis_persistidos)}",
-                    usar_json=False,
-                )
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            return _emitir_erro_estruturado(
-                "meta:curar",
-                str(exc),
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-        finally:
-            if mother is not None:
-                mother.fechar()
-
-    if acao == "curriculo":
-        from Core.especialidades_catalogo import formatar_mapa_curricular, resumo_curriculo
-
-        payload_curr = resumo_curriculo()
-        if usar_json:
-            _emitir_saida(payload_curr, usar_json=True)
-        else:
-            _emitir_saida(formatar_mapa_curricular(), usar_json=False)
-        return int(CodigoSaidaCLI.SUCESSO)
-
-    if acao == "sync-recon":
-        gw_sync: Optional[GerenciadorSQLiteWAL] = None
-        try:
-            gw_sync = GerenciadorSQLiteWAL(db_path)
-            reg = SkillRegistry(gw_sync.conexao, db_lock=gw_sync.lock, db_gateway=gw_sync)
-            novas = reg.sincronizar_skills_recon_lab(sobrescrever_descricoes=True)
-            novas_esp = reg.sincronizar_especialidades(sobrescrever_descricoes=True)
-            skills = reg.buscar_por_categoria("recon_lab", limite=20)
-            skills_esp = reg.buscar_por_categoria("analise_web", limite=20)
-            payload = {
-                "sincronizadas": novas,
-                "total_recon": len(skills),
-                "skills": [s["nome"] for s in skills],
-                "especialidades_sincronizadas": novas_esp,
-                "total_especialidades": len(skills_esp),
-                "skills_especialidades": [s["nome"] for s in skills_esp],
-            }
-            if usar_json:
-                _emitir_saida(payload, usar_json=True)
-            else:
-                _emitir_saida(
-                    (
-                        f"[META-SYNC-RECON] recon_lab={novas} (total={len(skills)}) | "
-                        f"especialidades={novas_esp} (total={len(skills_esp)}): "
-                        + ", ".join(payload["skills"] + payload["skills_especialidades"])
-                    ),
-                    usar_json=False,
-                )
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            return _emitir_erro_estruturado(
-                "meta:sync-recon",
-                str(exc),
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-        finally:
-            if gw_sync is not None:
-                gw_sync.fechar()
-
-    if acao == "train-recon":
-        mother_tr, cod_boot = _instanciar_mothermind_cli(
-            args, "meta:train-recon", silencioso=True
-        )
-        if mother_tr is None:
-            return cod_boot
-        try:
-            from Core.academia_recon import AcademiaReconMotherMind
-
-            academia = AcademiaReconMotherMind(mother=mother_tr)
-            alvo = str(getattr(args, "alvo", "127.0.0.1") or "127.0.0.1")
-            missao = getattr(args, "missao", None)
-            if missao:
-                res = academia.executar_missao(str(missao), alvo=alvo)
-            else:
-                res = academia.executar_bateria_completa(alvo=alvo)
-            if usar_json:
-                _emitir_saida(res, usar_json=True)
-            else:
-                _emitir_saida(f"[META-TRAIN-RECON] {res}", usar_json=False)
-            return int(CodigoSaidaCLI.SUCESSO)
-        except RuntimeError as exc:
-            return _emitir_erro_estruturado(
-                "meta:train-recon",
-                str(exc),
-                usar_json,
-                CodigoSaidaCLI.FALHA_INFRA_EXTERNA,
-                db_path=db_path,
-            )
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            return _emitir_erro_estruturado(
-                "meta:train-recon",
-                str(exc),
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-        finally:
-            mother_tr.fechar()
-
-    if acao == "treinar-triade":
-        mother_tr_ml: Optional[MotherMind] = None
-        try:
-            mother_tr_ml = MotherMind(db_path=db_path, silencioso=True)
-            from Core.academia_recon import AcademiaReconMotherMind
-
-            academia = AcademiaReconMotherMind(mother=mother_tr_ml)
-            epocas_r = max(1, int(getattr(args, "epocas", 2) or 2))
-            res_ml = academia.treinar_triade_offline(epocas_replay=epocas_r)
-            if usar_json:
-                _emitir_saida(res_ml, usar_json=True)
-            else:
-                yk = res_ml["yuki"]
-                ny = res_ml["nythral"]
-                _emitir_saida(
-                    (
-                        f"[META-TREINAR-TRIADE] Offline concluído (0 tokens LLM) | "
-                        f"dossies={res_ml['dossies_replayed']} tool_logs={res_ml['tool_logs_replayed']} "
-                        f"livros={res_ml['priors_curriculo_livros']} | "
-                        f"Yuki(epis={yk['episodios_reais']}, w_mlp={yk['peso_mlp_atual']:.2f}, "
-                        f"H={yk['entropia_mlp_neutra']:.3f}, sha256_ok={yk['integridade_sha256_ok']}) | "
-                        f"Nythral(receitas={ny['receitas_ativas']}, execs={ny['total_execucoes_aprendidas']})"
-                    ),
-                    usar_json=False,
-                )
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
-            return _emitir_erro_estruturado(
-                "meta:treinar-triade",
-                str(exc),
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-        finally:
-            if mother_tr_ml is not None:
-                mother_tr_ml.fechar()
-
-    if acao == "export-dataset":
-        if not os.path.isfile(db_path):
-            return _emitir_erro_estruturado(
-                "meta:export-dataset",
-                f"Banco SQLite não encontrado para exportação: {db_path}",
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-        mother_exp: Optional[MotherMind] = None
-        try:
-            mother_exp = MotherMind(db_path=db_path, silencioso=True)
-            from Core.academia_recon import AcademiaReconMotherMind
-
-            academia = AcademiaReconMotherMind(mother=mother_exp)
-            saida = str(getattr(args, "saida", "dataset_recon_chatml.jsonl") or "dataset_recon_chatml.jsonl")
-            fmt = str(getattr(args, "formato", "chatml") or "chatml").lower()
-            ap_aprovados = bool(getattr(args, "apenas_aprovados", False))
-            if fmt == "chatml":
-                qtd = academia.exportar_dataset_chatml(saida, apenas_aprovados=ap_aprovados)
-            else:
-                qtd = mother_exp.training_pipeline.exportar_dataset(
-                    saida, apenas_aprovados=ap_aprovados, formato=fmt
-                )
-            payload = {"caminho": saida, "formato": fmt, "registros_exportados": qtd}
-            if usar_json:
-                _emitir_saida(payload, usar_json=True)
-            else:
-                _emitir_saida(
-                    f"[META-EXPORT-DATASET] {qtd} registro(s) exportado(s) em formato '{fmt}' para '{saida}'.",
-                    usar_json=False,
-                )
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (sqlite3.Error, OSError, ValueError) as exc:
-            return _emitir_erro_estruturado(
-                "meta:export-dataset",
-                str(exc),
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-        finally:
-            if mother_exp is not None:
-                mother_exp.fechar()
-
-    return _emitir_erro_estruturado(
-        "meta", f"Subcomando meta desconhecido: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
-    )
-
-
 def _parse_csv_tokens(valor: Optional[str]) -> tuple[str, ...]:
     if valor is None:
         return tuple()
@@ -1356,14 +1039,28 @@ def _resolver_prefixo_e_args_tool(
     return [], args_in
 
 
-def _executar_tool_com_mother(mother: MotherMind, args: argparse.Namespace) -> int:
+def _montar_argv_tool_cli(
+    ficha: Optional[Any],
+    binario: str,
+    args_in: Sequence[str],
+    alvo_recurso: str,
+) -> List[str]:
+    prefixo = list(getattr(ficha, "prefixo_args", ()) or ()) if ficha is not None else []
+    bin_eff = str(getattr(ficha, "caminho_resolvido", "") or getattr(ficha, "binario", "") or binario)
+    argv = [bin_eff, *prefixo, *(str(a) for a in args_in)]
+    if alvo_recurso and alvo_recurso != "local" and alvo_recurso not in argv and ficha is not None and getattr(ficha, "aceita_alvo_posicional", False):
+        argv.append(alvo_recurso)
+    return argv
+
+
+def _executar_tool_cli(
+    gw: GerenciadorSQLiteWAL,
+    pe: PolicyEngine,
+    harness: TerminalToolHarness,
+    args: argparse.Namespace,
+) -> int:
     acao = str(args.acao_tool)
     usar_json = bool(getattr(args, "json", False))
-    harness = mother.terminal_harness
-    if harness is None:
-        return _emitir_erro_estruturado(
-            f"tool:{acao}", "TerminalToolHarness não inicializado.", usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
-        )
     try:
         if acao in ("learn", "add"):
             nome_flag = getattr(args, "nome", None)
@@ -1447,43 +1144,42 @@ def _executar_tool_com_mother(mother: MotherMind, args: argparse.Namespace) -> i
             binario = getattr(args, "binario", None)
             nome = getattr(args, "nome", None)
             ficha = harness.obter_ferramenta(nome) if nome else None
-            if args.dominio == "rede" and not binario and not nome:
-                binario = "tcp_sonda"
-                nome = "tcp_sonda"
             if not binario:
                 if not nome:
                     return _emitir_erro_estruturado(
                         "tool:run", "Informe --nome registrado ou --binario.", usar_json, CodigoSaidaCLI.ERRO_USO
                     )
                 binario = ficha.binario if ficha is not None else nome
-            argv_cmd = list(
-                ProcessadorSoberanoMotherMind._montar_argv_ferramenta(
-                    ficha=ficha,
-                    binario=str(binario),
-                    args_in=args_in,
-                    alvo_recurso=str(args.alvo),
+            ferr_nome = str(nome or os.path.basename(str(binario)))
+            alvo_rec = str(args.alvo)
+            porta_val = args.porta
+            dec_pol = pe.avaliar_alvo(alvo_rec, porta=porta_val, ferramenta=ferr_nome)
+            if not dec_pol.permitido:
+                return _emitir_erro_estruturado(
+                    "tool:run",
+                    f"POLITICA_NEGADA: {dec_pol.motivo}",
+                    usar_json,
+                    CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
                 )
-            )
-            dom = DominioOperacional.REDE_SONDA if args.dominio == "rede" else DominioOperacional.CLI_TERMINAL
-            pedir_sonda = (
-                (str(args.alvo), int(args.porta))
-                if (
-                    dom == DominioOperacional.REDE_SONDA
-                    and args.porta is not None
-                    and str(binario) in ("tcp_sonda", "probe")
+            timeout_eff = float(args.timeout) if args.timeout is not None else 15.0
+            if bool(args.aprender):
+                if ficha is None:
+                    harness.registrar_ferramenta(nome=ferr_nome, binario=str(binario), usar_help=True)
+                res, _, _ = harness.aprender_e_executar(
+                    nome_tool=ferr_nome,
+                    args_iniciais=args_in,
+                    alvo_recurso=alvo_rec,
+                    timeout_s=timeout_eff,
                 )
-                else None
-            )
-            res = mother.orquestrar_missao_ferramenta(
-                argv=argv_cmd,
-                alvo_recurso=str(args.alvo),
-                ferramenta=str(nome or os.path.basename(str(binario))),
-                porta=args.porta,
-                dominio=dom,
-                timeout_s=args.timeout,
-                aprender_flags=bool(args.aprender),
-                pedir_sonda_rede=pedir_sonda,
-            )
+            else:
+                argv_cmd = _montar_argv_tool_cli(ficha, str(binario), args_in, alvo_rec)
+                res = harness.executar(
+                    argv_cmd,
+                    alvo_recurso=alvo_rec,
+                    porta=porta_val,
+                    ferramenta=ferr_nome,
+                    timeout_s=timeout_eff,
+                )
             payload = asdict(res)
             _emitir_saida(
                 payload if usar_json else f"[TOOL-RUN:{res.binario}] causa={res.causa.value} rc={res.returncode}",
@@ -1495,8 +1191,6 @@ def _executar_tool_com_mother(mother: MotherMind, args: argparse.Namespace) -> i
             err_u = (res.stderr or "").upper()
             if "POLITICA_NEGADA" in err_u or "VETOED_FAIL_CLOSED" in err_u:
                 return int(CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA)
-            if "CIRCUIT_BREAKER" in err_u:
-                return int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA)
             return int(CodigoSaidaCLI.ERRO_OPERACIONAL)
 
         if acao == "list":
@@ -1525,7 +1219,7 @@ def _executar_tool_com_mother(mother: MotherMind, args: argparse.Namespace) -> i
                     {"causa": r[0], "stderr": r[1], "reflexao": r[2], "timestamp": r[3]}
                     for r in rows
                 ]
-            mem = mother.db_gateway.executar_leitura(_ler_mem)
+            mem = gw.executar_leitura(_ler_mem)
             payload = {"ficha": asdict(ficha), "historico_aprendizado": mem}
             _emitir_saida(
                 payload if usar_json else f"[TOOL-INFO:{ficha.nome}] bin={ficha.binario} flags={len(ficha.flags_descobertas)} usos={ficha.usos}",
@@ -1555,163 +1249,21 @@ def _executar_tool_com_mother(mother: MotherMind, args: argparse.Namespace) -> i
 
 
 def _cmd_tool(args: argparse.Namespace) -> int:
-    mother, cod_boot = _instanciar_mothermind_cli(args, "tool", silencioso=True)
-    if mother is None:
-        return cod_boot
+    usar_json = bool(getattr(args, "json", False))
+    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+    gw: Optional[GerenciadorSQLiteWAL] = None
     try:
-        return _executar_tool_com_mother(mother, args)
-    finally:
-        mother.fechar()
-
-
-def _parse_cmd_args_swarm(args: argparse.Namespace) -> List[str]:
-    extras = _limpar_args_extra(getattr(args, "args_extra", None))
-    raw_cmd = str(getattr(args, "cmd", "") or "").strip()
-    if raw_cmd:
-        if raw_cmd.startswith("["):
-            parsed = json.loads(raw_cmd)
-            return [str(x) for x in parsed] + extras
-        return _tokenizar_linha_shell(raw_cmd) + extras
-    return extras
-
-
-def _executar_swarm_run(
-    orq: OrquestradorColoniaViva,
-    mother: MotherMind,
-    args: argparse.Namespace,
-    usar_json: bool,
-) -> int:
-    if args.max_spores is not None:
-        orq.redimensionar_pool(int(args.max_spores))
-    alvos = [a.strip() for a in str(args.alvos).split(",") if a.strip()]
-    if not alvos:
+        gw = GerenciadorSQLiteWAL(db_path)
+        pe = PolicyEngine(gw)
+        harness = TerminalToolHarness(db_gateway=gw, policy_engine=pe)
+        return _executar_tool_cli(gw, pe, harness, args)
+    except (sqlite3.Error, OSError, ValueError) as exc:
         return _emitir_erro_estruturado(
-            "swarm:run", "Informe ao menos um alvo em --alvos.", usar_json, CodigoSaidaCLI.ERRO_USO
+            "tool", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
         )
-    cmd_args = _parse_cmd_args_swarm(args)
-    dom = DominioOperacional.REDE_SONDA if args.dominio == "rede" else DominioOperacional.CLI_TERMINAL
-    if args.ferramenta is not None:
-        ferr_bin = str(args.ferramenta)
-    elif dom == DominioOperacional.REDE_SONDA and not cmd_args:
-        ferr_bin = "tcp_sonda"
-    else:
-        ferr_bin = sys.executable
-    ferr_nome = os.path.basename(ferr_bin) or ferr_bin
-    tarefas = [
-        TarefaColonia(
-            tarefa_id=f"swarm-{i}-{uuid.uuid4().hex[:6]}",
-            ferramenta=ferr_nome,
-            argv=tuple([ferr_bin, *cmd_args]),
-            alvo_recurso=alvo,
-            porta=args.porta,
-            dominio=dom,
-            timeout_s=float(args.timeout),
-        )
-        for i, alvo in enumerate(alvos)
-    ]
-    orq.iniciar()
-    resultados = orq.executar_lote(
-        tarefas,
-        timeout_lote_s=max(10.0, float(args.timeout) * max(1, len(tarefas))),
-    )
-    tel = orq.obter_telemetria()
-    ok_tot = sum(1 for r in resultados if r.causa == CausaErroTerminal.SUCESSO)
-    payload = {
-        "telemetria": asdict(tel),
-        "total": len(resultados),
-        "sucessos": ok_tot,
-        "resultados": [asdict(r) for r in resultados],
-    }
-    _emitir_saida(
-        payload
-        if usar_json
-        else f"[SWARM-RUN] Total={len(resultados)} Sucessos={ok_tot} "
-        f"max_spores={tel.max_spores} CB_abertos={list(tel.circuit_breakers_abertos)}",
-        usar_json=usar_json,
-        erro=(False if usar_json else (ok_tot == 0)),
-    )
-    return int(CodigoSaidaCLI.SUCESSO if ok_tot == len(resultados) else CodigoSaidaCLI.ERRO_OPERACIONAL)
-
-
-def _cmd_swarm(args: argparse.Namespace) -> int:
-    acao = str(args.acao_swarm)
-    db_path = str(args.db)
-    usar_json = bool(args.json)
-
-    if acao == "status":
-        if not os.path.isfile(db_path):
-            return _emitir_erro_estruturado(
-                "swarm:status",
-                f"Banco SQLite não encontrado em '{db_path}'.",
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-        uri_ro = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
-        conn: Optional[sqlite3.Connection] = None
-        try:
-            conn = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
-            tabs = {
-                str(r[0])
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            cfg_dict: Dict[str, str] = {}
-            if "colony_runtime_config" in tabs:
-                cfg_dict = {
-                    str(k): str(v)
-                    for k, v in conn.execute("SELECT chave, valor FROM colony_runtime_config").fetchall()
-                }
-            regras_ativas = (
-                int(conn.execute("SELECT COUNT(*) FROM policy_rules WHERE ativa=1").fetchone()[0])
-                if "policy_rules" in tabs
-                else 0
-            )
-            tools_tot = (
-                int(conn.execute("SELECT COUNT(*) FROM tool_registry").fetchone()[0])
-                if "tool_registry" in tabs
-                else 0
-            )
-            payload = {
-                "db_path": os.path.abspath(db_path),
-                "config_colonia": cfg_dict,
-                "regras_policy_ativas": regras_ativas,
-                "ferramentas_registradas": tools_tot,
-            }
-            _emitir_saida(
-                payload
-                if usar_json
-                else f"[SWARM-STATUS] max_spores={cfg_dict.get('max_spores', '?')} "
-                f"regras={regras_ativas} tools={tools_tot}",
-                usar_json=usar_json,
-            )
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (sqlite3.Error, OSError) as exc:
-            return _emitir_erro_estruturado(
-                "swarm:status", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path
-            )
-        finally:
-            if conn is not None:
-                conn.close()
-
-    if acao == "run":
-        mother, cod_boot = _instanciar_mothermind_cli(args, "swarm:run", silencioso=True)
-        if mother is None:
-            return cod_boot
-        orq: Optional[OrquestradorColoniaViva] = None
-        try:
-            orq = OrquestradorColoniaViva(mother)
-            return _executar_swarm_run(orq, mother, args, usar_json)
-        except (ValueError, RuntimeError, OSError, sqlite3.Error, json.JSONDecodeError) as exc:
-            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, (ValueError, json.JSONDecodeError)) else CodigoSaidaCLI.ERRO_OPERACIONAL
-            return _emitir_erro_estruturado("swarm:run", str(exc), usar_json, cod, db_path=db_path)
-        finally:
-            if orq is not None:
-                orq.parar(aguardar_s=5.0)
-            mother.fechar()
-
-    return _emitir_erro_estruturado(
-        "swarm", f"Ação swarm desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
-    )
+    finally:
+        if gw is not None:
+            gw.fechar()
 
 
 def _executar_db_acao(db_path: str, args: argparse.Namespace, gw_aberto: Optional[GerenciadorSQLiteWAL] = None) -> int:
@@ -1874,964 +1426,250 @@ def _emitir_exportacao_obsidian(
     return int(CodigoSaidaCLI.SUCESSO)
 
 
+def _formatar_dossie_resumo_terminal(
+    dos: Any,
+    *,
+    secao: Optional[str] = None,
+    cves_offline: Sequence[Any] = (),
+) -> List[str]:
+    """Formatação read-only limpa de `DossieServidorAlvo` para terminal (zero acoplamento a console_soberano)."""
+    if secao == "cve":
+        linhas_c = [f"[DOSSIE #{dos.id} — CVES OFFLINE] alvo={dos.alvo_canonico} matches={len(cves_offline)}"]
+        for m in cves_offline:
+            md = m.to_dict() if hasattr(m, "to_dict") else (dict(m) if isinstance(m, dict) else {})
+            linhas_c.append(
+                f"  - {md.get('cve_id', '?')} | {md.get('produto', '?')} {md.get('versao_detectada', '')} "
+                f"[{md.get('severidade', '?')}] CVSS={float(md.get('cvss_v3', 0.0) or 0.0):.1f} - {md.get('resumo', '')}"
+            )
+        if not cves_offline:
+            linhas_c.append("  (nenhum CVE correlacionado no catálogo offline)")
+        return linhas_c
+    md_full = formatar_dossie_obsidian_md(dos, cves_offline=list(cves_offline), incluir_grafo_mermaid=(secao == "grafo"))
+    return md_full.splitlines()
+
+
 def _executar_dossie_acao(
     db_path: str,
     args: argparse.Namespace,
-    mother_aberto: Optional[MotherMind] = None,
 ) -> int:
+    """Consulta e exportação estritamente read-only (`?mode=ro`) de dossiês persistidos."""
     acao = str(args.acao_dossie)
+    if acao == "export":
+        acao = "export-md"
     usar_json = bool(getattr(args, "json", False))
 
-    if acao in ("list", "show", "export-md", "grafo"):
-        from Core.base_cve_offline import BaseCVEOffline
-        from Core.grafo_superficie import construir_grafo_superficie
+    if acao not in ("list", "show", "export-md", "grafo"):
+        return _emitir_erro_estruturado(
+            "dossie", f"Ação dossie desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
+        )
 
-        if mother_aberto is not None:
-            if acao == "list":
-                lim = max(1, min(500, int(getattr(args, "limit", 20))))
-                alvo_f = getattr(args, "alvo", None)
-                dossies = mother_aberto.listar_dossies_servidor(limite=lim, alvo_filtro=alvo_f)
-                payload = {
-                    "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
-                    "total": len(dossies),
-                    "dossies": [d.to_dict() for d in dossies],
-                }
-                if usar_json:
-                    _emitir_saida(payload, usar_json=True)
+    from Core.base_cve_offline import BaseCVEOffline
+    from Core.grafo_superficie import construir_grafo_superficie
+
+    if not os.path.isfile(db_path):
+        return _emitir_erro_estruturado(
+            f"dossie:{acao}",
+            f"Banco de dados SQLite não encontrado em '{db_path}' (leitura fail-closed).",
+            usar_json,
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+            db_path=db_path,
+        )
+
+    uri_ro = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
+        tabs = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        cols = (
+            "id, alvo_canonico, modo_interno, host_ssh, status_externo, status_interno, "
+            "superficie_externa_json, postura_interna_json, correlacao_json, "
+            "sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados, criado_em"
+        )
+        if acao == "list":
+            lim = max(1, min(500, int(getattr(args, "limit", 20))))
+            alvo_f = str(getattr(args, "alvo", "") or "").strip()
+            dossies_ro = []
+            if "dossie_servidores_alvo" in tabs:
+                if alvo_f:
+                    rows = conn.execute(
+                        f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT ?",
+                        (alvo_f, lim),
+                    ).fetchall()
                 else:
-                    linhas = [
-                        f"#{d.id} alvo={d.alvo_canonico} modo={d.modo_interno} risco={d.risco_score:.2f} ({d.criado_em})"
-                        for d in dossies
-                    ]
-                    _emitir_saida(
-                        f"[DOSSIE-LIST] Total={len(dossies)}\n" + ("\n".join(linhas) if linhas else "(vazio)"),
-                        usar_json=False,
-                    )
-                return int(CodigoSaidaCLI.SUCESSO)
-
-            if acao == "export-md":
-                vault_dest = getattr(args, "vault", None)
-                ident_raw = str(getattr(args, "identificador", "") or "").strip()
-                exportar_todos = bool(getattr(args, "all", False)) or ident_raw.lower() == "all"
-                lim = max(1, min(500, int(getattr(args, "limit", 100))))
-                if exportar_todos:
-                    alvos_dos = mother_aberto.listar_dossies_servidor(limite=lim)
-                elif ident_raw:
-                    dos_unico = mother_aberto.obter_dossie_servidor(ident_raw)
-                    alvos_dos = [dos_unico] if dos_unico is not None else []
-                else:
-                    alvos_dos = mother_aberto.listar_dossies_servidor(limite=1)
-
-                if not alvos_dos:
-                    return _emitir_erro_estruturado(
-                        "dossie:export-md",
-                        f"Nenhum dossiê encontrado para exportação ({ident_raw or 'vazio'}).",
-                        usar_json,
-                        CodigoSaidaCLI.ERRO_OPERACIONAL,
-                        db_path=db_path,
-                    )
-                return _emitir_exportacao_obsidian(
-                    alvos_dos,
-                    vault_dest,
-                    db_path,
-                    usar_json,
-                    modo_ro=False,
-                    base_cve=getattr(mother_aberto, "base_cve_offline", None),
-                )
-
-            ident = str(args.identificador).strip()
-            dos = mother_aberto.obter_dossie_servidor(ident)
-            if dos is None:
-                return _emitir_erro_estruturado(
-                    f"dossie:{acao}",
-                    f"Dossiê '{ident}' não encontrado.",
-                    usar_json,
-                    CodigoSaidaCLI.ERRO_OPERACIONAL,
-                    db_path=db_path,
-                )
-            base_cve_m = getattr(mother_aberto, "base_cve_offline", None)
-            cves_m = base_cve_m.correlacionar_dossie(dos) if base_cve_m is not None else BaseCVEOffline.correlacionar_dossie_em_memoria(dos)
-            if acao == "grafo":
-                max_nos = max(8, int(getattr(args, "max_nos", 48) or 48))
-                grafo = construir_grafo_superficie(dos, cves_offline=cves_m, max_nos=max_nos)
-                mermaid_txt = grafo.renderizar_mermaid(direcao="LR", max_nos=max_nos)
-                out_raw = getattr(args, "out", None)
-                out_salvo: Optional[str] = None
-                if out_raw and str(out_raw).strip():
-                    dest_p = Path(os.path.abspath(os.path.expanduser(str(out_raw).strip())))
-                    dest_p.parent.mkdir(parents=True, exist_ok=True)
-                    dest_p.write_text(
-                        f"# Grafo de Superfície — Dossiê #{dos.id} (`{dos.alvo_canonico}`)\n\n"
-                        f"```mermaid\n{mermaid_txt}\n```\n",
-                        encoding="utf-8",
-                    )
-                    out_salvo = str(dest_p)
-                payload_g = {
-                    "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
-                    "dossie_id": dos.id,
-                    "alvo": dos.alvo_canonico,
-                    "grafo": grafo.to_dict(),
-                    "cves_offline": [c.to_dict() for c in cves_m],
-                    "mermaid": mermaid_txt,
-                    "out_path": out_salvo,
-                }
-                if usar_json:
-                    _emitir_saida(payload_g, usar_json=True)
-                else:
-                    cab_g = (
-                        f"[DOSSIE-GRAFO] #{dos.id} alvo={dos.alvo_canonico} "
-                        f"nos={grafo.estatisticas['total_nos']} arestas={grafo.estatisticas['total_arestas']} "
-                        f"cves={len(cves_m)}"
-                    )
-                    if out_salvo:
-                        cab_g += f" -> salvo em '{out_salvo}'"
-                    _emitir_saida(f"{cab_g}\n```mermaid\n{mermaid_txt}\n```", usar_json=False)
-                return int(CodigoSaidaCLI.SUCESSO)
-
-            secao = getattr(args, "secao", None)
-            linhas_q4 = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(
-                dos, secao=secao, cves_offline=cves_m
-            )
-            if usar_json:
-                payload_show = (
-                    {"dossie_id": dos.id, "alvo": dos.alvo_canonico, "secao": secao, "linhas": list(linhas_q4)}
-                    if secao
-                    else dos.to_dict()
-                )
-                _emitir_saida(payload_show, usar_json=True)
-            else:
-                _emitir_saida("\n".join(linhas_q4), usar_json=False)
-            return int(CodigoSaidaCLI.SUCESSO)
-
-        if not os.path.isfile(db_path):
-            return _emitir_erro_estruturado(
-                f"dossie:{acao}",
-                f"Banco de dados SQLite não encontrado em '{db_path}' (leitura fail-closed).",
-                usar_json,
-                CodigoSaidaCLI.ERRO_OPERACIONAL,
-                db_path=db_path,
-            )
-
-        uri_ro = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
-        conn: Optional[sqlite3.Connection] = None
-        try:
-            conn = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
-            tabs = {
-                str(r[0])
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
-            cols = (
-                "id, alvo_canonico, modo_interno, host_ssh, status_externo, status_interno, "
-                "superficie_externa_json, postura_interna_json, correlacao_json, "
-                "sintese_llm, modelo_llm, risco_score, paranoia_media, passos_executados, criado_em"
-            )
-            if acao == "list":
-                lim = max(1, min(500, int(getattr(args, "limit", 20))))
-                alvo_f = str(getattr(args, "alvo", "") or "").strip()
-                dossies_ro = []
-                if "dossie_servidores_alvo" in tabs:
-                    if alvo_f:
-                        rows = conn.execute(
-                            f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT ?",
-                            (alvo_f, lim),
-                        ).fetchall()
-                    else:
-                        rows = conn.execute(
-                            f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT ?",
-                            (lim,),
-                        ).fetchall()
-                    dossies_ro = [MotherMind._row_para_dossie_servidor(r) for r in rows]
-                payload = {
-                    "db_path": os.path.abspath(db_path),
-                    "modo_leitura": "ro",
-                    "total": len(dossies_ro),
-                    "dossies": [d.to_dict() for d in dossies_ro],
-                }
-                if usar_json:
-                    _emitir_saida(payload, usar_json=True)
-                else:
-                    linhas = [
-                        f"#{d.id} alvo={d.alvo_canonico} modo={d.modo_interno} risco={d.risco_score:.2f} ({d.criado_em})"
-                        for d in dossies_ro
-                    ]
-                    _emitir_saida(
-                        f"[DOSSIE-LIST RO] {payload['db_path']} | Total={len(dossies_ro)}"
-                        + ("\n" + "\n".join(linhas) if linhas else ""),
-                        usar_json=False,
-                    )
-                return int(CodigoSaidaCLI.SUCESSO)
-
-            if acao == "export-md":
-                if "dossie_servidores_alvo" not in tabs:
-                    return _emitir_erro_estruturado(
-                        "dossie:export-md",
-                        f"Tabela 'dossie_servidores_alvo' ausente em '{db_path}'.",
-                        usar_json,
-                        CodigoSaidaCLI.ERRO_OPERACIONAL,
-                        db_path=db_path,
-                    )
-                vault_dest = getattr(args, "vault", None)
-                ident_raw = str(getattr(args, "identificador", "") or "").strip()
-                exportar_todos = bool(getattr(args, "all", False)) or ident_raw.lower() == "all"
-                lim = max(1, min(500, int(getattr(args, "limit", 100))))
-                rows_exp: List[Tuple[Any, ...]] = []
-                if exportar_todos:
-                    rows_exp = conn.execute(
+                    rows = conn.execute(
                         f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT ?",
                         (lim,),
                     ).fetchall()
-                elif ident_raw:
-                    row_exp = None
-                    if ident_raw.isdigit():
-                        row_exp = conn.execute(
-                            f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
-                            (int(ident_raw),),
-                        ).fetchone()
-                    if row_exp is None:
-                        row_exp = conn.execute(
-                            f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT 1",
-                            (ident_raw,),
-                        ).fetchone()
-                    if row_exp is not None:
-                        rows_exp = [row_exp]
-                else:
-                    rows_exp = conn.execute(
-                        f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT 1"
-                    ).fetchall()
-
-                if not rows_exp:
-                    return _emitir_erro_estruturado(
-                        "dossie:export-md",
-                        f"Nenhum dossiê encontrado em '{db_path}' para exportação.",
-                        usar_json,
-                        CodigoSaidaCLI.ERRO_OPERACIONAL,
-                        db_path=db_path,
-                    )
-                dossies_ro = [MotherMind._row_para_dossie_servidor(r) for r in rows_exp]
-                return _emitir_exportacao_obsidian(
-                    dossies_ro, vault_dest, db_path, usar_json, modo_ro=True, conn_ro=conn
+                dossies_ro = [_row_para_dossie_servidor(r) for r in rows]
+            payload = {
+                "db_path": os.path.abspath(db_path),
+                "modo_leitura": "ro",
+                "total": len(dossies_ro),
+                "dossies": [d.to_dict() for d in dossies_ro],
+            }
+            if usar_json:
+                _emitir_saida(payload, usar_json=True)
+            else:
+                linhas = [
+                    f"#{d.id} alvo={d.alvo_canonico} modo={d.modo_interno} risco={d.risco_score:.2f} ({d.criado_em})"
+                    for d in dossies_ro
+                ]
+                _emitir_saida(
+                    f"[DOSSIE-LIST RO] {payload['db_path']} | Total={len(dossies_ro)}"
+                    + ("\n" + "\n".join(linhas) if linhas else ""),
+                    usar_json=False,
                 )
+            return int(CodigoSaidaCLI.SUCESSO)
 
-            ident = str(args.identificador).strip()
+        if acao == "export-md":
             if "dossie_servidores_alvo" not in tabs:
                 return _emitir_erro_estruturado(
-                    f"dossie:{acao}",
+                    "dossie:export-md",
                     f"Tabela 'dossie_servidores_alvo' ausente em '{db_path}'.",
                     usar_json,
                     CodigoSaidaCLI.ERRO_OPERACIONAL,
                     db_path=db_path,
                 )
-            row = None
-            if ident.isdigit():
-                row = conn.execute(
-                    f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
-                    (int(ident),),
-                ).fetchone()
-            if row is None and ident:
-                row = conn.execute(
-                    f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT 1",
-                    (ident,),
-                ).fetchone()
-            if row is None:
+            vault_dest = getattr(args, "vault", None)
+            ident_raw = str(getattr(args, "identificador", "") or "").strip()
+            exportar_todos = bool(getattr(args, "all", False)) or ident_raw.lower() == "all"
+            lim = max(1, min(500, int(getattr(args, "limit", 100))))
+            rows_exp: List[Tuple[Any, ...]] = []
+            if exportar_todos:
+                rows_exp = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            elif ident_raw:
+                row_exp = None
+                if ident_raw.isdigit():
+                    row_exp = conn.execute(
+                        f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
+                        (int(ident_raw),),
+                    ).fetchone()
+                if row_exp is None:
+                    row_exp = conn.execute(
+                        f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT 1",
+                        (ident_raw,),
+                    ).fetchone()
+                if row_exp is not None:
+                    rows_exp = [row_exp]
+            else:
+                rows_exp = conn.execute(
+                    f"SELECT {cols} FROM dossie_servidores_alvo ORDER BY id DESC LIMIT 1"
+                ).fetchall()
+
+            if not rows_exp:
                 return _emitir_erro_estruturado(
-                    f"dossie:{acao}",
-                    f"Dossiê '{ident}' não encontrado em '{db_path}'.",
+                    "dossie:export-md",
+                    f"Nenhum dossiê encontrado em '{db_path}' para exportação.",
                     usar_json,
                     CodigoSaidaCLI.ERRO_OPERACIONAL,
                     db_path=db_path,
                 )
-            dos_ro = MotherMind._row_para_dossie_servidor(row)
-            cves_ro = BaseCVEOffline.correlacionar_dossie_somente_leitura(dos_ro, conn_ro=conn)
-            if acao == "grafo":
-                max_nos_ro = max(8, int(getattr(args, "max_nos", 48) or 48))
-                grafo_ro = construir_grafo_superficie(dos_ro, cves_offline=cves_ro, max_nos=max_nos_ro)
-                mermaid_ro = grafo_ro.renderizar_mermaid(direcao="LR", max_nos=max_nos_ro)
-                out_raw_ro = getattr(args, "out", None)
-                out_salvo_ro: Optional[str] = None
-                if out_raw_ro and str(out_raw_ro).strip():
-                    dest_p_ro = Path(os.path.abspath(os.path.expanduser(str(out_raw_ro).strip())))
-                    dest_p_ro.parent.mkdir(parents=True, exist_ok=True)
-                    dest_p_ro.write_text(
-                        f"# Grafo de Superfície — Dossiê #{dos_ro.id} (`{dos_ro.alvo_canonico}`)\n\n"
-                        f"```mermaid\n{mermaid_ro}\n```\n",
-                        encoding="utf-8",
-                    )
-                    out_salvo_ro = str(dest_p_ro)
-                payload_gro = {
-                    "db_path": os.path.abspath(db_path),
-                    "modo_leitura": "ro",
-                    "dossie_id": dos_ro.id,
-                    "alvo": dos_ro.alvo_canonico,
-                    "grafo": grafo_ro.to_dict(),
-                    "cves_offline": [c.to_dict() for c in cves_ro],
-                    "mermaid": mermaid_ro,
-                    "out_path": out_salvo_ro,
-                }
-                if usar_json:
-                    _emitir_saida(payload_gro, usar_json=True)
-                else:
-                    cab_gro = (
-                        f"[DOSSIE-GRAFO RO] #{dos_ro.id} alvo={dos_ro.alvo_canonico} "
-                        f"nos={grafo_ro.estatisticas['total_nos']} arestas={grafo_ro.estatisticas['total_arestas']} "
-                        f"cves={len(cves_ro)}"
-                    )
-                    if out_salvo_ro:
-                        cab_gro += f" -> salvo em '{out_salvo_ro}'"
-                    _emitir_saida(f"{cab_gro}\n```mermaid\n{mermaid_ro}\n```", usar_json=False)
-                return int(CodigoSaidaCLI.SUCESSO)
-
-            secao_ro = getattr(args, "secao", None)
-            linhas_ro = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(
-                dos_ro, secao=secao_ro, cves_offline=cves_ro
+            dossies_ro = [_row_para_dossie_servidor(r) for r in rows_exp]
+            return _emitir_exportacao_obsidian(
+                dossies_ro, vault_dest, db_path, usar_json, modo_ro=True, conn_ro=conn
             )
-            if usar_json:
-                payload_ro = (
-                    {"dossie_id": dos_ro.id, "alvo": dos_ro.alvo_canonico, "secao": secao_ro, "linhas": list(linhas_ro)}
-                    if secao_ro
-                    else dos_ro.to_dict()
-                )
-                _emitir_saida(payload_ro, usar_json=True)
-            else:
-                _emitir_saida("\n".join(linhas_ro), usar_json=False)
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (sqlite3.Error, OSError, ValueError) as exc:
+
+        ident = str(args.identificador).strip()
+        if "dossie_servidores_alvo" not in tabs:
             return _emitir_erro_estruturado(
                 f"dossie:{acao}",
-                str(exc),
+                f"Tabela 'dossie_servidores_alvo' ausente em '{db_path}'.",
                 usar_json,
                 CodigoSaidaCLI.ERRO_OPERACIONAL,
                 db_path=db_path,
             )
-        finally:
-            if conn is not None:
-                conn.close()
-
-    if acao == "run":
-        alvo = str(getattr(args, "alvo_flag", None) or getattr(args, "alvo_pos", None) or "").strip()
-        if not alvo:
+        row = None
+        if ident.isdigit():
+            row = conn.execute(
+                f"SELECT {cols} FROM dossie_servidores_alvo WHERE id = ?",
+                (int(ident),),
+            ).fetchone()
+        if row is None and ident:
+            row = conn.execute(
+                f"SELECT {cols} FROM dossie_servidores_alvo WHERE alvo_canonico = ? ORDER BY id DESC LIMIT 1",
+                (ident,),
+            ).fetchone()
+        if row is None:
             return _emitir_erro_estruturado(
-                "dossie:run",
-                "Informe o alvo posicional ou via --alvo.",
+                f"dossie:{acao}",
+                f"Dossiê '{ident}' não encontrado em '{db_path}'.",
                 usar_json,
-                CodigoSaidaCLI.ERRO_USO,
+                CodigoSaidaCLI.ERRO_OPERACIONAL,
+                db_path=db_path,
             )
-        web_rapido = bool(getattr(args, "web_rapido", False))
-        sem_web = bool(getattr(args, "sem_web", False))
-        if web_rapido and sem_web:
-            return _emitir_erro_estruturado(
-                "dossie:run",
-                "Flags --web-rapido e --sem-web são mutuamente exclusivas.",
-                usar_json,
-                CodigoSaidaCLI.ERRO_USO,
-            )
-        try:
-            rotas_extras = ProcessadorSoberanoMotherMind._carregar_wordlist_web(
-                getattr(args, "web_wordlist", None)
-            )
-        except ValueError as exc:
-            return _emitir_erro_estruturado(
-                "dossie:run", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO
-            )
-        modo_web_cli = "DESATIVADA" if sem_web else ("RAPIDA" if web_rapido else "COMPLETA")
-
-        try:
-            ssh_cfg = _parsear_ssh_cli(
-                getattr(args, "ssh", None),
-                int(getattr(args, "porta_ssh", 22)),
-                getattr(args, "chave", None),
-                senha_ssh=getattr(args, "senha", None),
-                senha_arquivo=getattr(args, "senha_arquivo", None),
-                ssh_legado=bool(getattr(args, "ssh_legado", False)),
-            )
-        except ValueError as exc:
-            return _emitir_erro_estruturado(
-                "dossie:run", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO
-            )
-
-        fechar_final = False
-        if mother_aberto is not None:
-            mother_run: Optional[MotherMind] = mother_aberto
-        else:
-            mother_run, cod_boot = _instanciar_mothermind_cli(
-                args, "dossie:run", silencioso=usar_json
-            )
-            if mother_run is None:
-                return cod_boot
-            fechar_final = True
-
-        log_op_dos: Optional[LoggerOperacionalSessao] = None
-        try:
-            if getattr(mother_run, "logger_operacional", None) is None:
-                try:
-                    mod_dos = str(getattr(getattr(mother_run, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
-                    log_op_dos = LoggerOperacionalSessao(
-                        modo="dossie",
-                        db_path=db_path,
-                        modelo_llm=mod_dos,
-                    )
-                    mother_run.logger_operacional = log_op_dos
-                except OSError as exc_log_d:
-                    logger.debug("[DOSSIE] Logger operacional desativado por erro de I/O: %s", exc_log_d)
-            sondas_host_cli: Optional[Tuple[str, ...]] = None
-            raw_sondas_h = getattr(args, "sondas_host", None)
-            if raw_sondas_h:
-                itens_sh = tuple(s.strip() for s in str(raw_sondas_h).split(",") if s.strip())
-                if itens_sh:
-                    sondas_host_cli = itens_sh
-
-            segs_prog_dos: Tuple[str, ...] = (
-                (str(getattr(args, "senha", "")),) if getattr(args, "senha", None) else ()
-            )
-
-            def _cb_progresso_dossie(ev: Any) -> None:
-                meta = getattr(ev, "metadados_react", None) or {}
-                fase = str(meta.get("fase") or "").strip().upper()
-                if fase in ("THOUGHT", "STREAM"):
-                    return
-                if fase == "ACTION":
-                    p_n = meta.get("passo", "?")
-                    k_n = meta.get("k_max", "?")
-                    ferr_p = str(meta.get("ferramenta") or "passo").strip()
-                    alvo_p = str(meta.get("alvo") or alvo).strip()
-                    _emitir_progresso_stderr(
-                        f"[dossie:run] [PASSO {p_n}/{k_n}] iniciando {ferr_p} -> {alvo_p}...",
-                        segredos=segs_prog_dos,
-                    )
-                    return
-                if fase == "OBSERVATION":
-                    p_n = meta.get("passo", "?")
-                    k_n = meta.get("k_max", "?")
-                    ferr_p = str(meta.get("ferramenta") or "passo").strip()
-                    rc_raw = meta.get("rc", "?")
-                    rc_p = "None" if rc_raw is None else str(rc_raw)
-                    causa_p = str(meta.get("causa") or "OK").strip()
-                    dur_p = float(meta.get("duracao_ms") or 0.0)
-                    _emitir_progresso_stderr(
-                        f"[dossie:run] [PASSO {p_n}/{k_n}] {ferr_p} -> rc={rc_p} status={causa_p} ({dur_p:.1f}ms)",
-                        segredos=segs_prog_dos,
-                    )
-                    return
-                resumo_ev = str(getattr(ev, "resumo_texto", "") or "").strip()
-                if resumo_ev and any(
-                    tag in resumo_ev for tag in ("[FASE EXTERNA]", "[FASE INTERNA]", "[ONDA", "[VALIDACAO")
-                ):
-                    _emitir_progresso_stderr(f"[dossie:run] {resumo_ev}", segredos=segs_prog_dos)
-
-            max_passos_react_dos = 0
-            raw_mr_dos = getattr(args, "max_passos_react_host", None)
-            if raw_mr_dos is not None:
-                if isinstance(raw_mr_dos, bool) or int(raw_mr_dos) < 0:
-                    return _emitir_erro_estruturado(
-                        "dossie:run",
-                        f"--max-passos-react-host inválido: {raw_mr_dos!r}.",
-                        usar_json,
-                        CodigoSaidaCLI.ERRO_USO,
-                    )
-                max_passos_react_dos = int(raw_mr_dos)
-            elif bool(getattr(args, "react_host", False)):
-                max_passos_react_dos = 3
-            timeout_react_dos = float(getattr(args, "timeout_react_host", 90.0) or 90.0)
-
-            resp = mother_run.executar_analise_completa_servidor(
-                alvo=alvo,
-                ssh_config=ssh_cfg,
-                k_max=int(getattr(args, "passos", 10)),
-                callback_progresso=_cb_progresso_dossie,
-                modo_web=modo_web_cli,
-                rotas_web_extras=rotas_extras,
-                executar_host_declarativo=bool(getattr(args, "host_declarativo", False) or max_passos_react_dos > 0),
-                sondas_host_ids=sondas_host_cli,
-                max_passos_react_host=max_passos_react_dos,
-                timeout_total_react_s=timeout_react_dos,
-            )
-            if resp.modo_motor in ("SCOPE_VETO", "PEP_SSH_VETO"):
-                return _emitir_erro_estruturado(
-                    "dossie:run",
-                    resp.resumo_texto,
-                    usar_json,
-                    CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
-                    modo_motor=resp.modo_motor,
-                    executado_autonomamente=False,
-                    dossie=None,
-                    dossie_id=None,
+        dos_ro = _row_para_dossie_servidor(row)
+        cves_ro = BaseCVEOffline.correlacionar_dossie_somente_leitura(dos_ro, conn_ro=conn)
+        if acao == "grafo":
+            max_nos_ro = max(8, int(getattr(args, "max_nos", 48) or 48))
+            grafo_ro = construir_grafo_superficie(dos_ro, cves_offline=cves_ro, max_nos=max_nos_ro)
+            mermaid_ro = grafo_ro.renderizar_mermaid(direcao="LR", max_nos=max_nos_ro)
+            out_raw_ro = getattr(args, "out", None)
+            out_salvo_ro: Optional[str] = None
+            if out_raw_ro and str(out_raw_ro).strip():
+                dest_p_ro = Path(os.path.abspath(os.path.expanduser(str(out_raw_ro).strip())))
+                dest_p_ro.parent.mkdir(parents=True, exist_ok=True)
+                dest_p_ro.write_text(
+                    f"# Grafo de Superfície — Dossiê #{dos_ro.id} (`{dos_ro.alvo_canonico}`)\n\n"
+                    f"```mermaid\n{mermaid_ro}\n```\n",
+                    encoding="utf-8",
                 )
-            detalhe_junto_dos = "\n".join(resp.linhas_detalhe or ())
-            pre_dos = resp.pre_testes
-            veto_politica_abst = (
-                resp.modo_motor == "POLICY_VETO"
-                or (
-                    resp.modo_motor == "PORTAO_SOBERANO_ABSTENCAO"
-                    and (
-                        (pre_dos is not None and not bool(getattr(pre_dos, "t1_policy_ok", True)))
-                        or any(
-                            marc in detalhe_junto_dos
-                            for marc in (
-                                "T1 PolicyEngine",
-                                "FORA_DO_ESCOPO_ALLOW_ATIVO",
-                                "NEGADO_POR_REGRA",
-                                "POLICY_ENGINE_AUSENTE",
-                                "ERRO_AVALIACAO_POLITICA",
-                                "CONFLITO_PORTA_ALVO_EXPLICITA",
-                                "RATE_LIMIT_",
-                            )
-                        )
-                    )
-                )
-            )
-            if veto_politica_abst:
-                motivo_pol_dos = (
-                    str(getattr(pre_dos, "t1_motivo", "") or "").strip()
-                    if (pre_dos is not None and not bool(getattr(pre_dos, "t1_policy_ok", True)))
-                    else ""
-                )
-                if not motivo_pol_dos:
-                    motivo_pol_dos = resp.resumo_texto
-                return _emitir_erro_estruturado(
-                    "dossie:run",
-                    f"Execução dossie run vetada pelo PolicyEngine: {motivo_pol_dos}",
-                    usar_json,
-                    CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
-                    modo_motor=resp.modo_motor,
-                    executado_autonomamente=False,
-                    bloqueado_por_politica=True,
-                    motivo_politica=motivo_pol_dos,
-                    dossie=None,
-                    dossie_id=None,
-                    linhas_detalhe=list(resp.linhas_detalhe),
-                )
-            if resp.modo_motor == "LLM_INDISPONIVEL" and not resp.executado_autonomamente:
-                # Se nenhuma fase salvou dossiê ou LLM offline antes do plano, retorna rc=4
-                if "[CORRELACAO EXTERNA x INTERNA]" not in resp.resumo_texto:
-                    return _emitir_erro_estruturado(
-                        "dossie:run",
-                        resp.resumo_texto,
-                        usar_json,
-                        CodigoSaidaCLI.FALHA_INFRA_EXTERNA,
-                    )
-
-            alvo_lookup = ProcessadorSoberanoMotherMind._normalizar_token_escopo(alvo) or alvo
-            ultimo_dos = mother_run.obter_dossie_servidor(alvo_lookup, somente_leitura=False)
-            payload = {
-                "resumo": resp.resumo_texto,
-                "modo_motor": resp.modo_motor,
-                "executado_autonomamente": resp.executado_autonomamente,
-                "dossie": ultimo_dos.to_dict() if ultimo_dos is not None else None,
-                "linhas_detalhe": list(resp.linhas_detalhe),
+                out_salvo_ro = str(dest_p_ro)
+            payload_gro = {
+                "db_path": os.path.abspath(db_path),
+                "modo_leitura": "ro",
+                "dossie_id": dos_ro.id,
+                "alvo": dos_ro.alvo_canonico,
+                "grafo": grafo_ro.to_dict(),
+                "cves_offline": [c.to_dict() for c in cves_ro],
+                "mermaid": mermaid_ro,
+                "out_path": out_salvo_ro,
             }
             if usar_json:
-                _emitir_saida(payload, usar_json=True)
+                _emitir_saida(payload_gro, usar_json=True)
             else:
-                _emitir_saida(
-                    resp.resumo_texto + "\n" + "\n".join(resp.linhas_detalhe),
-                    usar_json=False,
+                cab_gro = (
+                    f"[DOSSIE-GRAFO RO] #{dos_ro.id} alvo={dos_ro.alvo_canonico} "
+                    f"nos={grafo_ro.estatisticas['total_nos']} arestas={grafo_ro.estatisticas['total_arestas']} "
+                    f"cves={len(cves_ro)}"
                 )
+                if out_salvo_ro:
+                    cab_gro += f" -> salvo em '{out_salvo_ro}'"
+                _emitir_saida(f"{cab_gro}\n```mermaid\n{mermaid_ro}\n```", usar_json=False)
             return int(CodigoSaidaCLI.SUCESSO)
-        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
-            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
-            return _emitir_erro_estruturado("dossie:run", str(exc), usar_json, cod, db_path=db_path)
-        finally:
-            if fechar_final and mother_run is not None:
-                mother_run.fechar()
 
-    return _emitir_erro_estruturado(
-        "dossie", f"Ação dossie desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
-    )
+        secao_ro = getattr(args, "secao", None)
+        linhas_ro = _formatar_dossie_resumo_terminal(dos_ro, secao=secao_ro, cves_offline=cves_ro)
+        if usar_json:
+            payload_ro = (
+                {"dossie_id": dos_ro.id, "alvo": dos_ro.alvo_canonico, "secao": secao_ro, "linhas": list(linhas_ro)}
+                if secao_ro
+                else dos_ro.to_dict()
+            )
+            _emitir_saida(payload_ro, usar_json=True)
+        else:
+            _emitir_saida("\n".join(linhas_ro), usar_json=False)
+        return int(CodigoSaidaCLI.SUCESSO)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return _emitir_erro_estruturado(
+            f"dossie:{acao}",
+            str(exc),
+            usar_json,
+            CodigoSaidaCLI.ERRO_OPERACIONAL,
+            db_path=db_path,
+        )
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _cmd_dossie(args: argparse.Namespace) -> int:
-    return _executar_dossie_acao(str(args.db), args, mother_aberto=None)
-
-
-def _executar_host_lpe_com_mother(mother: MotherMind, args: argparse.Namespace) -> int:
-    """
-    Executa o Motor Declarativo de Host (`HostProbeRunner`) estritamente via `mother.policy_engine`
-    (fail-closed, auditando negações em `policy_audit_log`) e acoplando `nythral_ml=mother.nythral`.
-    """
-    from Core.analisador_servidor import (
-        ConectorInternoServidor,
-        CorrelatorExternoInterno,
-        DossieServidorAlvo,
-        PosturaInternaSnapshot,
-    )
-    from Core.motor_host_declarativo import (
-        MOTIVO_POLICY_ENGINE_AUSENTE,
-        redigir_evidencia_host_opsec,
-    )
-
-    usar_json = bool(getattr(args, "json", False))
-    db_path = str(getattr(args, "db", "hivemind.db"))
-    modo_raw = str(getattr(args, "modo_host", None) or "local").strip().lower()
-    ssh_flag = getattr(args, "ssh", None)
-    alvo_flag = getattr(args, "alvo", None)
-    if ssh_flag:
-        modo_raw = "ssh"
-    if modo_raw not in ("local", "ssh"):
-        return _emitir_erro_estruturado(
-            "host-lpe",
-            f"Modo inválido: {modo_raw!r} (use 'local' ou 'ssh').",
-            usar_json,
-            CodigoSaidaCLI.ERRO_USO,
-        )
-
-    porta_raw = getattr(args, "porta_ssh", 22)
-    if isinstance(porta_raw, bool):
-        return _emitir_erro_estruturado(
-            "host-lpe",
-            f"Porta SSH inválida (bool não aceito): {porta_raw!r}.",
-            usar_json,
-            CodigoSaidaCLI.ERRO_USO,
-        )
-    try:
-        porta_ssh = int(porta_raw)
-        if not (1 <= porta_ssh <= 65535):
-            raise ValueError(f"--porta-ssh fora da faixa 1..65535: {porta_ssh}")
-    except (TypeError, ValueError) as exc_p:
-        return _emitir_erro_estruturado(
-            "host-lpe", str(exc_p), usar_json, CodigoSaidaCLI.ERRO_USO
-        )
-
-    ssh_cfg = None
-    if modo_raw == "ssh":
-        ssh_alvo = str(ssh_flag or alvo_flag or "").strip()
-        if not ssh_alvo:
-            return _emitir_erro_estruturado(
-                "host-lpe",
-                "Modo 'ssh' exige --ssh [usuario@]host ou --alvo [usuario@]host.",
-                usar_json,
-                CodigoSaidaCLI.ERRO_USO,
-            )
-        try:
-            ssh_cfg = _parsear_ssh_cli(
-                ssh_alvo,
-                porta_ssh,
-                getattr(args, "chave", None),
-                senha_ssh=getattr(args, "senha", None),
-                senha_arquivo=getattr(args, "senha_arquivo", None),
-                ssh_legado=bool(getattr(args, "ssh_legado", False)),
-            )
-        except ValueError as exc_ssh:
-            return _emitir_erro_estruturado(
-                "host-lpe", str(exc_ssh), usar_json, CodigoSaidaCLI.ERRO_USO
-            )
-        assert ssh_cfg is not None
-        alvo_eff = str(alvo_flag or ssh_cfg.host).strip() or ssh_cfg.host
-    else:
-        alvo_eff = str(alvo_flag or "local").strip() or "local"
-
-    sondas_raw = getattr(args, "sondas", None)
-    sondas_filtro: Optional[Tuple[str, ...]] = None
-    if sondas_raw:
-        itens_s = tuple(s.strip() for s in str(sondas_raw).split(",") if s.strip())
-        if itens_s:
-            sondas_filtro = itens_s
-
-    cat_dir: Optional[Path] = None
-    cat_raw = getattr(args, "catalogo_dir", None)
-    if cat_raw:
-        cat_cand = Path(os.path.abspath(os.path.expanduser(str(cat_raw).strip())))
-        if not cat_cand.is_dir():
-            return _emitir_erro_estruturado(
-                "host-lpe",
-                f"Diretório de catálogo de sondas host inexistente: '{cat_cand}'.",
-                usar_json,
-                CodigoSaidaCLI.ERRO_USO,
-            )
-        cat_dir = cat_cand
-
-    segs_prog_host: Tuple[str, ...] = (
-        (str(getattr(args, "senha", "")),) if getattr(args, "senha", None) else ()
-    )
-
-    max_passos_react_cli = 0
-    raw_mr_cli = getattr(args, "max_passos_react_host", None)
-    if raw_mr_cli is not None:
-        if isinstance(raw_mr_cli, bool):
-            return _emitir_erro_estruturado(
-                "host-lpe",
-                f"--max-passos-react-host inválido (bool não aceito): {raw_mr_cli!r}.",
-                usar_json,
-                CodigoSaidaCLI.ERRO_USO,
-            )
-        try:
-            max_passos_react_cli = int(raw_mr_cli)
-            if max_passos_react_cli < 0:
-                raise ValueError("deve ser >= 0")
-        except (TypeError, ValueError) as exc_mr:
-            return _emitir_erro_estruturado(
-                "host-lpe",
-                f"--max-passos-react-host inválido: {raw_mr_cli!r} ({exc_mr}).",
-                usar_json,
-                CodigoSaidaCLI.ERRO_USO,
-            )
-    elif bool(getattr(args, "react_host", False)):
-        max_passos_react_cli = 3
-
-    timeout_react_raw = getattr(args, "timeout_react_host", 90.0)
-    try:
-        if isinstance(timeout_react_raw, bool):
-            raise ValueError("bool não aceito")
-        timeout_react_cli = float(timeout_react_raw)
-        if not (timeout_react_cli > 0.0 and timeout_react_cli < float("inf")):
-            raise ValueError("deve ser positivo e finito")
-    except (TypeError, ValueError) as exc_tr:
-        return _emitir_erro_estruturado(
-            "host-lpe",
-            f"--timeout-react-host inválido: {timeout_react_raw!r} ({exc_tr}).",
-            usar_json,
-            CodigoSaidaCLI.ERRO_USO,
-        )
-
-    def _cb_progresso_host(ev: Dict[str, Any]) -> None:
-        tipo_ev = str(ev.get("evento") or "").strip().lower()
-        idx_ev = ev.get("indice", "?")
-        tot_ev = ev.get("total", "?")
-        sid_ev = str(ev.get("sonda_id") or "?").strip()
-        modo_ev = str(ev.get("modo") or modo_raw).strip()
-        if tipo_ev == "inicio":
-            _emitir_progresso_stderr(
-                f"[host-lpe] [{idx_ev}/{tot_ev}] iniciando {sid_ev} ({modo_ev})...",
-                segredos=segs_prog_host,
-            )
-        elif tipo_ev == "fim":
-            st_ev = str(ev.get("status") or "?").strip()
-            dur_ev = float(ev.get("duracao_ms") or 0.0)
-            _emitir_progresso_stderr(
-                f"[host-lpe] [{idx_ev}/{tot_ev}] {sid_ev} -> {st_ev} ({dur_ev:.1f}ms)",
-                segredos=segs_prog_host,
-            )
-        elif tipo_ev == "react_inicio":
-            _emitir_progresso_stderr(
-                f"[host-lpe:react] iniciando investigação controlada (max_passos={ev.get('max_passos', '?')}, "
-                f"pistas={ev.get('pistas_iniciais', 0)})...",
-                segredos=segs_prog_host,
-            )
-        elif tipo_ev == "react_passo":
-            rc_raw_r = ev.get("returncode")
-            rc_txt_r = "None" if rc_raw_r is None else str(rc_raw_r)
-            dur_r = float(ev.get("duracao_ms") or 0.0)
-            cmd_r = str(ev.get("comando") or "-").strip()
-            _emitir_progresso_stderr(
-                f"[host-lpe:react] [{ev.get('passo', '?')}/{ev.get('max_passos', '?')}] "
-                f"{ev.get('status', '?')} cmd={cmd_r} rc={rc_txt_r} ({dur_r:.1f}ms)",
-                segredos=segs_prog_host,
-            )
-        elif tipo_ev == "react_fim":
-            dur_rf = float(ev.get("duracao_ms") or 0.0)
-            _emitir_progresso_stderr(
-                f"[host-lpe:react] encerrado ({ev.get('motivo_parada', '?')}) "
-                f"passos={ev.get('passos_executados', 0)}/{ev.get('max_passos', 0)} "
-                f"provas_novas={ev.get('provas_novas', 0)} ({dur_rf:.1f}ms)",
-                segredos=segs_prog_host,
-            )
-
-    ollama_host_cli = "127.0.0.1"
-    ollama_porta_cli = 11434
-    ep_llm_cli = str(getattr(args, "endpoint", "") or "").strip()
-    if ep_llm_cli:
-        import urllib.parse as _up_cli
-
-        parsed_ep = _up_cli.urlparse(ep_llm_cli if "://" in ep_llm_cli else f"http://{ep_llm_cli}")
-        h_ep = (parsed_ep.hostname or "").strip().lower()
-        if h_ep in ("127.0.0.1", "localhost"):
-            ollama_host_cli = "127.0.0.1"
-            ollama_porta_cli = int(parsed_ep.port or 11434)
-    mod_llm_arg = str(getattr(args, "modelo", "") or "").strip()
-    modelo_react_cli = mod_llm_arg if (mod_llm_arg and mod_llm_arg != "mothermind") else "auto"
-
-    pe = getattr(mother, "policy_engine", None)
-    harness = getattr(mother, "terminal_harness", None)
-    if harness is None:
-        harness = TerminalToolHarness(policy_engine=pe)
-    conector = ConectorInternoServidor(harness=harness, policy_engine=pe)
-    res = conector.executar_sondas_host_declarativas(
-        alvo_canonico=alvo_eff,
-        ssh_config=ssh_cfg,
-        diretorio_sondas=cat_dir,
-        sonda_ids=sondas_filtro,
-        nythral_ml=getattr(getattr(mother, "nythral", None), "ml_ferramentas", None),
-        callback_progresso=_cb_progresso_host,
-        max_passos_react_host=max_passos_react_cli,
-        timeout_total_react_s=timeout_react_cli,
-        llm_adapter_react=getattr(mother, "llm_adapter", None),
-        ollama_host_react=ollama_host_cli,
-        ollama_porta_react=ollama_porta_cli,
-        modelo_llm_react=modelo_react_cli,
-    )
-
-    bloqueado_total = (not res.permitido_politica) or (
-        res.sondas_carregadas > 0
-        and res.processos_executados == 0
-        and res.sondas_bloqueadas_politica > 0
-        and res.sondas_binario_ausente == 0
-    )
-    if bloqueado_total:
-        motivo_bloq = res.motivo_politica
-        if res.permitido_politica:
-            for rs in res.resultados_sondas:
-                if rs.status == "BLOQUEADA_POLITICA" and rs.motivo_politica:
-                    motivo_bloq = rs.motivo_politica
-                    break
-        if not motivo_bloq:
-            motivo_bloq = MOTIVO_POLICY_ENGINE_AUSENTE
-        return _emitir_erro_estruturado(
-            "host-lpe",
-            f"Execução host-lpe vetada pelo PolicyEngine: {motivo_bloq}",
-            usar_json,
-            CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA,
-            bloqueado_por_politica=True,
-            motivo_politica=motivo_bloq,
-            processos_executados=int(res.processos_executados),
-            resultado=res.to_dict(),
-        )
-
-    erro_conexao_total = (
-        int(getattr(res, "sondas_erro_conexao", 0) or 0) > 0
-        and res.sondas_executadas == 0
-        and res.total_provas_verificadas == 0
-    )
-    if erro_conexao_total:
-        diag_ssh = ""
-        for rs in res.resultados_sondas:
-            if rs.status == "ERRO_CONEXAO_SSH" and rs.detalhe:
-                diag_ssh = rs.detalhe
-                break
-        if not diag_ssh:
-            diag_ssh = (
-                redigir_evidencia_host_opsec(res.erros[0], limite=220, colapsar_linhas=True)
-                if res.erros
-                else "Falha de transporte/autenticacao SSH."
-            )
-        msg_ssh_err = f"Falha de conexão SSH em {res.alvo}: {diag_ssh}"
-        if usar_json:
-            payload_ssh_err: Dict[str, Any] = {
-                "ok": False,
-                "erro": msg_ssh_err,
-                "subcomando": "host-lpe",
-                "codigo_saida": int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA),
-                "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
-                "bloqueado_por_politica": False,
-                "erro_conexao_ssh": True,
-                "dossie_id": None,
-                "resultado": res.to_dict(),
-            }
-            _emitir_saida(payload_ssh_err, usar_json=True, erro=False)
-            _emitir_progresso_stderr(f"[HOST-LPE-ERRO] {msg_ssh_err}", segredos=segs_prog_host)
-        else:
-            _emitir_saida(f"[HOST-LPE-ERRO] {msg_ssh_err}", usar_json=False, erro=True)
-        return int(CodigoSaidaCLI.FALHA_INFRA_EXTERNA)
-
-    inv_r_cli = getattr(res, "investigacao_react", None)
-    passos_react_cli_exec = int(getattr(inv_r_cli, "passos_executados", 0) or 0) if inv_r_cli is not None else 0
-    dossie_id_salvo: Optional[int] = None
-    risco_score_salvo: Optional[float] = None
-    correlacao_dict: Optional[Dict[str, Any]] = None
-    if bool(getattr(args, "salvar_dossie", False)):
-        snap_h = PosturaInternaSnapshot(
-            modo_coleta=res.modo_execucao,
-            status_coleta="OK" if res.sondas_executadas > 0 else "PARCIAL",
-            sistema_operacional="Linux" if sys.platform != "win32" else "Windows",
-            kernel="",
-            usuario_atual="",
-            uid_ou_priv="",
-            sudo_nopasswd=None,
-            regras_sudo_resumo=(),
-            sockets=(),
-            processos_resumo=(),
-            interfaces_resumo=(),
-            rotas_resumo=(),
-            erros_nao_fatais=tuple(res.erros[:16]),
-            latencia_total_ms=res.duracao_ms,
-            provas_host_declarativas=tuple(p.to_dict() for p in res.provas),
-            resumo_host_declarativo=res.resumo_compacto(),
-        )
-        corr_h = CorrelatorExternoInterno.correlacionar(
-            externos=(),
-            postura=snap_h,
-        )
-        sint_cli_txt = f"Auditoria declarativa de host via CLI ({res.total_provas_verificadas} prova(s) SHA-256)."
-        mod_cli_llm = "motor_host_declarativo"
-        if inv_r_cli is not None and inv_r_cli.habilitado:
-            sint_cli_txt = (
-                f"Auditoria de host declarativa + ReAct via CLI ({res.total_provas_verificadas} prova(s) SHA-256, "
-                f"react={inv_r_cli.passos_executados}/{inv_r_cli.max_passos} parada={inv_r_cli.motivo_parada})."
-            )
-            if inv_r_cli.conclusao_final:
-                sint_cli_txt = f"{sint_cli_txt} {inv_r_cli.conclusao_final}"
-            mod_cli_llm = str(inv_r_cli.modelo_llm or "motor_host_declarativo")
-        dossie_h = DossieServidorAlvo(
-            id=None,
-            alvo_canonico=alvo_eff,
-            modo_interno=res.modo_execucao,
-            host_ssh=ssh_cfg.host if ssh_cfg is not None else "",
-            status_externo="NAO_EXECUTADA",
-            status_interno=snap_h.status_coleta,
-            superficie_externa=(),
-            postura_interna=snap_h,
-            correlacao=corr_h,
-            sintese_llm=sint_cli_txt,
-            modelo_llm=mod_cli_llm,
-            risco_score=corr_h.risco_score,
-            paranoia_media=0.0,
-            passos_executados=res.sondas_executadas + passos_react_cli_exec,
-            criado_em=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        )
-        dossie_id_salvo = mother.salvar_dossie_servidor(dossie_h)
-        risco_score_salvo = corr_h.risco_score
-        correlacao_dict = corr_h.to_dict()
-
-    payload_ok: Dict[str, Any] = {
-        "ok": True,
-        "db_path": os.path.abspath(db_path) if db_path != ":memory:" else ":memory:",
-        "bloqueado_por_politica": False,
-        "resultado": res.to_dict(),
-        "dossie_id": dossie_id_salvo,
-        "risco_score": risco_score_salvo,
-    }
-    if correlacao_dict is not None:
-        payload_ok["correlacao"] = correlacao_dict
-
-    if usar_json:
-        _emitir_saida(payload_ok, usar_json=True)
-    else:
-        linhas_txt: List[str] = [
-            f"[HOST-LPE] alvo={res.alvo} modo={res.modo_execucao} "
-            f"carregadas={res.sondas_carregadas} executadas={res.sondas_executadas} "
-            f"provas_sha256={res.total_provas_verificadas} "
-            f"bloqueadas={res.sondas_bloqueadas_politica} bin_ausente={res.sondas_binario_ausente}"
-        ]
-        if inv_r_cli is not None and inv_r_cli.habilitado:
-            linhas_txt.append(
-                f"  react_host: passos={inv_r_cli.passos_executados}/{inv_r_cli.max_passos} "
-                f"parada={inv_r_cli.motivo_parada} modelo={inv_r_cli.modelo_llm or '-'} "
-                f"provas_novas={len(inv_r_cli.provas)} bloqueios={inv_r_cli.bloqueios_politica} "
-                f"duplicatas={inv_r_cli.duplicatas_bloqueadas}"
-            )
-            if inv_r_cli.conclusao_final:
-                linhas_txt.append(f"  conclusao_react: {inv_r_cli.conclusao_final}")
-        if dossie_id_salvo is not None and risco_score_salvo is not None:
-            linhas_txt.append(f"  dossie_id=#{dossie_id_salvo} risco_score={risco_score_salvo:.4f}")
-        for pv in res.provas:
-            amostra_seg = redigir_evidencia_host_opsec(
-                pv.amostra_evidencia, limite=140, colapsar_linhas=True
-            )
-            linhas_txt.append(
-                f"  - [{pv.severidade}] {pv.sonda_id} ({pv.categoria_lpe}/{pv.tecnica_mitre or '-'}) "
-                f"sha256={pv.sha256_evidencia[:16]} | {amostra_seg}"
-            )
-        if not res.provas:
-            linhas_txt.append("  (nenhum vetor LPE fora da baseline confirmado)")
-        _emitir_saida("\n".join(linhas_txt), usar_json=False)
-    return int(CodigoSaidaCLI.SUCESSO)
-
-
-def _cmd_host_lpe(args: argparse.Namespace) -> int:
-    mother, cod_boot = _instanciar_mothermind_cli(args, "host-lpe", silencioso=True)
-    if mother is None:
-        return cod_boot
-    try:
-        return _executar_host_lpe_com_mother(mother, args)
-    finally:
-        mother.fechar()
+    return _executar_dossie_acao(str(args.db), args)
 
 
 def _cmd_db(args: argparse.Namespace) -> int:
@@ -3029,28 +1867,6 @@ def _registrar_subparsers_tool(parser: argparse.ArgumentParser, usar_default_glo
         p_t.add_argument("--nome", dest="nome_flag", default=None)
 
 
-def _registrar_subparsers_swarm(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
-    if usar_default_global:
-        parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
-        parser.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
-        _adicionar_flags_llm(parser, True)
-    sub_swarm = parser.add_subparsers(dest="acao_swarm", required=True)
-    p_srun = sub_swarm.add_parser("run", help="Executa lote de tarefas sobre a Colônia Viva.")
-    _adicionar_flags_comuns_subparser(p_srun, False)
-    _adicionar_flags_llm(p_srun, False)
-    p_srun.add_argument("--alvos", default="127.0.0.1")
-    p_srun.add_argument("--ferramenta", default=None)
-    p_srun.add_argument("--cmd", default="")
-    p_srun.add_argument("--porta", type=int, default=None)
-    p_srun.add_argument("--dominio", choices=("cli", "rede"), default="cli")
-    p_srun.add_argument("--max-spores", type=int, default=None)
-    p_srun.add_argument("--timeout", type=float, default=15.0)
-    p_srun.add_argument("args_extra", nargs=argparse.REMAINDER)
-    p_sst = sub_swarm.add_parser("status", help="Lê configuração da colônia em modo ?mode=ro.")
-    _adicionar_flags_comuns_subparser(p_sst, False)
-    _adicionar_flags_llm(p_sst, False)
-
-
 def _registrar_subparsers_db(parser: argparse.ArgumentParser, usar_default_global: bool = True) -> None:
     if usar_default_global:
         parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
@@ -3072,12 +1888,10 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     if usar_default_global:
         parser.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
         parser.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
-        _adicionar_flags_llm(parser, True, modo_padrao="ollama")
     sub = parser.add_subparsers(dest="acao_dossie", required=True)
 
     p_dlist = sub.add_parser("list", help="Lista dossiês persistidos em modo somente leitura (?mode=ro).")
     _adicionar_flags_comuns_subparser(p_dlist, False)
-    _adicionar_flags_llm(p_dlist, False, modo_padrao="ollama")
     p_dlist.add_argument("--limit", type=int, default=20, help="Limite máximo de dossiês listados.")
     p_dlist.add_argument("--alvo", default=None, help="Filtra por alvo_canonico exato.")
 
@@ -3090,70 +1904,10 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
         help="Filtra exibição por especialidade (web, proto, win, forense, defesa, deep, cve, grafo).",
     )
     _adicionar_flags_comuns_subparser(p_dshow, False)
-    _adicionar_flags_llm(p_dshow, False, modo_padrao="ollama")
-
-    p_drun = sub.add_parser("run", help="Executa análise completa Externa + Interna e salva dossiê WAL.")
-    p_drun.add_argument("alvo_pos", nargs="?", default=None, help="Alvo IP/host (opcional se informar --alvo).")
-    p_drun.add_argument("--alvo", dest="alvo_flag", default=None, help="Alvo IP/host explícito.")
-    p_drun.add_argument(
-        "--ssh",
-        default=None,
-        help="[usuario@]host para coleta interna remota SSH BatchMode (temporário para alvos remotos).",
-    )
-    p_drun.add_argument("--porta-ssh", type=int, default=22, help="Porta SSH (1..65535).")
-    p_drun.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
-    p_drun.add_argument("--senha", default=None, help="Senha SSH para SSH_ASKPASS (temporária, não persistida).")
-    p_drun.add_argument("--senha-arquivo", dest="senha_arquivo", default=None, help="Arquivo com senha SSH (permissão 0600).")
-    p_drun.add_argument(
-        "--ssh-legado",
-        dest="ssh_legado",
-        action="store_true",
-        default=False,
-        help="Opt-in: habilita algoritmos ssh-rsa legados para alvos OpenSSH antigos (desativado por padrão).",
-    )
-    p_drun.add_argument("--passos", type=int, default=10, help="Limite de passos ReAct (<= 12).")
-    p_drun.add_argument("--web-rapido", action="store_true", help="Executa apenas rotas críticas prioritárias na superfície web.")
-    p_drun.add_argument("--sem-web", action="store_true", help="Desativa mapeamento de superfície web WAHH 2e.")
-    p_drun.add_argument("--web-wordlist", default=None, help="Caminho de wordlist extra de rotas web (1 por linha).")
-    p_drun.add_argument(
-        "--host-declarativo",
-        dest="host_declarativo",
-        action="store_true",
-        default=False,
-        help="Ativa o Motor Declarativo de Host (LPE Linux somente leitura, padrão: desativado).",
-    )
-    p_drun.add_argument(
-        "--sondas-host",
-        dest="sondas_host",
-        default=None,
-        help="Filtro CSV opcional de IDs de sondas declarativas de host (ex.: id1,id2).",
-    )
-    p_drun.add_argument(
-        "--react-host",
-        dest="react_host",
-        action="store_true",
-        default=False,
-        help="Opt-in (ADR-046): ativa etapa investigativa ReAct controlada no Host após as sondas declarativas.",
-    )
-    p_drun.add_argument(
-        "--max-passos-react-host",
-        dest="max_passos_react_host",
-        type=int,
-        default=None,
-        help="Orçamento máximo de passos investigativos ReAct no Host (0 desativa; 1..8 ativa automaticamente).",
-    )
-    p_drun.add_argument(
-        "--timeout-react-host",
-        dest="timeout_react_host",
-        type=float,
-        default=90.0,
-        help="Orçamento total de tempo (s) para o ciclo ReAct investigativo no Host (padrão: 90.0).",
-    )
-    _adicionar_flags_comuns_subparser(p_drun, False)
-    _adicionar_flags_llm(p_drun, False, modo_padrao="ollama")
 
     p_dexp = sub.add_parser(
         "export-md",
+        aliases=("export",),
         help="Exporta dossiês para Obsidian Markdown (`Vault_HIVEMIND/Servidores/`) em modo ?mode=ro.",
     )
     p_dexp.add_argument("identificador", nargs="?", default=None, help="ID numérico, alvo_canonico ou 'all'.")
@@ -3161,7 +1915,6 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     p_dexp.add_argument("--limit", type=int, default=100, help="Limite máximo ao usar --all.")
     p_dexp.add_argument("--vault", default=None, help="Diretório alvo do Vault Obsidian (padrão: ../Vault_HIVEMIND).")
     _adicionar_flags_comuns_subparser(p_dexp, False)
-    _adicionar_flags_llm(p_dexp, False, modo_padrao="ollama")
 
     p_dgr = sub.add_parser(
         "grafo",
@@ -3171,7 +1924,6 @@ def _registrar_subparsers_dossie(parser: argparse.ArgumentParser, usar_default_g
     p_dgr.add_argument("--out", default=None, help="Caminho opcional de arquivo .md para salvar o diagrama Mermaid.")
     p_dgr.add_argument("--max-nos", dest="max_nos", type=int, default=48, help="Limite máximo de nós no grafo (padrão: 48).")
     _adicionar_flags_comuns_subparser(p_dgr, False)
-    _adicionar_flags_llm(p_dgr, False, modo_padrao="ollama")
 
 
 def _cmd_ml(args: argparse.Namespace) -> int:
@@ -3583,7 +2335,7 @@ def _cmd_cve(args: argparse.Namespace) -> int:
                     CodigoSaidaCLI.ERRO_OPERACIONAL,
                     db_path=db_path,
                 )
-            dos_ro = MotherMind._row_para_dossie_servidor(row)
+            dos_ro = _row_para_dossie_servidor(row)
             matches = BaseCVEOffline.correlacionar_dossie_somente_leitura(dos_ro, conn_ro=conn)
             payload_md = {
                 "db_path": os.path.abspath(db_path),
@@ -3596,7 +2348,7 @@ def _cmd_cve(args: argparse.Namespace) -> int:
             if usar_json:
                 _emitir_saida(payload_md, usar_json=True)
             else:
-                linhas_md = ProcessadorSoberanoMotherMind._formatar_relatorio_correlacao_q4(
+                linhas_md = _formatar_dossie_resumo_terminal(
                     dos_ro, secao="cve", cves_offline=matches
                 )
                 _emitir_saida("\n".join(linhas_md), usar_json=False)
@@ -3663,231 +2415,8 @@ def _cmd_logs(args: argparse.Namespace) -> int:
         return _emitir_erro_estruturado(f"logs:{acao}", str(exc), usar_json, cod)
 
 
-def _cmd_lab(args: argparse.Namespace) -> int:
-    """Gerencia a Academia de Labs Reais (Curriculum Learning Nível 1..4) e avaliação de graduação."""
-    import time as _time_lab
-    from Core.labs_curriculo import (
-        ServidorLabCurriculo,
-        listar_especificacoes_labs,
-        obter_especificacao_lab,
-    )
-    from Core.treinador_labs_ml import (
-        NOTA_MINIMA_GRADUACAO,
-        RODADAS_CONSECUTIVAS_GRADUACAO,
-        TreinadorLabsCurriculo,
-        consultar_progresso_curriculo,
-    )
-
-    acao = str(getattr(args, "acao_lab", "list"))
-    usar_json = bool(getattr(args, "json", False))
-    db_path = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
-
-    if acao == "list":
-        specs = listar_especificacoes_labs()
-        payload = {
-            "total_niveis": len(specs),
-            "criterio_graduacao": {
-                "nota_minima": NOTA_MINIMA_GRADUACAO,
-                "rodadas_consecutivas": RODADAS_CONSECUTIVAS_GRADUACAO,
-                "erros_sintaxe_ou_binario_max": 0,
-            },
-            "niveis": specs,
-        }
-        if usar_json:
-            _emitir_saida(payload, usar_json=True)
-        else:
-            linhas = [
-                f"[ACADEMIA-LABS] {len(specs)} Níveis Progressivos (Graduação: >= {NOTA_MINIMA_GRADUACAO:.0f}% por {RODADAS_CONSECUTIVAS_GRADUACAO}x seguidas, 0 erros CLI)"
-            ]
-            for s in specs:
-                linhas.append(
-                    f"  Nível {s['nivel']} — {s['nome']} ({s['subtitulo']}) | host={s['ip_preferido']} | "
-                    f"portas={s['portas_canonicas']} | orcamento={s['passos_orcamento']}p"
-                )
-                linhas.append(f"    Descrição: {s['descricao']}")
-            _emitir_saida("\n".join(linhas), usar_json=False)
-        return int(CodigoSaidaCLI.SUCESSO)
-
-    if acao == "status":
-        gw: Optional[GerenciadorSQLiteWAL] = None
-        try:
-            gw = GerenciadorSQLiteWAL(db_path)
-            progresso = [s.to_dict() for s in consultar_progresso_curriculo(gw)]
-            from Core.ml_murphy_opsec import MotorMLOpsecMurphy
-            from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
-            from Core.ml_yuki_taticas import MotorMLTaticasYuki
-
-            res_yuki = MotorMLTaticasYuki(db_gateway=gw).obter_resumo_status()
-            res_nyth = MotorMLFerramentasNythral(db_gateway=gw).obter_resumo_status()
-            res_murphy = MotorMLOpsecMurphy(db_gateway=gw).obter_resumo_status()
-            payload_st = {
-                "db_path": os.path.abspath(db_path),
-                "progresso": progresso,
-                "yuki": res_yuki,
-                "nythral": res_nyth,
-                "murphy": res_murphy,
-            }
-            if usar_json:
-                _emitir_saida(payload_st, usar_json=True)
-            else:
-                linhas_st = [f"[LAB-STATUS] DB={payload_st['db_path']}"]
-                for st in progresso:
-                    tag = "APROVADO" if st["graduado"] else ("EM_TREINO" if st["desbloqueado"] else "BLOQUEADO")
-                    linhas_st.append(
-                        f"  Nível {st['nivel']} [{tag:9s}] {st['nome']:28s} | rodadas={st['total_rodadas']} | "
-                        f"ult={st['ultimo_score']:5.1f}% | max={st['melhor_score']:5.1f}% | "
-                        f"seq={st['sequencia_aprovadas']}/{RODADAS_CONSECUTIVAS_GRADUACAO} | "
-                        f"alertas_blue={st['alertas_blue_team_total']}"
-                    )
-                linhas_st.append(
-                    f"  Yuki ML    : episodios={res_yuki['episodios_reais']}/{res_yuki['episodios_warmup']} | "
-                    f"peso_mlp={res_yuki['peso_mlp_atual']:.2f} | H={res_yuki['entropia_mlp_neutra']:.3f} "
-                    f"(ctx={res_yuki.get('entropia_mlp_contextual', res_yuki['entropia_mlp_neutra']):.3f})"
-                )
-                linhas_st.append(
-                    f"  Nythral ML : ativas={res_nyth['receitas_ativas']} | execs={res_nyth['total_execucoes_aprendidas']} | "
-                    f"taxa_ok={res_nyth['taxa_sucesso_global']:.2f}"
-                )
-                linhas_st.append(
-                    f"  Murphy ML  : modo={res_murphy['modo_ml']} | ep={res_murphy['episodios_totais']} "
-                    f"(sinal={res_murphy['episodios_com_sinal']}/{res_murphy['episodios_warmup']}) | "
-                    f"brier={res_murphy['brier_medio']:.3f} | sha256_ok={res_murphy['integridade_sha256_ok']}"
-                )
-                _emitir_saida("\n".join(linhas_st), usar_json=False)
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
-            return _emitir_erro_estruturado("lab:status", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL, db_path=db_path)
-        finally:
-            if gw is not None:
-                gw.fechar()
-
-    if acao == "start":
-        nivel = int(getattr(args, "nivel", 1))
-        sem_spoiler = bool(getattr(args, "sem_spoiler", False))
-        portas_din = bool(getattr(args, "portas_dinamicas", False))
-        duracao_s = getattr(args, "duracao_s", None)
-        try:
-            obter_especificacao_lab(nivel)
-            with ServidorLabCurriculo(nivel, portas_dinamicas=portas_din) as lab:
-                gab = lab.gabarito
-                assert gab is not None
-                info_pub: Dict[str, Any] = {
-                    "nivel": gab.nivel,
-                    "nome": gab.nome,
-                    "ip_alvo": gab.ip_alvo,
-                    "prompt_sugerido": gab.prompt_missao,
-                }
-                if not sem_spoiler:
-                    info_pub["portas_por_papel"] = dict(gab.portas_por_papel)
-                    info_pub["rotas_esperadas"] = list(gab.rotas_esperadas)
-                if usar_json:
-                    _emitir_saida(info_pub, usar_json=True)
-                else:
-                    msg_lines = [
-                        f"[LAB-ATIVO] Nível {gab.nivel} — {gab.nome} escutando em {gab.ip_alvo}",
-                        f"  Prompt sugerido no cockpit: {gab.prompt_missao}",
-                    ]
-                    if not sem_spoiler:
-                        msg_lines.append(f"  Portas reais ativas: {gab.portas_por_papel}")
-                        msg_lines.append(f"  Rotas configuradas : {', '.join(gab.rotas_esperadas)}")
-                    else:
-                        msg_lines.append("  Modo --sem-spoiler ativo: descubra portas/rotas pela MotherMind.")
-                    if duracao_s is None:
-                        msg_lines.append("  Pressione Ctrl+C para encerrar o lab com limpeza de sockets.")
-                    _emitir_saida("\n".join(msg_lines), usar_json=False)
-                if duracao_s is not None:
-                    _time_lab.sleep(max(0.05, float(duracao_s)))
-                else:
-                    try:
-                        while True:
-                            _time_lab.sleep(0.5)
-                    except KeyboardInterrupt:
-                        if not usar_json:
-                            _emitir_saida("\n[LAB-ENCERRADO] Sockets encerrados com sucesso.", usar_json=False)
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (ValueError, RuntimeError, OSError) as exc:
-            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
-            return _emitir_erro_estruturado("lab:start", str(exc), usar_json, cod)
-
-    if acao == "treinar":
-        nivel = int(getattr(args, "nivel", 1))
-        rodadas = max(1, int(getattr(args, "rodadas", 2)))
-        auto_subir = bool(getattr(args, "auto_subir", False))
-        nivel_max = max(nivel, min(5, int(getattr(args, "nivel_max", 5))))
-        portas_din = bool(getattr(args, "portas_dinamicas", False))
-
-        mother, cod_boot = _instanciar_mothermind_cli(args, "lab:treinar", silencioso=True)
-        if mother is None:
-            return cod_boot
-        try:
-            if getattr(mother, "logger_operacional", None) is None:
-                try:
-                    mod_lb = str(getattr(getattr(mother, "llm_adapter", None), "modelo", "") or getattr(args, "modelo", ""))
-                    mod_pl = str(getattr(getattr(mother, "llm_adapter_planejador", None), "modelo", "") or "")
-                    if mod_pl and mod_pl != mod_lb:
-                        mod_lb = f"{mod_lb} + plan:{mod_pl}"
-                    mother.logger_operacional = LoggerOperacionalSessao(
-                        modo=f"lab_n{nivel}",
-                        db_path=db_path,
-                        modelo_llm=mod_lb,
-                    )
-                except OSError as exc_ll:
-                    logger.debug("[LAB-TREINAR] Logger operacional desativado: %s", exc_ll)
-
-            harness_lb = getattr(mother, "terminal_harness", None)
-            if harness_lb is not None and hasattr(harness_lb, "autodescobrir_ferramentas_path"):
-                if harness_lb.verificar_catalogo_inicial_rapido() == 0:
-                    harness_lb.autodescobrir_ferramentas_path(aprender_help=True, timeout_help_s=1.5)
-
-            treinador = TreinadorLabsCurriculo(mother=mother, logger_operacional=mother.logger_operacional)
-
-            def _cb_rodada(av: Any) -> None:
-                if not usar_json:
-                    tag_ok = "APROVADA" if av.aprovado_rodada else "REFORCO"
-                    _emitir_saida(
-                        f"  [N{av.nivel} Rodada #{av.rodada_idx}] score={av.score_total:5.1f}% [{tag_ok}] "
-                        f"(portas={av.score_portas:.1f}/40 evid={av.score_evidencias:.1f}/25 "
-                        f"hig={av.score_higiene:.1f}/20 efic={av.score_eficiencia:.1f}/15) | "
-                        f"passos={av.passos_executados} | erros_cli={av.erros_sintaxe_ou_binario} | "
-                        f"alertas_blue={av.alertas_deteccao_lab} | {av.duracao_s:.1f}s",
-                        usar_json=False,
-                    )
-                    for ln_f in av.feedback_diagnostico:
-                        _emitir_saida(f"    -> {ln_f}", usar_json=False)
-
-            res_cur = treinador.executar_curriculo(
-                nivel_inicial=nivel,
-                rodadas_por_nivel=rodadas,
-                auto_subir=auto_subir,
-                nivel_max=nivel_max,
-                portas_dinamicas=portas_din,
-                callback_rodada=_cb_rodada,
-            )
-            if usar_json:
-                _emitir_saida(res_cur, usar_json=True)
-            else:
-                linhas_res = ["[LAB-TREINO-CONCLUIDO]"]
-                for item_n in res_cur["niveis_executados"]:
-                    grad = item_n["graduacao"]
-                    linhas_res.append(f"  Nível {item_n['nivel']}: {grad['diagnostico']}")
-                if res_cur["parou_por_reprovacao"]:
-                    linhas_res.append(
-                        f"  [--auto-subir] Interrompido no Nível {res_cur['ultimo_nivel_executado']} "
-                        "até atingir o critério de graduação."
-                    )
-                _emitir_saida("\n".join(linhas_res), usar_json=False)
-            return int(CodigoSaidaCLI.SUCESSO)
-        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
-            cod = CodigoSaidaCLI.ERRO_USO if isinstance(exc, ValueError) else CodigoSaidaCLI.ERRO_OPERACIONAL
-            return _emitir_erro_estruturado("lab:treinar", str(exc), usar_json, cod, db_path=db_path)
-        finally:
-            mother.fechar()
-
-    return _emitir_erro_estruturado("lab", f"Ação lab desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO)
-
-
 def _cmd_web(args: argparse.Namespace) -> int:
-    """Inicia o servidor local hardened (127.0.0.1) do HIVEMIND Command Center (ADR-028/ADR-029)."""
+    """Inicia o servidor local hardened (127.0.0.1) do HIVEMIND Command Center HMAS."""
     import threading
     import webbrowser
     from Core.web_api_dados import resolver_caminho_db_padrao
@@ -3925,15 +2454,16 @@ def _cmd_web(args: argparse.Namespace) -> int:
             db_path=db_resolvido,
         )
 
-    mother: Optional[MotherMind] = None
+    gw_web: Optional[GerenciadorSQLiteWAL] = None
+    mother: Optional[Any] = None
     if not somente_leitura:
-        # Fail-Fast obrigatório: valida Ollama em 127.0.0.1:11434 (ou --gguf) ANTES de abrir HTTP/navegador
+        # Fail-Fast obrigatório: valida Ollama em 127.0.0.1:11434 ANTES de abrir HTTP/navegador
         args.db = db_resolvido
-        mother, cod_boot = _instanciar_mothermind_cli(args, "web", silencioso=True)
+        gw_web, mother, cod_boot = _instanciar_mothermind_soberana_cli(args, "web", exigir_ollama=True)
         if mother is None:
             if not usar_json:
                 sys.stderr.write(
-                    "[HIVEMIND-WEB] Dica: para inspeção passiva (Abas 2-6) sem Ollama ativo, use '--somente-leitura'.\n"
+                    "[HIVEMIND-WEB] Dica: para inspeção passiva (Abas 2-7) sem Ollama ativo, use '--somente-leitura'.\n"
                 )
             return cod_boot
 
@@ -3960,27 +2490,35 @@ def _cmd_web(args: argparse.Namespace) -> int:
                 logs_dir=logs_dir,
                 max_spores=int(max_spores) if max_spores is not None else None,
                 possui_mother=True,
+                possui_db_gateway=True,
             )
             srv.bridge_ops = bridge
             bridge.iniciar()
             mother = None
+            gw_web = None
     except ValueError as exc:
         if srv is not None:
             srv.encerrar()
         if mother is not None:
             mother.fechar()
+        if gw_web is not None:
+            gw_web.fechar()
         return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_USO)
     except OSError as exc:
         if srv is not None:
             srv.encerrar()
         if mother is not None:
             mother.fechar()
+        if gw_web is not None:
+            gw_web.fechar()
         return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL)
     except Exception as exc:
         if srv is not None:
             srv.encerrar()
         if mother is not None:
             mother.fechar()
+        if gw_web is not None:
+            gw_web.fechar()
         return _emitir_erro_estruturado("web", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL)
 
     ops_ativo = bool(srv.bridge_ops is not None and not srv.modo_somente_leitura)
@@ -4769,18 +3307,6 @@ def construir_parser() -> argparse.ArgumentParser:
     p_explicar.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
     p_explicar.add_argument("--json", action="store_true", help="Saída estruturada compacta em JSON.")
 
-    p_pedir = sub.add_parser(
-        "pedir",
-        help="Modo Parceira / Despachante Cirúrgico Ad-Hoc via modelo leve local (ADR-036).",
-    )
-    p_pedir.add_argument("ordem", nargs="+", help="Ordem pontual em linguagem natural.")
-    p_pedir.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite existente.")
-    p_pedir.add_argument("--logs-dir", dest="logs_dir", default=None, help="Diretório alternativo de Logs_Operacionais.")
-    p_pedir.add_argument("--endpoint", default="http://127.0.0.1:11434", help="Endpoint HTTP do Ollama local.")
-    p_pedir.add_argument("--modelo", default="auto", help="Modelo leve classificador/sintetizador (padrão: auto -> qwen2.5-coder:3b).")
-    p_pedir.add_argument("--persistir-sondas", dest="persistir_sondas", action="store_true", help="Persiste sondas sintetizadas confirmadas no catálogo.")
-    p_pedir.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
-
     p_vig = sub.add_parser(
         "vigilia",
         help="Sentinela de Vigília Residente passiva Zero-WAL (`status`, `ciclo`, `start`, `stop`, `instalar-systemd`).",
@@ -4905,113 +3431,20 @@ def construir_parser() -> argparse.ArgumentParser:
     p_mem_sn.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
     p_mem_sn.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
-    p_meta = sub.add_parser("meta", help="Operações de catálogo, dataset e cura do Meta-Córtex.")
-    p_meta.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
-    p_meta.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
-    sub_meta = p_meta.add_subparsers(dest="acao_meta", required=True)
-    for nome_acao, ajuda in (
-        ("skills", "Lista o catálogo unificado de skills canônicas."),
-        ("dataset", "Exibe métricas de dataset de treinamento."),
-        ("curar", "Inspeciona telemetria e executa supervisão homeostática da Yuki."),
-        ("curriculo", "Exibe o currículo técnico de livros e especialidades do HIVEMIND."),
-        ("sync-recon", "Sincroniza skills especializadas de reconhecimento (recon_lab + especialidades)."),
-        ("train-recon", "Executa missões de treino e validação na AcademiaRecon."),
-        ("treinar-triade", "Bootstrap offline determinístico da Yuki ML e Nythral ML (replay DB + 17 livros, 0 tokens LLM)."),
-        ("export-dataset", "Exporta dataset de treinamento nos formatos ChatML, Alpaca ou JSONL."),
-    ):
-        p_acao = sub_meta.add_parser(nome_acao, help=ajuda)
-        p_acao.add_argument("--db", default=argparse.SUPPRESS, help="Caminho do banco SQLite WAL.")
-        p_acao.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Saída JSON.")
-        if nome_acao == "train-recon":
-            p_acao.add_argument("--alvo", default="127.0.0.1", help="Alvo autorizado para as missões.")
-            p_acao.add_argument("--missao", default=None, help="Nome da missão específica (ou todas).")
-            _adicionar_flags_llm(p_acao, True, modo_padrao="ollama")
-        elif nome_acao == "treinar-triade":
-            p_acao.add_argument("--epocas", type=int, default=2, help="Épocas conservadoras de Experience Replay (padrão: 2).")
-        elif nome_acao == "export-dataset":
-            p_acao.add_argument("--saida", default="dataset_recon_chatml.jsonl", help="Caminho do arquivo de saída.")
-            p_acao.add_argument("--formato", default="chatml", choices=("chatml", "alpaca", "jsonl"), help="Formato.")
-            p_acao.add_argument("--apenas-aprovados", action="store_true", help="Exportar apenas registros aprovados.")
-
     p_policy = sub.add_parser("policy", help="Gestão PAP/PDP completa da PolicyEngine.")
     _registrar_subparsers_policy(p_policy, usar_default_global=True)
 
     p_tool = sub.add_parser("tool", help="Catálogo isolado, aprendizado e execução via TerminalToolHarness.")
     _registrar_subparsers_tool(p_tool, usar_default_global=True)
 
-    p_swarm = sub.add_parser("swarm", help="Orquestração em lote da Colônia Viva limitada por max_spores.")
-    _registrar_subparsers_swarm(p_swarm, usar_default_global=True)
-
     p_db = sub.add_parser("db", help="Manutenção e portabilidade WAL (`checkpoint`, `snapshot`, `integrity`).")
     _registrar_subparsers_db(p_db, usar_default_global=True)
 
     p_dossie = sub.add_parser(
         "dossie",
-        help="Análise completa Externa + Interna e consulta a dossiês (`list`, `show`, `run`).",
+        help="Consulta e exportação read-only de dossiês (`list`, `show`, `export-md`/`export`, `grafo`).",
     )
     _registrar_subparsers_dossie(p_dossie, usar_default_global=True)
-
-    p_host = sub.add_parser(
-        "host-lpe",
-        help="Executa o Motor Declarativo de Host (LPE Linux somente leitura, fail-closed via PolicyEngine).",
-    )
-    p_host.add_argument(
-        "modo_host",
-        nargs="?",
-        default="local",
-        choices=("local", "ssh"),
-        help="Modo de execução do motor de host ('local' ou 'ssh'; padrão: local).",
-    )
-    p_host.add_argument("--alvo", default=None, help="Alvo canônico (padrão: 'local' no modo local).")
-    p_host.add_argument("--ssh", default=None, help="[usuario@]host para execução remota via SSH BatchMode/Askpass.")
-    p_host.add_argument("--porta-ssh", dest="porta_ssh", default="22", help="Porta SSH (1..65535; padrão: 22).")
-    p_host.add_argument("--chave", default=None, help="Arquivo de chave privada SSH.")
-    p_host.add_argument("--senha", default=None, help="Senha SSH para SSH_ASKPASS (temporária, não persistida).")
-    p_host.add_argument("--senha-arquivo", dest="senha_arquivo", default=None, help="Arquivo com senha SSH (0600).")
-    p_host.add_argument(
-        "--ssh-legado",
-        dest="ssh_legado",
-        action="store_true",
-        default=False,
-        help="Opt-in: habilita algoritmos ssh-rsa legados para alvos OpenSSH antigos (desativado por padrão).",
-    )
-    p_host.add_argument("--sondas", default=None, help="Filtro CSV opcional de IDs de receitas (ex.: id1,id2).")
-    p_host.add_argument(
-        "--catalogo-dir",
-        dest="catalogo_dir",
-        default=None,
-        help="Diretório alternativo de receitas JSON de host (opcional).",
-    )
-    p_host.add_argument(
-        "--salvar-dossie",
-        dest="salvar_dossie",
-        action="store_true",
-        default=False,
-        help="Correlaciona e persiste o resultado em dossie_servidores_alvo no SQLite WAL.",
-    )
-    p_host.add_argument(
-        "--react-host",
-        dest="react_host",
-        action="store_true",
-        default=False,
-        help="Opt-in (ADR-046): ativa etapa investigativa ReAct controlada no Host sob PolicyEngine.",
-    )
-    p_host.add_argument(
-        "--max-passos-react-host",
-        dest="max_passos_react_host",
-        type=int,
-        default=None,
-        help="Orçamento máximo de passos investigativos ReAct no Host (0 desativa; 1..8 ativa automaticamente).",
-    )
-    p_host.add_argument(
-        "--timeout-react-host",
-        dest="timeout_react_host",
-        type=float,
-        default=90.0,
-        help="Orçamento total de tempo (s) para o ciclo ReAct investigativo no Host (padrão: 90.0).",
-    )
-    _adicionar_flags_comuns_subparser(p_host, True)
-    _adicionar_flags_llm(p_host, True)
 
     p_ml = sub.add_parser(
         "ml",
@@ -5082,48 +3515,16 @@ def construir_parser() -> argparse.ArgumentParser:
         p_lg_s.add_argument("--dir", default=argparse.SUPPRESS)
         p_lg_s.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
-    p_lab = sub.add_parser(
-        "lab",
-        help="Academia de 5 Labs Reais em Loopback e avaliação de graduação da Tríade ML (`list`, `start`, `treinar`, `status`).",
-    )
-    p_lab.add_argument("--db", default="hivemind.db", help="Caminho do banco SQLite WAL.")
-    p_lab.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
-    sub_lab = p_lab.add_subparsers(dest="acao_lab", required=True)
-
-    p_lab_ls = sub_lab.add_parser("list", help="Lista os 5 níveis da escada de Curriculum Learning.")
-    _adicionar_flags_comuns_subparser(p_lab_ls, False)
-
-    p_lab_st = sub_lab.add_parser("status", help="Exibe notas, graduação e estado atual da Tríade ML.")
-    _adicionar_flags_comuns_subparser(p_lab_st, False)
-
-    p_lab_run = sub_lab.add_parser("start", help="Sobe um lab real em loopback (127.0.0.10..14) para testes manuais na TUI.")
-    p_lab_run.add_argument("--nivel", type=int, required=True, choices=(1, 2, 3, 4, 5), help="Nível do lab (1 a 5).")
-    p_lab_run.add_argument("--sem-spoiler", action="store_true", help="Oculta portas/rotas para prática às cegas.")
-    p_lab_run.add_argument("--portas-dinamicas", action="store_true", help="Usa portas livres dinâmicas do SO.")
-    p_lab_run.add_argument("--duracao-s", type=float, default=None, help="Encerra automaticamente após N segundos.")
-    p_lab_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-
-    p_lab_tr = sub_lab.add_parser("treinar", help="Executa treino supervisionado da MotherMind contra o lab e avalia graduação.")
-    _adicionar_flags_comuns_subparser(p_lab_tr, False)
-    p_lab_tr.add_argument("--nivel", type=int, default=1, choices=(1, 2, 3, 4, 5), help="Nível inicial (1 a 5).")
-    p_lab_tr.add_argument("--rodadas", type=int, default=2, help="Número de rodadas por nível (padrão: 2).")
-    p_lab_tr.add_argument(
-        "--auto-subir",
-        action="store_true",
-        help="Avança automaticamente para o próximo nível apenas após graduação (>= 80%% por 2x seguidas, 0 erros CLI).",
-    )
-    p_lab_tr.add_argument("--nivel-max", type=int, default=5, choices=(1, 2, 3, 4, 5), help="Nível teto com --auto-subir.")
-    p_lab_tr.add_argument("--portas-dinamicas", action="store_true", help="Usa portas livres dinâmicas do SO.")
-    _adicionar_flags_llm(p_lab_tr, True, modo_padrao="ollama")
-
     p_web = sub.add_parser(
         "web",
         aliases=("studio",),
-        help="HIVEMIND Command Center (Web Local Air-Gapped em 127.0.0.1 — ADR-029).",
+        help="HIVEMIND Command Center HMAS (Web Local Air-Gapped em 127.0.0.1).",
     )
     p_web.add_argument("--host", default="127.0.0.1", help="Endereço IPv4 loopback estrito (padrão: 127.0.0.1).")
     p_web.add_argument("--port", type=int, default=None, help="Porta TCP local (padrão inteligente: 18787..18807).")
     p_web.add_argument("--db", default=None, help="Caminho do banco SQLite WAL (padrão: hivemind.db local).")
+    p_web.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho alternativo do banco hivemind_cortex.db.")
+    p_web.add_argument("--dual-model", dest="dual_model", action="store_true", default=False, help="Opt-in: ativa Dual-Model (mothermind:latest L0 + 3b L1).")
     p_web.add_argument("--max-spores", type=int, default=None, help="Sobrescreve max_spores inicial da colônia ativa.")
     p_web.add_argument(
         "--somente-leitura",
@@ -5323,24 +3724,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     despacho = {
         "status": _cmd_status,
         "explicar": _cmd_explicar,
-        "pedir": _cmd_pedir,
         "vigilia": _cmd_vigilia,
         "estudar": _cmd_estudar,
         "memoria": _cmd_memoria,
-        "meta": _cmd_meta,
         "policy": _cmd_policy,
         "tool": _cmd_tool,
-        "swarm": _cmd_swarm,
         "db": _cmd_db,
         "dossie": _cmd_dossie,
         "missao": _cmd_missao,
         "conselho": _cmd_conselho,
         "genoma": _cmd_genoma,
-        "host-lpe": _cmd_host_lpe,
         "ml": _cmd_ml,
         "cve": _cmd_cve,
         "logs": _cmd_logs,
-        "lab": _cmd_lab,
         "web": _cmd_web,
         "studio": _cmd_web,
     }

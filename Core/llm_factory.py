@@ -26,13 +26,11 @@ RAIZ_REPOSITORIO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 if RAIZ_REPOSITORIO not in sys.path:
     sys.path.insert(0, RAIZ_REPOSITORIO)
 
-from llm_adapter import BaseLLMAdapter, EpistemicPolicyAdapter, LlamaCppAdapter
-
 try:
-    from Core.ollama_adapter import OllamaAdapter
+    from Core.ollama_adapter import BaseLLMAdapter, OllamaAdapter
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
 except ImportError:
-    from ollama_adapter import OllamaAdapter  # type: ignore
+    from ollama_adapter import BaseLLMAdapter, OllamaAdapter  # type: ignore
     from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
 
 
@@ -230,31 +228,14 @@ class FabricaAdaptadorLLM:
             return adapter
 
         if modo == ModoBackendLLM.LLAMACPP:
-            caminho_gguf = str(config.caminho_modelo_gguf or "").strip()
-            if not caminho_gguf:
-                raise ValueError("Modo LLAMACPP exige caminho_modelo_gguf não-vazio.")
-            if config.exigir_disponibilidade and not os.path.isfile(caminho_gguf):
-                raise FileNotFoundError(
-                    f"Modelo GGUF não encontrado em '{caminho_gguf}' (exigir_disponibilidade=True)."
-                )
-            adapter_gguf = LlamaCppAdapter(caminho_modelo_gguf=caminho_gguf)
-            backend_pronto = (adapter_gguf._modelo_nativo is not None) or bool(
-                adapter_gguf.executavel_llama and os.path.isfile(adapter_gguf.executavel_llama)
+            raise ValueError(
+                "Modo LLAMACPP foi aposentado na arquitetura HMAS (Onda 4); utilize ModoBackendLLM.OLLAMA."
             )
-            if config.exigir_disponibilidade and not backend_pronto:
-                adapter_gguf.fechar()
-                raise RuntimeError(
-                    "Backend llama.cpp (binding llama_cpp ou CLI executável) indisponível "
-                    "com exigir_disponibilidade=True."
-                )
-            return adapter_gguf
 
         if modo == ModoBackendLLM.EPISTEMICO:
-            if not callable(config.politica_epistemica):
-                raise ValueError(
-                    "Modo EPISTEMICO exige politica_epistemica chamável válida."
-                )
-            return EpistemicPolicyAdapter(politica_epistemica=config.politica_epistemica)
+            raise ValueError(
+                "Modo EPISTEMICO legado foi aposentado na arquitetura HMAS (Onda 4); utilize ModoBackendLLM.OLLAMA ou LEGADO."
+            )
 
         raise ValueError(f"Modo LLM desconhecido: {modo!r}")
 

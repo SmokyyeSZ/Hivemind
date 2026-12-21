@@ -1,14 +1,17 @@
 """
-Core/web_ops_bridge.py — Ponte Operacional Ao Vivo do HIVEMIND Command Center (ADR-029).
+Core/web_ops_bridge.py — Ponte Operacional HMAS Ao Vivo do HIVEMIND Command Center (Onda 4).
 
-Encapsula o runtime ativo da pilha cognitiva real fora de `Core/web_command_center.py`:
-- `OrquestradorColoniaViva` + `ProcessadorSoberanoMotherMind` + `MotherMindConsoleWorker` + `TelemetriaStream`;
-- Warmup assíncrono do KV Cache usando o `system_prompt` byte-estático (`0` tokens extras);
-- Tradução em tempo real de `RespostaSoberana` e `TelemetriaStream` para eventos SSE tipados
-  (`react_turn_start`, `react_thought`, `react_action`, `react_observation`, `react_deliberation`,
-  `react_final`, `warmup_status`, `ops_abort`, `telemetry_tick`);
-- Aborto cooperativo auditado (`[× ABORT]`) com sincronização estrita sob lock para que um
-  `POST /api/ops/prompt` imediato jamais herde flag de aborto residual do turno em encerramento.
+Conecta o Command Center Web (`Core/web_command_center.py` + SSE) diretamente à arquitetura
+HMAS viva, sem qualquer dependência do monólito legado `Core/console_soberano.py` nem `mother.py`:
+- Nível 0: `MotherMindSoberana` (Percepção CoALA + CRAG + Arbitragem sob Constrained Decoding);
+- Nível 1: `ConselhoTenentes` (Yuki, Nythral e Murphy);
+- Nível 2: `ExecutorUnificadoSpore` + `MotorEvolutivoGenoma` + `OrquestradorColoniaViva`;
+- Warmup assíncrono do KV Cache em `OllamaAdapter` (`qwen2.5-coder:3b`, `num_ctx=3072`);
+- Tradução em tempo real para eventos SSE tipados (`react_turn_start`, `react_thought`,
+  `react_action`, `react_observation`, `react_deliberation`, `react_final`, `warmup_status`,
+  `ops_abort`, `telemetry_tick`);
+- Aborto cooperativo auditado (`WEB_OPERADOR_ABORT` em `policy_audit_log` + JSONL) com
+  reset sincronizado sob `_ops_lock` para eliminar flags residuais no turno seguinte.
 """
 
 from __future__ import annotations
@@ -17,40 +20,65 @@ from collections import deque
 from datetime import datetime
 import logging
 from pathlib import Path
+import queue
 import re
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Mapping, Optional, Tuple
 
 try:
     from Core.colonia_viva import OrquestradorColoniaViva, SlotSporeEstado, TelemetriaColonia
-    from Core.console_soberano import (
-        DeliberacaoPendente,
-        MotherMindConsoleWorker,
-        ProcessadorSoberanoMotherMind,
-        RespostaSoberana,
+    from Core.coordenador_triade_ml import CoordenadorTriadeML
+    from Core.executor_unificado_spore import (
+        ExecutorUnificadoSpore,
+        RegistroExecutoresSpore,
+        construir_tarefas_de_decisao_mothermind,
     )
-    from Core.logger_operacional import LoggerOperacionalSessao
+    from Core.genoma_spores import MotorEvolutivoGenoma, inferir_nicho_operacional
+    from Core.logger_operacional import (
+        LoggerOperacionalSessao,
+        sanitizar_estrutura_operacional,
+        sanitizar_texto_operacional,
+    )
+    from Core.mother_mind import (
+        DecisaoMotherMind,
+        MotherMindSoberana,
+        _SYSTEM_PROMPT_ARBITRAGEM_MOTHERMIND,
+    )
+    from Core.planejador_estrategia_missao import EnvelopeMandatoMissao
     from Core.telemetria_stream import EventoTelemetria, NivelTelemetria, TelemetriaStream
     from Core.web_api_dados import (
         obter_dossie_completo_ro,
         obter_grafo_dossie_ro,
         obter_overview_ro,
+        obter_status_hmas_ro,
     )
 except ImportError:
     from colonia_viva import OrquestradorColoniaViva, SlotSporeEstado, TelemetriaColonia  # type: ignore
-    from console_soberano import (  # type: ignore
-        DeliberacaoPendente,
-        MotherMindConsoleWorker,
-        ProcessadorSoberanoMotherMind,
-        RespostaSoberana,
+    from coordenador_triade_ml import CoordenadorTriadeML  # type: ignore
+    from executor_unificado_spore import (  # type: ignore
+        ExecutorUnificadoSpore,
+        RegistroExecutoresSpore,
+        construir_tarefas_de_decisao_mothermind,
     )
-    from logger_operacional import LoggerOperacionalSessao  # type: ignore
+    from genoma_spores import MotorEvolutivoGenoma, inferir_nicho_operacional  # type: ignore
+    from logger_operacional import (  # type: ignore
+        LoggerOperacionalSessao,
+        sanitizar_estrutura_operacional,
+        sanitizar_texto_operacional,
+    )
+    from mother_mind import (  # type: ignore
+        DecisaoMotherMind,
+        MotherMindSoberana,
+        _SYSTEM_PROMPT_ARBITRAGEM_MOTHERMIND,
+    )
+    from planejador_estrategia_missao import EnvelopeMandatoMissao  # type: ignore
     from telemetria_stream import EventoTelemetria, NivelTelemetria, TelemetriaStream  # type: ignore
     from web_api_dados import (  # type: ignore
         obter_dossie_completo_ro,
         obter_grafo_dossie_ro,
         obter_overview_ro,
+        obter_status_hmas_ro,
     )
 
 logger = logging.getLogger("Hivemind.WebOpsBridge")
@@ -60,44 +88,9 @@ MAX_TURNOS_HISTORICO: int = 40
 MAX_SPARKLINE_PONTOS: int = 30
 MAX_SAIDA_PREVIEW_CHARS: int = 12000
 
-_RE_LOG_POS_PROCESSAMENTO = re.compile(
-    r"^\s*\[(?:CORRELACAO|FASE[\s_-]|AVISO-SSH|LAB-|DEFENSOR_BLUE|POS-PROCESS)",
-    re.IGNORECASE,
-)
-
-
-def _eh_log_pos_processamento_ou_status(resp: RespostaSoberana, meta: Dict[str, Any]) -> bool:
-    """Identifica logs parciais de progresso/pós-processamento que não devem sobrescrever o card THOUGHT."""
-    fase_meta = str(meta.get("fase") or "").strip().upper()
-    if fase_meta in ("STATUS", "POST_PROCESS", "CORRELACAO", "PROGRESSO"):
-        return True
-    if not fase_meta and resp.resultado_execucao is None:
-        return True
-    just_meta = str(meta.get("justificativa") or "").strip()
-    toks_stream = int(meta.get("tokens_stream") or 0)
-    if not just_meta and toks_stream == 0 and _RE_LOG_POS_PROCESSAMENTO.match(str(resp.resumo_texto or "")):
-        return True
-    return False
-
-
-def _registrar_passo_thought_dedup(rec: Dict[str, Any], ev_payload: Dict[str, Any]) -> None:
-    """Registra ou atualiza in-place passo THOUGHT em `rec['passos']` sem duplicar linhas idênticas."""
-    just_norm = str(ev_payload.get("justificativa") or "").strip()
-    if not just_norm:
-        return
-    passo_alvo = int(ev_payload.get("passo") or 1)
-    passos = rec.setdefault("passos", [])
-    for prev in reversed(passos):
-        if prev.get("fase") != "THOUGHT":
-            continue
-        if int(prev.get("passo") or 0) != passo_alvo:
-            continue
-        prev_txt = str(prev.get("justificativa") or prev.get("texto") or "").strip()
-        if prev_txt == just_norm:
-            prev.update({"fase": "THOUGHT", **ev_payload})
-            return
-        break
-    passos.append({"fase": "THOUGHT", **ev_payload})
+_RE_IPV4_PORTA = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?\b")
+_RE_HOST_PORTA = re.compile(r"\b([a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}|localhost):(\d{1,5})\b")
+_RE_PORTA_SOLTA = re.compile(r"\bporta[s]?\s*[:=]?\s*(\d{1,5})\b", re.IGNORECASE)
 
 
 class ErroConflitoOperacionalWeb(RuntimeError):
@@ -112,9 +105,56 @@ def _ts_agora() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+def _extrair_alvo_e_portas_texto(texto: str) -> Tuple[str, Tuple[int, ...]]:
+    """Extração genérica (agnóstica de alvo) de host/IP e portas citadas na ordem natural."""
+    alvo = ""
+    portas: List[int] = []
+    m_ip = _RE_IPV4_PORTA.search(texto)
+    if m_ip:
+        alvo = m_ip.group(1)
+        if m_ip.group(2) and 1 <= int(m_ip.group(2)) <= 65535:
+            portas.append(int(m_ip.group(2)))
+    else:
+        m_hp = _RE_HOST_PORTA.search(texto)
+        if m_hp:
+            alvo = m_hp.group(1)
+            if m_hp.group(2) and 1 <= int(m_hp.group(2)) <= 65535:
+                portas.append(int(m_hp.group(2)))
+    for m_p in _RE_PORTA_SOLTA.finditer(texto):
+        p_val = int(m_p.group(1))
+        if 1 <= p_val <= 65535 and p_val not in portas:
+            portas.append(p_val)
+    return alvo, tuple(portas)
+
+
 def _serializar_pre_testes(pre: Any) -> Optional[Dict[str, Any]]:
     if pre is None:
         return None
+    if isinstance(pre, Mapping):
+        t2_bin = bool(pre.get("t2_binario_ok", True))
+        t2_reg = bool(pre.get("t2_cadastrado_registry", True))
+        t2_inj = bool(pre.get("t2_anti_injection_ok", True))
+        t3_sau = bool(pre.get("t3_colonia_saudavel", True))
+        t3_cb = bool(pre.get("t3_cb_aberto", False))
+        return {
+            "t1_policy_ok": bool(pre.get("t1_policy_ok", True)),
+            "t1_motivo": str(pre.get("t1_motivo", "") or ""),
+            "t2_binario_ok": t2_bin,
+            "t2_cadastrado_registry": t2_reg,
+            "t2_anti_injection_ok": t2_inj,
+            "t2_ok": bool(t2_bin and t2_reg and t2_inj),
+            "t2_motivo": str(pre.get("t2_motivo", "") or ""),
+            "t3_colonia_saudavel": t3_sau,
+            "t3_cb_aberto": t3_cb,
+            "t3_ok": bool(t3_sau and (not t3_cb)),
+            "t3_motivo": str(pre.get("t3_motivo", "") or ""),
+            "t4_confianca_sprt": round(float(pre.get("t4_confianca_sprt", 0.0) or 0.0), 4),
+            "t4_paranoia": round(float(pre.get("t4_paranoia", 0.0) or 0.0), 4),
+            "t4_divergencia_js": round(float(pre.get("t4_divergencia_js", 0.0) or 0.0), 4),
+            "t4_hac_ativo": bool(pre.get("t4_hac_ativo", False)),
+            "t4_motivo": str(pre.get("t4_motivo", "") or ""),
+            "ambiguidade_alvo": bool(pre.get("ambiguidade_alvo", False)),
+        }
     t2_bin = bool(getattr(pre, "t2_binario_ok", True))
     t2_reg = bool(getattr(pre, "t2_cadastrado_registry", True))
     t2_inj = bool(getattr(pre, "t2_anti_injection_ok", True))
@@ -144,48 +184,36 @@ def _serializar_pre_testes(pre: Any) -> Optional[Dict[str, Any]]:
 def _serializar_resultado_execucao(res: Any) -> Optional[Dict[str, Any]]:
     if res is None:
         return None
-    causa_obj = getattr(res, "causa", None)
-    causa_str = str(getattr(causa_obj, "value", causa_obj) or "")
-    stdout = str(getattr(res, "stdout", "") or "")
-    stderr = str(getattr(res, "stderr", "") or "")
+    if isinstance(res, Mapping):
+        rc_raw = res.get("returncode")
+        return {
+            "comando": [str(a) for a in (res.get("comando") or ())],
+            "binario": str(res.get("binario") or ""),
+            "returncode": int(rc_raw) if rc_raw is not None else -1,
+            "causa": str(res.get("causa") or ""),
+            "duracao_ms": round(float(res.get("duracao_ms") or 0.0), 1),
+            "timed_out": bool(res.get("timed_out", False)),
+            "stdout": sanitizar_texto_operacional(str(res.get("stdout") or ""))[:MAX_SAIDA_PREVIEW_CHARS],
+            "stderr": sanitizar_texto_operacional(str(res.get("stderr") or ""))[:MAX_SAIDA_PREVIEW_CHARS],
+            "stdout_truncado": len(str(res.get("stdout") or "")) > MAX_SAIDA_PREVIEW_CHARS,
+            "stderr_truncado": len(str(res.get("stderr") or "")) > MAX_SAIDA_PREVIEW_CHARS,
+        }
     rc_raw = getattr(res, "returncode", None)
-    rc_val = int(rc_raw) if rc_raw is not None else -1
+    causa_raw = getattr(res, "causa", "")
+    causa_str = str(getattr(causa_raw, "value", causa_raw) or "")
+    stdout_txt = str(getattr(res, "stdout", "") or "")
+    stderr_txt = str(getattr(res, "stderr", "") or "")
     return {
-        "comando": [str(c) for c in (getattr(res, "comando", ()) or ())],
+        "comando": [str(a) for a in (getattr(res, "comando", ()) or ())],
         "binario": str(getattr(res, "binario", "") or ""),
-        "returncode": rc_val,
+        "returncode": int(rc_raw) if rc_raw is not None else -1,
         "causa": causa_str,
         "duracao_ms": round(float(getattr(res, "duracao_ms", 0.0) or 0.0), 1),
         "timed_out": bool(getattr(res, "timed_out", False)),
-        "stdout": stdout[:MAX_SAIDA_PREVIEW_CHARS],
-        "stderr": stderr[:MAX_SAIDA_PREVIEW_CHARS],
-        "stdout_truncado": len(stdout) > MAX_SAIDA_PREVIEW_CHARS,
-        "stderr_truncado": len(stderr) > MAX_SAIDA_PREVIEW_CHARS,
-    }
-
-
-def _serializar_deliberacao(pend: Optional[DeliberacaoPendente]) -> Optional[Dict[str, Any]]:
-    if pend is None:
-        return None
-    opcoes_ser: List[Dict[str, Any]] = []
-    for op in getattr(pend, "opcoes", ()) or ():
-        opcoes_ser.append(
-            {
-                "indice": int(getattr(op, "indice", 0)),
-                "rotulo": str(getattr(op, "rotulo", "") or ""),
-                "recomendada": bool(getattr(op, "recomendada", False)),
-                "tipo_acao": str(getattr(op, "tipo_acao", "") or ""),
-            }
-        )
-    return {
-        "deliberacao_id": str(getattr(pend, "deliberacao_id", "") or ""),
-        "entrada_original": str(getattr(pend, "entrada_original", "") or ""),
-        "intencao_alvo": str(getattr(pend, "intencao_alvo", "") or ""),
-        "ferramenta": str(getattr(pend, "ferramenta", "") or ""),
-        "argv_proposto": [str(a) for a in (getattr(pend, "argv_proposto", ()) or ())],
-        "justificativa_retencao": str(getattr(pend, "justificativa_retencao", "") or ""),
-        "pre_testes": _serializar_pre_testes(getattr(pend, "pre_testes", None)),
-        "opcoes": opcoes_ser,
+        "stdout": sanitizar_texto_operacional(stdout_txt)[:MAX_SAIDA_PREVIEW_CHARS],
+        "stderr": sanitizar_texto_operacional(stderr_txt)[:MAX_SAIDA_PREVIEW_CHARS],
+        "stdout_truncado": len(stdout_txt) > MAX_SAIDA_PREVIEW_CHARS,
+        "stderr_truncado": len(stderr_txt) > MAX_SAIDA_PREVIEW_CHARS,
     }
 
 
@@ -210,15 +238,15 @@ def _serializar_slot_spore(slot: SlotSporeEstado) -> Dict[str, Any]:
 
 class BridgeOperacionalWeb:
     """
-    Orquestrador operacional ao vivo do Command Center (ADR-029).
-    Conecta `MotherMind` + `OrquestradorColoniaViva` + `ProcessadorSoberanoMotherMind`
-    + `MotherMindConsoleWorker` + `TelemetriaStream` ao barramento SSE `GerenciadorSSE`.
+    Orquestrador operacional HMAS ao vivo do Command Center (Onda 4).
+    Conecta `MotherMindSoberana` + `ConselhoTenentes` + `MotorEvolutivoGenoma` +
+    `ExecutorUnificadoSpore` + `OrquestradorColoniaViva` + `TelemetriaStream` ao SSE.
     """
 
     def __init__(
         self,
         *,
-        mother: Any,
+        mother: MotherMindSoberana,
         sse: Any,
         db_path: str,
         logs_dir: Optional[Path | str] = None,
@@ -226,73 +254,84 @@ class BridgeOperacionalWeb:
         possui_mother: bool = False,
         habilitar_warmup: bool = True,
         descobrir_tools_no_boot: bool = True,
+        possui_db_gateway: bool = False,
+        timeout_deliberacao_s: float = 600.0,
     ) -> None:
-        self._mother = mother
+        self._mother: MotherMindSoberana = mother
         self._sse = sse
         self._db_path = str(db_path)
         self._logs_dir = Path(logs_dir).resolve() if logs_dir is not None else None
         self._possui_mother = bool(possui_mother)
+        self._possui_db_gateway = bool(possui_db_gateway)
         self._habilitar_warmup = bool(habilitar_warmup)
         self._descobrir_tools_no_boot = bool(descobrir_tools_no_boot)
+        self._timeout_deliberacao_s: float = max(1.0, float(timeout_deliberacao_s))
 
         self._ops_lock = threading.RLock()
         self._parar = threading.Event()
+        self._abort_turno_evt = threading.Event()
         self._encerrado = False
         self._iniciado = False
+        self._processando = False
 
-        # Sincronização estrita de aborto: garante zero flag residual para o próximo turno
         self._aborto_em_desarme: bool = False
         self._aborto_iniciado_mono: float = 0.0
         self._aborto_desarmado_evt = threading.Event()
         self._aborto_desarmado_evt.set()
 
-        # Telemetria silenciosa (modo TUI: sem stdout, sem stdin)
         self._telemetria = TelemetriaStream(mostrar_no_terminal=False, limite_historico=500)
         self._telemetria.configurar_modo_tui(True, limite_historico=500)
         self._telemetria.iniciar()
-        if hasattr(self._mother, "vincular_telemetria_stream"):
-            self._mother.vincular_telemetria_stream(self._telemetria)
+        self._mother.telemetria_stream = self._telemetria
 
-        if max_spores is not None and getattr(self._mother, "policy_engine", None) is not None:
-            self._mother.policy_engine.atualizar_config_colonia(max_spores=int(max_spores))
+        pe = getattr(self._mother, "policy_engine", None)
+        if max_spores is not None and pe is not None and hasattr(pe, "atualizar_config_colonia"):
+            pe.atualizar_config_colonia(max_spores=int(max_spores))
 
         self._logger_criado_aqui = False
-        self._logger_operacional: Optional[LoggerOperacionalSessao] = getattr(
-            self._mother, "logger_operacional", None
-        )
-        if self._logger_operacional is None:
+        self._logger_operacional: Optional[LoggerOperacionalSessao] = None
+        try:
+            mod_princ = str(getattr(self._mother, "modelo_mothermind", "") or "")
+            mod_ten = str(getattr(self._mother, "modelo_tenentes", "") or "")
+            rotulo_mod = f"{mod_princ} + ten:{mod_ten}" if (mod_ten and mod_ten != mod_princ) else mod_princ
+            self._logger_operacional = LoggerOperacionalSessao(
+                modo="web_hmas",
+                dir_logs=self._logs_dir,
+                db_path=self._db_path,
+                modelo_llm=rotulo_mod,
+            )
+            self._logger_criado_aqui = True
+        except OSError as exc_log:
+            logger.debug("[WEB-OPS] Logger operacional desativado por I/O: %s", exc_log)
+
+        self._coordenador_ml: Optional[CoordenadorTriadeML] = None
+        if getattr(self._mother, "ml_yuki", None) is not None:
             try:
-                mod_princ = str(getattr(getattr(self._mother, "llm_adapter", None), "modelo", "") or "")
-                mod_plan = str(getattr(getattr(self._mother, "llm_adapter_planejador", None), "modelo", "") or "")
-                rotulo_mod = f"{mod_princ} + plan:{mod_plan}" if (mod_plan and mod_plan != mod_princ) else mod_princ
-                self._logger_operacional = LoggerOperacionalSessao(
-                    modo="web",
-                    dir_logs=self._logs_dir,
-                    db_path=self._db_path,
-                    modelo_llm=rotulo_mod,
-                )
-                self._mother.logger_operacional = self._logger_operacional
-                self._logger_criado_aqui = True
-            except OSError as exc_log:
-                logger.debug("[WEB-OPS] Logger operacional desativado por I/O: %s", exc_log)
+                self._coordenador_ml = CoordenadorTriadeML(self._mother)
+            except Exception as exc_cm:
+                logger.debug("[WEB-OPS] CoordenadorTriadeML opcional ignorado: %s", exc_cm)
 
         self._colonia = OrquestradorColoniaViva(self._mother, telemetria=self._telemetria)
         self._colonia.iniciar()
 
-        self._processador = ProcessadorSoberanoMotherMind(
-            mother=self._mother,
-            colonia=self._colonia,
-            logger_operacional=self._logger_operacional,
+        self._motor_genoma = MotorEvolutivoGenoma(memoria_coletiva=self._mother.memoria_coletiva)
+        self._registro_executores = RegistroExecutoresSpore()
+        self._executor_spore = ExecutorUnificadoSpore(
+            registro=self._registro_executores,
+            policy_engine=self._mother.policy_engine,
+            motor_evolutivo=self._motor_genoma,
+            memoria_coletiva=self._mother.memoria_coletiva,
         )
-        self._worker = MotherMindConsoleWorker(self._processador, capacidade_fila=32)
-        self._worker.iniciar()
 
+        self._fila_turnos: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(maxsize=32)
+        self._postura_sessao: str = "RED"
         self._modo_web_padrao: str = "completa"
         self._turno_seq: int = 0
         self._turno_atual_id: Optional[int] = None
         self._turnos_fila_ids: Deque[int] = deque()
         self._turnos_recentes: Deque[Dict[str, Any]] = deque(maxlen=MAX_TURNOS_HISTORICO)
         self._turnos_por_id: Dict[int, Dict[str, Any]] = {}
+        self._deliberacao_pendente: Optional[Dict[str, Any]] = None
 
         self._cards_react: Dict[str, Optional[Dict[str, Any]]] = {
             "thought": None,
@@ -317,9 +356,9 @@ class BridgeOperacionalWeb:
             "status": "pendente" if self._habilitar_warmup else "pronto",
             "fase": "inicializando" if self._habilitar_warmup else "pronto",
             "mensagem": (
-                f"Preparando KV Cache ({self._modelos['principal'] or 'Ollama'})..."
+                f"Preparando KV Cache HMAS ({self._modelos['principal'] or 'Ollama'})..."
                 if self._habilitar_warmup
-                else "Pronto para operar."
+                else "MotherMind HMAS pronta para operar."
             ),
             "duracao_ms": 0,
             "modelo": self._modelos["principal"],
@@ -336,28 +375,40 @@ class BridgeOperacionalWeb:
         self._carregar_estado_inicial_passivo()
 
         self._thread_warmup: Optional[threading.Thread] = None
+        self._thread_worker: Optional[threading.Thread] = None
         self._thread_bombeamento: Optional[threading.Thread] = None
 
     def _descobrir_modelos_ativos(self) -> Dict[str, str]:
-        ad_p = getattr(self._mother, "llm_adapter", None)
-        ad_pl = getattr(self._mother, "llm_adapter_planejador", None)
-        mod_p = str(getattr(ad_p, "modelo", "") or "")
-        mod_pl = str(getattr(ad_pl, "modelo", "") or "")
+        mod_p = str(getattr(self._mother, "modelo_mothermind", "") or "")
+        mod_t = str(getattr(self._mother, "modelo_tenentes", "") or "")
+        if not mod_p:
+            ad = getattr(self._mother, "ollama_adapter", None)
+            mod_p = str(getattr(ad, "modelo", "") or "")
         return {
             "principal": mod_p,
-            "planejador": mod_pl if mod_pl and mod_pl != mod_p else "",
+            "planejador": mod_t if (mod_t and mod_t != mod_p) else "",
         }
 
     def _obter_adaptadores_llm_unicos(self) -> List[Any]:
-        vistos: Dict[int, Any] = {}
-        for attr in ("llm_adapter", "llm_adapter_planejador"):
-            ad = getattr(self._mother, attr, None)
-            if ad is not None:
-                vistos[id(ad)] = ad
-        return list(vistos.values())
+        vistos: set[int] = set()
+        out: List[Any] = []
+        candidatos = [getattr(self._mother, "ollama_adapter", None)]
+        conselho = getattr(self._mother, "conselho", None)
+        if conselho is not None:
+            for attr in ("ollama_adapter", "yuki", "nythral", "murphy"):
+                obj = getattr(conselho, attr, None)
+                if obj is None:
+                    continue
+                ad = obj if attr == "ollama_adapter" else getattr(obj, "ollama_adapter", None)
+                if ad is not None:
+                    candidatos.append(ad)
+        for ad in candidatos:
+            if ad is not None and id(ad) not in vistos:
+                vistos.add(id(ad))
+                out.append(ad)
+        return out
 
     def _carregar_estado_inicial_passivo(self) -> None:
-        """Hidrata sparkline tok/s e superfície viva inicial a partir do banco em `?mode=ro`."""
         try:
             ov = obter_overview_ro(
                 self._db_path,
@@ -401,7 +452,6 @@ class BridgeOperacionalWeb:
             cves_lista = resp_dos.get("cves_offline")
             if cves_lista is None:
                 cves_lista = grafo.get("cves_offline") or []
-            cves = len(cves_lista)
             al_429_dos = 0
             al_403_dos = 0
             for ep in sup_ext:
@@ -418,7 +468,7 @@ class BridgeOperacionalWeb:
                     "portas_filtered": int(filtradas),
                     "banners": int(banners),
                     "rotas_web": int(rotas),
-                    "cves": int(cves),
+                    "cves": len(cves_lista),
                     "alertas_429": max(al_429_dos, int(self._superficie_viva.get("alertas_429", 0))),
                     "alertas_403": max(al_403_dos, int(self._superficie_viva.get("alertas_403", 0))),
                     "grafo": grafo,
@@ -427,11 +477,18 @@ class BridgeOperacionalWeb:
             logger.debug("[WEB-OPS] Falha ao atualizar superfície do dossiê #%s: %s", dossie_id, exc)
 
     def iniciar(self) -> None:
-        """Inicia o loop drenador 10 Hz e dispara o warmup assíncrono do KV Cache."""
+        """Inicia o worker HMAS, o bombeamento SSE e o warmup assíncrono do KV Cache."""
         with self._ops_lock:
             if self._iniciado or self._encerrado:
                 return
             self._iniciado = True
+
+        self._thread_worker = threading.Thread(
+            target=self._loop_worker_hmas,
+            name="HivemindWebHMASWorker",
+            daemon=True,
+        )
+        self._thread_worker.start()
 
         self._thread_bombeamento = threading.Thread(
             target=self._loop_bombeamento,
@@ -483,33 +540,27 @@ class BridgeOperacionalWeb:
         if self._parar.is_set():
             return
 
-        sys_estatico = ""
-        try:
-            sys_estatico = self._processador.obter_system_prompt_react_estatico()
-        except Exception as exc_sp:
-            logger.debug("[WEB-WARMUP] Falha ao obter system_prompt estático: %s", exc_sp)
-
-        prefill_msgs = [{"role": "system", "content": sys_estatico}] if sys_estatico else None
+        prefill_msgs = [{"role": "system", "content": _SYSTEM_PROMPT_ARBITRAGEM_MOTHERMIND}]
         adaptadores = [
             ad for ad in self._obter_adaptadores_llm_unicos() if hasattr(ad, "aquecer_modelo_async")
         ]
         if not adaptadores:
             dur = int((time.perf_counter() - t0) * 1000)
-            self._publicar_warmup("pronto", "pronto", "Motor operacional ativo.", duracao_ms=dur)
+            self._publicar_warmup("pronto", "pronto", "MotherMind HMAS ativa.", duracao_ms=dur)
             return
 
         modelos_nomes = ", ".join(str(getattr(a, "modelo", "") or "ollama") for a in adaptadores)
         self._publicar_warmup(
             "aquecendo",
             "kv_cache",
-            f"Aquecendo KV Cache ({modelos_nomes})...",
+            f"Aquecendo KV Cache HMAS ({modelos_nomes})...",
             duracao_ms=int((time.perf_counter() - t0) * 1000),
         )
 
         pendentes_lock = threading.Lock()
         resultados: List[Tuple[bool, str]] = []
         concluido_evt = threading.Event()
-        total_esperados = 0
+        total_esperados = len(adaptadores)
 
         def _on_done(ok: bool, msg: str) -> None:
             with pendentes_lock:
@@ -517,136 +568,131 @@ class BridgeOperacionalWeb:
                 if len(resultados) >= total_esperados:
                     concluido_evt.set()
 
-        disparados: List[Any] = []
         for ad in adaptadores:
-            if self._parar.is_set():
-                return
             try:
-                iniciou = ad.aquecer_modelo_async(
-                    prefill_messages=prefill_msgs,
-                    callback_conclusao=_on_done,
-                )
-                if iniciou:
-                    disparados.append(ad)
+                ad.aquecer_modelo_async(prefill_messages=prefill_msgs, callback_conclusao=_on_done)
             except Exception as exc_w:
-                logger.debug("[WEB-WARMUP] Warmup ignorado em %s: %s", getattr(ad, "modelo", "?"), exc_w)
+                _on_done(False, str(exc_w))
 
-        with pendentes_lock:
-            total_esperados = len(disparados)
-            if total_esperados == 0 or len(resultados) >= total_esperados:
-                concluido_evt.set()
-
-        while not concluido_evt.is_set() and not self._parar.is_set():
-            concluido_evt.wait(timeout=0.2)
-
+        concluido_evt.wait(timeout=45.0)
         if self._parar.is_set():
             return
 
-        dur_total = int((time.perf_counter() - t0) * 1000)
+        dur_ms = int((time.perf_counter() - t0) * 1000)
         with pendentes_lock:
-            oks = [ok for ok, _ in resultados]
-            msgs = [m for _, m in resultados if m]
-
-        if not oks or all(oks):
+            ok_all = bool(resultados) and all(ok for ok, _ in resultados)
+            det = "; ".join(msg for _, msg in resultados if msg)[:180]
+        if ok_all:
             self._publicar_warmup(
                 "pronto",
                 "pronto",
-                f"MotherMind pronta · KV Cache aquecido ({dur_total / 1000.0:.1f}s)",
-                duracao_ms=dur_total,
+                f"KV Cache HMAS pronto ({modelos_nomes}, {dur_ms}ms).",
+                duracao_ms=dur_ms,
             )
         else:
-            falhas_msg = [m for ok, m in resultados if (not ok) and m]
-            detalhe = falhas_msg[0] if falhas_msg else (msgs[0] if msgs else "Warmup concluído com aviso.")
-            self._publicar_warmup("aviso", "aviso", detalhe, duracao_ms=dur_total)
-
-    def _drenar_sinais_telemetria_residuais(self) -> None:
-        """Remove sinais 'ABORT' residuais da fila da TelemetriaStream após concluir desarme."""
-        for _ in range(32):
-            sinal = self._telemetria.aguardar_sinal_operador(timeout_ms=0)
-            if sinal is None:
-                break
+            self._publicar_warmup(
+                "aviso",
+                "degradado",
+                f"Warmup parcial/offline ({det or 'timeout'}). Operação liberada.",
+                duracao_ms=dur_ms,
+            )
 
     def _limpar_aborto_adaptadores_llm(self) -> None:
         for ad in self._obter_adaptadores_llm_unicos():
             if hasattr(ad, "limpar_aborto_inferencia"):
                 ad.limpar_aborto_inferencia()
+            elif hasattr(ad, "limpar_aborto"):
+                ad.limpar_aborto()
 
     def _abortar_adaptadores_llm(self) -> int:
-        total = 0
+        desbloqueados = 0
         for ad in self._obter_adaptadores_llm_unicos():
             if hasattr(ad, "solicitar_aborto_inferencia"):
-                total += int(ad.solicitar_aborto_inferencia() or 0)
-        return total
+                desbloqueados += int(ad.solicitar_aborto_inferencia() or 0)
+            elif hasattr(ad, "solicitar_aborto"):
+                desbloqueados += int(ad.solicitar_aborto(contar_cb=False) or 0)
+        return desbloqueados
 
     def _limpar_todas_flags_aborto_locked(self) -> None:
-        """Limpa atomically todas as flags cooperativas de aborto (processador, LLMs, harness, telemetria)."""
-        self._processador.limpar_aborto_turno()
+        self._abort_turno_evt.clear()
         self._limpar_aborto_adaptadores_llm()
         harness = getattr(self._mother, "terminal_harness", None)
         if harness is not None and hasattr(harness, "limpar_sinal_aborto"):
-            harness.limpar_sinal_aborto()
-        self._drenar_sinais_telemetria_residuais()
+            try:
+                harness.limpar_sinal_aborto()
+            except Exception as exc_ha:
+                logger.debug("[WEB-OPS] Limpeza de sinal de aborto no harness ignorada: %s", exc_ha)
+        for _ in range(16):
+            if self._telemetria.aguardar_sinal_operador(timeout_ms=0) is None:
+                break
 
     def _concluir_desarme_aborto_locked(self) -> None:
         self._limpar_todas_flags_aborto_locked()
         self._aborto_em_desarme = False
         self._aborto_desarmado_evt.set()
 
-    def _cancelar_turnos_enfileirados_locked(self) -> List[Tuple[str, Dict[str, Any]]]:
-        eventos_cancel: List[Tuple[str, Dict[str, Any]]] = []
+    def _descartar_fila_pendente_locked(self) -> Tuple[int, List[Tuple[str, Dict[str, Any]]]]:
+        descartados = 0
+        eventos: List[Tuple[str, Dict[str, Any]]] = []
+        while True:
+            try:
+                item = self._fila_turnos.get_nowait()
+                if item is not None:
+                    descartados += 1
+            except queue.Empty:
+                break
         ts = _ts_agora()
-        postura_atual = self._processador.obter_postura_sessao()
         while self._turnos_fila_ids:
-            tid = self._turnos_fila_ids.popleft()
-            rec = self._turnos_por_id.get(tid)
-            if rec is not None and rec.get("status") == "enfileirado":
-                rec["status"] = "abortado"
-                rec["modo_motor"] = "ABORTADO_OPERADOR"
-                rec["resumo_texto"] = "[ABORT] Comando descartado da fila pelo operador."
-                rec["abortado"] = True
-                rec["concluido_em"] = ts
-                eventos_cancel.append(
-                    (
-                        "react_final",
-                        {
-                            "turno_id": tid,
-                            "rota": "CONTROLE_LOCAL",
-                            "modo_motor": "ABORTADO_OPERADOR",
-                            "executado_autonomamente": False,
-                            "requer_escolha_operador": False,
-                            "resumo_texto": rec["resumo_texto"],
-                            "linhas_detalhe": [],
-                            "dossie_id": None,
-                            "alvo": "",
-                            "postura": str(rec.get("postura") or postura_atual),
-                            "resultado_execucao": None,
-                            "pre_testes": None,
-                            "deliberacao_pendente": None,
-                            "abortado": True,
-                            "ts": ts,
-                        },
-                    )
+            tid_q = self._turnos_fila_ids.popleft()
+            rec_q = self._turnos_por_id.get(tid_q)
+            if rec_q is not None:
+                rec_q["status"] = "abortado"
+                rec_q["abortado"] = True
+                rec_q["modo_motor"] = "ABORTADO_OPERADOR"
+                rec_q["resumo_texto"] = "Turno cancelado na fila por aborto cooperativo do operador."
+                rec_q["concluido_em"] = ts
+            eventos.append(
+                (
+                    "react_final",
+                    {
+                        "turno_id": tid_q,
+                        "rota": "HMAS_ABORT",
+                        "modo_motor": "ABORTADO_OPERADOR",
+                        "executado_autonomamente": False,
+                        "requer_escolha_operador": False,
+                        "resumo_texto": "Turno cancelado na fila por aborto cooperativo do operador.",
+                        "linhas_detalhe": [],
+                        "dossie_id": None,
+                        "alvo": "",
+                        "postura": self._postura_sessao,
+                        "resultado_execucao": None,
+                        "pre_testes": None,
+                        "deliberacao_pendente": None,
+                        "abortado": True,
+                        "ts": ts,
+                    },
                 )
-        return eventos_cancel
+            )
+        return descartados, eventos
 
     def _registrar_metrica_llm_live(self) -> None:
         for ad in self._obter_adaptadores_llm_unicos():
-            met = getattr(ad, "ultima_metrica_inferencia", None)
-            if not isinstance(met, dict):
+            met = getattr(ad, "ultima_metrica_inferencia", None) or getattr(ad, "ultima_metrica_llm", None)
+            if not isinstance(met, dict) or not met:
                 continue
-            chave = f"{met.get('timestamp')}|{met.get('modelo')}|{met.get('wall_ms')}|{met.get('eval_tok')}"
-            if chave == self._ultima_chave_metrica_llm:
-                continue
-            self._ultima_chave_metrica_llm = chave
+            ts_raw = str(met.get("timestamp") or "")
             tok_s = float(met.get("tok_s") or 0.0)
             p_tok = int(met.get("prompt_tok") or 0)
             c_tok = int(met.get("cached_tok") or 0)
+            chave = f"{ts_raw}|{met.get('modelo')}|{tok_s:.2f}|{p_tok}|{c_tok}"
+            if chave == self._ultima_chave_metrica_llm:
+                continue
+            self._ultima_chave_metrica_llm = chave
             kv_pct = round((100.0 * c_tok / float(p_tok)), 1) if p_tok > 0 else 0.0
-            if tok_s > 0.0:
-                ts_raw = str(met.get("timestamp") or _ts_agora())
-                with self._ops_lock:
-                    self._ultimo_tok_s = round(tok_s, 2)
-                    self._ultimo_kv_hit_pct = kv_pct
+            with self._ops_lock:
+                self._ultimo_tok_s = round(tok_s, 2)
+                self._ultimo_kv_hit_pct = kv_pct
+                if tok_s > 0.0:
                     self._sparkline_tok_s.append(
                         {
                             "label": ts_raw[-8:] if len(ts_raw) >= 8 else ts_raw,
@@ -656,259 +702,450 @@ class BridgeOperacionalWeb:
                         }
                     )
 
-    def _obter_turno_ativo_para_resposta_locked(self, eh_final: bool) -> int:
-        if self._turno_atual_id is None:
-            if self._turnos_fila_ids:
-                self._turno_atual_id = self._turnos_fila_ids.popleft()
-            else:
-                self._turno_seq += 1
-                self._turno_atual_id = self._turno_seq
-        tid = self._turno_atual_id
-        rec = self._turnos_por_id.get(tid)
-        if rec is not None and rec.get("status") == "enfileirado":
-            rec["status"] = "executando"
-        if eh_final:
-            self._turno_atual_id = None
-        return tid
+    def _loop_worker_hmas(self) -> None:
+        while not self._parar.is_set():
+            try:
+                item = self._fila_turnos.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            tid = int(item["turno_id"])
+            texto = str(item["texto"])
+            postura = str(item["postura"])
+            with self._ops_lock:
+                if self._turnos_fila_ids and self._turnos_fila_ids[0] == tid:
+                    self._turnos_fila_ids.popleft()
+                self._turno_atual_id = tid
+                self._processando = True
+                rec = self._turnos_por_id.get(tid)
+                if rec is not None:
+                    rec["status"] = "executando"
+            try:
+                self._executar_turno_hmas(tid, texto, postura)
+            except Exception as exc_w:
+                logger.exception("[WEB-HMAS] Erro no turno #%s: %s", tid, exc_w)
+                self._finalizar_turno_erro(tid, f"{type(exc_w).__name__}: {exc_w}")
+            finally:
+                with self._ops_lock:
+                    self._processando = False
+                    self._turno_atual_id = None
+                    if self._aborto_em_desarme:
+                        self._concluir_desarme_aborto_locked()
+                self._publicar_telemetry_tick_agora()
 
-    def _traduzir_e_publicar_resposta_locked(self, resp: RespostaSoberana) -> Tuple[List[Tuple[str, Dict[str, Any]]], Optional[int]]:
-        """Atualiza estado interno sob lock e retorna lista de eventos SSE a publicar fora do lock."""
-        eventos_out: List[Tuple[str, Dict[str, Any]]] = []
-        meta = dict(resp.metadados_react) if isinstance(resp.metadados_react, dict) else {}
+    def _finalizar_turno_erro(self, tid: int, msg: str, *, abortado: bool = False) -> None:
         ts = _ts_agora()
-        dossie_para_refresh: Optional[int] = None
-
-        if resp.eh_parcial:
-            tid = self._obter_turno_ativo_para_resposta_locked(eh_final=False)
-            rec = self._turnos_por_id.get(tid)
-
-            if _eh_log_pos_processamento_ou_status(resp, meta):
-                texto_st = str(resp.resumo_texto or "").strip()
-                detalhes_st = [str(l) for l in (resp.linhas_detalhe or ())[:30] if str(l).strip()]
-                if rec is not None:
-                    linhas_rec = rec.setdefault("linhas_detalhe", [])
-                    if texto_st and (not linhas_rec or linhas_rec[-1] != texto_st):
-                        linhas_rec.append(texto_st)
-                    for dl in detalhes_st:
-                        if not linhas_rec or linhas_rec[-1] != dl:
-                            linhas_rec.append(dl)
-                    if len(linhas_rec) > 120:
-                        del linhas_rec[:-120]
-                eventos_out.append(
-                    (
-                        "react_status",
-                        {
-                            "turno_id": tid,
-                            "texto": texto_st,
-                            "linhas_detalhe": detalhes_st,
-                            "ts": ts,
-                        },
-                    )
-                )
-                return eventos_out, None
-
-            fase = str(meta.get("fase") or "").upper()
-            if not fase:
-                fase = "OBSERVATION" if resp.resultado_execucao is not None else "THOUGHT"
-
-            if fase == "THOUGHT":
-                prev_th = self._cards_react.get("thought")
-                mesmo_turno = isinstance(prev_th, dict) and prev_th.get("turno_id") == tid
-                passo_prev = int(prev_th.get("passo") or 0) if mesmo_turno else 0
-                passo_novo = int(meta.get("passo") or 0)
-                passo_eff = passo_novo or (passo_prev if mesmo_turno else 1)
-                mesmo_passo = mesmo_turno and (passo_eff == passo_prev)
-                just_nova = str(meta.get("justificativa") or "").strip()
-                tatica_nova = str(meta.get("tatica_yuki") or "").strip()
-                ev_payload = {
-                    "turno_id": tid,
-                    "passo": passo_eff,
-                    "k_max": int(meta.get("k_max") or (prev_th.get("k_max", 1) if mesmo_turno else 1)),
-                    "tatica_yuki": tatica_nova or (str(prev_th.get("tatica_yuki") or "") if mesmo_passo else ""),
-                    "justificativa": just_nova or (str(prev_th.get("justificativa") or "") if mesmo_passo else ""),
-                    "modo_passo": str(meta.get("modo_passo") or (prev_th.get("modo_passo", "") if mesmo_passo else "")),
-                    "ferramenta": str(meta.get("ferramenta") or (prev_th.get("ferramenta", "") if mesmo_passo else "")),
-                    "alvo": str(meta.get("alvo") or (prev_th.get("alvo", "") if mesmo_passo else "")),
-                    "tokens_stream": int(meta.get("tokens_stream") or 0),
-                    "elapsed_s": float(meta.get("elapsed_s") or 0.0),
-                    "texto": str(resp.resumo_texto or ""),
-                    "ts": ts,
-                }
-                self._cards_react["thought"] = ev_payload
-                if rec is not None and just_nova:
-                    _registrar_passo_thought_dedup(rec, ev_payload)
-                eventos_out.append(("react_thought", ev_payload))
-            elif fase == "ACTION":
-                ev_payload = {
-                    "turno_id": tid,
-                    "passo": int(meta.get("passo") or 1),
-                    "k_max": int(meta.get("k_max") or 1),
-                    "ferramenta": str(meta.get("ferramenta") or ""),
-                    "argv": [str(a) for a in (meta.get("argv") or [])],
-                    "alvo": str(meta.get("alvo") or ""),
-                    "porta": meta.get("porta"),
-                    "tatica_yuki": str(meta.get("tatica_yuki") or ""),
-                    "timeout_s": float(meta.get("timeout_s") or 0.0),
-                    "murphy_opsec": meta.get("murphy_opsec"),
-                    "pre_testes": _serializar_pre_testes(resp.pre_testes),
-                    "texto": str(resp.resumo_texto or ""),
-                    "ts": ts,
-                }
-                self._cards_react["action"] = ev_payload
-                if ev_payload["alvo"]:
-                    self._superficie_viva["alvo"] = ev_payload["alvo"]
-                if rec is not None:
-                    rec["passos"].append({"fase": "ACTION", **ev_payload})
-                eventos_out.append(("react_action", ev_payload))
-            else:
-                res_ser = _serializar_resultado_execucao(resp.resultado_execucao)
-                novas_open = int(meta.get("novas_portas_open") or 0)
-                novas_filt = int(meta.get("novas_portas_filtered") or 0)
-                novos_ban = int(meta.get("novos_banners") or 0)
-                out_comb = (
-                    ((res_ser["stdout"] if res_ser else "") + "\n" + (res_ser["stderr"] if res_ser else ""))
-                    .lower()
-                )
-                if "429" in out_comb:
-                    self._superficie_viva["alertas_429"] = int(self._superficie_viva.get("alertas_429", 0)) + 1
-                if "403" in out_comb:
-                    self._superficie_viva["alertas_403"] = int(self._superficie_viva.get("alertas_403", 0)) + 1
-                self._superficie_viva["portas_open"] = int(self._superficie_viva.get("portas_open", 0)) + novas_open
-                self._superficie_viva["portas_filtered"] = int(self._superficie_viva.get("portas_filtered", 0)) + novas_filt
-                self._superficie_viva["banners"] = int(self._superficie_viva.get("banners", 0)) + novos_ban
-
-                rc_meta = meta.get("rc")
-                if rc_meta is not None:
-                    rc_obs = int(rc_meta)
-                elif res_ser is not None and res_ser.get("returncode") is not None:
-                    rc_obs = int(res_ser["returncode"])
-                else:
-                    rc_obs = -1
-
-                ev_payload = {
-                    "turno_id": tid,
-                    "passo": int(meta.get("passo") or 1),
-                    "k_max": int(meta.get("k_max") or 1),
-                    "ferramenta": str(meta.get("ferramenta") or (res_ser["binario"] if res_ser else "")),
-                    "alvo": str(meta.get("alvo") or ""),
-                    "rc": rc_obs,
-                    "causa": str(meta.get("causa") or (res_ser["causa"] if res_ser else "")),
-                    "duracao_ms": float(meta.get("duracao_ms") or (res_ser["duracao_ms"] if res_ser else 0.0)),
-                    "novas_portas_open": novas_open,
-                    "novas_portas_filtered": novas_filt,
-                    "novos_banners": novos_ban,
-                    "stdout_preview": (res_ser["stdout"][:600] if res_ser else ""),
-                    "stderr_preview": (res_ser["stderr"][:400] if res_ser else ""),
-                    "resultado_execucao": res_ser,
-                    "texto": str(resp.resumo_texto or ""),
-                    "ts": ts,
-                }
-                self._cards_react["observation"] = ev_payload
-                if rec is not None:
-                    rec["passos"].append({"fase": "OBSERVATION", **ev_payload})
-                eventos_out.append(("react_observation", ev_payload))
-            return eventos_out, None
-
-        # Resposta FINAL do turno
-        tid = self._obter_turno_ativo_para_resposta_locked(eh_final=True)
-        rec = self._turnos_por_id.get(tid)
-        dossie_id = meta.get("dossie_id")
-        if dossie_id is None:
-            dossie_id = getattr(self._processador, "_ultimo_dossie_id_turno", None)
-        if dossie_id is not None:
-            dossie_para_refresh = int(dossie_id)
-
-        abortado = bool(meta.get("abortado", False)) or str(resp.modo_motor or "") == "ABORTADO_OPERADOR"
-        res_ser = _serializar_resultado_execucao(resp.resultado_execucao)
-        delib_ser = _serializar_deliberacao(resp.deliberacao_pendente)
-        if delib_ser is not None and resp.requer_escolha_operador:
-            eventos_out.append(
-                (
-                    "react_deliberation",
-                    {
-                        "turno_id": tid,
-                        **delib_ser,
-                        "resumo_texto": str(resp.resumo_texto or ""),
-                        "ts": ts,
-                    },
-                )
-            )
-
-        alvo_final = str(meta.get("alvo") or self._superficie_viva.get("alvo") or "")
-        final_payload = {
+        modo = "ABORTADO_OPERADOR" if abortado else "ERRO_HMAS"
+        payload = {
             "turno_id": tid,
-            "rota": str(getattr(resp.rota, "value", resp.rota) or ""),
-            "modo_motor": str(resp.modo_motor or ""),
-            "executado_autonomamente": bool(resp.executado_autonomamente),
-            "requer_escolha_operador": bool(resp.requer_escolha_operador),
-            "resumo_texto": str(resp.resumo_texto or ""),
-            "linhas_detalhe": [str(l) for l in (resp.linhas_detalhe or ())[:120]],
-            "dossie_id": dossie_para_refresh,
-            "alvo": alvo_final,
-            "postura": self._processador.obter_postura_sessao(),
-            "resultado_execucao": res_ser,
-            "pre_testes": _serializar_pre_testes(resp.pre_testes),
-            "deliberacao_pendente": delib_ser,
+            "rota": "HMAS",
+            "modo_motor": modo,
+            "executado_autonomamente": False,
+            "requer_escolha_operador": False,
+            "resumo_texto": sanitizar_texto_operacional(msg)[:500],
+            "linhas_detalhe": [],
+            "dossie_id": None,
+            "alvo": str(self._superficie_viva.get("alvo") or ""),
+            "postura": self._postura_sessao,
+            "resultado_execucao": None,
+            "pre_testes": None,
+            "deliberacao_pendente": None,
             "abortado": abortado,
             "ts": ts,
         }
-        if rec is not None:
-            rec["status"] = "abortado" if abortado else ("aguardando_escolha" if resp.requer_escolha_operador else "concluido")
-            rec["modo_motor"] = final_payload["modo_motor"]
-            rec["resumo_texto"] = final_payload["resumo_texto"]
-            rec["linhas_detalhe"] = final_payload["linhas_detalhe"]
-            rec["dossie_id"] = dossie_para_refresh
-            rec["resultado_execucao"] = res_ser
-            rec["deliberacao_pendente"] = delib_ser
-            rec["abortado"] = abortado
-            rec["concluido_em"] = ts
-        eventos_out.append(("react_final", final_payload))
-        return eventos_out, dossie_para_refresh
+        with self._ops_lock:
+            rec = self._turnos_por_id.get(tid)
+            if rec is not None:
+                rec["status"] = "abortado" if abortado else "concluido"
+                rec["modo_motor"] = modo
+                rec["resumo_texto"] = payload["resumo_texto"]
+                rec["abortado"] = abortado
+                rec["concluido_em"] = ts
+        self._sse.publicar("react_final", payload)
 
-    def _drenar_respostas_worker_locked(self) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[int]]:
-        respostas = self._worker.drenar_respostas()
-        eventos: List[Tuple[str, Dict[str, Any]]] = []
-        dossies_refresh: List[int] = []
-        for resp in respostas:
-            evs, d_id = self._traduzir_e_publicar_resposta_locked(resp)
-            eventos.extend(evs)
-            if d_id is not None and d_id not in dossies_refresh:
-                dossies_refresh.append(d_id)
-        return eventos, dossies_refresh
+    def _executar_turno_hmas(self, tid: int, texto: str, postura: str) -> None:
+        ts = _ts_agora()
+        cmd_low = texto.strip().lower()
+
+        # 1) Comando rápido local `/status` (zero chamada LLM — resposta instantânea)
+        if cmd_low in ("/status", "status"):
+            hmas_st = obter_status_hmas_ro(self._db_path)
+            cont = hmas_st.get("contagens_coala") or {}
+            resumo = (
+                f"[HMAS-STATUS] MotherMind={self._modelos['principal']} | "
+                f"CoALA(sem={cont.get('memoria_semantica', 0)}, ep={cont.get('memoria_episodica', 0)}, "
+                f"skills={cont.get('memoria_skills_voyager', 0)}, estig={cont.get('estigmergia_sinais', 0)}, "
+                f"genoma={cont.get('genoma_linhagens', 0)}) | postura={postura}"
+            )
+            with self._ops_lock:
+                rec = self._turnos_por_id.get(tid)
+                if rec is not None:
+                    rec["status"] = "concluido"
+                    rec["modo_motor"] = "STATUS_LOCAL"
+                    rec["resumo_texto"] = resumo
+                    rec["concluido_em"] = ts
+            self._sse.publicar(
+                "react_final",
+                {
+                    "turno_id": tid,
+                    "rota": "HMAS_STATUS",
+                    "modo_motor": "STATUS_LOCAL",
+                    "executado_autonomamente": True,
+                    "requer_escolha_operador": False,
+                    "resumo_texto": resumo,
+                    "linhas_detalhe": [],
+                    "dossie_id": None,
+                    "alvo": "",
+                    "postura": postura,
+                    "resultado_execucao": None,
+                    "pre_testes": None,
+                    "deliberacao_pendente": None,
+                    "abortado": False,
+                    "hmas_status": hmas_st,
+                    "ts": ts,
+                },
+            )
+            return
+
+        # 2) Cancelamento de deliberação pendente
+        if cmd_low in ("cancelar", "/cancelar"):
+            with self._ops_lock:
+                self._deliberacao_pendente = None
+            self._finalizar_turno_erro(tid, "Deliberação pendente cancelada pelo operador.", abortado=False)
+            return
+
+        if self._abort_turno_evt.is_set() or self._parar.is_set():
+            self._finalizar_turno_erro(tid, "Operação interrompida pelo operador.", abortado=True)
+            return
+
+        alvo_det, portas_det = _extrair_alvo_e_portas_texto(texto)
+        self._telemetria.emitir(
+            NivelTelemetria.MOTHER,
+            f"[HMAS-T{tid}] MotherMind iniciando deliberação (postura={postura}, alvo={alvo_det or '-'})",
+            {"turno_id": tid, "alvo": alvo_det, "portas": list(portas_det)},
+        )
+
+        # 3) Ciclo Cognitivo Nível 0 -> Nível 1 (Percepção -> CRAG -> Conselho -> Arbitragem)
+        try:
+            dec: DecisaoMotherMind = self._mother.deliberar_objetivo(
+                texto,
+                alvo=alvo_det,
+                portas=portas_det,
+                postura=postura,
+                permitir_estudo_crag=True,
+                destilar_estudo_llm=False,
+                timeout_total_s=self._timeout_deliberacao_s,
+            )
+        except Exception as exc_d:
+            if self._abort_turno_evt.is_set():
+                self._finalizar_turno_erro(tid, "Deliberação interrompida cooperativamente pelo operador.", abortado=True)
+                return
+            motivo_err = f"{type(exc_d).__name__}: {exc_d}"
+            if self._logger_operacional is not None:
+                try:
+                    self._logger_operacional.registrar_veto_ou_erro(
+                        "ERRO_HMAS",
+                        "mothermind_deliberacao",
+                        motivo_err,
+                        {
+                            "turno_id": tid,
+                            "alvo": alvo_det,
+                            "portas": list(portas_det),
+                            "postura": postura,
+                            "timeout_deliberacao_s": self._timeout_deliberacao_s,
+                            "ordem_resumo": sanitizar_texto_operacional(texto)[:240],
+                        },
+                    )
+                except Exception as exc_log:
+                    logger.debug("[WEB-HMAS] Falha ao gravar ERRO_HMAS no LoggerOperacional: %s", exc_log)
+            self._finalizar_turno_erro(tid, f"Falha na deliberação HMAS: {exc_d}", abortado=False)
+            return
+
+        if self._abort_turno_evt.is_set() or self._parar.is_set():
+            self._finalizar_turno_erro(tid, "Turno interrompido após deliberação pelo operador.", abortado=True)
+            return
+
+        crag_est = str((dec.avaliacao_crag or {}).get("estado") or "?")
+        tatica_yuki = ""
+        if dec.conselho.parecer_yuki and dec.conselho.parecer_yuki.hipoteses_priorizadas:
+            h0 = dec.conselho.parecer_yuki.hipoteses_priorizadas[0]
+            tatica_yuki = str(h0.get("tatica") or h0.get("id") or "")
+
+        thought_payload = {
+            "turno_id": tid,
+            "passo": 1,
+            "k_max": max(1, len(dec.acoes_aprovadas) or 1),
+            "tatica_yuki": tatica_yuki or f"CRAG:{crag_est}",
+            "justificativa": sanitizar_texto_operacional(dec.racional)[:420],
+            "modo_passo": dec.conselho.modo_deliberacao,
+            "ferramenta": (str(dec.acoes_aprovadas[0].get("ferramenta") or "") if dec.acoes_aprovadas else ""),
+            "alvo": alvo_det,
+            "tokens_stream": int(dec.tokens_totais),
+            "elapsed_s": round(float(dec.latencia_total_ms) / 1000.0, 2),
+            "texto": f"[{dec.decisao} | CRAG={crag_est}] {sanitizar_texto_operacional(dec.racional)[:240]}",
+            "ts": _ts_agora(),
+        }
+        with self._ops_lock:
+            self._cards_react["thought"] = thought_payload
+            rec = self._turnos_por_id.get(tid)
+            if rec is not None:
+                rec["passos"].append({"fase": "THOUGHT", **thought_payload})
+        self._sse.publicar("react_thought", thought_payload)
+
+        # 4) Escalação / Retenção para Operador Humano
+        if dec.decisao == "ESCALAR_OPERADOR" or dec.requer_escalacao_envelope:
+            delib = {
+                "deliberacao_id": f"hmas-delib-{tid}",
+                "entrada_original": texto,
+                "intencao_alvo": alvo_det,
+                "ferramenta": (str(dec.acoes_aprovadas[0].get("ferramenta") or "") if dec.acoes_aprovadas else ""),
+                "argv_proposto": list(dec.acoes_aprovadas[0].get("argumentos") or ()) if dec.acoes_aprovadas else [],
+                "justificativa_retencao": dec.justificativa_escalacao or dec.racional,
+                "pre_testes": None,
+                "opcoes": [
+                    {"indice": 1, "rotulo": "Aprovar via missão (main.py missao)", "recomendada": True, "tipo_acao": "missao"},
+                    {"indice": 2, "rotulo": "Cancelar operação", "recomendada": False, "tipo_acao": "cancelar"},
+                ],
+            }
+            with self._ops_lock:
+                self._deliberacao_pendente = delib
+            self._sse.publicar(
+                "react_deliberation",
+                {"turno_id": tid, **delib, "resumo_texto": dec.racional, "ts": _ts_agora()},
+            )
+            self._publicar_final_hmas(
+                tid=tid,
+                dec=dec,
+                alvo=alvo_det,
+                postura=postura,
+                executado=False,
+                requer_escolha=True,
+                deliberacao=delib,
+                linhas_detalhe=[f"[ESCALACAO] {dec.justificativa_escalacao or dec.racional}"],
+                resultado_exec=None,
+            )
+            return
+
+        # 5) Execução em Campo (Nível 2 — ExecutorUnificadoSpore + MotorEvolutivoGenoma + PolicyEngine)
+        linhas_det: List[str] = []
+        res_exec_ultimo: Optional[Dict[str, Any]] = None
+        if dec.decisao == "EXECUTAR" and dec.acoes_aprovadas:
+            tarefas_sp = construir_tarefas_de_decisao_mothermind(
+                dec,
+                objetivo_id=f"WEB-T{tid}",
+                alvo_padrao=alvo_det or "local",
+                porta_padrao=(portas_det[0] if portas_det else None),
+            )
+            k_tot = len(tarefas_sp)
+            for idx, (acao, tarefa_sp) in enumerate(zip(dec.acoes_aprovadas, tarefas_sp), start=1):
+                if self._abort_turno_evt.is_set() or self._parar.is_set():
+                    self._finalizar_turno_erro(tid, "Execução interrompida pelo operador.", abortado=True)
+                    return
+                ferr = str(acao.get("ferramenta") or tarefa_sp.ferramenta_ou_modo or "").strip()
+                args_ac = [str(a) for a in (acao.get("argumentos") or ())]
+                alvo_ac = str(tarefa_sp.alvo_recurso or alvo_det or "local").strip()
+                porta_ac = tarefa_sp.porta
+
+                act_payload = {
+                    "turno_id": tid,
+                    "passo": idx,
+                    "k_max": k_tot,
+                    "ferramenta": ferr,
+                    "argv": [ferr, *args_ac],
+                    "alvo": alvo_ac,
+                    "porta": porta_ac,
+                    "tatica_yuki": tatica_yuki,
+                    "timeout_s": 45.0,
+                    "murphy_opsec": {
+                        "perfil": str(acao.get("perfil_opsec") or "NORMAL"),
+                        "delay_s": float(acao.get("delay_s") or 0.0),
+                    },
+                    "pre_testes": None,
+                    "texto": f"Executando {ferr} {' '.join(args_ac[:6])} -> {alvo_ac}",
+                    "ts": _ts_agora(),
+                }
+                with self._ops_lock:
+                    self._cards_react["action"] = act_payload
+                    if alvo_ac:
+                        self._superficie_viva["alvo"] = alvo_ac
+                    rec = self._turnos_por_id.get(tid)
+                    if rec is not None:
+                        rec["passos"].append({"fase": "ACTION", **act_payload})
+                self._sse.publicar("react_action", act_payload)
+
+                nicho = inferir_nicho_operacional(
+                    ferramenta=ferr,
+                    porta=porta_ac,
+                )
+                genoma_sp = self._motor_genoma.forjar_ou_selecionar_para_campo(
+                    dominio_nicho=nicho,
+                    ferramenta_primaria=ferr,
+                    ferramentas_candidatas=(ferr,),
+                    perfil_opsec=str(acao.get("perfil_opsec") or "NORMAL"),
+                    delay_s=float(acao.get("delay_s") or 0.0),
+                )
+                env_web = EnvelopeMandatoMissao(
+                    alvos_autorizados=(alvo_ac,) if alvo_ac else (),
+                    portas_autorizadas=(int(porta_ac),) if porta_ac is not None else (),
+                    permitir_alvo_sem_porta=(porta_ac is None),
+                    castas_autorizadas=(tarefa_sp.casta_spore.value,),
+                )
+                res_unif = self._executor_spore.executar(
+                    tarefa=tarefa_sp,
+                    genoma=genoma_sp,
+                    postura=postura,
+                    envelope_mandato=env_web,
+                    contexto_up={},
+                    harness=self._mother.terminal_harness,
+                    stop_event=self._abort_turno_evt,
+                    prazo_global=time.monotonic() + 45.0,
+                    delay_ciclo_s=float(acao.get("delay_s") or 0.0),
+                    memoria_negativa=(),
+                    paranoia_atual=0.0,
+                    dna_spore=f"web-{tid}-{idx}",
+                    evoluir_genoma=True,
+                )
+                rt_raw = res_unif.resultado_tarefa
+                rt_d = sanitizar_estrutura_operacional(
+                    dict(rt_raw) if isinstance(rt_raw, Mapping) else {"status_execucao": "CONCLUIDA"}
+                )
+                stdout_prev = str(rt_d.get("stdout_red") or "")[:MAX_SAIDA_PREVIEW_CHARS]
+                stderr_prev = str(rt_d.get("stderr_red") or rt_d.get("motivo_politica") or "")[:MAX_SAIDA_PREVIEW_CHARS]
+                rc_val = rt_d.get("rc")
+                res_exec_ultimo = {
+                    "comando": [str(a) for a in (res_unif.argv_efetivo or (ferr, *args_ac))],
+                    "binario": ferr,
+                    "returncode": int(rc_val) if rc_val is not None else -1,
+                    "causa": str(rt_d.get("status_execucao") or rt_d.get("causa") or ""),
+                    "duracao_ms": round(float(rt_d.get("duracao_ms") or 0.0), 1),
+                    "timed_out": str(rt_d.get("status_execucao") or "") == "TIMEOUT",
+                    "stdout": stdout_prev,
+                    "stderr": stderr_prev,
+                    "stdout_truncado": False,
+                    "stderr_truncado": False,
+                }
+                lin_id = str(getattr(res_unif.genoma_usado, "linhagem_id", "") or "")
+                obs_payload = {
+                    "turno_id": tid,
+                    "passo": idx,
+                    "k_max": k_tot,
+                    "ferramenta": ferr,
+                    "alvo": alvo_ac,
+                    "rc": res_exec_ultimo["returncode"],
+                    "causa": res_exec_ultimo["causa"],
+                    "duracao_ms": res_exec_ultimo["duracao_ms"],
+                    "novas_portas_open": 0,
+                    "novas_portas_filtered": 0,
+                    "novos_banners": 0,
+                    "stdout_preview": stdout_prev[:600],
+                    "stderr_preview": stderr_prev[:400],
+                    "resultado_execucao": res_exec_ultimo,
+                    "linhagem_id": lin_id,
+                    "texto": f"{ferr} -> {res_exec_ultimo['causa']} (rc={res_exec_ultimo['returncode']})",
+                    "ts": _ts_agora(),
+                }
+                with self._ops_lock:
+                    self._cards_react["observation"] = obs_payload
+                    rec = self._turnos_por_id.get(tid)
+                    if rec is not None:
+                        rec["passos"].append({"fase": "OBSERVATION", **obs_payload})
+                self._sse.publicar("react_observation", obs_payload)
+                linhas_det.append(
+                    f"[{idx}/{k_tot}] {ferr}@{alvo_ac or 'local'} -> status={res_exec_ultimo['causa']} "
+                    f"linhagem={lin_id or '-'}"
+                )
+
+                try:
+                    ok_sp = bool(rt_d.get("ok_cli", False))
+                    self._mother.registrar_reflexion_e_portao_voyager(
+                        origem_ref=f"web_turno:{tid}:{idx}",
+                        classe_alvo=nicho,
+                        contexto_situacao=f"Web Ops HMAS: {texto[:160]}",
+                        acao_sucesso=(f"{ferr} {' '.join(args_ac)}" if ok_sp else ""),
+                        acao_falha=("" if ok_sp else f"{ferr} {' '.join(args_ac)} -> {stderr_prev[:140]}"),
+                        ferramentas=(ferr,),
+                        evidencias=(stdout_prev[:200],) if stdout_prev else (),
+                    )
+                except Exception as exc_rf:
+                    logger.debug("[WEB-HMAS] Reflexion pós-execução ignorada: %s", exc_rf)
+
+        self._publicar_final_hmas(
+            tid=tid,
+            dec=dec,
+            alvo=alvo_det,
+            postura=postura,
+            executado=(dec.decisao == "EXECUTAR" and bool(dec.acoes_aprovadas)),
+            requer_escolha=False,
+            deliberacao=None,
+            linhas_detalhe=linhas_det,
+            resultado_exec=res_exec_ultimo,
+        )
+
+    def _publicar_final_hmas(
+        self,
+        *,
+        tid: int,
+        dec: DecisaoMotherMind,
+        alvo: str,
+        postura: str,
+        executado: bool,
+        requer_escolha: bool,
+        deliberacao: Optional[Dict[str, Any]],
+        linhas_detalhe: List[str],
+        resultado_exec: Optional[Dict[str, Any]],
+    ) -> None:
+        ts = _ts_agora()
+        resumo = f"[MotherMind HMAS -> {dec.decisao}] {sanitizar_texto_operacional(dec.racional)}"
+        payload = {
+            "turno_id": tid,
+            "rota": "HMAS_CONSELHO",
+            "modo_motor": f"HMAS_{dec.decisao}",
+            "executado_autonomamente": bool(executado),
+            "requer_escolha_operador": bool(requer_escolha),
+            "resumo_texto": resumo,
+            "linhas_detalhe": linhas_detalhe[:120],
+            "dossie_id": None,
+            "alvo": alvo,
+            "postura": postura,
+            "resultado_execucao": resultado_exec,
+            "pre_testes": None,
+            "deliberacao_pendente": deliberacao,
+            "abortado": False,
+            "decisao_hmas": dec.to_dict(),
+            "ts": ts,
+        }
+        with self._ops_lock:
+            rec = self._turnos_por_id.get(tid)
+            if rec is not None:
+                rec["status"] = "aguardando_escolha" if requer_escolha else "concluido"
+                rec["modo_motor"] = payload["modo_motor"]
+                rec["resumo_texto"] = resumo
+                rec["linhas_detalhe"] = payload["linhas_detalhe"]
+                rec["resultado_execucao"] = resultado_exec
+                rec["deliberacao_pendente"] = deliberacao
+                rec["abortado"] = False
+                rec["concluido_em"] = ts
+        self._sse.publicar("react_final", payload)
 
     def _coletar_eventos_telemetria_recentes(self, limite: int = 30) -> List[Dict[str, Any]]:
         brutos: List[EventoTelemetria] = self._telemetria.obter_ultimos_eventos(limite=limite)
-        saida: List[Dict[str, Any]] = []
-        for ev in brutos:
-            saida.append(
-                {
-                    "timestamp": str(ev.timestamp),
-                    "nivel": str(getattr(ev.nivel, "value", ev.nivel)),
-                    "mensagem": str(ev.mensagem)[:280],
-                }
-            )
-        return saida
+        return [
+            {
+                "timestamp": str(ev.timestamp),
+                "nivel": str(getattr(ev.nivel, "value", ev.nivel)),
+                "mensagem": str(ev.mensagem)[:280],
+            }
+            for ev in brutos
+        ]
 
     def _construir_telemetry_tick(self) -> Dict[str, Any]:
         self._registrar_metrica_llm_live()
         tel_col: TelemetriaColonia = self._colonia.obter_telemetria()
-        esc_rta = getattr(self._mother, "escudo_rta", None)
-        dec_esc = (
-            self._mother.obter_telemetria_escudo()
-            if hasattr(self._mother, "obter_telemetria_escudo")
-            else None
-        )
-        hac_ativo = bool(getattr(esc_rta, "modo_contingencia_hac", False)) if esc_rta is not None else bool(tel_col.modo_contingencia_hac)
-        paranoia_val = float(getattr(dec_esc, "paranoia", 0.0) or 0.0) if dec_esc is not None else float(tel_col.paranoia_colonia)
-        paranoia_val = max(paranoia_val, float(tel_col.paranoia_colonia))
-        djs_val = float(getattr(dec_esc, "divergencia_js", 0.0) or 0.0) if dec_esc is not None else 0.0
-        conf_val = (
-            float(getattr(dec_esc, "probabilidade_posterior", 0.0) or 0.0)
-            if dec_esc is not None
-            else float(tel_col.confianca_media_sprt)
-        )
+        paranoia_val = float(tel_col.paranoia_colonia)
+        conf_val = float(tel_col.confianca_media_sprt)
+        hac_ativo = bool(tel_col.modo_contingencia_hac)
         estado_hac = "HAC" if hac_ativo else ("CAUTELA" if paranoia_val >= 0.40 else "NORMAL")
-        chave_rec = str(getattr(dec_esc, "chave_recurso", "") or "") if dec_esc is not None else ""
 
         pol_ativas = 0
         pe = getattr(self._mother, "policy_engine", None)
@@ -919,7 +1156,7 @@ class BridgeOperacionalWeb:
                 logger.debug("[WEB-OPS] Contagem de políticas ativas ignorada: %s", exc_pe)
 
         with self._ops_lock:
-            delib = _serializar_deliberacao(self._processador.obter_deliberacao_pendente())
+            delib = dict(self._deliberacao_pendente) if self._deliberacao_pendente else None
             warmup_cp = dict(self._warmup_estado)
             sup_cp = {k: v for k, v in self._superficie_viva.items() if k != "grafo"}
             spark_cp = list(self._sparkline_tok_s)
@@ -927,12 +1164,15 @@ class BridgeOperacionalWeb:
             modo_web_cp = self._modo_web_padrao
             ultimo_tok_s = self._ultimo_tok_s
             ultimo_kv_pct = self._ultimo_kv_hit_pct
+            proc_now = bool(self._processando)
+            postura_now = self._postura_sessao
 
         return {
             "ativo": True,
-            "processando": bool(self._worker.esta_processando()),
+            "arquitetura": "HMAS",
+            "processando": proc_now,
             "aborto_em_desarme": aborto_des,
-            "postura": self._processador.obter_postura_sessao(),
+            "postura": postura_now,
             "modo_web": modo_web_cp,
             "warmup": warmup_cp,
             "modelos": {
@@ -943,11 +1183,11 @@ class BridgeOperacionalWeb:
             },
             "escudo_rta": {
                 "paranoia": round(max(0.0, min(1.0, paranoia_val)), 4),
-                "divergencia_js": round(max(0.0, min(1.0, djs_val)), 4),
+                "divergencia_js": 0.0,
                 "confianca_sprt": round(max(0.0, min(1.0, conf_val)), 4),
                 "estado_hac": estado_hac,
                 "modo_contingencia_hac": hac_ativo,
-                "chave_recurso": chave_rec,
+                "chave_recurso": "",
                 "politicas_ativas": pol_ativas,
             },
             "colonia": {
@@ -986,24 +1226,14 @@ class BridgeOperacionalWeb:
     def _loop_bombeamento(self) -> None:
         while not self._parar.is_set():
             try:
-                eventos_pub: List[Tuple[str, Dict[str, Any]]] = []
-                dossies_refresh: List[int] = []
                 forcar_tick = False
-
                 reacionar_aborto = False
                 with self._ops_lock:
-                    evs, dos_ids = self._drenar_respostas_worker_locked()
-                    eventos_pub.extend(evs)
-                    dossies_refresh.extend(dos_ids)
-
                     if self._aborto_em_desarme:
-                        if not self._worker.esta_processando():
+                        if not self._processando:
                             self._concluir_desarme_aborto_locked()
                             forcar_tick = True
                         elif (time.monotonic() - self._aborto_iniciado_mono) >= 6.0:
-                            logger.warning(
-                                "[WEB-OPS] Turno abortado ainda em unwind após 6s; reacionando desbloqueio cooperativo."
-                            )
                             self._aborto_iniciado_mono = time.monotonic()
                             reacionar_aborto = True
 
@@ -1015,15 +1245,6 @@ class BridgeOperacionalWeb:
                         except Exception as exc_ha:
                             logger.debug("[WEB-OPS] Reacionamento de aborto no harness ignorado: %s", exc_ha)
                     self._abortar_adaptadores_llm()
-
-                for d_id in dossies_refresh:
-                    self._atualizar_superficie_de_dossie(d_id)
-                    forcar_tick = True
-
-                for ev_nome, ev_payload in eventos_pub:
-                    self._sse.publicar(ev_nome, ev_payload)
-                    if ev_nome in ("react_final", "react_deliberation", "react_observation"):
-                        forcar_tick = True
 
                 agora = time.monotonic()
                 ultimos = self._telemetria.obter_ultimos_eventos(limite=1)
@@ -1055,18 +1276,18 @@ class BridgeOperacionalWeb:
         tick = self._construir_telemetry_tick()
         return {
             "ops_ativo": True,
+            "arquitetura": "HMAS",
             "processando": tick["processando"],
             "aborto_em_desarme": tick["aborto_em_desarme"],
             "postura": tick["postura"],
             "warmup": tick["warmup"],
             "modelos": tick["modelos"],
-            "spores_executando": tick["colonia"]["spores_executando"],
-            "max_spores": tick["colonia"]["max_spores"],
-            "colonia_pausada": tick["colonia"]["pausado"],
-            "estado_hac": tick["escudo_rta"]["estado_hac"],
-            "paranoia": tick["escudo_rta"]["paranoia"],
-            "divergencia_js": tick["escudo_rta"]["divergencia_js"],
-            "deliberacao_pendente": tick["deliberacao_pendente"] is not None,
+            "colonia_resumo": {
+                "pausado": tick["colonia"]["pausado"],
+                "max_spores": tick["colonia"]["max_spores"],
+                "spores_executando": tick["colonia"]["spores_executando"],
+            },
+            "escudo_rta": tick["escudo_rta"],
         }
 
     def obter_tick_inicial_sse(self) -> Dict[str, Any]:
@@ -1075,38 +1296,20 @@ class BridgeOperacionalWeb:
     def obter_estado_completo(self) -> Dict[str, Any]:
         tick = self._construir_telemetry_tick()
         with self._ops_lock:
-            turnos = [dict(t) for t in self._turnos_recentes]
-            cards = {k: (dict(v) if isinstance(v, dict) else None) for k, v in self._cards_react.items()}
-            sup_full = dict(self._superficie_viva)
+            cards_cp = {k: (dict(v) if isinstance(v, dict) else None) for k, v in self._cards_react.items()}
+            turnos_cp = [dict(t) for t in self._turnos_recentes]
+            sup_cp = dict(self._superficie_viva)
         return {
             "ok": True,
             "ops_ativo": True,
+            "arquitetura": "HMAS",
             "modo_somente_leitura": False,
             "telemetria": tick,
-            "cards_react": cards,
-            "turnos": turnos,
-            "superficie_viva": sup_full,
+            "cards_react": cards_cp,
+            "turnos": turnos_cp,
+            "superficie_viva": sup_cp,
+            "hmas": obter_status_hmas_ro(self._db_path),
         }
-
-    @staticmethod
-    def _aplicar_modo_web_ao_comando(texto: str, modo_web: Optional[str]) -> str:
-        cmd = str(texto or "").strip()
-        mw = str(modo_web or "").strip().lower()
-        if mw not in ("rapida", "off"):
-            return cmd
-        partes = cmd.split()
-        if not partes:
-            return cmd
-        head = partes[0].lstrip("/").lower()
-        if head not in ("analisar", "analyze", "defesa", "defense", "blue", "ataque", "attack", "red"):
-            return cmd
-        if len(partes) < 2:
-            return cmd
-        low_cmd = cmd.lower()
-        if "--web-rapido" in low_cmd or "--sem-web" in low_cmd:
-            return cmd
-        flag = "--web-rapido" if mw == "rapida" else "--sem-web"
-        return f"{cmd} {flag}"
 
     def submeter_prompt(
         self,
@@ -1115,56 +1318,54 @@ class BridgeOperacionalWeb:
         postura: Optional[str] = None,
         modo_web: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Submete ordem do operador ao ciclo HMAS da `MotherMindSoberana`."""
         bruto = str(texto or "").strip()
         if not bruto:
-            raise ValueError("Campo 'texto' obrigatório e não pode ser vazio.")
+            raise ValueError("Informe uma ordem operacional não vazia.")
         if len(bruto) > MAX_PROMPT_CHARS:
-            raise ValueError(f"Prompt excede o limite máximo de {MAX_PROMPT_CHARS} caracteres.")
+            raise ValueError(f"Ordem excede o limite de {MAX_PROMPT_CHARS} caracteres.")
 
-        # Se um aborto anterior ainda estiver concluindo o desarme, aguarda brevemente antes de decidir.
-        if self._aborto_em_desarme:
-            self._aborto_desarmado_evt.wait(timeout=0.45)
+        postura_norm: Optional[str] = None
+        if postura is not None and str(postura).strip():
+            p_up = str(postura).strip().upper()
+            if p_up not in ("RED", "BLUE"):
+                raise ValueError(f"Postura inválida: {postura!r} (esperado RED ou BLUE).")
+            postura_norm = p_up
 
-        eventos_drenados: List[Tuple[str, Dict[str, Any]]] = []
+        modo_web_norm: Optional[str] = None
+        if modo_web is not None and str(modo_web).strip():
+            m_low = str(modo_web).strip().lower()
+            if m_low not in ("completa", "rapida", "sem_web"):
+                raise ValueError(f"modo_web inválido: {modo_web!r}.")
+            modo_web_norm = m_low
+
         with self._ops_lock:
             if self._encerrado:
-                raise ErroConflitoOperacionalWeb(
-                    "Bridge operacional já foi encerrado.", codigo="BRIDGE_CLOSED"
-                )
-
-            evs, _ = self._drenar_respostas_worker_locked()
-            eventos_drenados.extend(evs)
-
+                raise ErroConflitoOperacionalWeb("Bridge operacional encerrado.", codigo="BRIDGE_CLOSED")
             if self._aborto_em_desarme:
-                if not self._worker.esta_processando():
+                if not self._processando:
                     self._concluir_desarme_aborto_locked()
                 else:
                     raise ErroConflitoOperacionalWeb(
-                        "Aborto anterior ainda em desarme; aguarde o encerramento do turno atual e tente novamente.",
+                        "Aborto cooperativo anterior ainda está desarmando o turno em andamento. Aguarde instantes.",
                         codigo="ABORT_IN_PROGRESS",
                     )
 
-            # Invariante de concorrência: antes de enfileirar quando ocioso, assegura 100% das flags limpas sob lock
-            if not self._worker.esta_processando():
-                self._limpar_todas_flags_aborto_locked()
-
-            if postura is not None and str(postura).strip():
-                self._processador.definir_postura_sessao(str(postura))
-            postura_eff = self._processador.obter_postura_sessao()
-
-            if modo_web is not None and str(modo_web).strip().lower() in ("completa", "rapida", "off"):
-                self._modo_web_padrao = str(modo_web).strip().lower()
-            modo_web_eff = self._modo_web_padrao
-
-            cmd_final = self._aplicar_modo_web_ao_comando(bruto, modo_web_eff)
+            self._limpar_todas_flags_aborto_locked()
+            if postura_norm is not None:
+                self._postura_sessao = postura_norm
+            if modo_web_norm is not None:
+                self._modo_web_padrao = modo_web_norm
 
             self._turno_seq += 1
             tid = self._turno_seq
             ts_ini = _ts_agora()
-            registro_turno: Dict[str, Any] = {
+            postura_eff = self._postura_sessao
+            modo_web_eff = self._modo_web_padrao
+
+            rec_turno: Dict[str, Any] = {
                 "turno_id": tid,
-                "texto_original": bruto,
-                "texto_enviado": cmd_final,
+                "texto": bruto,
                 "postura": postura_eff,
                 "modo_web": modo_web_eff,
                 "status": "enfileirado",
@@ -1173,36 +1374,34 @@ class BridgeOperacionalWeb:
                 "modo_motor": "",
                 "resumo_texto": "",
                 "linhas_detalhe": [],
-                "passos": [],
                 "dossie_id": None,
                 "resultado_execucao": None,
                 "deliberacao_pendente": None,
                 "abortado": False,
+                "passos": [],
             }
-            if not self._worker.submeter(cmd_final):
-                self._turno_seq -= 1
+            try:
+                self._fila_turnos.put_nowait({"turno_id": tid, "texto": bruto, "postura": postura_eff})
+            except queue.Full as exc_f:
                 raise ErroConflitoOperacionalWeb(
-                    "Fila operacional da MotherMind está cheia; aguarde conclusão ou acione [× ABORT].",
+                    "Fila operacional saturada (32 turnos). Aguarde ou acione [× ABORT].",
                     codigo="QUEUE_FULL",
-                )
-            self._turnos_recentes.append(registro_turno)
-            self._turnos_por_id[tid] = registro_turno
-            # Mantém o mapa limitado ao ring buffer
-            if len(self._turnos_por_id) > MAX_TURNOS_HISTORICO * 2:
-                ativos_ids = {int(t["turno_id"]) for t in self._turnos_recentes}
-                for k_old in list(self._turnos_por_id.keys()):
-                    if k_old not in ativos_ids:
-                        self._turnos_por_id.pop(k_old, None)
-            self._turnos_fila_ids.append(tid)
+                ) from exc_f
 
-        for ev_n, ev_p in eventos_drenados:
-            self._sse.publicar(ev_n, ev_p)
+            self._turnos_fila_ids.append(tid)
+            self._turnos_recentes.append(rec_turno)
+            self._turnos_por_id[tid] = rec_turno
+            if len(self._turnos_por_id) > MAX_TURNOS_HISTORICO * 2:
+                vivos_ids = {t["turno_id"] for t in self._turnos_recentes}
+                for k_old in list(self._turnos_por_id.keys()):
+                    if k_old not in vivos_ids and k_old != self._turno_atual_id:
+                        self._turnos_por_id.pop(k_old, None)
 
         self._sse.publicar(
             "react_turn_start",
             {
                 "turno_id": tid,
-                "texto": cmd_final,
+                "texto": bruto,
                 "postura": postura_eff,
                 "modo_web": modo_web_eff,
                 "ts": ts_ini,
@@ -1212,54 +1411,34 @@ class BridgeOperacionalWeb:
         return {
             "ok": True,
             "turno_id": tid,
-            "texto_enviado": cmd_final,
+            "texto_enviado": bruto,
             "postura": postura_eff,
             "modo_web": modo_web_eff,
         }
 
     def abortar_operacao(self, motivo: str = "COMMAND_CENTER_ABORT") -> Dict[str, Any]:
-        """
-        Executa aborto cooperativo em 1 clique:
-        - Sinaliza TelemetriaStream, Processador, Worker, Harness e adaptadores LLM (`contar_cb=False`);
-        - Audita `WEB_OPERADOR_ABORT` em `policy_audit_log` e `LoggerOperacionalSessao`;
-        - Sincroniza o reset limpo das flags para o próximo turno sem race conditions.
-        """
+        """Executa aborto cooperativo em 1 clique, auditado em policy_audit_log + JSONL."""
         motivo_limpo = str(motivo or "COMMAND_CENTER_ABORT").strip()[:160]
-        eventos_pre_abort: List[Tuple[str, Dict[str, Any]]] = []
-        eventos_cancelados_fila: List[Tuple[str, Dict[str, Any]]] = []
         with self._ops_lock:
             if self._encerrado:
-                raise ErroConflitoOperacionalWeb(
-                    "Bridge operacional já foi encerrado.", codigo="BRIDGE_CLOSED"
-                )
-            # Drena primeiro respostas já prontas antes de mapear o turno ativo/enfileirado
-            evs_pre, _ = self._drenar_respostas_worker_locked()
-            eventos_pre_abort.extend(evs_pre)
-
+                raise ErroConflitoOperacionalWeb("Bridge operacional já foi encerrado.", codigo="BRIDGE_CLOSED")
             self._aborto_em_desarme = True
             self._aborto_iniciado_mono = time.monotonic()
             self._aborto_desarmado_evt.clear()
-            em_execucao_antes = bool(self._worker.esta_processando() or self._turno_atual_id is not None)
-            descartados_fila = self._worker.descartar_fila_pendente()
-            if self._turno_atual_id is None and len(self._turnos_fila_ids) > descartados_fila:
-                self._turno_atual_id = self._turnos_fila_ids.popleft()
-                rec_atv = self._turnos_por_id.get(self._turno_atual_id)
-                if rec_atv is not None and rec_atv.get("status") == "enfileirado":
-                    rec_atv["status"] = "executando"
+            self._abort_turno_evt.set()
+            em_execucao_antes = bool(self._processando or self._turno_atual_id is not None)
             turno_alvo = self._turno_atual_id
-            eventos_cancelados_fila = self._cancelar_turnos_enfileirados_locked()
-            delib_cancelada = self._processador.cancelar_deliberacao_pendente()
-            self._processador.solicitar_aborto_turno()
+            descartados_fila, eventos_cancelados_fila = self._descartar_fila_pendente_locked()
+            delib_cancelada = self._deliberacao_pendente is not None
+            self._deliberacao_pendente = None
 
-        for ev_n, ev_p in eventos_pre_abort:
-            self._sse.publicar(ev_n, ev_p)
         for ev_n, ev_p in eventos_cancelados_fila:
             self._sse.publicar(ev_n, ev_p)
 
         self._telemetria.injetar_sinal_operador("ABORT")
         self._telemetria.emitir(
             NivelTelemetria.ABORT,
-            f"[WEB-ABORT] Operação interrompida cooperativamente pelo operador ({motivo_limpo}).",
+            f"[WEB-ABORT] Operação HMAS interrompida cooperativamente ({motivo_limpo}).",
             {"turno_id": turno_alvo, "motivo": motivo_limpo},
         )
 
@@ -1273,7 +1452,6 @@ class BridgeOperacionalWeb:
 
         desbloqueados_llm = self._abortar_adaptadores_llm()
 
-        # Auditoria obrigatória em policy_audit_log + LoggerOperacionalSessao
         detalhe_aud = {
             "motivo": motivo_limpo,
             "turno_id": turno_alvo,
@@ -1292,29 +1470,19 @@ class BridgeOperacionalWeb:
         if self._logger_operacional is not None:
             try:
                 self._logger_operacional.registrar_veto_ou_erro(
-                    "WEB_OPERADOR_ABORT",
-                    "command_center",
-                    motivo_limpo,
-                    detalhe_aud,
+                    "WEB_OPERADOR_ABORT", "command_center", motivo_limpo, detalhe_aud
                 )
             except Exception as exc_lo:
                 logger.debug("[WEB-ABORT] Falha ao gravar WEB_OPERADOR_ABORT em JSONL: %s", exc_lo)
 
-        # Aguarda brevemente o worker concluir o unwind do turno abortado para concluir desarme ainda aqui
         deadline = time.monotonic() + 0.35
-        while self._worker.esta_processando() and time.monotonic() < deadline:
+        while self._processando and time.monotonic() < deadline:
             time.sleep(0.02)
 
-        eventos_drenados: List[Tuple[str, Dict[str, Any]]] = []
         with self._ops_lock:
-            evs, _ = self._drenar_respostas_worker_locked()
-            eventos_drenados.extend(evs)
-            if not self._worker.esta_processando():
+            if not self._processando:
                 self._concluir_desarme_aborto_locked()
             desarme_concluido = not self._aborto_em_desarme
-
-        for ev_n, ev_p in eventos_drenados:
-            self._sse.publicar(ev_n, ev_p)
 
         payload_abort = {
             "ok": True,
@@ -1358,7 +1526,6 @@ class BridgeOperacionalWeb:
         return {"ok": True, "pausado": bool(tel.pausado), "ativo": bool(tel.ativo)}
 
     def sincronizar_pos_mutacao_db(self, tipo: str) -> None:
-        """Sincroniza estado em memória da Colônia ou Tríade ML após mutação via REST."""
         t_norm = str(tipo or "").strip().lower()
         if t_norm in ("config", "policy", "colonia"):
             try:
@@ -1366,29 +1533,24 @@ class BridgeOperacionalWeb:
             except Exception as exc_c:
                 logger.debug("[WEB-OPS] Sincronia config colônia ignorada: %s", exc_c)
         if t_norm in ("ml", "rollback", "murphy"):
-            coord = getattr(self._mother, "coordenador_triade", None)
-            if coord is not None:
-                for getter in ("_obter_yuki_ml", "_obter_nythral_ml", "_obter_murphy_ml"):
-                    fn = getattr(coord, getter, None)
-                    if callable(fn):
-                        motor = fn()
-                        if motor is not None and hasattr(motor, "_carregar_do_banco"):
-                            try:
-                                motor._carregar_do_banco()
-                            except Exception as exc_m:
-                                logger.debug("[WEB-OPS] Reload ML %s ignorado: %s", getter, exc_m)
+            for motor in (self._mother.ml_yuki, self._mother.ml_nythral, self._mother.ml_murphy):
+                if motor is not None and hasattr(motor, "_carregar_do_banco"):
+                    try:
+                        motor._carregar_do_banco()
+                    except Exception as exc_m:
+                        logger.debug("[WEB-OPS] Reload ML ignorado: %s", exc_m)
         self._publicar_telemetry_tick_agora()
 
     def obter_contexto_missoes(self) -> Dict[str, Any]:
-        """Fornece endpoint/modelo LLM e coordenador ML ativos para o Control Plane de Missões (ADR-050)."""
-        adapt = getattr(self._mother, "llm_adapter", None)
-        endpoint = str(getattr(adapt, "endpoint", "") or "").strip() or None
+        """Fornece endpoint/modelo LLM, coordenador ML e MotherMindSoberana para o Control Plane de Missões."""
+        adapt = getattr(self._mother, "ollama_adapter", None)
+        endpoint = str(getattr(adapt, "endpoint_url", "") or getattr(adapt, "endpoint", "") or "").strip() or None
         modelo = str(self._modelos.get("principal") or getattr(adapt, "modelo", "") or "").strip()
-        coord_ml = getattr(self._mother, "coordenador_ml", None)
         return {
             "ollama_endpoint": endpoint,
             "modelo_sessao_ativo": modelo,
-            "coordenador_ml": coord_ml,
+            "coordenador_ml": self._coordenador_ml,
+            "mother_mind": self._mother,
         }
 
     def encerrar(self) -> None:
@@ -1398,15 +1560,19 @@ class BridgeOperacionalWeb:
                 return
             self._encerrado = True
             self._parar.set()
+            self._abort_turno_evt.set()
             self._aborto_em_desarme = False
             self._aborto_desarmado_evt.set()
 
-        # Desbloqueia eventual inferência ou processo pendente para garantir saída rápida
         try:
-            self._processador.solicitar_aborto_turno()
+            self._fila_turnos.put_nowait(None)
+        except queue.Full:
+            logger.debug("[WEB-OPS] Fila cheia ao sinalizar sentinela de parada.")
+
+        try:
             self._abortar_adaptadores_llm()
         except Exception as exc_ab:
-            logger.debug("[WEB-OPS] Desbloqueio durante encerramento ignorado: %s", exc_ab)
+            logger.debug("[WEB-OPS] Desbloqueio LLM durante encerramento ignorado: %s", exc_ab)
 
         harness = getattr(self._mother, "terminal_harness", None)
         if harness is not None and hasattr(harness, "abortar_execucoes_ativas"):
@@ -1415,22 +1581,16 @@ class BridgeOperacionalWeb:
             except Exception as exc_h:
                 logger.debug("[WEB-OPS] Encerramento de subprocessos do harness ignorado: %s", exc_h)
 
-        if self._thread_bombeamento is not None and self._thread_bombeamento.is_alive():
-            self._thread_bombeamento.join(timeout=2.0)
-        if self._thread_warmup is not None and self._thread_warmup.is_alive():
-            self._thread_warmup.join(timeout=2.0)
+        for th in (self._thread_bombeamento, self._thread_worker, self._thread_warmup):
+            if th is not None and th.is_alive():
+                th.join(timeout=2.5)
 
-        try:
-            self._worker.encerrar(timeout_s=3.0)
-        except Exception as exc_w:
-            logger.debug("[WEB-OPS] Encerramento worker ignorado: %s", exc_w)
         try:
             self._colonia.parar(aguardar_s=4.0)
         except Exception as exc_c:
             logger.debug("[WEB-OPS] Encerramento colônia ignorado: %s", exc_c)
         try:
-            if hasattr(self._mother, "vincular_telemetria_stream"):
-                self._mother.vincular_telemetria_stream(None)
+            self._mother.telemetria_stream = None
         except Exception as exc_t:
             logger.debug("[WEB-OPS] Desvinculação telemetria ignorada: %s", exc_t)
         try:
@@ -1446,10 +1606,19 @@ class BridgeOperacionalWeb:
             try:
                 self._mother.fechar()
             except Exception as exc_mf:
-                logger.debug("[WEB-OPS] Fechamento MotherMind ignorado: %s", exc_mf)
+                logger.debug("[WEB-OPS] Fechamento MotherMindSoberana ignorado: %s", exc_mf)
+        if self._possui_db_gateway:
+            gw = getattr(self._mother, "db_gateway", None)
+            if gw is not None and hasattr(gw, "fechar"):
+                try:
+                    gw.fechar()
+                except Exception as exc_gw:
+                    logger.debug("[WEB-OPS] Fechamento db_gateway ignorado: %s", exc_gw)
 
 
 __all__ = [
     "BridgeOperacionalWeb",
     "ErroConflitoOperacionalWeb",
+    "_serializar_pre_testes",
+    "_serializar_resultado_execucao",
 ]

@@ -120,22 +120,49 @@ def _eh_loopback_estrito(alvo: str) -> bool:
 class CoordenadorTriadeML:
     """Ponte operacional entre Yuki ML, Nythral ML, Murphy ML e o planejador LLM da MotherMind."""
 
-    def __init__(self, mother: Any) -> None:
+    def __init__(
+        self,
+        mother: Any = None,
+        *,
+        yuki_ml: Optional[MotorMLTaticasYuki] = None,
+        nythral_ml: Optional[MotorMLFerramentasNythral] = None,
+        murphy_ml: Optional[MotorMLOpsecMurphy] = None,
+        terminal_harness: Optional[Any] = None,
+    ) -> None:
         self.mother = mother
+        self._yuki_ml_direto = yuki_ml
+        self._nythral_ml_direto = nythral_ml
+        self._murphy_ml_direto = murphy_ml
+        self._terminal_harness_direto = terminal_harness
         self._ultimo_alvo_briefing: str = ""
         self._ultimo_estado_briefing: Optional[EstadoSituacionalAlvo] = None
 
     def _obter_yuki_ml(self) -> Optional[MotorMLTaticasYuki]:
+        if isinstance(self._yuki_ml_direto, MotorMLTaticasYuki):
+            return self._yuki_ml_direto
+        direto = getattr(self.mother, "ml_yuki", None)
+        if isinstance(direto, MotorMLTaticasYuki):
+            return direto
         yuki = getattr(self.mother, "yuki", None)
         motor = getattr(yuki, "ml_taticas", None) if yuki is not None else None
         return motor if isinstance(motor, MotorMLTaticasYuki) else None
 
     def _obter_nythral_ml(self) -> Optional[MotorMLFerramentasNythral]:
+        if isinstance(self._nythral_ml_direto, MotorMLFerramentasNythral):
+            return self._nythral_ml_direto
+        direto = getattr(self.mother, "ml_nythral", None)
+        if isinstance(direto, MotorMLFerramentasNythral):
+            return direto
         nyth = getattr(self.mother, "nythral", None)
         motor = getattr(nyth, "ml_ferramentas", None) if nyth is not None else None
         return motor if isinstance(motor, MotorMLFerramentasNythral) else None
 
     def _obter_murphy_ml(self) -> Optional[MotorMLOpsecMurphy]:
+        if isinstance(self._murphy_ml_direto, MotorMLOpsecMurphy):
+            return self._murphy_ml_direto
+        direto = getattr(self.mother, "ml_murphy", None)
+        if isinstance(direto, MotorMLOpsecMurphy):
+            return direto
         murphy = getattr(self.mother, "murphy", None)
         if isinstance(murphy, MotorMLOpsecMurphy):
             return murphy
@@ -268,7 +295,7 @@ class CoordenadorTriadeML:
         except OSError:
             eh_root = False
 
-        harness = getattr(self.mother, "terminal_harness", None)
+        harness = self._terminal_harness_direto or getattr(self.mother, "terminal_harness", None)
         wl_path = ""
         tem_wl = False
         if harness is not None and hasattr(harness, "localizar_wordlist_web"):

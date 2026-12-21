@@ -27,7 +27,6 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
-    from Core.console_soberano import ProcessadorSoberanoMotherMind, RespostaSoberana
     from Core.labs_curriculo import (
         CATALOGO_LABS_CURRICULO,
         GabaritoLab,
@@ -36,7 +35,6 @@ try:
     )
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
 except ImportError:
-    from console_soberano import ProcessadorSoberanoMotherMind, RespostaSoberana  # type: ignore
     from labs_curriculo import (  # type: ignore
         CATALOGO_LABS_CURRICULO,
         GabaritoLab,
@@ -223,7 +221,7 @@ def _contar_passos_reais(linhas_detalhe: Sequence[str], dossie: Optional[Any]) -
 
 def avaliar_rodada_contra_gabarito(
     gabarito: GabaritoLab,
-    resposta: RespostaSoberana,
+    resposta: Any,
     *,
     dossie: Optional[Any] = None,
     telemetria_blue_team: Optional[Mapping[str, Any]] = None,
@@ -557,262 +555,6 @@ def consultar_progresso_curriculo(db_gateway: GerenciadorSQLiteWAL) -> List[Stat
         statuses.append(st)
         anterior_graduado = st.graduado
     return statuses
-
-
-class TreinadorLabsCurriculo:
-    """Executa rodadas reais da MotherMind contra a Academia de 4 Labs e controla graduação."""
-
-    def __init__(self, mother: Any, logger_operacional: Optional[Any] = None) -> None:
-        self.mother = mother
-        self.logger_operacional = logger_operacional or getattr(mother, "logger_operacional", None)
-        garantir_tabela_labs_historico(self.mother.db_gateway)
-
-    def executar_nivel(
-        self,
-        nivel: int,
-        *,
-        rodadas: int = 2,
-        portas_dinamicas: bool = False,
-        callback_rodada: Optional[Callable[[AvaliacaoRodadaLab], None]] = None,
-        colonia: Optional[Any] = None,
-        callback_progresso: Optional[Callable[[Any], None]] = None,
-    ) -> Dict[str, Any]:
-        """Executa `rodadas` sessões reais contra o `ServidorLabCurriculo(nivel)`."""
-        qtd_rodadas = max(1, int(rodadas))
-        avaliacoes: List[AvaliacaoRodadaLab] = []
-        mod_princ = str(getattr(getattr(self.mother, "llm_adapter", None), "modelo", "") or "")
-        mod_plan = str(getattr(getattr(self.mother, "llm_adapter_planejador", None), "modelo", "") or "")
-
-        proc = ProcessadorSoberanoMotherMind(
-            mother=self.mother,
-            colonia=colonia,
-            logger_operacional=self.logger_operacional,
-        )
-
-        yuki_ml = getattr(getattr(self.mother, "yuki", None), "ml_taticas", None)
-        nyth_ml = getattr(getattr(self.mother, "nythral", None), "ml_ferramentas", None)
-        murphy_ml = getattr(self.mother, "murphy", None)
-        try:
-            from Core.ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml
-        except ImportError:
-            from ml_blindagem import GerenciadorCheckpointsTriadeML, auditar_saude_triade_ml  # type: ignore
-
-        ckpt_mgr = GerenciadorCheckpointsTriadeML(self.mother.db_gateway)
-        ckpt_pre_id: Optional[int] = None
-        if yuki_ml is not None or nyth_ml is not None or murphy_ml is not None:
-            ckpt_pre_id = ckpt_mgr.criar_checkpoint(
-                yuki_ml,
-                nyth_ml,
-                murphy_ml=murphy_ml,
-                motivo=f"pre_lab_n{nivel}",
-                nivel_lab=int(nivel),
-            )
-
-        def _scores_anteriores(conn: sqlite3.Connection) -> List[float]:
-            rows_s = conn.execute(
-                "SELECT score_total FROM ml_labs_historico WHERE nivel = ? ORDER BY id DESC LIMIT 5",
-                (int(nivel),),
-            ).fetchall()
-            return [float(r[0] or 0.0) for r in rows_s]
-
-        hist_scores = self.mother.db_gateway.executar_leitura(_scores_anteriores)
-        saude_rodadas: List[Dict[str, Any]] = []
-        rollback_acionado = False
-        rollback_detalhe: Optional[Dict[str, Any]] = None
-        # Se o nível ainda não estava graduado, para assim que o critério é atingido (evita que uma rodada
-        # extra ruim desfaça a sequência e a graduação conquistada). Nível já graduado roda todas as rodadas.
-        ja_graduado_no_inicio = bool(verificar_graduacao_nivel(self.mother.db_gateway, nivel).graduado)
-        graduou_nesta_execucao = False
-
-        with ServidorLabCurriculo(nivel, portas_dinamicas=portas_dinamicas) as lab:
-            gabarito = lab.gabarito
-            assert gabarito is not None
-            try:
-                for idx in range(1, qtd_rodadas + 1):
-                    lab.resetar_telemetria_rodada()
-                    if hasattr(self.mother, "resetar_estado_campo_sessao_isolada"):
-                        self.mother.resetar_estado_campo_sessao_isolada(gabarito.ip_alvo)
-                    proc._ultimo_dossie_id_turno = None
-                    t0 = time.monotonic()
-                    resp = proc.executar_plano_cognitivo_multipasso(
-                        texto_operador=gabarito.prompt_missao,
-                        k_max=max(4, min(12, gabarito.passos_orcamento + 2)),
-                        callback_progresso=callback_progresso,
-                        escopo_extra=(gabarito.ip_alvo,),
-                        auditoria_completa_servidor=gabarito.auditoria_completa,
-                        modo_web="COMPLETA" if gabarito.tem_tls else "RAPIDA",
-                        ignorar_memoria_previa=True,
-                        permitir_coleta_interna_lab=bool(gabarito.porta_interna_loopback is not None),
-                    )
-                    dur_s = time.monotonic() - t0
-                    dossie_rod = None
-                    dossie_id_rod = getattr(proc, "_ultimo_dossie_id_turno", None)
-                    if dossie_id_rod is not None and hasattr(self.mother, "obter_dossie_servidor"):
-                        dossie_rod = self.mother.obter_dossie_servidor(int(dossie_id_rod), somente_leitura=False)
-                    blue_snap = lab.coletar_telemetria_blue_team()
-                    if murphy_ml is not None:
-                        coord_lab = getattr(self.mother, "coordenador_triade", None)
-                        if coord_lab is not None and hasattr(coord_lab, "registrar_feedback_opsec"):
-                            coord_lab.registrar_feedback_opsec(
-                                ferramenta="lab_rodada",
-                                args_usados=(f"nivel={nivel}", f"rodada={idx}"),
-                                alvo=gabarito.ip_alvo,
-                                postura_missao="RED",
-                                perfil_opsec=murphy_ml.obter_perfil_atual_alvo(gabarito.ip_alvo),
-                                http_429=int(blue_snap.get("alertas_rate_429", 0) or 0),
-                                http_403=int(blue_snap.get("alertas_waf_403", 0) or 0),
-                                waf_detectado=bool(int(blue_snap.get("alertas_waf_403", 0) or 0) > 0),
-                                rajadas=int(blue_snap.get("rajadas_detectadas", 0) or 0),
-                                armadilha_detectada=bool(int(blue_snap.get("armadilhas_acionadas", 0) or 0) > 0),
-                                tem_tls_ou_web=bool(gabarito.tem_tls or gabarito.rotas_esperadas),
-                                logger_operacional=self.logger_operacional,
-                            )
-                        rel_limp = murphy_ml.auditar_e_limpar_rastros_sessao(f"lab_n{nivel}_r{idx}")
-                        if (
-                            self.logger_operacional is not None
-                            and hasattr(self.logger_operacional, "registrar_evento_opsec_murphy")
-                        ):
-                            self.logger_operacional.registrar_evento_opsec_murphy(
-                                tipo_evento="auditoria_limpeza",
-                                alvo=gabarito.ip_alvo,
-                                ferramenta=f"lab_n{nivel}",
-                                detalhes=rel_limp.to_dict(),
-                            )
-                    av = avaliar_rodada_contra_gabarito(
-                        gabarito,
-                        resp,
-                        dossie=dossie_rod,
-                        telemetria_blue_team=blue_snap,
-                        rodada_idx=idx,
-                        duracao_s=dur_s,
-                    )
-                    registrar_rodada_lab_db(
-                        self.mother.db_gateway,
-                        av,
-                        modelo_principal=mod_princ,
-                        modelo_planejador=mod_plan,
-                    )
-                    avaliacoes.append(av)
-
-                    rel_saude = auditar_saude_triade_ml(
-                        yuki_ml,
-                        nyth_ml,
-                        murphy_ml=murphy_ml,
-                        erros_sintaxe_ou_binario=av.erros_sintaxe_ou_binario,
-                        score_atual=av.score_total,
-                        historico_scores_nivel=hist_scores,
-                    )
-                    saude_rodadas.append(rel_saude.to_dict())
-                    hist_scores = [av.score_total] + hist_scores[:4]
-
-                    if callback_rodada is not None:
-                        callback_rodada(av)
-
-                    if rel_saude.requer_rollback_automatico and ckpt_pre_id is not None:
-                        rollback_detalhe = ckpt_mgr.restaurar_checkpoint(
-                            yuki_ml,
-                            nyth_ml,
-                            murphy_ml=murphy_ml,
-                            checkpoint_id=ckpt_pre_id,
-                        )
-                        rollback_acionado = True
-                        logger.warning(
-                            "[LAB-ML-ROLLBACK] Corrupção crítica detectada na rodada %d do Nível %d (%s); "
-                            "checkpoint #%d restaurado automaticamente.",
-                            idx,
-                            nivel,
-                            "; ".join(rel_saude.achados),
-                            ckpt_pre_id,
-                        )
-                        break
-
-                    if (
-                        not ja_graduado_no_inicio
-                        and idx < qtd_rodadas
-                        and verificar_graduacao_nivel(self.mother.db_gateway, nivel).graduado
-                    ):
-                        graduou_nesta_execucao = True
-                        logger.info(
-                            "[LAB-GRADUACAO] Nível %d atingiu o critério na rodada %d/%d; encerrando o nível para preservar a graduação.",
-                            nivel,
-                            idx,
-                            qtd_rodadas,
-                        )
-                        break
-            finally:
-                if hasattr(self.mother, "resetar_estado_campo_sessao_isolada"):
-                    self.mother.resetar_estado_campo_sessao_isolada(gabarito.ip_alvo)
-
-        status_niv = verificar_graduacao_nivel(self.mother.db_gateway, nivel)
-        resumo_ml = {
-            "yuki": yuki_ml.obter_resumo_status() if yuki_ml is not None else {},
-            "nythral": nyth_ml.obter_resumo_status() if nyth_ml is not None else {},
-            "murphy": murphy_ml.obter_resumo_status() if murphy_ml is not None else {},
-        }
-        saude_final = (
-            saude_rodadas[-1]
-            if saude_rodadas
-            else auditar_saude_triade_ml(yuki_ml, nyth_ml, murphy_ml=murphy_ml).to_dict()
-        )
-        return {
-            "nivel": int(nivel),
-            "gabarito": gabarito.to_dict(),
-            "rodadas": [a.to_dict() for a in avaliacoes],
-            "graduacao": status_niv.to_dict(),
-            "triade_ml": resumo_ml,
-            "checkpoint_pre_id": ckpt_pre_id,
-            "saude_ml": saude_final,
-            "rollback_acionado": rollback_acionado,
-            "rollback_detalhe": rollback_detalhe,
-            "graduou_nesta_execucao": graduou_nesta_execucao,
-        }
-
-    def executar_curriculo(
-        self,
-        *,
-        nivel_inicial: int = 1,
-        rodadas_por_nivel: int = 2,
-        auto_subir: bool = False,
-        nivel_max: int = NIVEL_MAX_CURRICULO,
-        portas_dinamicas: bool = False,
-        callback_rodada: Optional[Callable[[AvaliacaoRodadaLab], None]] = None,
-        colonia: Optional[Any] = None,
-        callback_progresso: Optional[Callable[[Any], None]] = None,
-    ) -> Dict[str, Any]:
-        """Executa o nível inicial e, se `auto_subir=True`, avança somente após graduação real."""
-        niv_ini = max(1, min(NIVEL_MAX_CURRICULO, int(nivel_inicial)))
-        niv_fim = max(niv_ini, min(NIVEL_MAX_CURRICULO, int(nivel_max))) if auto_subir else niv_ini
-        resultados_niveis: List[Dict[str, Any]] = []
-        parou_por_reprovacao = False
-        ultimo_nivel = niv_ini
-
-        for niv in range(niv_ini, niv_fim + 1):
-            ultimo_nivel = niv
-            res_n = self.executar_nivel(
-                niv,
-                rodadas=rodadas_por_nivel,
-                portas_dinamicas=portas_dinamicas,
-                callback_rodada=callback_rodada,
-                colonia=colonia,
-                callback_progresso=callback_progresso,
-            )
-            resultados_niveis.append(res_n)
-            if bool(res_n.get("rollback_acionado")):
-                parou_por_reprovacao = True
-                break
-            if auto_subir and niv < niv_fim and not bool(res_n["graduacao"]["graduado"]):
-                parou_por_reprovacao = True
-                break
-
-        progresso_geral = [s.to_dict() for s in consultar_progresso_curriculo(self.mother.db_gateway)]
-        return {
-            "nivel_inicial": niv_ini,
-            "ultimo_nivel_executado": ultimo_nivel,
-            "auto_subir": bool(auto_subir),
-            "parou_por_reprovacao": parou_por_reprovacao,
-            "niveis_executados": resultados_niveis,
-            "progresso_curriculo": progresso_geral,
-        }
 
 
 def calibrar_murphy_em_loopback(

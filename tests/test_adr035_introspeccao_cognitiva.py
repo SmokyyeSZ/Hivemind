@@ -38,9 +38,10 @@ from Core.analisador_servidor import (
     CorrelatorExternoInterno,
     DossieServidorAlvo,
     EndpointExterno,
+    garantir_tabela_dossie_servidores_alvo,
     postura_indisponivel_padrao,
+    salvar_dossie_servidor_wal,
 )
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.coordenador_triade_ml import CoordenadorTriadeML
 from Core.introspecao_cognitiva import (
     VERSAO_ESQUEMA_INTROSPECAO,
@@ -50,14 +51,15 @@ from Core.introspecao_cognitiva import (
     resolver_sessao_por_dossie,
 )
 from Core.logger_operacional import LoggerOperacionalSessao
-from Core.ml_nythral_ferramentas import ContextoFerramentaML
+from Core.ml_murphy_opsec import MotorMLOpsecMurphy
+from Core.ml_nythral_ferramentas import ContextoFerramentaML, MotorMLFerramentasNythral
+from Core.ml_yuki_taticas import MotorMLTaticasYuki
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
     SintetizadorSondasOllama,
     ValidadorControlado,
 )
-from mother import MotherMind
 
 
 class _HandlerAlvoHTTPReal(BaseHTTPRequestHandler):
@@ -163,7 +165,7 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
 
     def _criar_dossie_real(
         self,
-        mother: MotherMind,
+        gw: GerenciadorSQLiteWAL,
         *,
         alvo: str = "127.0.0.1",
         session_id: str = "",
@@ -206,20 +208,20 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
             passos_executados=2,
             criado_em=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         )
-        return mother.salvar_dossie_servidor(dos)
+        return salvar_dossie_servidor_wal(gw, dos, session_id=session_id)
 
     def test_01_elo_exato_dossie_session_id_15_colunas_e_fallback_legado(self) -> None:
         """Verifica `session_id` em `correlacao_json`, 15 colunas preservadas e fallback temporal."""
-        mother = MotherMind(db_path=self.db_path, silencioso=True)
+        gw = GerenciadorSQLiteWAL(self.db_path)
         try:
+            garantir_tabela_dossie_servidores_alvo(gw)
             with LoggerOperacionalSessao(
                 modo="dossie",
                 dir_logs=self.logs_dir,
                 db_path=self.db_path,
                 modelo_llm="mothermind:latest",
             ) as log_op:
-                mother.logger_operacional = log_op
-                did = self._criar_dossie_real(mother, alvo="127.0.0.1", session_id="")
+                did = self._criar_dossie_real(gw, alvo="127.0.0.1", session_id=log_op.session_id)
 
             with closing(sqlite3.connect(self.db_path)) as conn:
                 cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
@@ -238,19 +240,20 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
             self.assertTrue(Path(str(elo["arquivo_jsonl"])).is_file())
 
             # Dossiê legado sem session_id (simula #1–#47): deve resolver via fallback temporal seguro
-            mother.logger_operacional = None
-            did_legado = self._criar_dossie_real(mother, alvo="127.0.0.1", session_id="")
+            did_legado = self._criar_dossie_real(gw, alvo="127.0.0.1", session_id="")
             elo_fb = resolver_sessao_por_dossie(self.db_path, did_legado, logs_dir=self.logs_dir)
             self.assertEqual(elo_fb["session_id"], log_op.session_id)
             self.assertEqual(elo_fb["metodo_resolucao"], "fallback_janela_temporal")
         finally:
-            mother.fechar()
+            gw.fechar()
 
     def test_02_nythral_candidatas_descartadas_e_motivos_deterministico(self) -> None:
         """Valida registro de receitas descartadas na Nythral com `score_ucb`, `taxa_sucesso` e `motivo_descarte`."""
-        mother = MotherMind(db_path=self.db_path, silencioso=True)
+        gw = GerenciadorSQLiteWAL(self.db_path)
         try:
-            nyth = mother.nythral.ml_ferramentas
+            yuki = MotorMLTaticasYuki(db_gateway=gw)
+            nyth = MotorMLFerramentasNythral(db_gateway=gw)
+            murphy = MotorMLOpsecMurphy(db_gateway=gw)
             ctx = ContextoFerramentaML(
                 alvo_local=1.0,
                 tem_http=1.0,
@@ -285,7 +288,7 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
                 self.assertIn("taxa_sucesso", item)
                 self.assertIn("motivo_descarte", item)
 
-            coord = CoordenadorTriadeML(mother)
+            coord = CoordenadorTriadeML(yuki_ml=yuki, nythral_ml=nyth, murphy_ml=murphy)
             est, ctx_b = coord.construir_estado_e_contexto(alvo_missao="127.0.0.1", porta_alvo_explicita=3000)
             brief_txt, payload = coord.gerar_briefing_compacto(est, ctx_b, alvo_missao="127.0.0.1", top_k=3)
             self.assertIn("[BRIEFING_TRIADE_ML]", brief_txt)
@@ -294,20 +297,24 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
             # Invariante ADR-026 preservada: zero imposto de tokens/chaves da Murphy no briefing LLM
             self.assertNotIn("murphy", payload)
         finally:
-            mother.fechar()
+            gw.fechar()
 
     def test_03_evolucao_passo_a_passo_triade_no_jsonl_e_reconstrucao(self) -> None:
         """Verifica gravação passo-a-passo da Tríade (Yuki/Nythral/Murphy) e reconstrução em `explicar_dossie`."""
-        mother = MotherMind(db_path=self.db_path, silencioso=True)
+        gw = GerenciadorSQLiteWAL(self.db_path)
         try:
-            coord = CoordenadorTriadeML(mother)
+            garantir_tabela_dossie_servidores_alvo(gw)
+            coord = CoordenadorTriadeML(
+                yuki_ml=MotorMLTaticasYuki(db_gateway=gw),
+                nythral_ml=MotorMLFerramentasNythral(db_gateway=gw),
+                murphy_ml=MotorMLOpsecMurphy(db_gateway=gw),
+            )
             with LoggerOperacionalSessao(
                 modo="dossie",
                 dir_logs=self.logs_dir,
                 db_path=self.db_path,
                 modelo_llm="mothermind:latest",
             ) as log_op:
-                mother.logger_operacional = log_op
                 est0, ctx0 = coord.construir_estado_e_contexto(alvo_missao="127.0.0.1", porta_alvo_explicita=3000)
                 _, pl0 = coord.gerar_briefing_compacto(est0, ctx0, alvo_missao="127.0.0.1", top_k=3)
                 coord.registrar_snapshot_triade_passo(log_op, 0, pl0)
@@ -353,7 +360,7 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
                 _, pl1 = coord.gerar_briefing_compacto(est0, ctx0, alvo_missao="127.0.0.1", top_k=2)
                 coord.registrar_snapshot_triade_passo(log_op, 1, pl1, dec_murphy=dec_m1)
 
-                did = self._criar_dossie_real(mother, alvo="127.0.0.1", session_id=log_op.session_id)
+                did = self._criar_dossie_real(gw, alvo="127.0.0.1", session_id=log_op.session_id)
 
             rel = explicar_dossie(self.db_path, dossie_id=did, logs_dir=self.logs_dir)
             self.assertEqual(rel["versao_esquema"], VERSAO_ESQUEMA_INTROSPECAO)
@@ -370,7 +377,7 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
             self.assertIsNotNone(p1.get("aprendizado_ml"))
             self.assertIsNotNone(p1["aprendizado_ml"]["r_yuki"])
         finally:
-            mother.fechar()
+            gw.fechar()
 
     def test_04_trace_sintetizador_e_probes_com_redacao_opsec_regra4(self) -> None:
         """Verifica trace estruturado do sintetizador + ProbeRunner (200 e 403) e redação OPSEC Regra 4."""
@@ -493,15 +500,18 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
                 self.assertNotIn(segredo_cru, trace_dump, f"Vazamento OPSEC Regra 4 no trace: {segredo_cru}")
 
             # Persistir no JSONL e inspecionar via `main.py explicar` e `main.py status --vivo`
-            mother = MotherMind(db_path=self.db_path, silencioso=True)
+            gw_t4 = GerenciadorSQLiteWAL(self.db_path)
             try:
+                garantir_tabela_dossie_servidores_alvo(gw_t4)
+                _ = MotorMLTaticasYuki(db_gateway=gw_t4)
+                _ = MotorMLFerramentasNythral(db_gateway=gw_t4)
+                _ = MotorMLOpsecMurphy(db_gateway=gw_t4)
                 with LoggerOperacionalSessao(
                     modo="dossie",
                     dir_logs=self.logs_dir,
                     db_path=self.db_path,
                     modelo_llm="mothermind:latest",
                 ) as log_op:
-                    mother.logger_operacional = log_op
                     log_op.registrar_validacao_declarativa(
                         alvo="127.0.0.1",
                         porta=porta_alvo,
@@ -513,7 +523,7 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
                         trace_sintetizador=tr,
                     )
                     did = self._criar_dossie_real(
-                        mother,
+                        gw_t4,
                         alvo="127.0.0.1",
                         session_id=log_op.session_id,
                         telemetria_declarativa={
@@ -528,7 +538,7 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
                         },
                     )
             finally:
-                mother.fechar()
+                gw_t4.fechar()
 
             # CLI: main.py explicar --dossie N --json
             buf_exp = io.StringIO()
@@ -621,17 +631,22 @@ class TestADR035IntrospeccaoCognitiva(unittest.TestCase):
             srv_ollama.shutdown()
             srv_ollama.server_close()
 
-    def test_05_invariantes_adr035_prompt_estatico_e_status_vivo_offline_seguro(self) -> None:
-        """Confirma SHA-256 byte-estático do system prompt ReAct e degradação limpa sem Ollama."""
-        sp = ProcessadorSoberanoMotherMind._construir_system_prompt_react("RED")
-        sha = hashlib.sha256(sp.encode("utf-8")).hexdigest()
+    def test_05_invariantes_adr035_sintese_e_status_vivo_offline_seguro(self) -> None:
+        """Confirma SHA-256 de síntese e degradação limpa sem Ollama."""
+        p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
         self.assertEqual(
-            sha,
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
+            hashlib.sha256(p_sint.encode("utf-8")).hexdigest(),
+            "f246a657d7d29c2aec87eeec24e3186fa9ecd19d5062e3fdfa834f20b0e1af67",
         )
 
-        mother = MotherMind(db_path=self.db_path, silencioso=True)
-        mother.fechar()
+        gw_off = GerenciadorSQLiteWAL(self.db_path)
+        try:
+            garantir_tabela_dossie_servidores_alvo(gw_off)
+            _ = MotorMLTaticasYuki(db_gateway=gw_off)
+            _ = MotorMLFerramentasNythral(db_gateway=gw_off)
+            _ = MotorMLOpsecMurphy(db_gateway=gw_off)
+        finally:
+            gw_off.fechar()
         st_off = obter_status_vivo(
             self.db_path,
             ollama_endpoint="http://127.0.0.1:1",

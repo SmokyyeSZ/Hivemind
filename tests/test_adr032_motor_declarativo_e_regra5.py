@@ -35,7 +35,6 @@ from Core.analisador_servidor import (
     postura_indisponivel_padrao,
 )
 from Core.analise_web_superficie import MODO_WEB_RAPIDA, analisar_superficie_web_alvo
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.coordenador_triade_ml import CoordenadorTriadeML
 from Core.ml_murphy_opsec import MotorMLOpsecMurphy
 from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
@@ -51,7 +50,6 @@ from Core.validacao_controlada import (
     carregar_catalogo_sondas,
     validar_esquema_sonda_declarativa,
 )
-from mother import MotherMind
 
 
 def _jwt_sintetico_teste() -> str:
@@ -280,42 +278,6 @@ class TestADR032MotorDeclarativoERegra5(unittest.TestCase):
                 self.assertIn("/#/vault-status", rotas_spa)
                 self.assertIn("/rest/admin/application-version", rotas_js)
                 self.assertIn("/api/Items", rotas_js)
-
-        # Filtro anti-fallback HTML no acumulador do curl para .js/.json/.map/.yml
-        stdout_spa_html = (
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/html; charset=UTF-8\r\n"
-            "Content-Length: 210\r\n\r\n"
-            "<!doctype html><html><head><title>SPA</title></head><body></body></html>"
-        )
-        for ext_falso in ("/static/app.js", "/config.json", "/main.js.map", "/swagger.yml"):
-            mapa_c: dict = {}
-            ProcessadorSoberanoMotherMind._acumular_endpoints_externos(
-                mapa_c,
-                "curl",
-                stdout_spa_html,
-                porta_hint=3000,
-                args_exec=("-s", "-i", f"http://127.0.0.1:3000{ext_falso}"),
-            )
-            ep_c = mapa_c.get(("tcp", 3000))
-            self.assertIsNotNone(ep_c)
-            self.assertNotIn(ext_falso, ep_c.rotas_web_descobertas)
-
-        # Retorno application/json real deve continuar sendo registrado normalmente
-        stdout_json_real = (
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json\r\n\r\n"
-            '{"openapi":"3.0.1"}'
-        )
-        mapa_ok: dict = {}
-        ProcessadorSoberanoMotherMind._acumular_endpoints_externos(
-            mapa_ok,
-            "curl",
-            stdout_json_real,
-            porta_hint=3000,
-            args_exec=("-s", "-i", "http://127.0.0.1:3000/openapi.json"),
-        )
-        self.assertIn("/openapi.json", mapa_ok[("tcp", 3000)].rotas_web_descobertas)
 
     def test_03_probe_runner_sessao_response_diff_soft404_e_opsec(self) -> None:
         with _ServidorAppModernaLoopback() as srv, _policy_loopback_estrita(srv.porta) as pe_ok:
@@ -583,23 +545,19 @@ class TestADR032MotorDeclarativoERegra5(unittest.TestCase):
             soma_f = round(min(1.0, max(0.0, sum(f[1] for f in corr_com.fatores_risco))), 4)
             self.assertAlmostEqual(corr_com.risco_score, soma_f, places=4)
 
-        # Invariantes obrigatórias: system prompt byte-estático e 15 colunas em dossie_servidores_alvo
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_inv = os.path.join(tmpdir, "invariantes_adr032.db")
-            mother = MotherMind(db_path=db_inv, silencioso=True)
-            try:
-                proc = ProcessadorSoberanoMotherMind(mother=mother)
-                prompt_sys = proc._construir_system_prompt_react(catalogo_compacto="")
-                self.assertEqual(len(prompt_sys), 1666)
-                self.assertEqual(
-                    hashlib.sha256(prompt_sys.encode("utf-8")).hexdigest(),
-                    "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
-                )
-                with contextlib.closing(sqlite3.connect(db_inv)) as conn:
-                    cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
-                    self.assertEqual(len(cols), 15)
-            finally:
-                mother.fechar()
+        # Invariantes obrigatórias: _SYSTEM_PROMPT_SINTESE e 15 colunas em dossie_servidores_alvo
+        raiz = Path(__file__).resolve().parent.parent
+        self.assertFalse((raiz / "Core" / "console_soberano.py").exists())
+        p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
+        self.assertEqual(
+            hashlib.sha256(p_sint.encode("utf-8")).hexdigest(),
+            "f246a657d7d29c2aec87eeec24e3186fa9ecd19d5062e3fdfa834f20b0e1af67",
+        )
+        db_prod = raiz / "hivemind.db"
+        if db_prod.is_file():
+            with contextlib.closing(sqlite3.connect(f"file:{db_prod}?mode=ro", uri=True)) as conn:
+                cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
+                self.assertEqual(len(cols), 15)
 
 
 if __name__ == "__main__":

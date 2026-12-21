@@ -97,6 +97,22 @@ _CATALOGO_CANDIDATOS_PATH: Tuple[str, ...] = (
 )
 
 
+@dataclass
+class RelatorioImpasseRegra4:
+    """
+    Registro formal da Regra 4 (Honestidade Epistêmica & Anti-Alucinação):
+    Emitido quando uma ferramenta CLI falha após o limite de tentativas de reparo,
+    proibindo simular falso sucesso e reportando a causa raiz ao coordenador/operador.
+    """
+
+    status_epistemico: str
+    ferramenta: str
+    causa_raiz: str
+    evidencia_terminal: str
+    tentativas_executadas: int
+    acao_humana_requerida: str
+
+
 class CausaErroTerminal(str, Enum):
     """Taxonomia causal determinística para execuções CLI/ferramentas externas."""
 
@@ -2456,8 +2472,6 @@ class TerminalToolHarness:
         - Expõe resumo detalhado em `self.ultimo_diagnostico_aprendizado` para propagação
           evolutiva (`gen -> gen+1`).
         """
-        from Spores.motor_aprendizado_cli import RelatorioImpasseRegra4
-
         ficha = self.obter_ferramenta(nome_tool)
         if ficha is None:
             bin_reg = binario_fallback or nome_tool

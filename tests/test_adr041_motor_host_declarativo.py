@@ -36,6 +36,9 @@ from Core.analisador_servidor import (  # noqa: E402
     PosturaInternaSnapshot,
     ResultadoCorrelacao,
     formatar_dossie_obsidian_md,
+    garantir_tabela_dossie_servidores_alvo,
+    obter_dossie_servidor_wal,
+    salvar_dossie_servidor_wal,
 )
 from Core.motor_host_declarativo import (  # noqa: E402
     BINARIOS_HOST_ALLOWLIST,
@@ -50,10 +53,10 @@ from Core.motor_host_declarativo import (  # noqa: E402
     validar_argv_sonda_host,
     validar_esquema_sonda_host,
 )
+from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral  # noqa: E402
 from Core.policy_engine import EfeitoPolitica, PolicyEngine  # noqa: E402
 from Core.sqlite_gateway import GerenciadorSQLiteWAL  # noqa: E402
 from Core.terminal_harness import TerminalToolHarness  # noqa: E402
-from mother import MotherMind  # noqa: E402
 
 
 _RE_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -684,10 +687,11 @@ class TestADR041IntegracaoPosturaInternaEDossie(unittest.TestCase):
     def test_integracao_conector_interno_postura_markdown_nythral_e_schema_15_colunas(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hm_adr041_int_") as tmp_dir:
             db_mother = os.path.join(tmp_dir, "mother_host_adr041.db")
-            mother = MotherMind(db_path=db_mother, silencioso=True)
+            gw = GerenciadorSQLiteWAL(db_mother)
             try:
-                gw = mother.db_gateway
-                pe = mother.policy_engine
+                garantir_tabela_dossie_servidores_alvo(gw)
+                pe = PolicyEngine(gw)
+                nythral = MotorMLFerramentasNythral(db_gateway=gw)
                 pe.criar_regra(
                     nome="allow_host_int_adr041",
                     efeito=EfeitoPolitica.ALLOW,
@@ -723,7 +727,6 @@ class TestADR041IntegracaoPosturaInternaEDossie(unittest.TestCase):
                 self.assertEqual(errs_u, ())
                 assert spec_unit is not None
 
-                nythral = mother.nythral
                 harness = TerminalToolHarness(policy_engine=pe)
                 conector = ConectorInternoServidor(harness=harness, policy_engine=pe)
 
@@ -814,8 +817,8 @@ class TestADR041IntegracaoPosturaInternaEDossie(unittest.TestCase):
                     passos_executados=2,
                     criado_em="2026-12-13 00:00:00",
                 )
-                dossie_id = mother.salvar_dossie_servidor(dossie)
-                dossie_lido = mother.obter_dossie_servidor(dossie_id)
+                dossie_id = salvar_dossie_servidor_wal(gw, dossie)
+                dossie_lido = obter_dossie_servidor_wal(gw, dossie_id)
                 self.assertIsNotNone(dossie_lido)
                 assert dossie_lido is not None
                 self.assertEqual(len(dossie_lido.postura_interna.provas_host_declarativas), 1)
@@ -824,8 +827,8 @@ class TestADR041IntegracaoPosturaInternaEDossie(unittest.TestCase):
                     prova_d["sha256_evidencia"],
                 )
                 # Confirma telemetria propagada para a Nythral sem erro
-                if nythral is not None and hasattr(nythral, "listar_sondas_padrao"):
-                    padroes_ny = nythral.listar_sondas_padrao(limite=50)
+                if nythral is not None and hasattr(nythral, "listar_padroes_sondas"):
+                    padroes_ny = nythral.listar_padroes_sondas()
                     self.assertTrue(
                         any("host_int_unit_gravavel" in str(p) for p in padroes_ny),
                         f"Telemetria da sonda host nao registrada na Nythral: {padroes_ny}",
@@ -850,7 +853,7 @@ class TestADR041IntegracaoPosturaInternaEDossie(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     conector.montar_argv_ssh_comando_validado(cfg_ssh, ["find", "/etc", "-exec", "id", ";"])
             finally:
-                mother.fechar()
+                gw.fechar()
 
 
 if __name__ == "__main__":

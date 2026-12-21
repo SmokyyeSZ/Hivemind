@@ -33,8 +33,8 @@ from Core.analisador_servidor import (
     formatar_dossie_obsidian_md,
     postura_indisponivel_padrao,
 )
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.coordenador_triade_ml import CoordenadorTriadeML
+from Core.ml_murphy_opsec import MotorMLOpsecMurphy
 from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
 from Core.ml_yuki_taticas import MotorMLTaticasYuki
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
@@ -47,7 +47,6 @@ from Core.validacao_controlada import (
     selecionar_alvos_prioritarios_sintese,
     selecionar_modelo_leve_ollama,
 )
-from mother import MotherMind
 
 
 class _ServidorAlvoWebADR034:
@@ -466,9 +465,13 @@ class TestADR034SintetizadorLeveEExecucaoImediata(unittest.TestCase):
         with _ServidorAlvoWebADR034() as srv_app:
             with tempfile.TemporaryDirectory() as tmpdir:
                 db_ml = os.path.join(tmpdir, "ml_adr034.db")
-                mother_ml = MotherMind(db_path=db_ml, silencioso=True)
+                gw_ml = GerenciadorSQLiteWAL(db_ml)
                 try:
-                    coord = CoordenadorTriadeML(mother_ml)
+                    coord = CoordenadorTriadeML(
+                        yuki_ml=MotorMLTaticasYuki(db_gateway=gw_ml),
+                        nythral_ml=MotorMLFerramentasNythral(db_gateway=gw_ml),
+                        murphy_ml=MotorMLOpsecMurphy(db_gateway=gw_ml),
+                    )
                     sint_off = SintetizadorSondasOllama(
                         ollama_host="127.0.0.1",
                         ollama_porta=porta_off,
@@ -523,30 +526,26 @@ class TestADR034SintetizadorLeveEExecucaoImediata(unittest.TestCase):
                     self.assertGreater(float(fb["r_yuki"]), 0.9)
                     self.assertGreater(float(fb["r_nythral"]), 0.9)
                 finally:
-                    mother_ml.fechar()
+                    gw_ml.fechar()
 
-    def test_05_invariantes_adr034_prompt_estatico_15_colunas_e_catalogo(self) -> None:
-        inst = object.__new__(ProcessadorSoberanoMotherMind)
-        prompt_react = inst._construir_system_prompt_react()
-        self.assertEqual(len(prompt_react), 1666)
+    def test_05_invariantes_adr034_prompt_sintese_15_colunas_e_catalogo(self) -> None:
+        raiz = Path(__file__).resolve().parent.parent
+        self.assertFalse((raiz / "Core" / "console_soberano.py").exists())
+        p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
         self.assertEqual(
-            hashlib.sha256(prompt_react.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
+            hashlib.sha256(p_sint.encode("utf-8")).hexdigest(),
+            "f246a657d7d29c2aec87eeec24e3186fa9ecd19d5062e3fdfa834f20b0e1af67",
         )
 
         specs, erros = carregar_catalogo_sondas(DIRETORIO_SONDAS_PADRAO, incluir_sintetizadas=False)
         self.assertEqual(erros, ())
         self.assertGreaterEqual(len(specs), 6)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_tmp = os.path.join(tmpdir, "adr034_inv.db")
-            mother = MotherMind(db_path=db_tmp, silencioso=True)
-            try:
-                with contextlib.closing(sqlite3.connect(db_tmp)) as conn:
-                    cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
-                    self.assertEqual(len(cols), 15)
-            finally:
-                mother.fechar()
+        db_prod = raiz / "hivemind.db"
+        if db_prod.is_file():
+            with contextlib.closing(sqlite3.connect(f"file:{db_prod}?mode=ro", uri=True)) as conn:
+                cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
+                self.assertEqual(len(cols), 15)
 
 
 if __name__ == "__main__":

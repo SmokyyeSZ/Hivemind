@@ -1,7 +1,8 @@
 """
-tests/test_adr029_web_ops_ao_vivo.py — Suíte 100% real zero-mocks da ADR-029:
-Operações ReAct Ao Vivo, Barramento SSE Tipado, Warmup KV Cache, Deliberação Chow-Simplex,
-Aborto Cooperativo Auditado (`[× ABORT]`) e Proteção de Concorrência pós-Aborto.
+tests/test_adr029_web_ops_ao_vivo.py — Suíte 100% real zero-mocks do Command Center Web HMAS:
+Operações HMAS Ao Vivo (`MotherMindSoberana` + `ConselhoTenentes` + `ExecutorUnificadoSpore`),
+Barramento SSE Tipado, Warmup KV Cache, Escalação Interativa, Aborto Cooperativo Auditado
+(`[× ABORT]`), Proteção de Concorrência pós-Aborto (`409 ABORT_IN_PROGRESS`), e `/api/hmas/status`.
 """
 
 from __future__ import annotations
@@ -9,7 +10,6 @@ from __future__ import annotations
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
 import re
 import socket
@@ -28,30 +28,148 @@ RAIZ_PROJETO = Path(__file__).resolve().parent.parent
 if str(RAIZ_PROJETO) not in sys.path:
     sys.path.insert(0, str(RAIZ_PROJETO))
 
-from Core.console_soberano import (
-    ProcessadorSoberanoMotherMind,
-    RespostaSoberana,
-    ResultadoPreTestes,
-    TipoRotaInteracao,
+from Core.analisador_servidor import garantir_tabela_dossie_servidores_alvo
+from Core.memoria_coletiva import MemoriaColetiva
+from Core.mother_mind import MotherMindSoberana, _SYSTEM_PROMPT_ARBITRAGEM_MOTHERMIND
+from Core.ollama_adapter import EstadoCircuitBreaker, OllamaAdapter
+from Core.policy_engine import EfeitoPolitica, PolicyEngine
+from Core.sqlite_gateway import GerenciadorSQLiteWAL
+from Core.terminal_harness import (
+    CausaErroTerminal,
+    ClassificacaoCausaEpigenetica,
+    ResultadoExecucaoTerminal,
+    TerminalToolHarness,
 )
-from Core.llm_factory import ConfiguracaoLLM
-from Core.ollama_adapter import EstadoCircuitBreaker
 from Core.web_command_center import criar_servidor_command_center
-from Core.web_ops_bridge import BridgeOperacionalWeb, _serializar_pre_testes
-from mother import MotherMind
+from Core.web_ops_bridge import (
+    BridgeOperacionalWeb,
+    _serializar_pre_testes,
+    _serializar_resultado_execucao,
+)
 from tests.test_adr028_web_command_center import _popular_banco_real_teste
 
-SHA256_SYSTEM_PROMPT_BASELINE = "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4"
+
+def _resposta_padrao_hmas_por_schema(
+    payload: Dict[str, Any],
+    *,
+    porta_alvo: int = 8080,
+    escalar: bool = False,
+) -> str:
+    """Gera resposta JSON compatível com o JSON Schema real enviado pelo papel HMAS."""
+    fmt = payload.get("format")
+    props = fmt.get("properties", {}) if isinstance(fmt, dict) else {}
+
+    if "hipoteses_priorizadas" in props:
+        return json.dumps(
+            {
+                "hipoteses_priorizadas": [
+                    {
+                        "id": "h1",
+                        "descricao": "Sondar endpoint HTTP loopback em 127.0.0.1",
+                        "dominio": "web_recon",
+                        "origem_conhecimento": "SKILL_VERIFICADA",
+                        "ganho_epistemico_esperado": "ALTO",
+                        "tatica_ou_skill_ref": "curl_http_loopback",
+                    }
+                ],
+                "lacunas_estudo": [],
+                "recomendar_pivoteamento": False,
+                "racional": "Skill verificada disponivel para sondagem HTTP loopback.",
+            },
+            ensure_ascii=False,
+        )
+
+    if "planos_execucao" in props:
+        return json.dumps(
+            {
+                "planos_execucao": [
+                    {
+                        "hipotese_id": "h1",
+                        "ferramenta": "curl",
+                        "argumentos_estruturados": ["-sS", f"http://127.0.0.1:{porta_alvo}/"],
+                        "skill_voyager_ref": "curl_http_loopback",
+                        "status_verificacao": "SKILL_VERIFICADA",
+                        "criterio_verificacao_campo": "HTTP 200 JSON retornado pelo servico",
+                    }
+                ],
+                "flags_evitar": [],
+                "lacunas_sintaxe": [],
+                "racional": "Comando curl validado para loopback autorizado.",
+            },
+            ensure_ascii=False,
+        )
+
+    if "avaliacoes" in props:
+        return json.dumps(
+            {
+                "avaliacoes": [
+                    {
+                        "hipotese_id": "h1",
+                        "aprovado_opsec": True,
+                        "nivel_risco": "BAIXO",
+                        "perfil_sugerido": "NORMAL",
+                        "ajustes_cadencia": {
+                            "delay_s": 0.0,
+                            "max_concorrencia": 2,
+                            "timeout_min_s": 15.0,
+                        },
+                        "motivo_opsec": "Alvo loopback sob regra ALLOW.",
+                    }
+                ],
+                "alerta_global": "",
+            },
+            ensure_ascii=False,
+        )
+
+    if escalar:
+        return json.dumps(
+            {
+                "decisao": "ESCALAR_OPERADOR",
+                "acoes_aprovadas": [],
+                "conflitos_arbitrados": [],
+                "temas_estudo_crag": [],
+                "requer_escalacao_envelope": True,
+                "justificativa_escalacao": "Porta 9999 fora do envelope operacional corrente.",
+                "racional": "Ação solicitada excede o envelope atual e requer aprovação explícita.",
+            },
+            ensure_ascii=False,
+        )
+
+    return json.dumps(
+        {
+            "decisao": "EXECUTAR",
+            "acoes_aprovadas": [
+                {
+                    "hipotese_id": "h1",
+                    "ferramenta": "curl",
+                    "argumentos": ["-sS", f"http://127.0.0.1:{porta_alvo}/"],
+                    "alvo": "127.0.0.1",
+                    "status_verificacao": "SKILL_VERIFICADA",
+                    "perfil_opsec": "NORMAL",
+                    "delay_s": 0.0,
+                    "criterio_evidencia": "HTTP 200 JSON retornado pelo servico",
+                }
+            ],
+            "conflitos_arbitrados": [],
+            "temas_estudo_crag": [],
+            "requer_escalacao_envelope": False,
+            "justificativa_escalacao": "",
+            "racional": "Conselho unânime; executando sonda HTTP loopback autorizada.",
+        },
+        ensure_ascii=False,
+    )
 
 
 class ServidorOllamaLoopbackTeste(ThreadingHTTPServer):
-    """Servidor HTTP loopback real compatível com protocolo `/api/tags` e `/api/chat` NDJSON do Ollama."""
+    """Servidor HTTP loopback real compatível com protocolo `/api/tags` e `/api/chat` do Ollama."""
 
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, modelo: str = "mothermind:latest") -> None:
+    def __init__(self, modelo: str = "qwen2.5-coder:3b", *, porta_alvo: int = 8080) -> None:
         self.modelo = modelo
+        self.porta_alvo = int(porta_alvo)
+        self.forcar_escalacao = False
         self.lock = threading.Lock()
         self.chat_payloads: List[Dict[str, Any]] = []
         self.responder_fn: Optional[Callable[[Dict[str, Any], BaseHTTPRequestHandler], None]] = None
@@ -110,7 +228,6 @@ class _OllamaLoopbackHandler(BaseHTTPRequestHandler):
             self.server.chat_payloads.append(payload)
             fn = self.server.responder_fn
 
-        # Warmup prefill (`num_predict == 1` com stream=False) responde imediatamente
         opts = payload.get("options") or {}
         if not payload.get("stream") and opts.get("num_predict") == 1:
             self._enviar_json(
@@ -119,7 +236,7 @@ class _OllamaLoopbackHandler(BaseHTTPRequestHandler):
                     "model": self.server.modelo,
                     "message": {"role": "assistant", "content": "{"},
                     "done": True,
-                    "prompt_eval_count": 380,
+                    "prompt_eval_count": 320,
                     "prompt_eval_cached_count": 0,
                     "prompt_eval_duration": 15_000_000,
                     "eval_count": 1,
@@ -133,14 +250,10 @@ class _OllamaLoopbackHandler(BaseHTTPRequestHandler):
             fn(payload, self)
             return
 
-        # Resposta padrão JSON ReAct concluída
-        conteudo = json.dumps(
-            {
-                "modo": "CONCLUIDO",
-                "justificativa": "Resposta loopback padrao.",
-                "resposta_final": "Operacao concluida no servidor loopback.",
-            },
-            ensure_ascii=False,
+        conteudo = _resposta_padrao_hmas_por_schema(
+            payload,
+            porta_alvo=self.server.porta_alvo,
+            escalar=self.server.forcar_escalacao,
         )
         self._enviar_json(
             200,
@@ -151,46 +264,43 @@ class _OllamaLoopbackHandler(BaseHTTPRequestHandler):
                 "prompt_eval_count": 320,
                 "prompt_eval_cached_count": 280,
                 "prompt_eval_duration": 12_000_000,
-                "eval_count": 24,
+                "eval_count": 28,
                 "eval_duration": 200_000_000,
                 "load_duration": 0,
             },
         )
 
 
-def _enviar_ndjson_stream(handler: BaseHTTPRequestHandler, modelo: str, texto_json: str) -> None:
-    partes = [texto_json[i : i + 24] for i in range(0, len(texto_json), 24)] or [texto_json]
-    linhas: List[bytes] = []
-    for p in partes:
-        linhas.append(
-            (json.dumps({"model": modelo, "message": {"role": "assistant", "content": p}, "done": False}) + "\n").encode("utf-8")
-        )
-    linhas.append(
-        (
-            json.dumps(
-                {
-                    "model": modelo,
-                    "message": {"role": "assistant", "content": ""},
-                    "done": True,
-                    "prompt_eval_count": 350,
-                    "prompt_eval_cached_count": 300,
-                    "prompt_eval_duration": 10_000_000,
-                    "eval_count": 32,
-                    "eval_duration": 250_000_000,
-                    "load_duration": 0,
-                }
-            )
-            + "\n"
-        ).encode("utf-8")
-    )
-    corpo = b"".join(linhas)
-    handler.send_response(200)
-    handler.send_header("Content-Type", "application/x-ndjson")
-    handler.send_header("Content-Length", str(len(corpo)))
-    handler.send_header("Connection", "close")
-    handler.end_headers()
-    handler.wfile.write(corpo)
-    handler.wfile.flush()
+class _AlvoHTTPLoopbackTeste(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _AlvoHTTPLoopbackHandler)
+        self.porta = int(self.server_address[1])
+        self._thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self._thread.start()
+
+    def fechar(self) -> None:
+        self.shutdown()
+        self.server_close()
+        self._thread.join(timeout=2.0)
+
+
+class _AlvoHTTPLoopbackHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return None
+
+    def do_GET(self) -> None:  # noqa: N802
+        raw = b'{"status":"ok","service":"hmas-loopback-lab"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -370,28 +480,78 @@ class _ColetorSSE:
 
 
 class TestADR029WebOpsAoVivo(unittest.TestCase):
-    """Testes integrados reais da ADR-029 (zero mocks, 0 ResourceWarning)."""
+    """Testes integrados reais do Command Center Web HMAS (zero mocks, 0 ResourceWarning)."""
 
     def _criar_ambiente_vivo(
         self,
         *,
         habilitar_warmup: bool = False,
         descobrir_tools: bool = False,
+        porta_alvo: int = 8080,
+        db_existente: Optional[str] = None,
     ) -> Tuple[tempfile.TemporaryDirectory, ServidorOllamaLoopbackTeste, Any, BridgeOperacionalWeb, _ClienteHTTP]:
-        td = tempfile.TemporaryDirectory(prefix="hm_adr029_")
+        td = tempfile.TemporaryDirectory(prefix="hm_adr029_hmas_")
         self.addCleanup(td.cleanup)
-        db_path = str(Path(td.name) / "hivemind_test.db")
+        db_path = db_existente or str(Path(td.name) / "hivemind_test.db")
+        cortex_path = str(Path(td.name) / "hivemind_cortex_test.db")
         logs_dir = Path(td.name) / "logs"
-        ollama_srv = ServidorOllamaLoopbackTeste()
+
+        ollama_srv = ServidorOllamaLoopbackTeste(porta_alvo=porta_alvo)
         self.addCleanup(ollama_srv.fechar)
-        cfg = ConfiguracaoLLM(
-            modo="ollama",
-            modelo="mothermind:latest",
-            endpoint_url=ollama_srv.url,
-            timeout_segundos=8.0,
-            validar_tags_boot=True,
+
+        gw = GerenciadorSQLiteWAL(db_path)
+        self.addCleanup(gw.fechar)
+        garantir_tabela_dossie_servidores_alvo(gw)
+        pe = PolicyEngine(gw)
+        pe.criar_regra(
+            nome="allow_loopback_adr029_hmas",
+            efeito=EfeitoPolitica.ALLOW,
+            escopo_alvos=("127.0.0.1", "local"),
+            portas=(int(porta_alvo),),
+            ferramentas=("curl", "python3", "ss", "nmap"),
+            prioridade=20,
+            descricao="Regra ALLOW loopback para testes reais ADR-029 HMAS.",
         )
-        mother = MotherMind(db_path=db_path, silencioso=True, config_llm=cfg)
+        pe.criar_regra(
+            nome="allow_local_python3_adr029",
+            efeito=EfeitoPolitica.ALLOW,
+            escopo_alvos=("local",),
+            ferramentas=("python3",),
+            prioridade=25,
+            descricao="Regra ALLOW local para teste real de aborto de subprocesso.",
+        )
+        mem = MemoriaColetiva(cortex_db_path=cortex_path)
+        self.addCleanup(mem.fechar)
+        mem.registrar_skill_voyager(
+            nome="curl_http_loopback",
+            dominio="web_recon",
+            descricao="Sonda HTTP loopback com curl",
+            criterio_verificacao="HTTP 200 JSON",
+            precondicoes=("alvo HTTP acessivel",),
+            ferramentas=("curl",),
+            verificada_em_campo=True,
+            usos=5,
+            sucessos=5,
+        )
+        ad = OllamaAdapter(
+            endpoint_url=ollama_srv.url,
+            modelo=ollama_srv.modelo,
+            timeout_segundos=8.0,
+            db_gateway=gw,
+            num_ctx=3072,
+        )
+        self.addCleanup(ad.fechar)
+        harness = TerminalToolHarness(db_gateway=gw, policy_engine=pe)
+        mother = MotherMindSoberana(
+            db_gateway=gw,
+            policy_engine=pe,
+            memoria_coletiva=mem,
+            terminal_harness=harness,
+            ollama_adapter=ad,
+            ollama_endpoint=ollama_srv.url,
+            modelo=ollama_srv.modelo,
+            timeout_padrao_s=8.0,
+        )
         web_srv = criar_servidor_command_center(
             host="127.0.0.1",
             port=0,
@@ -406,6 +566,7 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
             db_path=db_path,
             logs_dir=logs_dir,
             possui_mother=True,
+            possui_db_gateway=False,
             habilitar_warmup=habilitar_warmup,
             descobrir_tools_no_boot=descobrir_tools,
         )
@@ -433,7 +594,6 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # Encontra porta TCP seguramente fechada em 127.0.0.1
             s_closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s_closed.bind(("127.0.0.1", 0))
             porta_fechada = s_closed.getsockname()[1]
@@ -461,7 +621,6 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
             self.assertNotEqual(proc_ff.returncode, 0, "Fail-Fast deveria encerrar com erro quando Ollama está offline.")
             self.assertEqual(proc_ff.returncode, 4, f"Esperado FALHA_INFRA_EXTERNA (4), obtido {proc_ff.returncode}: {proc_ff.stderr}")
 
-            # Modo --somente-leitura sobe sem LLM e bloqueia /api/ops/* com 409 Conflict
             srv_ro = criar_servidor_command_center(
                 host="127.0.0.1",
                 port=0,
@@ -486,7 +645,6 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
                 self.assertFalse(ops_st["ops_ativo"])
                 self.assertTrue(ops_st["modo_somente_leitura"])
 
-                # Proteções de autenticação/CSRF/Host continuam precedendo 409
                 st_no_ck, _ = cli.request("POST", "/api/ops/prompt", body={"texto": "/status"}, usar_cookie=False)
                 self.assertEqual(st_no_ck, 401)
                 st_no_csrf, _ = cli.request("POST", "/api/ops/prompt", body={"texto": "/status"}, usar_csrf=False)
@@ -512,14 +670,10 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
                 srv_ro.encerrar()
                 t_ro.join(timeout=2.0)
 
-    def test_warmup_kv_cache_e_invariante_system_prompt_byte_estatico(self) -> None:
-        """Warmup KV Cache assíncrono usa system_prompt byte-idêntico (0 tokens extras) e reporta pronto."""
-        sha_atual = hashlib.sha256(
-            ProcessadorSoberanoMotherMind._construir_system_prompt_react("").encode("utf-8")
-        ).hexdigest()
-        self.assertEqual(sha_atual, SHA256_SYSTEM_PROMPT_BASELINE)
-
-        _, ollama_srv, web_srv, bridge, cli = self._criar_ambiente_vivo(
+    def test_warmup_kv_cache_e_invariante_system_prompt_hmas(self) -> None:
+        """Warmup KV Cache assíncrono usa `_SYSTEM_PROMPT_ARBITRAGEM_MOTHERMIND` e reporta pronto."""
+        self.assertFalse((RAIZ_PROJETO / "Core" / "console_soberano.py").exists())
+        _, ollama_srv, web_srv, _, cli = self._criar_ambiente_vivo(
             habilitar_warmup=True,
             descobrir_tools=False,
         )
@@ -545,52 +699,20 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
             ]
         self.assertGreaterEqual(len(prefills), 1, "Esperada requisição real de prefill KV Cache no Ollama.")
         sys_enviado = prefills[0]["messages"][0]["content"]
-        sys_esperado = bridge._processador.obter_system_prompt_react_estatico()
         self.assertEqual(
             hashlib.sha256(sys_enviado.encode("utf-8")).hexdigest(),
-            hashlib.sha256(sys_esperado.encode("utf-8")).hexdigest(),
+            hashlib.sha256(_SYSTEM_PROMPT_ARBITRAGEM_MOTHERMIND.encode("utf-8")).hexdigest(),
         )
 
-    def test_fluxo_react_completo_via_sse_com_cards_tipados(self) -> None:
-        """Fluxo ponta-a-ponta /api/ops/prompt -> SSE (thought, action, observation, final, telemetry_tick)."""
-        # Abre listener TCP local real para o passo tcp_sonda observar porta aberta real
-        srv_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv_tcp.bind(("127.0.0.1", 0))
-        srv_tcp.listen(4)
-        porta_tcp = int(srv_tcp.getsockname()[1])
-        self.addCleanup(srv_tcp.close)
+    def test_fluxo_hmas_completo_via_sse_com_cards_tipados(self) -> None:
+        """Fluxo ponta-a-ponta HMAS /api/ops/prompt -> MotherMind -> ExecutorUnificadoSpore -> SSE."""
+        alvo_http = _AlvoHTTPLoopbackTeste()
+        self.addCleanup(alvo_http.fechar)
 
-        _, ollama_srv, web_srv, _, cli = self._criar_ambiente_vivo(habilitar_warmup=False)
-        chamadas = {"n": 0}
-
-        def _responder_react(payload: Dict[str, Any], handler: BaseHTTPRequestHandler) -> None:
-            chamadas["n"] += 1
-            if chamadas["n"] == 1:
-                passo1 = json.dumps(
-                    {
-                        "modo": "EXECUTAR_PASSO",
-                        "ferramenta": "tcp_sonda",
-                        "args": [],
-                        "alvo_recurso": "127.0.0.1",
-                        "porta": porta_tcp,
-                        "justificativa": "Sondar porta TCP loopback real para comprovar pipeline ReAct SSE.",
-                        "deseja_mais_passos": False,
-                    },
-                    ensure_ascii=False,
-                )
-                _enviar_ndjson_stream(handler, ollama_srv.modelo, passo1)
-            else:
-                sintese = json.dumps(
-                    {
-                        "modo": "CONCLUIDO",
-                        "justificativa": "Evidencia real coletada.",
-                        "resposta_final": f"Porta 127.0.0.1:{porta_tcp} sondada com sucesso.",
-                    },
-                    ensure_ascii=False,
-                )
-                _enviar_ndjson_stream(handler, ollama_srv.modelo, sintese)
-
-        ollama_srv.responder_fn = _responder_react
+        _, _, web_srv, _, cli = self._criar_ambiente_vivo(
+            habilitar_warmup=False,
+            porta_alvo=alvo_http.porta,
+        )
 
         sse = _ColetorSSE("127.0.0.1", web_srv.porta_ativa, cli.cookie)
         self.addCleanup(sse.fechar)
@@ -601,11 +723,12 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertIsNotNone(ev_tick)
         self.assertIn("colonia", ev_tick)
         self.assertIn("escudo_rta", ev_tick)
+        self.assertEqual(ev_tick.get("arquitetura"), "HMAS")
 
         st, res_p = cli.request(
             "POST",
             "/api/ops/prompt",
-            body={"texto": f"execute sonda tcp na porta {porta_tcp} em 127.0.0.1", "postura": "RED"},
+            body={"texto": f"inspecione http em 127.0.0.1:{alvo_http.porta} com curl", "postura": "RED"},
         )
         self.assertEqual(st, 202, f"body={res_p}")
         tid = res_p["turno_id"]
@@ -621,49 +744,34 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertIsNotNone(ev_fn, f"Faltou react_final; eventos={[e[0] for e in sse.snapshot()]}")
 
         assert ev_ac is not None and ev_ob is not None and ev_fn is not None
-        self.assertEqual(ev_ac["ferramenta"], "tcp_sonda")
+        self.assertEqual(ev_ac["ferramenta"], "curl")
         self.assertEqual(ev_ob["rc"], 0)
         self.assertFalse(ev_fn["abortado"])
+        self.assertEqual(ev_fn["modo_motor"], "HMAS_EXECUTAR")
 
         st_ops, ops_state = cli.request("GET", "/api/ops/state")
         self.assertEqual(st_ops, 200)
+        self.assertEqual(ops_state.get("arquitetura"), "HMAS")
         self.assertIsNotNone(ops_state["cards_react"]["thought"])
         self.assertIsNotNone(ops_state["cards_react"]["action"])
         self.assertIsNotNone(ops_state["cards_react"]["observation"])
         self.assertGreaterEqual(len(ops_state["turnos"]), 1)
 
-    def test_deliberacao_chow_simplex_interativa_via_sse(self) -> None:
-        """Retenção do Portão Soberano emite `react_deliberation` e resolve via POST /api/ops/prompt."""
-        _, _, web_srv, _, cli = self._criar_ambiente_vivo(habilitar_warmup=False)
+    def test_escalacao_operador_interativa_via_sse(self) -> None:
+        """Retenção da MotherMind (`ESCALAR_OPERADOR`) emite `react_deliberation` e resolve via cancelar."""
+        _, ollama_srv, web_srv, _, cli = self._criar_ambiente_vivo(habilitar_warmup=False)
+        ollama_srv.forcar_escalacao = True
         sse = _ColetorSSE("127.0.0.1", web_srv.porta_ativa, cli.cookie)
         self.addCleanup(sse.fechar)
 
-        # Cria política DENY real para forçar abstenção/deliberação Chow-Simplex em tcp_sonda:9999
-        st_pol, _ = cli.request(
-            "POST",
-            "/api/policies",
-            body={
-                "nome": "vetar_porta_9999_teste",
-                "efeito": "DENY",
-                "alvos": "127.0.0.1",
-                "portas": "9999",
-                "ferramentas": "tcp_sonda",
-                "prioridade": 500,
-                "ativa": True,
-                "descricao": "Forca deliberacao Chow-Simplex no teste ADR-029",
-            },
-        )
-        self.assertEqual(st_pol, 201)
-
-        st_p, res_p = cli.request("POST", "/api/ops/prompt", body={"texto": "exec tcp_sonda 127.0.0.1 9999"})
+        st_p, _ = cli.request("POST", "/api/ops/prompt", body={"texto": "auditar porta 9999 em 127.0.0.1"})
         self.assertEqual(st_p, 202)
-        ev_delib = sse.aguardar_evento("react_deliberation", timeout_s=6.0)
+        ev_delib = sse.aguardar_evento("react_deliberation", timeout_s=8.0)
         self.assertIsNotNone(ev_delib, f"Esperado react_deliberation; eventos={[e[0] for e in sse.snapshot()]}")
         assert ev_delib is not None
         self.assertGreaterEqual(len(ev_delib["opcoes"]), 1)
         self.assertTrue(ev_delib["opcoes"][0]["recomendada"])
 
-        # Resolve cancelando pela mesma rota /api/ops/prompt
         st_c, res_c = cli.request("POST", "/api/ops/prompt", body={"texto": "cancelar"})
         self.assertEqual(st_c, 202)
         ev_fin = sse.aguardar_evento(
@@ -679,7 +787,7 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
 
     def test_aborto_cooperativo_llm_lento_sem_cb_poisoning_e_concorrencia_pos_abort(self) -> None:
         """
-        [× ABORT] interrompe inferência NDJSON lenta sem abrir Circuit Breaker, audita WEB_OPERADOR_ABORT
+        [× ABORT] interrompe inferência lenta sem abrir Circuit Breaker, audita WEB_OPERADOR_ABORT
         e garante que POST /api/ops/prompt imediato jamais herda flag de aborto residual.
         """
         _, ollama_srv, web_srv, bridge, cli = self._criar_ambiente_vivo(habilitar_warmup=False)
@@ -689,57 +797,48 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
             estado_llm["chamadas"] += 1
             if estado_llm["chamadas"] == 1:
                 ollama_srv.req_recebida_evt.set()
-                # Envia cabeçalhos HTTP 200 + 1 chunk NDJSON e segura conexão aberta até aborto ou timeout
                 handler.send_response(200)
-                handler.send_header("Content-Type", "application/x-ndjson")
+                handler.send_header("Content-Type", "application/json")
                 handler.send_header("Connection", "close")
                 handler.end_headers()
                 try:
-                    c1 = (
-                        json.dumps({"model": ollama_srv.modelo, "message": {"role": "assistant", "content": "{"}, "done": False})
-                        + "\n"
-                    ).encode("utf-8")
-                    handler.wfile.write(c1)
+                    handler.wfile.write(b"{")
                     handler.wfile.flush()
                     ollama_srv.liberar_stream_evt.wait(timeout=12.0)
                 except OSError:
                     return
                 return
 
-            # 2ª chamada após o aborto: responde normalmente em NDJSON
-            ok_txt = "Resposta limpa apos recuperacao de aborto cooperativo."
-            if payload.get("stream"):
-                _enviar_ndjson_stream(handler, ollama_srv.modelo, ok_txt)
-            else:
-                handler.send_response(200)
-                raw = json.dumps(
-                    {
-                        "model": ollama_srv.modelo,
-                        "message": {"role": "assistant", "content": ok_txt},
-                        "done": True,
-                        "eval_count": 10,
-                        "eval_duration": 100_000_000,
-                    }
-                ).encode("utf-8")
-                handler.send_header("Content-Type", "application/json")
-                handler.send_header("Content-Length", str(len(raw)))
-                handler.send_header("Connection", "close")
-                handler.end_headers()
-                handler.wfile.write(raw)
+            conteudo = _resposta_padrao_hmas_por_schema(payload, porta_alvo=ollama_srv.porta_alvo, escalar=True)
+            raw = json.dumps(
+                {
+                    "model": ollama_srv.modelo,
+                    "message": {"role": "assistant", "content": conteudo},
+                    "done": True,
+                    "eval_count": 18,
+                    "eval_duration": 100_000_000,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(raw)
 
         ollama_srv.responder_fn = _responder_lento_depois_rapido
 
         sse = _ColetorSSE("127.0.0.1", web_srv.porta_ativa, cli.cookie)
         self.addCleanup(sse.fechar)
 
-        # Dispara consulta natural que entra no stream lento do Ollama
         st1, r1 = cli.request(
             "POST",
             "/api/ops/prompt",
-            body={"texto": "Explique a diferenca entre TCP e UDP?"},
+            body={"texto": "analise superficie desconhecida em 127.0.0.1:8080"},
         )
         self.assertEqual(st1, 202)
-        self.assertTrue(ollama_srv.req_recebida_evt.wait(timeout=4.0), "Stream lento não chegou ao servidor loopback.")
+        self.assertTrue(ollama_srv.req_recebida_evt.wait(timeout=4.0), "Chamada lenta não chegou ao servidor loopback.")
 
         t0_ab = time.monotonic()
         st_ab, res_ab = cli.request("POST", "/api/ops/abort", body={"motivo": "TESTE_ABORT_STREAM"})
@@ -748,20 +847,12 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertLess(dur_ab, 2.5, f"Aborto demorou demais: {dur_ab:.2f}s")
         self.assertTrue(res_ab["auditado"])
 
-        # Prompt imediato pós-aborto (0ms de espera): jamais pode retornar ABORTADO_OPERADOR!
-        st2, r2 = cli.request(
-            "POST",
-            "/api/ops/prompt",
-            body={"texto": "Explique o que e DNS?"},
-        )
+        # Prompt imediato pós-aborto jamais retorna ABORTADO_OPERADOR
+        st2, r2 = cli.request("POST", "/api/ops/prompt", body={"texto": "/status"})
         if st2 == 409:
             self.assertEqual(r2.get("codigo"), "ABORT_IN_PROGRESS")
             time.sleep(0.3)
-            st2, r2 = cli.request(
-                "POST",
-                "/api/ops/prompt",
-                body={"texto": "Explique o que e DNS?"},
-            )
+            st2, r2 = cli.request("POST", "/api/ops/prompt", body={"texto": "/status"})
         self.assertEqual(st2, 202, f"Prompt pós-aborto deveria ser aceito: st={st2} body={r2}")
 
         ev_abort = sse.aguardar_evento("ops_abort", timeout_s=5.0)
@@ -785,15 +876,13 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         assert ev_fin_ok is not None
         self.assertNotEqual(ev_fin_ok["modo_motor"], "ABORTADO_OPERADOR")
         self.assertFalse(ev_fin_ok["abortado"])
-        self.assertIn("recuperacao de aborto", ev_fin_ok["resumo_texto"])
+        self.assertIn("[HMAS-STATUS]", ev_fin_ok["resumo_texto"])
 
-        # Circuit Breaker do OllamaAdapter deve permanecer FECHADO com 0 falhas!
-        cb = bridge._mother.llm_adapter.obter_estado_circuit_breaker()
+        cb = bridge._mother.ollama_adapter.obter_estado_circuit_breaker()
         self.assertEqual(cb.estado, EstadoCircuitBreaker.FECHADO)
         self.assertEqual(cb.falhas_consecutivas, 0)
         self.assertEqual(cb.total_aberturas, 0)
 
-        # Auditoria WEB_OPERADOR_ABORT gravada em policy_audit_log
         conn = sqlite3.connect(web_srv.db_path)
         try:
             row = conn.execute(
@@ -807,7 +896,7 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
 
     def test_aborto_cooperativo_subprocesso_ativo_no_harness_e_conflito_409_durante_desarme(self) -> None:
         """[× ABORT] encerra subprocesso ativo no TerminalToolHarness e limpa _abortando para próxima execução."""
-        _, _, web_srv, bridge, cli = self._criar_ambiente_vivo(habilitar_warmup=False)
+        _, _, _, bridge, cli = self._criar_ambiente_vivo(habilitar_warmup=False)
         harness = bridge._mother.terminal_harness
         self.assertIsNotNone(harness)
 
@@ -827,7 +916,6 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         t_sub.start()
         self.assertTrue(iniciou_evt.wait(timeout=2.0))
 
-        # Aguarda o processo realmente subir no grupo de processos do harness
         deadline_pg = time.monotonic() + 3.0
         while time.monotonic() < deadline_pg:
             with harness._exec_lock:
@@ -847,7 +935,6 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertEqual(len(resultado_sub), 1)
         self.assertFalse(harness._abortando.is_set(), "Flag _abortando do harness não foi limpa após desarme!")
 
-        # Próxima execução real no harness deve funcionar com rc=0
         res_ok = harness.executar_comando(
             [sys.executable, "-c", "print('POS_ABORT_HARNESS_OK')"],
             alvo_recurso="local",
@@ -856,18 +943,17 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertEqual(res_ok.returncode, 0)
         self.assertIn("POS_ABORT_HARNESS_OK", res_ok.stdout)
 
-        # Valida proteção 409 ABORT_IN_PROGRESS quando desarme está explicitamente ativo sob concorrência
         with bridge._ops_lock:
             bridge._aborto_em_desarme = True
             bridge._aborto_desarmado_evt.clear()
-            bridge._worker._processando.set()
+            bridge._processando = True
         try:
             st_409, b_409 = cli.request("POST", "/api/ops/prompt", body={"texto": "/status"})
             self.assertEqual(st_409, 409)
             self.assertEqual(b_409.get("codigo"), "ABORT_IN_PROGRESS")
         finally:
-            bridge._worker._processando.clear()
             with bridge._ops_lock:
+                bridge._processando = False
                 bridge._concluir_desarme_aborto_locked()
 
         st_ok, b_ok = cli.request("POST", "/api/ops/prompt", body={"texto": "/status"})
@@ -907,17 +993,9 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
 
     def test_aborto_turno_ativo_mais_turno_enfileirado_e_returncode_none(self) -> None:
         """
-        Regressão de bancada:
-        1) ResultadoExecucaoTerminal com returncode=None (SIGKILL/TIMEOUT_OR_STALL) serializa sem TypeError;
+        1) ResultadoExecucaoTerminal com returncode=None serializa sem TypeError;
         2) [× ABORT] com Turno A em execução e Turno B na fila emite react_final(abortado=True) para AMBOS via SSE.
         """
-        from Core.terminal_harness import (
-            CausaErroTerminal,
-            ClassificacaoCausaEpigenetica,
-            ResultadoExecucaoTerminal,
-        )
-        from Core.web_ops_bridge import _serializar_resultado_execucao
-
         res_none_rc = ResultadoExecucaoTerminal(
             comando=("nmap", "-sV", "127.0.0.1"),
             binario="nmap",
@@ -945,41 +1023,43 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
             if estado["calls"] == 1:
                 ollama_srv.req_recebida_evt.set()
                 handler.send_response(200)
-                handler.send_header("Content-Type", "application/x-ndjson")
+                handler.send_header("Content-Type", "application/json")
                 handler.send_header("Connection", "close")
                 handler.end_headers()
                 try:
-                    c1 = (
-                        json.dumps({"model": ollama_srv.modelo, "message": {"role": "assistant", "content": "x"}, "done": False})
-                        + "\n"
-                    ).encode("utf-8")
-                    handler.wfile.write(c1)
+                    handler.wfile.write(b"{")
                     handler.wfile.flush()
                     ollama_srv.liberar_stream_evt.wait(timeout=12.0)
                 except OSError:
                     return
                 return
-            _enviar_ndjson_stream(handler, ollama_srv.modelo, "OK apos fila abortada.")
+            conteudo = _resposta_padrao_hmas_por_schema(payload, porta_alvo=ollama_srv.porta_alvo, escalar=True)
+            raw = json.dumps(
+                {"model": ollama_srv.modelo, "message": {"role": "assistant", "content": conteudo}, "done": True}
+            ).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(raw)
 
         ollama_srv.responder_fn = _responder_bloqueando
 
         sse = _ColetorSSE("127.0.0.1", web_srv.porta_ativa, cli.cookie)
         self.addCleanup(sse.fechar)
 
-        # Turno A entra em stream lento
-        st_a, r_a = cli.request("POST", "/api/ops/prompt", body={"texto": "Explique o handshake TLS 1.3?"})
+        st_a, r_a = cli.request("POST", "/api/ops/prompt", body={"texto": "investigar handshake TLS em 127.0.0.1:8080"})
         self.assertEqual(st_a, 202)
         self.assertTrue(ollama_srv.req_recebida_evt.wait(timeout=4.0))
 
-        # Turno B fica enfileirado enquanto Turno A executa
-        st_b, r_b = cli.request("POST", "/api/ops/prompt", body={"texto": "Explique DNSSEC?"})
+        st_b, r_b = cli.request("POST", "/api/ops/prompt", body={"texto": "investigar DNSSEC em 127.0.0.1:8080"})
         self.assertEqual(st_b, 202)
 
         st_ab, res_ab = cli.request("POST", "/api/ops/abort", body={"motivo": "ABORT_ATIVO_E_FILA"})
         self.assertEqual(st_ab, 200, f"res_ab={res_ab}")
         self.assertEqual(int(res_ab.get("descartados_fila", 0)), 1)
 
-        # Ambos Turno A e Turno B devem receber react_final(abortado=True) no SSE
         ev_fin_b = sse.aguardar_evento(
             "react_final",
             predicado=lambda d: d.get("turno_id") == r_b["turno_id"],
@@ -1000,7 +1080,6 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertTrue(ev_fin_a["abortado"])
         self.assertEqual(ev_fin_a["modo_motor"], "ABORTADO_OPERADOR")
 
-        # Turno C imediato (/status) funciona limpo
         st_c, r_c = cli.request("POST", "/api/ops/prompt", body={"texto": "/status"})
         if st_c == 409:
             self.assertEqual(r_c.get("codigo"), "ABORT_IN_PROGRESS")
@@ -1015,10 +1094,10 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertIsNotNone(ev_fin_c)
         assert ev_fin_c is not None
         self.assertFalse(ev_fin_c["abortado"])
-        self.assertIn("[STATUS]", ev_fin_c["resumo_texto"])
+        self.assertIn("[HMAS-STATUS]", ev_fin_c["resumo_texto"])
 
-    def test_invariantes_adr029_zero_innerhtml_csp_e_tui_congelada(self) -> None:
-        """Zero innerHTML em todos os JS (incl. tab_ops.js), zero inline style/script e TUI 0 linhas."""
+    def test_invariantes_adr029_zero_innerhtml_csp_e_tui_aposentada(self) -> None:
+        """Zero innerHTML em todos os JS (incl. tab_ops.js), zero inline style/script e TUI aposentada."""
         assets_dir = RAIZ_PROJETO / "Core" / "web_assets"
         self.assertTrue((assets_dir / "tab_ops.js").is_file())
 
@@ -1046,30 +1125,28 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertIn("mini-term-form", html_txt)
         self.assertIn("mini-term-drawer", html_txt)
 
-        # Invariante ADR-051: Core/tui_colonia.py aposentada em favor do Command Center Web
         self.assertFalse((RAIZ_PROJETO / "Core" / "tui_colonia.py").exists())
+        self.assertFalse((RAIZ_PROJETO / "Core" / "console_soberano.py").exists())
 
-    def test_hidratacao_superficie_viva_pre_testes_reais_e_preservacao_thought(self) -> None:
-        """Valida hidratação real da LIVE ATTACK SURFACE (ativo + RO), ResultadoPreTestes e THOUGHT."""
-        # 1) Serialização real de ResultadoPreTestes (nunca mascara falhas T2/T3)
-        pre_falho = ResultadoPreTestes(
-            t1_policy_ok=True,
-            t1_motivo="OK",
-            t1_decisao=None,
-            t2_binario_ok=False,
-            t2_cadastrado_registry=False,
-            t2_anti_injection_ok=True,
-            t2_motivo="binário ausente",
-            t3_colonia_saudavel=True,
-            t3_cb_aberto=True,
-            t3_motivo="circuit breaker aberto",
-            t4_confianca_sprt=0.62,
-            t4_divergencia_js=0.41,
-            t4_paranoia=0.55,
-            t4_hac_ativo=True,
-            t4_motivo="HAC ativo",
-            ambiguidade_alvo=False,
-        )
+    def test_hidratacao_superficie_viva_pre_testes_reais_e_endpoint_hmas_status(self) -> None:
+        """Valida hidratação real da LIVE ATTACK SURFACE (ativo + RO), pre_testes e GET /api/hmas/status."""
+        pre_falho = {
+            "t1_policy_ok": True,
+            "t1_motivo": "OK",
+            "t2_binario_ok": False,
+            "t2_cadastrado_registry": False,
+            "t2_anti_injection_ok": True,
+            "t2_motivo": "binário ausente",
+            "t3_colonia_saudavel": True,
+            "t3_cb_aberto": True,
+            "t3_motivo": "circuit breaker aberto",
+            "t4_confianca_sprt": 0.62,
+            "t4_divergencia_js": 0.41,
+            "t4_paranoia": 0.55,
+            "t4_hac_ativo": True,
+            "t4_motivo": "HAC ativo",
+            "ambiguidade_alvo": False,
+        }
         pre_ser = _serializar_pre_testes(pre_falho)
         self.assertIsNotNone(pre_ser)
         assert pre_ser is not None
@@ -1079,7 +1156,6 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertTrue(pre_ser["t3_cb_aberto"])
         self.assertTrue(pre_ser["t4_hac_ativo"])
 
-        # 2) Hidratação real de dossiê em banco WAL (modo ativo + modo --somente-leitura)
         td = tempfile.TemporaryDirectory(prefix="hm_adr029_surf_")
         self.addCleanup(td.cleanup)
         base_dir = Path(td.name)
@@ -1087,7 +1163,6 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         logs_dir = base_dir / "logs"
         ids_seed = _popular_banco_real_teste(db_surf)
 
-        # Modo --somente-leitura
         srv_ro = criar_servidor_command_center(
             host="127.0.0.1",
             port=0,
@@ -1101,6 +1176,7 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.addCleanup(lambda: (srv_ro.encerrar(), t_ro.join(timeout=2.5)))
         cli_ro = _ClienteHTTP(srv_ro.url_base)
         cli_ro.autenticar(srv_ro.boot_token)
+
         st_ro, data_ro = cli_ro.request("GET", "/api/ops/state")
         self.assertEqual(st_ro, 200)
         sup_ro = data_ro["superficie_viva"]
@@ -1111,46 +1187,15 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertGreater(sup_ro["cves"], 0)
         self.assertGreaterEqual(sup_ro["alertas_403"], 1)
 
-        # Modo ativo (BridgeOperacionalWeb) + preservação de justificativa no card THOUGHT
-        ollama = ServidorOllamaLoopbackTeste()
-        self.addCleanup(ollama.fechar)
-        mother = MotherMind(
-            db_path=db_surf,
-            silencioso=True,
-            config_llm=ConfiguracaoLLM(
-                modo="ollama",
-                endpoint_url=ollama.url,
-                modelo="mothermind:latest",
-                timeout_segundos=10.0,
-                exigir_disponibilidade=True,
-                validar_tags_boot=True,
-            ),
-        )
-        srv_at = criar_servidor_command_center(
-            host="127.0.0.1",
-            port=0,
-            porta_explicita=True,
-            db_path=db_surf,
-            modo_somente_leitura=False,
-            logs_dir=logs_dir,
-        )
-        bridge = BridgeOperacionalWeb(
-            mother=mother,
-            sse=srv_at.sse,
-            db_path=db_surf,
-            logs_dir=logs_dir,
-            possui_mother=True,
-            habilitar_warmup=False,
-            descobrir_tools_no_boot=False,
-        )
-        srv_at.bridge_ops = bridge
-        bridge.iniciar()
-        t_at = threading.Thread(target=srv_at.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        t_at.start()
-        self.addCleanup(lambda: (srv_at.encerrar(), t_at.join(timeout=2.5)))
+        st_hm_ro, hm_ro = cli_ro.request("GET", "/api/hmas/status")
+        self.assertEqual(st_hm_ro, 200)
+        self.assertEqual(hm_ro.get("modo_leitura"), "ro")
+        self.assertIn("contagens_coala", hm_ro)
 
-        cli_at = _ClienteHTTP(srv_at.url_base)
-        cli_at.autenticar(srv_at.boot_token)
+        _, _, _, _, cli_at = self._criar_ambiente_vivo(
+            habilitar_warmup=False,
+            db_existente=db_surf,
+        )
         st_at, data_at = cli_at.request("GET", "/api/ops/state")
         self.assertEqual(st_at, 200)
         sup_at = data_at["superficie_viva"]
@@ -1161,74 +1206,10 @@ class TestADR029WebOpsAoVivo(unittest.TestCase):
         self.assertGreater(sup_at["cves"], 0)
         self.assertGreaterEqual(sup_at["alertas_403"], 1)
 
-        # Heartbeat streaming no MESMO passo preserva justificativa; em NOVO passo nunca herda do passo anterior
-        with bridge._ops_lock:
-            bridge._turno_atual_id = 77
-            resp_thought = RespostaSoberana(
-                rota=TipoRotaInteracao.ACAO_ATIVA,
-                executado_autonomamente=True,
-                requer_escolha_operador=False,
-                modo_motor="LLM_LOCAL_OLLAMA",
-                resumo_texto="[PASSO 1/4] Planejado nmap -> 127.0.0.13",
-                linhas_detalhe=(),
-                eh_parcial=True,
-                metadados_react={
-                    "fase": "THOUGHT",
-                    "passo": 1,
-                    "k_max": 4,
-                    "tatica_yuki": "recon_portas_inicial (T1046)",
-                    "justificativa": "Mapear portas TCP abertas em 127.0.0.13 antes de enumerar banners.",
-                },
-            )
-            bridge._traduzir_e_publicar_resposta_locked(resp_thought)
-            resp_hb_mesmo = RespostaSoberana(
-                rota=TipoRotaInteracao.ACAO_ATIVA,
-                executado_autonomamente=True,
-                requer_escolha_operador=False,
-                modo_motor="LLM_LOCAL_OLLAMA",
-                resumo_texto="[MOTHER] raciocinando (48t · 3.1s)...",
-                linhas_detalhe=(),
-                eh_parcial=True,
-                metadados_react={
-                    "fase": "THOUGHT",
-                    "passo": 1,
-                    "k_max": 4,
-                    "tokens_stream": 48,
-                    "elapsed_s": 3.1,
-                },
-            )
-            bridge._traduzir_e_publicar_resposta_locked(resp_hb_mesmo)
-            th_card_p1 = dict(bridge._cards_react["thought"] or {})
-
-            resp_hb_p2 = RespostaSoberana(
-                rota=TipoRotaInteracao.ACAO_ATIVA,
-                executado_autonomamente=True,
-                requer_escolha_operador=False,
-                modo_motor="LLM_LOCAL_OLLAMA",
-                resumo_texto="[MOTHER] raciocinando passo 2 (24t · 1.2s)...",
-                linhas_detalhe=(),
-                eh_parcial=True,
-                metadados_react={
-                    "fase": "THOUGHT",
-                    "passo": 2,
-                    "k_max": 4,
-                    "tokens_stream": 24,
-                    "elapsed_s": 1.2,
-                },
-            )
-            bridge._traduzir_e_publicar_resposta_locked(resp_hb_p2)
-            th_card_p2 = dict(bridge._cards_react["thought"] or {})
-            bridge._turno_atual_id = None
-
-        self.assertEqual(
-            th_card_p1["justificativa"],
-            "Mapear portas TCP abertas em 127.0.0.13 antes de enumerar banners.",
-        )
-        self.assertEqual(th_card_p1["tatica_yuki"], "recon_portas_inicial (T1046)")
-        self.assertEqual(th_card_p1["tokens_stream"], 48)
-        self.assertEqual(th_card_p2["passo"], 2)
-        self.assertEqual(th_card_p2["justificativa"], "")
-        self.assertEqual(th_card_p2["tokens_stream"], 24)
+        st_hm_at, hm_at = cli_at.request("GET", "/api/hmas/status")
+        self.assertEqual(st_hm_at, 200)
+        self.assertEqual(hm_at.get("modo_leitura"), "ro")
+        self.assertIn("vigilia", hm_at)
 
 
 if __name__ == "__main__":

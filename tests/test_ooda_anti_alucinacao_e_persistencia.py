@@ -33,7 +33,6 @@ import threading
 import unittest
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.despachante_spores_missao import (
     DespachanteSporesMissao,
     MOTIVO_PARADA_ESCALACAO_ENVELOPE,
@@ -199,13 +198,8 @@ class TestOODAAntiAlucinacaoEPersistencia(unittest.TestCase):
         ):
             self.assertIn(placeholder, _SYSTEM_PROMPT_CICLO_OODA)
 
-        # 2) Os dois system prompts congelados mantêm SHA-256 exato
-        p_react = ProcessadorSoberanoMotherMind._construir_system_prompt_react(None)
-        self.assertEqual(len(p_react), 1666)
-        self.assertEqual(
-            hashlib.sha256(p_react.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
-        )
+        # 2) O system prompt congelado de síntese mantém SHA-256 exato (console_soberano aposentado na Onda 4)
+        self.assertFalse((Path(__file__).resolve().parent.parent / "Core" / "console_soberano.py").exists())
         p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
         self.assertEqual(len(p_sint), 1709)
         self.assertEqual(

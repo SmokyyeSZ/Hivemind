@@ -754,6 +754,71 @@ class ConsolidadorMissao:
         return registrados
 
     @staticmethod
+    def _projetar_prova_host_dossie(prova: ProvaMissaoConsolidada) -> Dict[str, Any]:
+        """Preserva campos nativos da missão e projeta chaves canônicas de `ProvaHostVerificada`."""
+        base = prova.to_dict()
+        sev = str(prova.severidade or "ALTA").strip().upper()
+        base.update(
+            {
+                "sonda_id": str(prova.endpoint_ou_sonda or ""),
+                "categoria_lpe": str(prova.categoria or ""),
+                "categoria_evidencia": (
+                    "IMPACTO_CONFIRMADO" if sev in ("CRITICA", "ALTA") else "POSTURA_VERIFICADA"
+                ),
+                "vetor": str(prova.endpoint_ou_sonda or ""),
+                "sha256_evidencia": str(prova.evidencia_sha256 or ""),
+                "amostra_evidencia": str(prova.amostra_redigida or ""),
+                "modo_execucao": "MISSAO_SPORES",
+            }
+        )
+        return base
+
+    @staticmethod
+    def _projetar_prova_web_dossie(prova: ProvaMissaoConsolidada) -> Dict[str, Any]:
+        """Preserva campos nativos da missão e projeta chaves canônicas de `ProvaValidacaoVerificada`."""
+        base = prova.to_dict()
+        m_http = re.search(r"\bHTTP\s+(\d{3})\b", str(prova.amostra_redigida or ""), re.IGNORECASE)
+        status_http = int(m_http.group(1)) if m_http else 0
+        base.update(
+            {
+                "categoria_no": "POC_VALIDADA",
+                "vetor": str(prova.categoria or ""),
+                "endpoint": str(prova.endpoint_ou_sonda or "/"),
+                "canary_redigido": str(prova.amostra_redigida or ""),
+                "status_http": status_http,
+            }
+        )
+        return base
+
+    @staticmethod
+    def _extrair_contagens_sondas_despacho(
+        despacho: ResultadoDespachoMissao,
+        qtd_provas_host: int,
+        qtd_provas_web: int,
+    ) -> Tuple[int, int, int]:
+        """Retorna `(sondas_host_executadas, sondas_host_bloqueadas, sondas_web_executadas)`."""
+        sondas_host = 0
+        sondas_host_blq = 0
+        sondas_web = 0
+        for res_t in despacho.resultados_tarefas:
+            resumo_t = str(getattr(res_t, "resumo_redigido", "") or "")
+            m_s = re.search(r"\bsondas_executadas\s*=\s*(\d+)\b", resumo_t)
+            qtd_s = int(m_s.group(1)) if m_s else 0
+            casta_t = str(getattr(res_t, "casta_spore", "") or "")
+            if casta_t == "SPORE_HOST_LPE":
+                sondas_host += qtd_s
+                if getattr(res_t, "status_execucao", "") == "BLOQUEADA_POLITICA":
+                    sondas_host_blq += 1
+            elif casta_t == "SPORE_WEB_VALIDACAO":
+                sondas_web += qtd_s
+
+        if sondas_host == 0 and qtd_provas_host > 0:
+            sondas_host = int(qtd_provas_host)
+        if sondas_web == 0 and qtd_provas_web > 0:
+            sondas_web = int(qtd_provas_web)
+        return sondas_host, sondas_host_blq, sondas_web
+
+    @staticmethod
     def _persistir_dossie_15_colunas(
         fsm: MotorMissaoFSM,
         despacho: ResultadoDespachoMissao,
@@ -776,8 +841,31 @@ class ConsolidadorMissao:
             alvo_principal = f"{t0.alvo_recurso}:{t0.porta}" if t0.porta is not None else t0.alvo_recurso
         alvo_principal = redigir_evidencia_host_opsec(alvo_principal or fsm.missao_id, limite=180, colapsar_linhas=True)
 
-        provas_web = [p.to_dict() for p in despacho.provas_confirmadas if p.origem == "WEB"]
-        provas_host = [p.to_dict() for p in despacho.provas_confirmadas if p.origem == "HOST"]
+        provas_web = [
+            ConsolidadorMissao._projetar_prova_web_dossie(p)
+            for p in despacho.provas_confirmadas
+            if p.origem == "WEB"
+        ]
+        provas_host = [
+            ConsolidadorMissao._projetar_prova_host_dossie(p)
+            for p in despacho.provas_confirmadas
+            if p.origem == "HOST"
+        ]
+        sondas_host_exec, sondas_host_blq, sondas_web_exec = (
+            ConsolidadorMissao._extrair_contagens_sondas_despacho(
+                despacho, len(provas_host), len(provas_web)
+            )
+        )
+        sondas_aprov_nomes: List[str] = []
+        for ph_item in provas_host:
+            nm_s = str(ph_item.get("sonda_id") or ph_item.get("endpoint_ou_sonda") or "").strip()
+            if nm_s and nm_s not in sondas_aprov_nomes:
+                sondas_aprov_nomes.append(nm_s)
+        for pw_item in provas_web:
+            nm_w = str(pw_item.get("vetor") or pw_item.get("endpoint_ou_sonda") or "").strip()
+            if nm_w and nm_w not in sondas_aprov_nomes:
+                sondas_aprov_nomes.append(nm_w)
+
         trace_dicts = [
             t.to_dict() if isinstance(t, OODATraceEntry) else dict(t)
             for t in (getattr(despacho, "trace_ooda", ()) or ())
@@ -787,6 +875,12 @@ class ConsolidadorMissao:
             "missao_id": fsm.missao_id,
             "estrategia_sha256_aprovado": despacho.estrategia_sha256_aprovado,
             "validacoes_ofensivas": provas_web,
+            "telemetria_declarativa": {
+                "sondas_executadas": int(sondas_host_exec + sondas_web_exec),
+                "sondas_host_executadas": int(sondas_host_exec),
+                "sondas_web_executadas": int(sondas_web_exec),
+                "sondas_aprovadas": sondas_aprov_nomes,
+            },
             "bloqueios_politica": list(despacho.bloqueios_politica),
             "falhas_conexao": list(despacho.falhas_conexao),
             "ciclos_ooda_executados": int(getattr(despacho, "ciclos_ooda_executados", 0) or 0),
@@ -806,6 +900,14 @@ class ConsolidadorMissao:
         }
         postura_obj = {
             "provas_host_declarativas": provas_host,
+            "resumo_host_declarativo": {
+                "sondas_executadas": int(sondas_host_exec),
+                "total_provas_verificadas": len(provas_host),
+                "sondas_bloqueadas_politica": int(sondas_host_blq),
+                "sondas_aprovadas": [
+                    str(p.get("sonda_id") or p.get("endpoint_ou_sonda") or "") for p in provas_host
+                ],
+            },
             "snapshot_quadro": despacho.snapshot_quadro,
         }
         superficie_obj = [

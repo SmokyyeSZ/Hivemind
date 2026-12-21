@@ -6,10 +6,8 @@ Valida, sobre servidor HTTP real em loopback (`ThreadingHTTPServer` em `127.0.0.
 1. `ValidadorControlado()` / `ValidadorControlado(policy_engine=None)` bloqueia `consultar_rota`
    e `executar_verificacao` (inclusive fluxo Lab N5 com canary e fluxo declarativo) com
    `MOTIVO_POLICY_ENGINE_AUSENTE` e ZERO requisições HTTP recebidas pelo servidor;
-2. `analisar_superficie_web_alvo(..., policy_engine=None)`, `calibrar_baseline_soft404(..., policy_engine=None)`,
-   `ProcessadorSoberanoMotherMind._calibrar_ffuf_soft404_pre_exec(..., policy_engine=None)` e
-   `DespachanteCirurgico(policy_engine=None)._executar_inspecao_web_js(...)` bloqueiam com
-   `MOTIVO_POLICY_ENGINE_AUSENTE` e ZERO requisições HTTP;
+2. `analisar_superficie_web_alvo(..., policy_engine=None)` e `calibrar_baseline_soft404(..., policy_engine=None)`
+   bloqueiam com `MOTIVO_POLICY_ENGINE_AUSENTE` e ZERO requisições HTTP;
 3. Edge cases: ausência de flags públicas de bypass (`inspect.signature`), falha real do PDP
    SQLite (`ProgrammingError`), objeto sem `.avaliar`, mutação em runtime (`val.policy_engine = None`)
    e porta booleana (`True`/`False`) — todos fail-closed com ZERO requisições HTTP;
@@ -43,8 +41,6 @@ from Core.analise_web_superficie import (
     calibrar_baseline_soft404,
     normalizar_alvo_web,
 )
-from Core.console_soberano import ProcessadorSoberanoMotherMind
-from Core.despachante_cirurgico import ClassificacaoIntencaoCirurgica, DespachanteCirurgico
 from Core.policy_engine import (
     MOTIVO_ERRO_AVALIACAO_POLITICA,
     MOTIVO_POLICY_ENGINE_AUSENTE,
@@ -293,31 +289,6 @@ class TestADR040SuperficieEValidadorFailClosed(unittest.TestCase):
             # 2) calibrar_baseline_soft404 sem PolicyEngine -> ativo=False e 0 HTTP
             base_blq = calibrar_baseline_soft404("127.0.0.1", srv.porta, usar_tls=False, timeout_s=2.0)
             self.assertFalse(base_blq.ativo)
-
-            # 3) _calibrar_ffuf_soft404_pre_exec sem PolicyEngine -> não envia sondas e não injeta -fs
-            argv_ffuf = ("ffuf", "-u", f"http://127.0.0.1:{srv.porta}/FUZZ", "-w", "wl.txt")
-            argv_out, tam_out, nota_out = ProcessadorSoberanoMotherMind._calibrar_ffuf_soft404_pre_exec(argv_ffuf)
-            self.assertEqual(argv_out, argv_ffuf)
-            self.assertIsNone(tam_out)
-            self.assertEqual(nota_out, "")
-
-            # 4) DespachanteCirurgico(policy_engine=None)._executar_inspecao_web_js -> bloqueado com 0 HTTP
-            with tempfile.TemporaryDirectory() as tmpdir:
-                desp = DespachanteCirurgico(
-                    db_path=os.path.join(tmpdir, "inexistente.db"),
-                    policy_engine=None,
-                )
-                classif = ClassificacaoIntencaoCirurgica(
-                    intencao="INSPECIONAR_WEB_JS",
-                    alvo=f"127.0.0.1:{srv.porta}",
-                    porta=srv.porta,
-                    filtro="auth",
-                    confianca=0.95,
-                )
-                res_desp = desp._executar_inspecao_web_js(classif, f"baixe o JS de 127.0.0.1:{srv.porta}")
-                self.assertTrue(res_desp.bloqueado_politica)
-                self.assertFalse(res_desp.sucesso)
-                self.assertEqual(res_desp.dados.get("motivo"), MOTIVO_POLICY_ENGINE_AUSENTE)
 
             self.assertEqual(
                 srv.total_requisicoes(),

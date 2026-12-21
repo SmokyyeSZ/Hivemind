@@ -24,6 +24,10 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, 
 
 try:
     from Core.analisador_servidor import (
+        DossieServidorAlvo,
+        EndpointExterno,
+        PosturaInternaSnapshot,
+        ResultadoCorrelacao,
         exportar_dossie_obsidian_md,
         formatar_dossie_obsidian_md,
         resolver_diretorio_vault_hivemind,
@@ -74,15 +78,19 @@ try:
         expandir_camada_saida_compat,
     )
     from Core.policy_engine import PolicyEngine, _DEFAULTS_CONFIG_COLONIA
+    from Core.sentinela_vigilia import ler_estado_vigilia_readonly
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
     from Core.treinador_labs_ml import (
         NOTA_MINIMA_GRADUACAO,
         RODADAS_CONSECUTIVAS_GRADUACAO,
         calibrar_murphy_em_loopback,
     )
-    from mother import MotherMind
 except ImportError:
     from analisador_servidor import (  # type: ignore
+        DossieServidorAlvo,
+        EndpointExterno,
+        PosturaInternaSnapshot,
+        ResultadoCorrelacao,
         exportar_dossie_obsidian_md,
         formatar_dossie_obsidian_md,
         resolver_diretorio_vault_hivemind,
@@ -133,13 +141,13 @@ except ImportError:
         expandir_camada_saida_compat,
     )
     from policy_engine import PolicyEngine, _DEFAULTS_CONFIG_COLONIA  # type: ignore
+    from sentinela_vigilia import ler_estado_vigilia_readonly  # type: ignore
     from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
     from treinador_labs_ml import (  # type: ignore
         NOTA_MINIMA_GRADUACAO,
         RODADAS_CONSECUTIVAS_GRADUACAO,
         calibrar_murphy_em_loopback,
     )
-    from mother import MotherMind  # type: ignore
 
 logger = logging.getLogger("Hivemind.WebApiDados")
 
@@ -966,7 +974,33 @@ def _ler_politicas_conn_ro(conn: sqlite3.Connection, tabs: Set[str]) -> Dict[str
     }
 
 
-def _carregar_dossie_row_ro(conn: sqlite3.Connection, ident: str) -> Optional[Any]:
+def _row_para_dossie_servidor(row: Tuple[Any, ...]) -> DossieServidorAlvo:
+    """Reconstrói `DossieServidorAlvo` (15 colunas canônicas) diretamente de uma linha SQLite."""
+    ext_raw = _json_loads_seguro(row[6], [])
+    post_raw = _json_loads_seguro(row[7], {})
+    corr_raw = _json_loads_seguro(row[8], {})
+    return DossieServidorAlvo(
+        id=int(row[0]),
+        alvo_canonico=str(row[1]),
+        modo_interno=str(row[2]),
+        host_ssh=str(row[3] or ""),
+        status_externo=str(row[4]),
+        status_interno=str(row[5]),
+        superficie_externa=tuple(
+            EndpointExterno.from_dict(e) for e in (ext_raw if isinstance(ext_raw, list) else [])
+        ),
+        postura_interna=PosturaInternaSnapshot.from_dict(post_raw if isinstance(post_raw, dict) else {}),
+        correlacao=ResultadoCorrelacao.from_dict(corr_raw if isinstance(corr_raw, dict) else {}),
+        sintese_llm=str(row[9] or ""),
+        modelo_llm=str(row[10] or ""),
+        risco_score=float(row[11] or 0.0),
+        paranoia_media=float(row[12] or 0.0),
+        passos_executados=int(row[13] or 0),
+        criado_em=str(row[14] or ""),
+    )
+
+
+def _carregar_dossie_row_ro(conn: sqlite3.Connection, ident: str) -> Optional[DossieServidorAlvo]:
     ident_s = str(ident or "").strip()
     row = None
     if ident_s.isdigit():
@@ -985,7 +1019,7 @@ def _carregar_dossie_row_ro(conn: sqlite3.Connection, ident: str) -> Optional[An
         ).fetchone()
     if row is None:
         return None
-    return MotherMind._row_para_dossie_servidor(row)
+    return _row_para_dossie_servidor(row)
 
 
 def _resumo_dossie_lista(dos: Any, total_cves: int = 0) -> Dict[str, Any]:
@@ -1102,11 +1136,13 @@ def obter_overview_ro(
 
         sessoes = listar_sessoes_operacionais(logs_dir)
 
+    hmas_st = obter_status_hmas_ro(db_path)
+
     return {
         "db_path": os.path.abspath(db_path),
         "db_integridade_ok": integridade_ok,
         "modo_somente_leitura": bool(modo_somente_leitura),
-        "escopo_adr": "ADR-028 (Abas 2-6 · Base Hardened)",
+        "escopo_adr": "HMAS Command Center (MotherMind Nível 0 · Conselho · Missões · Dossiês · Governança)",
         "total_dossies": total_dossies,
         "ultimo_dossie": {"id": ultimo_dossie_id, "alvo": ultimo_dossie_alvo},
         "triade": {
@@ -1125,6 +1161,13 @@ def obter_overview_ro(
             "total_cves": cve_st["total_cves"],
             "produtos": len(cve_st["produtos_cobertos"]),
             "correlacoes": cve_st["total_correlacoes_dossies"],
+        },
+        "hmas": {
+            "cortex_disponivel": hmas_st["cortex_disponivel"],
+            "contagens_coala": hmas_st["contagens_coala"],
+            "total_linhagens_genoma": hmas_st["total_linhagens_genoma"],
+            "total_sinais_estigmergia": len(hmas_st["sinais_estigmergia"]),
+            "vigilia_ativa": bool((hmas_st.get("vigilia") or {}).get("ativa", False)),
         },
         "llm_metricas_recentes": llm_metricas_recentes,
         "auditoria_recente": pol["auditoria_recente"][:12],
@@ -1159,7 +1202,7 @@ def listar_dossies_ro(
 
         itens: List[Dict[str, Any]] = []
         for r in rows:
-            dos = MotherMind._row_para_dossie_servidor(r)
+            dos = _row_para_dossie_servidor(r)
             if alvo_f and alvo_f not in str(dos.alvo_canonico or "").lower() and alvo_f != str(dos.id):
                 continue
             if modo_f and str(dos.modo_interno or "").upper() != modo_f:
@@ -1835,6 +1878,168 @@ def restaurar_checkpoint_triade(db_path: str, checkpoint_id: Optional[int] = Non
         gw.fechar()
 
 
+def obter_status_hmas_ro(
+    db_path: str,
+    *,
+    cortex_db_path: Optional[str | Path] = None,
+    vigilia_estado_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """
+    Lê estado vivo da arquitetura HMAS em modo estritamente `?mode=ro`:
+    - Camadas CoALA (`hivemind_cortex.db`: semântica, episódica, skills Voyager, biblioteca);
+    - Sinais ativos de Estigmergia ambiental (excluindo `meta_decisao`);
+    - Linhagens evolutivas de `genoma_linhagens` (Wilson LB e Wilson UB);
+    - Snapshot passivo da `SentinelaVigilia` (`Artefatos_Lab/vigilia_estado.json`).
+    """
+    if cortex_db_path is not None and str(cortex_db_path).strip():
+        cand_cortex = Path(os.path.abspath(os.path.expanduser(str(cortex_db_path))))
+    else:
+        base_dir = Path(os.path.abspath(os.path.expanduser(str(db_path)))).parent
+        cand_cortex = base_dir / "hivemind_cortex.db"
+        if not cand_cortex.is_file():
+            raiz_c = Path(__file__).resolve().parent.parent / "hivemind_cortex.db"
+            if raiz_c.is_file():
+                cand_cortex = raiz_c
+
+    contagens: Dict[str, int] = {
+        "memoria_semantica": 0,
+        "memoria_episodica": 0,
+        "memoria_skills_voyager": 0,
+        "estigmergia_sinais": 0,
+        "biblioteca_fontes": 0,
+        "biblioteca_chunks": 0,
+        "genoma_linhagens": 0,
+    }
+    skills_top: List[Dict[str, Any]] = []
+    sinais_ativos: List[Dict[str, Any]] = []
+    linhagens_top: List[Dict[str, Any]] = []
+    cortex_disponivel = False
+    journal_mode = ""
+
+    if cand_cortex.is_file():
+        conn_c: Optional[sqlite3.Connection] = None
+        try:
+            uri_c = cand_cortex.as_uri() + "?mode=ro"
+            conn_c = sqlite3.connect(uri_c, uri=True, timeout=5.0, isolation_level=None, check_same_thread=False)
+            cortex_disponivel = True
+            row_jm = conn_c.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(row_jm[0]).lower() if row_jm else ""
+            tabs_c = {
+                str(r[0])
+                for r in conn_c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            for tab_nm in list(contagens.keys()):
+                if tab_nm in tabs_c:
+                    cnt_r = conn_c.execute(f"SELECT COUNT(*) FROM {tab_nm}").fetchone()
+                    contagens[tab_nm] = int(cnt_r[0] or 0) if cnt_r else 0
+
+            if "memoria_skills_voyager" in tabs_c:
+                for r in conn_c.execute(
+                    """
+                    SELECT skill_id, nome, dominio, verificada_em_campo, usos, sucessos, wilson_lower_bound
+                    FROM memoria_skills_voyager
+                    ORDER BY verificada_em_campo DESC, wilson_lower_bound DESC, sucessos DESC
+                    LIMIT 8
+                    """
+                ).fetchall():
+                    skills_top.append(
+                        {
+                            "skill_id": str(r[0] or ""),
+                            "nome": str(r[1] or ""),
+                            "dominio": str(r[2] or ""),
+                            "verificada_em_campo": bool(r[3]),
+                            "usos": int(r[4] or 0),
+                            "sucessos": int(r[5] or 0),
+                            "wilson_lower_bound": round(float(r[6] or 0.0), 4),
+                        }
+                    )
+
+            if "estigmergia_sinais" in tabs_c:
+                for r in conn_c.execute(
+                    """
+                    SELECT escopo, categoria, chave, emissor, intensidade_base, criado_em
+                    FROM estigmergia_sinais
+                    WHERE categoria != 'meta_decisao'
+                    ORDER BY id DESC
+                    LIMIT 12
+                    """
+                ).fetchall():
+                    sinais_ativos.append(
+                        {
+                            "escopo": str(r[0] or ""),
+                            "categoria": str(r[1] or ""),
+                            "chave": str(r[2] or ""),
+                            "emissor": str(r[3] or ""),
+                            "intensidade_base": round(float(r[4] or 0.0), 3),
+                            "criado_em": str(r[5] or ""),
+                        }
+                    )
+
+            if "genoma_linhagens" in tabs_c:
+                cols_g = {
+                    str(r[1])
+                    for r in conn_c.execute("PRAGMA table_info(genoma_linhagens)").fetchall()
+                }
+                if {"linhagem_id", "nicho", "geracao", "usos_linhagem", "fitness_wilson"}.issubset(cols_g):
+                    for r in conn_c.execute(
+                        """
+                        SELECT linhagem_id, nicho, geracao, usos_linhagem, sucessos_epistemicos,
+                               fitness_wilson, perfil_opsec, genoma_json
+                        FROM genoma_linhagens
+                        ORDER BY fitness_wilson DESC, geracao DESC
+                        LIMIT 10
+                        """
+                    ).fetchall():
+                        g_obj = _json_loads_seguro(r[7], {})
+                        ferrs_g = g_obj.get("ferramentas_habilitadas", []) if isinstance(g_obj, dict) else []
+                        linhagens_top.append(
+                            {
+                                "linhagem_id": str(r[0] or ""),
+                                "nicho": str(r[1] or ""),
+                                "geracao": int(r[2] or 1),
+                                "usos_linhagem": int(r[3] or 0),
+                                "sucessos_epistemicos": int(r[4] or 0),
+                                "fitness_wilson": round(float(r[5] or 0.0), 4),
+                                "perfil_opsec": str(r[6] or "NORMAL"),
+                                "ferramentas_habilitadas": list(ferrs_g)[:8],
+                            }
+                        )
+        except sqlite3.Error as exc_c:
+            logger.debug("[WEB-HMAS] Leitura ?mode=ro de hivemind_cortex.db degradada: %s", exc_c)
+        finally:
+            if conn_c is not None:
+                conn_c.close()
+
+    vigilia_snap: Dict[str, Any] = {"ativa": False, "portas_escuta": [], "containers": []}
+    try:
+        vg = ler_estado_vigilia_readonly(estado_path=vigilia_estado_path)
+        if isinstance(vg, Mapping):
+            vigilia_snap = {
+                "ativa": bool(vg.get("disponivel", False)),
+                "atualizado_em": str(vg.get("atualizado_em") or ""),
+                "total_portas_escuta": len(vg.get("portas_escuta") or ()),
+                "total_containers": len(vg.get("containers") or ()),
+                "portas_escuta": list(vg.get("portas_escuta") or ())[:12],
+                "containers": list(vg.get("containers") or ())[:8],
+            }
+    except Exception as exc_vg:
+        logger.debug("[WEB-HMAS] Snapshot passivo da SentinelaVigilia indisponível: %s", exc_vg)
+
+    return {
+        "ok": True,
+        "modo_leitura": "ro",
+        "cortex_db_path": str(cand_cortex),
+        "cortex_disponivel": cortex_disponivel,
+        "journal_mode": journal_mode,
+        "contagens_coala": contagens,
+        "skills_voyager_top": skills_top,
+        "sinais_estigmergia": sinais_ativos,
+        "total_linhagens_genoma": contagens["genoma_linhagens"],
+        "linhagens_genoma_top": linhagens_top,
+        "vigilia": vigilia_snap,
+    }
+
+
 def executar_calibracao_murphy_loopback(
     db_path: str,
     *,
@@ -1874,10 +2079,12 @@ __all__ = [
     "obter_grafo_dossie_ro",
     "obter_overview_ro",
     "obter_politicas_ro",
+    "obter_status_hmas_ro",
     "obter_status_labs_ro",
     "obter_status_ml_detalhado_ro",
     "remover_regra_policy",
     "resolver_caminho_db_padrao",
     "restaurar_checkpoint_triade",
     "testar_banner_ro",
+    "_row_para_dossie_servidor",
 ]

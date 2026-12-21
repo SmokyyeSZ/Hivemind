@@ -54,6 +54,7 @@ try:
         obter_grafo_dossie_ro,
         obter_overview_ro,
         obter_politicas_ro,
+        obter_status_hmas_ro,
         obter_status_labs_ro,
         obter_status_ml_detalhado_ro,
         remover_regra_policy,
@@ -120,6 +121,7 @@ except ImportError:
         obter_grafo_dossie_ro,
         obter_overview_ro,
         obter_politicas_ro,
+        obter_status_hmas_ro,
         obter_status_labs_ro,
         obter_status_ml_detalhado_ro,
         remover_regra_policy,
@@ -776,12 +778,19 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                     modo_somente_leitura=self.server.modo_somente_leitura,
                     logs_dir=self.server.logs_dir,
                 )
-                dados["escopo_adr"] = "ADR-029 (Command Center Completo · Abas 1-6)"
+                dados["escopo_adr"] = "HMAS Command Center (MotherMind Nível 0 · Conselho · Missões · Dossiês · Governança)"
                 dados["ops_ativo"] = ops_ativo
                 dados["calibracao_murphy"] = self.server.obter_estado_calibracao_murphy()
                 if ops_ativo and hasattr(self.server.bridge_ops, "obter_resumo_overview"):
                     dados["ops_resumo"] = self.server.bridge_ops.obter_resumo_overview()
                 self._enviar_json(HTTPStatus.OK, dados)
+                return
+
+            if rota == "/api/hmas/status":
+                self._enviar_json(
+                    HTTPStatus.OK,
+                    obter_status_hmas_ro(self.server.db_path),
+                )
                 return
 
             if rota == "/api/ops/state":

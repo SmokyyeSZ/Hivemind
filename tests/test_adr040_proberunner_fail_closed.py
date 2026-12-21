@@ -15,7 +15,7 @@ em SQLite WAL (100% stdlib, zero mocks/stubs/monkeypatches):
    OPSEC (Regra 4) e bloqueia portas/IPs fora do escopo autorizado (`FORA_DO_ESCOPO_ALLOW_ATIVO`).
 4. Edge cases de endurecimento: ausência de flags públicas de bypass, mutação em runtime
    (`runner.policy_engine = None`), falha real do PDP SQLite (fail-closed com erro de avaliação),
-   objeto sem `.avaliar`, `DespachanteCirurgico(policy_engine=None)` e `rate_limit_por_min=1`
+   objeto sem `.avaliar` e `rate_limit_por_min=1`
    em sonda multi-step (sem consumo duplo de cota na etapa 1 e bloqueio antes da etapa 2).
 """
 
@@ -32,7 +32,6 @@ import threading
 from typing import Any, Dict, Iterator, List, Optional
 import unittest
 
-from Core.despachante_cirurgico import ClassificacaoIntencaoCirurgica, DespachanteCirurgico
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
@@ -658,25 +657,6 @@ class TestADR040ProbeRunnerFailClosed(unittest.TestCase):
                 f"Motivo inesperado em falha real do PDP: {res_err.motivo_politica}",
             )
             self.assertEqual(res_err.requisicoes_realizadas, 0)
-
-            # 5) DespachanteCirurgico sem PolicyEngine -> _executar_sonda_pontual bloqueia com 0 HTTP
-            with tempfile.TemporaryDirectory() as tmpdir:
-                desp = DespachanteCirurgico(
-                    db_path=os.path.join(tmpdir, "inexistente.db"),
-                    policy_engine=None,
-                    diretorio_sondas=DIRETORIO_SONDAS_PADRAO,
-                )
-                classif = ClassificacaoIntencaoCirurgica(
-                    intencao="EXECUTAR_SONDA_PONTUAL",
-                    alvo=f"127.0.0.1:{srv.porta}",
-                    porta=srv.porta,
-                    rota_alvo="/api/public",
-                    confianca=0.95,
-                )
-                res_desp = desp._executar_sonda_pontual(classif, f"teste /api/public em 127.0.0.1:{srv.porta}")
-                self.assertTrue(res_desp.bloqueado_politica)
-                self.assertFalse(res_desp.sucesso)
-                self.assertEqual(res_desp.dados.get("motivo"), MOTIVO_POLICY_ENGINE_AUSENTE)
 
             # Até aqui, ZERO requisições HTTP podem ter atingido o servidor real!
             self.assertEqual(

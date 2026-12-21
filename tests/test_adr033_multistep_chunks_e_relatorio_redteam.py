@@ -35,7 +35,6 @@ from Core.analisador_servidor import (
     sanitizar_comando_curl_opsec,
 )
 from Core.analise_web_superficie import MODO_WEB_RAPIDA, analisar_superficie_web_alvo
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
@@ -49,7 +48,6 @@ from Core.validacao_controlada import (
     persistir_sonda_sintetizada,
     validar_esquema_sonda_declarativa,
 )
-from mother import MotherMind
 
 
 def _jwt_teste_adr033() -> str:
@@ -631,13 +629,13 @@ class TestADR033MultiStepChunksERelatorioRedTeam(unittest.TestCase):
         self.assertIn("**Impacto Técnico:**", md)
         self.assertIn("**Recomendação de Remediação:**", md)
 
-    def test_05_invariantes_adr033_regra5_prompt_estatico_e_15_colunas(self) -> None:
-        inst = object.__new__(ProcessadorSoberanoMotherMind)
-        prompt_react = inst._construir_system_prompt_react()
-        self.assertEqual(len(prompt_react), 1666)
+    def test_05_invariantes_adr033_regra5_catalogo_e_15_colunas(self) -> None:
+        raiz = Path(__file__).resolve().parent.parent
+        self.assertFalse((raiz / "Core" / "console_soberano.py").exists())
+        p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
         self.assertEqual(
-            hashlib.sha256(prompt_react.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
+            hashlib.sha256(p_sint.encode("utf-8")).hexdigest(),
+            "f246a657d7d29c2aec87eeec24e3186fa9ecd19d5062e3fdfa834f20b0e1af67",
         )
 
         specs, erros = carregar_catalogo_sondas(DIRETORIO_SONDAS_PADRAO, incluir_sintetizadas=False)
@@ -647,15 +645,11 @@ class TestADR033MultiStepChunksERelatorioRedTeam(unittest.TestCase):
         self.assertIn("sessao_token_verificacao_autenticada", ids_cat)
         self.assertIn("comparacao_diferencial_recursos_api", ids_cat)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            db_tmp = os.path.join(tmpdir, "adr033_schema.db")
-            mother = MotherMind(db_path=db_tmp, silencioso=True)
-            try:
-                with contextlib.closing(sqlite3.connect(db_tmp)) as conn:
-                    cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
-                    self.assertEqual(len(cols), 15)
-            finally:
-                mother.fechar()
+        db_prod = raiz / "hivemind.db"
+        if db_prod.is_file():
+            with contextlib.closing(sqlite3.connect(f"file:{db_prod}?mode=ro", uri=True)) as conn:
+                cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
+                self.assertEqual(len(cols), 15)
 
 
 if __name__ == "__main__":

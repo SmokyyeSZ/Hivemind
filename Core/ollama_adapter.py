@@ -15,6 +15,7 @@ CONTRATOS E INVARIANTES:
 
 from __future__ import annotations
 
+import abc
 import hashlib
 import json
 import logging
@@ -30,16 +31,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
-
-# Garante acesso à raiz do repositório para importação de llm_adapter
-RAIZ_REPOSITORIO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if RAIZ_REPOSITORIO not in sys.path:
-    sys.path.insert(0, RAIZ_REPOSITORIO)
 
 logger = logging.getLogger("Hivemind.OllamaAdapter")
 
@@ -55,7 +51,104 @@ except ImportError:
     TEM_REQUESTS = False
     requests = None  # type: ignore
 
-from llm_adapter import BaseLLMAdapter, RespostaLLMEstruturada
+
+@dataclass(frozen=True)
+class RespostaLLMEstruturada:
+    """Saída normalizada de inferência estruturada local."""
+
+    decisao: str
+    justificativa: str
+    confianca_estimada: float
+    acoes_recomendadas: List[str] = field(default_factory=list)
+    resposta_raw: str = ""
+    tokens_gerados: int = 0
+    latencia_ms: int = 0
+    erro_ou_fallback: bool = False
+
+
+class BaseLLMAdapter(abc.ABC):
+    """Interface abstrata para adaptadores de inferência local air-gapped."""
+
+    @abc.abstractmethod
+    def inferir_impasse(
+        self,
+        contexto_impasse: Dict[str, Any],
+        timeout_segundos: float = 30.0,
+    ) -> RespostaLLMEstruturada:
+        """Submete o relatório do impasse para deliberação estruturada."""
+
+    @abc.abstractmethod
+    def inferir_homeostase(
+        self,
+        estado_enxame: Dict[str, Any],
+        timeout_segundos: float = 30.0,
+    ) -> RespostaLLMEstruturada:
+        """Infere ajustes homeostáticos com base no estado operacional."""
+
+    @abc.abstractmethod
+    def enriquecer_evidencias_bayesianas(
+        self,
+        alvo_contexto: Dict[str, Any],
+        evidencias_disponiveis: List[str],
+        timeout_segundos: float = 30.0,
+    ) -> RespostaLLMEstruturada:
+        """Seleciona e classifica evidências contextuais relevantes."""
+
+    @abc.abstractmethod
+    def sintetizar_estrategia(
+        self,
+        contexto_campanha: Dict[str, Any],
+        timeout_segundos: float = 30.0,
+    ) -> RespostaLLMEstruturada:
+        """Sintetiza novas táticas estruturadas."""
+
+    def fechar(self) -> None:
+        """Libera recursos nativos, conexões e sessões associadas ao adaptador LLM."""
+        return None
+
+    def __enter__(self) -> BaseLLMAdapter:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.fechar()
+
+    @staticmethod
+    def sanitizar_contexto_llm(dados: Dict[str, Any]) -> Dict[str, Any]:
+        """Higieniza segredos, tokens, senhas e payloads binários antes da serialização ao LLM."""
+        copia = json.loads(json.dumps(dados, default=str))
+
+        def _higienizar_rec(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                limpo = {}
+                for k, v in obj.items():
+                    k_lower = str(k).lower()
+                    if any(
+                        termo in k_lower
+                        for termo in (
+                            "chave",
+                            "feromonio",
+                            "token",
+                            "secret",
+                            "hmac",
+                            "senha",
+                            "password",
+                            "passwd",
+                            "passphrase",
+                            "askpass",
+                        )
+                    ):
+                        limpo[k] = "[SANITIZED_CRYPTOGRAPHIC_KEY]"
+                    elif any(termo in k_lower for termo in ("opcodes_hex", "bytecode", "shellcode")):
+                        limpo[k] = "[SANITIZED_BINARY_PAYLOAD]"
+                    else:
+                        limpo[k] = _higienizar_rec(v)
+                return limpo
+            if isinstance(obj, list):
+                return [_higienizar_rec(elem) for elem in obj]
+            return obj
+
+        return _higienizar_rec(copia)
+
 
 try:
     from Core.sqlite_gateway import GerenciadorSQLiteWAL, ModoBancoSQLite
@@ -66,20 +159,9 @@ except ImportError:
         GerenciadorSQLiteWAL = None  # type: ignore
         ModoBancoSQLite = None  # type: ignore
 
-try:
-    from Core.context_builder import ContextBuilder
-    from Core.skill_registry import SkillRegistry
-    from Core.training_pipeline import TrainingPipeline
-except ImportError:
-    # HIVEMIND-AUDIT-FIX-007
-    logger.warning(
-        "[%s] Dependência 'Core.context_builder/skill_registry/training_pipeline' indisponível. "
-        "Operando em modo degradado — funcionalidade reduzida.",
-        __name__,
-    )
-    ContextBuilder = object  # type: ignore
-    SkillRegistry = object  # type: ignore
-    TrainingPipeline = object  # type: ignore
+ContextBuilder = Any  # Compatibilidade de assinatura sem acoplamento a módulo legado
+SkillRegistry = Any
+TrainingPipeline = Any
 
 
 class EstadoCircuitBreaker(str, Enum):

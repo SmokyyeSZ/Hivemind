@@ -33,12 +33,13 @@ import unittest
 from typing import Any, Dict, List, Optional, Tuple
 
 from Core.coordenador_triade_ml import CoordenadorTriadeML
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.analisador_servidor import (
     CorrelatorExternoInterno,
     DossieServidorAlvo,
     EndpointExterno,
+    garantir_tabela_dossie_servidores_alvo,
     postura_indisponivel_padrao,
+    salvar_dossie_servidor_wal,
 )
 from Core.introspecao_cognitiva import (
     explicar_dossie,
@@ -54,7 +55,6 @@ from Core.ml_nythral_ferramentas import (
 )
 from Core.ml_yuki_taticas import MotorMLTaticasYuki
 from Core.policy_engine import EfeitoPolitica, PolicyEngine
-from mother import MotherMind
 from Core.sqlite_gateway import GerenciadorSQLiteWAL
 from Core.validacao_controlada import (
     DIRETORIO_SONDAS_PADRAO,
@@ -732,8 +732,12 @@ class TestADR037EvolucaoCriativaECuriosidade(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "introspecao_adr037.db")
             logs_dir = Path(tmpdir) / "logs"
-            mother = MotherMind(db_path=db_path, silencioso=True)
+            gw_t5 = GerenciadorSQLiteWAL(db_path)
             try:
+                garantir_tabela_dossie_servidores_alvo(gw_t5)
+                _ = MotorMLTaticasYuki(db_gateway=gw_t5)
+                _ = MotorMLFerramentasNythral(db_gateway=gw_t5)
+                _ = MotorMLOpsecMurphy(db_gateway=gw_t5)
                 log_op = LoggerOperacionalSessao(dir_logs=logs_dir, modelo_llm="mothermind:latest")
                 trace_sint = {
                     "modelo_escolhido": "qwen2.5-coder:3b",
@@ -793,7 +797,8 @@ class TestADR037EvolucaoCriativaECuriosidade(unittest.TestCase):
                     session_id=log_op.session_id,
                     telemetria_declarativa={"sondas_executadas": 2, "sondas_sintetizadas_geradas": 2, "trace_sintetizador": trace_sint},
                 )
-                did = mother.salvar_dossie_servidor(
+                did = salvar_dossie_servidor_wal(
+                    gw_t5,
                     DossieServidorAlvo(
                         id=None,
                         alvo_canonico="127.0.0.1",
@@ -833,15 +838,15 @@ class TestADR037EvolucaoCriativaECuriosidade(unittest.TestCase):
                 st = obter_status_vivo(db_path, ollama_endpoint="http://127.0.0.1:1", logs_dir=logs_dir, timeout_ollama_s=0.3)
                 self.assertIn("padroes_sondas", st["triade_ml"]["nythral"])
             finally:
-                mother.fechar()
+                gw_t5.fechar()
 
-    def test_06_invariantes_adr037_prompt_estatico_15_colunas_e_catalogo(self) -> None:
-        inst = object.__new__(ProcessadorSoberanoMotherMind)
-        prompt_react = inst._construir_system_prompt_react()
-        self.assertEqual(len(prompt_react), 1666)
+    def test_06_invariantes_adr037_prompt_sintese_15_colunas_e_catalogo(self) -> None:
+        raiz = Path(__file__).resolve().parent.parent
+        self.assertFalse((raiz / "Core" / "console_soberano.py").exists())
+        p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
         self.assertEqual(
-            hashlib.sha256(prompt_react.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
+            hashlib.sha256(p_sint.encode("utf-8")).hexdigest(),
+            "f246a657d7d29c2aec87eeec24e3186fa9ecd19d5062e3fdfa834f20b0e1af67",
         )
         specs, erros = carregar_catalogo_sondas(DIRETORIO_SONDAS_PADRAO, incluir_sintetizadas=False)
         self.assertEqual(erros, ())
@@ -849,13 +854,14 @@ class TestADR037EvolucaoCriativaECuriosidade(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_tmp = os.path.join(tmpdir, "adr037_inv.db")
-            mother = MotherMind(db_path=db_tmp, silencioso=True)
+            gw_inv = GerenciadorSQLiteWAL(db_tmp)
             try:
+                garantir_tabela_dossie_servidores_alvo(gw_inv)
                 with contextlib.closing(sqlite3.connect(db_tmp)) as conn:
                     cols = conn.execute("PRAGMA table_info(dossie_servidores_alvo)").fetchall()
                     self.assertEqual(len(cols), 15)
             finally:
-                mother.fechar()
+                gw_inv.fechar()
 
 
 if __name__ == "__main__":

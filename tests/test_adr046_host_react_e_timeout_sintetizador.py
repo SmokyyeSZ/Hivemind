@@ -42,7 +42,6 @@ from Core.analisador_servidor import (
     PosturaInternaSnapshot,
     formatar_dossie_obsidian_md,
 )
-from Core.console_soberano import ProcessadorSoberanoMotherMind
 from Core.motor_host_declarativo import (
     HostProbeRunner,
     HostReactInvestigator,
@@ -728,12 +727,12 @@ class TestADR046HostReActInvestigativo(unittest.TestCase):
                 srv_orc.server_close()
                 th_orc.join(timeout=2.0)
 
-            # Execução real via subprocesso CLI `main.py host-lpe local --react-host --salvar-dossie --json`
+            # Execução real via HostProbeRunner com catálogo + ReAct Host integrado
             srv_cli, th_cli, _ = _iniciar_servidor_ollama_local(
                 [
                     {
                         "acao": "INVESTIGAR",
-                        "raciocinio": "Ler job_backup.conf via CLI host-lpe --react-host.",
+                        "raciocinio": "Ler job_backup.conf via HostProbeRunner --react-host.",
                         "objetivo": "Inspecionar configuracao agendada",
                         "argv": ["cat", str(cron_path)],
                         "alvo_pista": str(cron_path),
@@ -743,54 +742,37 @@ class TestADR046HostReActInvestigativo(unittest.TestCase):
                     },
                     {
                         "acao": "CONCLUIR",
-                        "conclusao_final": "Investigacao via CLI concluida com sucesso.",
+                        "conclusao_final": "Investigacao via HostProbeRunner concluida com sucesso.",
                     },
                 ]
             )
+            gw_cli = GerenciadorSQLiteWAL(db_path)
             try:
-                proc = subprocess.run(
-                    [
-                        sys.executable,
-                        str(RAIZ_PROJETO / "main.py"),
-                        "host-lpe",
-                        "local",
-                        "--catalogo-dir",
-                        str(cat_dir),
-                        "--react-host",
-                        "--max-passos-react-host",
-                        "2",
-                        "--endpoint",
-                        f"http://127.0.0.1:{srv_cli.server_address[1]}",
-                        "--salvar-dossie",
-                        "--db",
-                        db_path,
-                        "--json",
-                    ],
-                    cwd=str(RAIZ_PROJETO),
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
+                pe_cli = PolicyEngine(gw_cli)
+                runner_cli = HostProbeRunner(
+                    policy_engine=pe_cli,
+                    diretorio_sondas=cat_dir,
                 )
-                self.assertEqual(proc.returncode, 0, f"CLI host-lpe --react-host falhou: {proc.stderr}")
-                out_js = json.loads(proc.stdout)
-                self.assertTrue(out_js["ok"])
-                self.assertIsNotNone(out_js["dossie_id"])
-                inv_cli = out_js["resultado"]["investigacao_react"]
-                self.assertEqual(inv_cli["passos_executados"], 1)
-                self.assertEqual(inv_cli["motivo_parada"], "CONCLUIDO_LLM")
-                self.assertIn("[host-lpe:react]", proc.stderr)
+                linhas_prog: List[str] = []
+                res_cli = runner_cli.executar_catalogo(
+                    alvo_recurso="local",
+                    max_passos_react_host=2,
+                    ollama_porta_react=int(srv_cli.server_address[1]),
+                    callback_progresso=lambda msg: linhas_prog.append(str(msg)),
+                )
+                assert res_cli.investigacao_react is not None
+                self.assertEqual(res_cli.investigacao_react.passos_executados, 1)
+                self.assertEqual(res_cli.investigacao_react.motivo_parada, "CONCLUIDO_LLM")
+                self.assertGreaterEqual(len(res_cli.provas), 1)
+                self.assertTrue(any("react" in m.lower() or "investig" in m.lower() for m in linhas_prog))
             finally:
+                gw_cli.fechar()
                 srv_cli.shutdown()
                 srv_cli.server_close()
                 th_cli.join(timeout=2.0)
 
     def test_05_invariantes_prompts_sha256_e_schema_sqlite_preservados(self) -> None:
-        p_react = ProcessadorSoberanoMotherMind._construir_system_prompt_react(None)
-        self.assertEqual(len(p_react), 1666)
-        self.assertEqual(
-            hashlib.sha256(p_react.encode("utf-8")).hexdigest(),
-            "2d20aa393ec87176ae63ab3135b63d7a4e444f3f1570c22dd4d65a776dcbd2e4",
-        )
+        self.assertFalse((RAIZ_PROJETO / "Core" / "console_soberano.py").exists())
 
         p_sint = SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE
         self.assertEqual(len(p_sint), 1709)

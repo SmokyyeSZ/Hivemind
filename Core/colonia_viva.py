@@ -24,11 +24,11 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 import urllib.request
+import uuid
 import weakref
 
 try:
     from Core.epigenetica_updater import ClassificacaoCausaEpigenetica
-    from Core.escudo_simplex import DominioOperacional
     from Core.genoma_spores import GerenciadorGenomaSpores
     from Core.telemetria_stream import NivelTelemetria, TelemetriaStream
     from Core.terminal_harness import (
@@ -37,14 +37,8 @@ try:
         TerminalToolHarness,
     )
     from Spores.spore_moldes import resolver_peso_chassi
-    from yuki_e_nythral import (
-        HemisferioNythral,
-        HemisferioYuki,
-        PERFIS_CASTA_CANONICOS,
-    )
 except ImportError:
     from epigenetica_updater import ClassificacaoCausaEpigenetica  # type: ignore
-    from escudo_simplex import DominioOperacional  # type: ignore
     from genoma_spores import GerenciadorGenomaSpores  # type: ignore
     from telemetria_stream import NivelTelemetria, TelemetriaStream  # type: ignore
     from terminal_harness import (  # type: ignore
@@ -53,13 +47,20 @@ except ImportError:
         TerminalToolHarness,
     )
     from spore_moldes import resolver_peso_chassi  # type: ignore
-    from yuki_e_nythral import (  # type: ignore
-        HemisferioNythral,
-        HemisferioYuki,
-        PERFIS_CASTA_CANONICOS,
-    )
 
 logger = logging.getLogger("Hivemind.ColoniaViva")
+
+_PERFIS_CASTA_CONHECIDOS = frozenset(
+    {"batedor", "operador_web", "operador_ssh", "defensor_blue", "analista", "spore_hmas"}
+)
+
+
+class DominioOperacional(str, Enum):
+    """Domínio operacional de uma tarefa executada no pool da Colônia Viva."""
+
+    CLI_TERMINAL = "CLI_TERMINAL"
+    REDE_SONDA = "REDE_SONDA"
+    HOST_REMOTO = "HOST_REMOTO"
 
 _CAUSAS_QUE_DISPARAM_CB = frozenset(
     {
@@ -223,9 +224,6 @@ class OrquestradorColoniaViva:
                 )
                 self._genoma_mgr = GerenciadorGenomaSpores(diretorio_base=tmp_gen)
         self._cooldown_reciclagem_s: float = max(0.01, float(cooldown_reciclagem_s))
-        self._fallback_yuki: Optional[HemisferioYuki] = None
-        self._fallback_nythral: Optional[HemisferioNythral] = None
-        self._fallback_chave: bytes = os.urandom(32)
         self._harness: Optional[TerminalToolHarness] = harness or getattr(
             mother, "terminal_harness", None
         )
@@ -308,65 +306,20 @@ class OrquestradorColoniaViva:
     def _resolver_casta_e_peso(tarefa: TarefaColonia) -> Tuple[str, str, str]:
         postura = "BLUE" if str(tarefa.postura or "RED").strip().upper() == "BLUE" else "RED"
         casta_req = str(tarefa.casta or "").strip().lower()
-        if casta_req and casta_req in PERFIS_CASTA_CANONICOS:
+        if casta_req and casta_req in _PERFIS_CASTA_CONHECIDOS:
             casta = casta_req
         elif postura == "BLUE":
             casta = "defensor_blue"
         else:
             ferr = str(tarefa.ferramenta or "").strip().lower()
-            if ferr in ("ssh", "conector_interno", "operador_ssh"):
+            if ferr in ("ssh", "conector_interno", "operador_ssh", "host_declarativo"):
                 casta = "operador_ssh"
-            elif ferr in ("curl", "web_sonda", "http_sonda", "tls_sonda", "operador_web"):
+            elif ferr in ("curl", "web_sonda", "http_sonda", "tls_sonda", "operador_web", "validador_ofensivo"):
                 casta = "operador_web"
-            elif ferr in ("nmap", "tcp_sonda", "ping", "dig", "whois", "ss"):
-                casta = "batedor"
-            elif tarefa.dominio == DominioOperacional.WIN32_DSU:
-                casta = "assimilador"
             else:
                 casta = "batedor"
         peso = resolver_peso_chassi(tarefa.peso_chassi or casta)
         return casta, peso, postura
-
-    def _obter_motores_sintese(self) -> Tuple[HemisferioYuki, HemisferioNythral, bytes, int, Dict[str, float]]:
-        epi: Dict[str, float] = {}
-        extrair_fn = getattr(self._mother, "extrair_epigenetica", None)
-        if callable(extrair_fn):
-            try:
-                bruto_epi = extrair_fn()
-                if isinstance(bruto_epi, dict):
-                    for k, v in bruto_epi.items():
-                        if isinstance(v, (int, float)):
-                            epi[str(k)] = float(v)
-            except (sqlite3.Error, RuntimeError, ValueError) as exc:
-                logger.warning("[COLONIA] Falha ao extrair epigenética do banco: %s", exc)
-
-        lock_m = getattr(self._mother, "_state_lock", None)
-
-        def _extrair() -> Tuple[HemisferioYuki, HemisferioNythral, bytes, int, Dict[str, float]]:
-            yuki = getattr(self._mother, "yuki", None)
-            nythral = getattr(self._mother, "nythral", None)
-            if yuki is None:
-                if self._fallback_yuki is None:
-                    self._fallback_yuki = HemisferioYuki()
-                yuki = self._fallback_yuki
-            if nythral is None:
-                if self._fallback_nythral is None:
-                    self._fallback_nythral = HemisferioNythral()
-                nythral = self._fallback_nythral
-            chave = getattr(self._mother, "_chave_feromonio", None) or self._fallback_chave
-            geracao = int(getattr(self._mother, "geracao_atual", 1) or 1)
-            if not epi:
-                mem_raw = getattr(self._mother, "memoria", None) or {}
-                if isinstance(mem_raw, dict):
-                    for k, v in mem_raw.items():
-                        if isinstance(v, (int, float)):
-                            epi[str(k)] = float(v)
-            return yuki, nythral, chave, geracao, epi
-
-        if lock_m is not None:
-            with lock_m:
-                return _extrair()
-        return _extrair()
 
     def _limpar_campos_transiente_slot(self, st: SlotSporeEstado, novo_estado: str) -> SlotSporeEstado:
         return SlotSporeEstado(
@@ -683,21 +636,40 @@ class OrquestradorColoniaViva:
                 f"[FORJA] [SPORE-{slot if slot is not None else '?'}] {casta}/{peso_chassi} ({postura}) -> {tarefa.alvo_recurso}",
                 {"slot": slot, "tarefa_id": tarefa.tarefa_id, "ferramenta": tarefa.ferramenta, "casta": casta, "peso": peso_chassi},
             )
-            yuki, nythral, chave_fer, geracao_snap, epi_snap = self._obter_motores_sintese()
             missao_rotulo = tarefa.missao_desc or f"{tarefa.ferramenta}@{tarefa.alvo_recurso}"
-            chassis = nythral.sintentizar_spore(
-                perfil=casta,
-                chave_feromonio=chave_fer,
-                geracao=geracao_snap,
-                epigenetica=epi_snap,
-                yuki=yuki,
-                taxa_mutacao=0.02,
-                postura=postura,
-                alvo=tarefa.alvo_recurso,
-                missao=missao_rotulo,
-                genoma_mgr=self._genoma_mgr,
+            gen_in = (
+                dict(tarefa.genoma_operacional)
+                if isinstance(tarefa.genoma_operacional, dict)
+                else {
+                    "linhagem_id": f"cli-{tarefa.ferramenta or 'spore'}",
+                    "geracao": 1,
+                    "dominio_nicho": str(tarefa.dominio.value),
+                    "ferramenta_primaria": str(tarefa.ferramenta or ""),
+                    "ferramentas_habilitadas": [str(tarefa.ferramenta)] if tarefa.ferramenta else [],
+                    "perfil_opsec": "NORMAL",
+                }
             )
-            arq_genoma_str = str(chassis.arquivo_genoma or "")
+            geracao_gen = int(gen_in.get("geracao", 1) or 1)
+            dna_base = str(gen_in.get("genoma_id") or gen_in.get("linhagem_id") or "")
+            dna_curto = "".join(ch for ch in dna_base if ch.isalnum())[:8] or uuid.uuid4().hex[:8]
+            arq_genoma_str = ""
+            if self._genoma_mgr is not None:
+                try:
+                    caminho_gen = self._genoma_mgr.forjar_arquivo_genoma(
+                        dna=dna_curto,
+                        geracao=geracao_gen,
+                        casta=casta,
+                        peso_chassi=peso_chassi,
+                        postura=postura,
+                        alvo=tarefa.alvo_recurso,
+                        missao=missao_rotulo,
+                        status_ciclo="EM_CAMPO",
+                        genoma_operacional=gen_in,
+                    )
+                    arq_genoma_str = str(caminho_gen)
+                except Exception as exc_fg:
+                    logger.debug("[COLONIA] Persistência inicial de genoma ignorada: %s", exc_fg)
+
             with self._lock:
                 if slot is not None:
                     cur_s = self._slots_estado.get(slot)
@@ -710,132 +682,72 @@ class OrquestradorColoniaViva:
                             alvo_recurso=tarefa.alvo_recurso,
                             inicio_monotonic_ns=inicio_ns,
                             ultima_latencia_ms=cur_s.ultima_latencia_ms,
-                            confianca_sprt=chassis.estado.confianca,
-                            paranoia=chassis.estado.paranoia,
+                            confianca_sprt=0.5,
+                            paranoia=0.0,
                             estado_hac=cur_s.estado_hac,
                             ultimo_codigo_saida=None,
-                            ultimo_resumo=f"{casta} ({chassis.dna}) -> {tarefa.alvo_recurso}",
+                            ultimo_resumo=f"{casta} ({dna_curto}) -> {tarefa.alvo_recurso}",
                             fase_viva="CAMPO",
-                            dna_curto=chassis.dna,
+                            dna_curto=dna_curto,
                             casta=casta,
                             peso_chassi=peso_chassi,
                             postura=postura,
                             arquivo_genoma=arq_genoma_str,
-                            energia=chassis.estado.energia,
-                            ruido=chassis.estado.ruido,
+                            energia=1.0,
+                            ruido=0.0,
                             micro_decisao="campo",
                             concluido_monotonic_ns=0,
                         )
             self._emitir_telemetria(
                 NivelTelemetria.EXEC,
-                f"[GENOMA] Spores_Genoma/{os.path.basename(arq_genoma_str) if arq_genoma_str else chassis.dna} ({casta}/{peso_chassi})",
-                {"slot": slot, "dna": chassis.dna, "casta": casta, "arquivo_genoma": arq_genoma_str},
+                f"[GENOMA] Spores_Genoma/{os.path.basename(arq_genoma_str) if arq_genoma_str else dna_curto} ({casta}/{peso_chassi})",
+                {"slot": slot, "dna": dna_curto, "casta": casta, "arquivo_genoma": arq_genoma_str},
             )
-
-            def _on_micro_step(step_dict: Dict[str, Any]) -> None:
-                sk_n = str(step_dict.get("skill", "") or "")
-                dir_n = str(step_dict.get("diretiva", "") or "")
-                mic_lbl = f"{sk_n}:{dir_n}"[:40] if (sk_n or dir_n) else "campo"
-                with self._lock:
-                    if slot is not None:
-                        st_v = self._slots_estado.get(slot)
-                        if st_v is not None and st_v.estado == "EXECUTANDO":
-                            self._slots_estado[slot] = SlotSporeEstado(
-                                slot_id=slot,
-                                estado="EXECUTANDO",
-                                tarefa_id=st_v.tarefa_id,
-                                ferramenta=st_v.ferramenta,
-                                alvo_recurso=st_v.alvo_recurso,
-                                inicio_monotonic_ns=st_v.inicio_monotonic_ns,
-                                ultima_latencia_ms=st_v.ultima_latencia_ms,
-                                confianca_sprt=float(step_dict.get("confianca", st_v.confianca_sprt)),
-                                paranoia=float(step_dict.get("paranoia", st_v.paranoia)),
-                                estado_hac=st_v.estado_hac,
-                                ultimo_codigo_saida=st_v.ultimo_codigo_saida,
-                                ultimo_resumo=str(step_dict.get("resumo") or st_v.ultimo_resumo)[:120],
-                                fase_viva="CAMPO",
-                                dna_curto=st_v.dna_curto,
-                                casta=st_v.casta,
-                                peso_chassi=st_v.peso_chassi,
-                                postura=st_v.postura,
-                                arquivo_genoma=st_v.arquivo_genoma,
-                                energia=float(step_dict.get("energia", st_v.energia)),
-                                ruido=float(step_dict.get("ruido", st_v.ruido)),
-                                micro_decisao=mic_lbl,
-                                concluido_monotonic_ns=0,
-                            )
-                if int(step_dict.get("passo", 1) or 1) == 1 or not bool(step_dict.get("sucesso", True)):
-                    self._emitir_telemetria(
-                        NivelTelemetria.EXEC,
-                        f"[MICRO] [{chassis.dna}] {mic_lbl} | En={float(step_dict.get('energia', 1.0)):.2f} Par={float(step_dict.get('paranoia', 0.0)):.2f}",
-                        {"slot": slot, "dna": chassis.dna, "passo": step_dict.get("passo")},
-                    )
 
             resultados_box: List[ResultadoExecucaoTerminal] = []
             payload_box: Dict[str, Any] = {}
-            chave_epi = f"{tarefa.alvo_recurso}:{int(tarefa.porta)}" if tarefa.porta is not None else tarefa.alvo_recurso
+            status_ciclo_fin = "CONCLUIDO"
+            recompensa_fin = 0.0
+            conf_sprt = 0.5
+            par_slot = 0.0
+            energia_fin = 1.0
+            ruido_fin = 0.0
 
             if tarefa.executor_campo is not None:
-                exec_fn = tarefa.executor_campo
+                ctx_comp: Dict[str, Any] = {
+                    "tarefa": tarefa,
+                    "dna": dna_curto,
+                    "casta": casta,
+                    "peso_chassi": peso_chassi,
+                    "postura": postura,
+                    "slot": slot,
+                    "colonia": self,
+                    "arquivo_genoma": arq_genoma_str,
+                    "genoma_operacional": tarefa.genoma_operacional,
+                    "passo": 1,
+                }
+                out_campo = tarefa.executor_campo(ctx_comp) or {}
+                if isinstance(out_campo.get("payload"), dict):
+                    payload_box.update(out_campo["payload"])
+                if isinstance(out_campo.get("resultado_terminal"), ResultadoExecucaoTerminal):
+                    resultados_box.append(out_campo["resultado_terminal"])
+                ok_c = bool(out_campo.get("sucesso", True))
+                status_ciclo_fin = "CONCLUIDO" if ok_c else "RECUO"
+                recompensa_fin = float(out_campo.get("recompensa", 1.0 if ok_c else -1.0) or 0.0)
+                conf_sprt = float(out_campo.get("prob_seguro", 0.85 if ok_c else 0.35) or 0.5)
+                par_slot = max(0.0, min(1.0, float(out_campo.get("delta_paranoia", 0.0) or 0.0)))
+                ruido_fin = max(0.0, min(1.0, float(out_campo.get("ruido", 0.0) or 0.0)))
 
-                def _etapa_custom(ctx: Dict[str, Any]) -> Dict[str, Any]:
-                    ctx_comp = {
-                        **ctx,
-                        "tarefa": tarefa,
-                        "chassis": chassis,
-                        "dna": chassis.dna,
-                        "casta": casta,
-                        "peso_chassi": peso_chassi,
-                        "postura": postura,
-                        "slot": slot,
-                        "colonia": self,
-                        "arquivo_genoma": arq_genoma_str,
-                        "genoma_operacional": tarefa.genoma_operacional,
-                    }
-                    out = exec_fn(ctx_comp)
-                    if isinstance(out.get("payload"), dict):
-                        payload_box.update(out["payload"])
-                    if isinstance(out.get("resultado_terminal"), ResultadoExecucaoTerminal):
-                        resultados_box.append(out["resultado_terminal"])
-                    return out
-
-                ciclo_info = chassis.executar_ciclo_autonomo_campo(
-                    alvo=tarefa.alvo_recurso,
-                    missao=missao_rotulo,
-                    executor_etapa=_etapa_custom,
-                    sensores_iniciais=None,
-                    on_micro_step=_on_micro_step,
-                    evento_parada=self._stop_event,
-                    max_passos=max(1, int(chassis.spec_chassi.max_retries) + 1),
-                    exploracao=0.05,
-                )
-                # Persiste Genoma Operacional fenotípico no arquivo Spores_Genoma/spore_<dna8>.json (Onda 3)
-                gen_op_final = payload_box.get("genoma_operacional") or tarefa.genoma_operacional
-                if isinstance(gen_op_final, dict) and arq_genoma_str and self._genoma_mgr is not None:
-                    try:
-                        self._genoma_mgr.finalizar_genoma(
-                            arq_genoma_str,
-                            status_ciclo=str(ciclo_info.get("status_ciclo", "CONCLUIDO")),
-                            estado_cognitivo=chassis.estado,
-                            recompensa=float(ciclo_info.get("recompensa", 0.0)),
-                            delta_sinaptico=ciclo_info.get("delta_sinaptico"),
-                            resumo=str(ciclo_info.get("status_ciclo", "CONCLUIDO")),
-                            pesos_neurais=chassis.cerebro.pesos,
-                            genoma_operacional=gen_op_final,
-                        )
-                    except Exception as exc_go:
-                        logger.debug("[COLONIA] Persistência de genoma_operacional ignorada: %s", exc_go)
                 dur_total_ms = round((time.monotonic_ns() - inicio_ns) / 1_000_000.0, 2)
                 if resultados_box:
                     res = resultados_box[-1]
                 else:
-                    ok_c = ciclo_info.get("status_ciclo") == "CONCLUIDO"
                     res = ResultadoExecucaoTerminal(
                         comando=tarefa.argv or (casta, tarefa.alvo_recurso),
                         binario=tarefa.ferramenta or casta,
                         returncode=0 if ok_c else 1,
-                        stdout=str(payload_box.get("resumo_stdout", ciclo_info.get("resumo", ""))),
-                        stderr="" if ok_c else str(payload_box.get("erro", ciclo_info.get("status_ciclo", "RECUO"))),
+                        stdout=str(payload_box.get("resumo_stdout", out_campo.get("resumo", ""))),
+                        stderr="" if ok_c else str(payload_box.get("erro", status_ciclo_fin)),
                         duracao_ms=dur_total_ms,
                         timed_out=False,
                         causa=CausaErroTerminal.SUCESSO if ok_c else CausaErroTerminal.RUNTIME_ERROR,
@@ -844,104 +756,69 @@ class OrquestradorColoniaViva:
                         arvore_encerrada_limpa=True,
                     )
             else:
-                def _etapa_cli(ctx: Dict[str, Any]) -> Dict[str, Any]:
-                    res_cli = self._mother.orquestrar_missao_ferramenta(
-                        argv=tarefa.argv,
+                assert self._harness is not None
+                argv_exec = list(tarefa.argv) if tarefa.argv else [tarefa.ferramenta]
+                if tarefa.aprender_flags and len(argv_exec) >= 1:
+                    res, _, _ = self._harness.aprender_e_executar(
+                        nome_tool=tarefa.ferramenta or Path(argv_exec[0]).stem,
+                        args_iniciais=argv_exec[1:],
                         alvo_recurso=tarefa.alvo_recurso,
-                        ferramenta=tarefa.ferramenta,
-                        porta=tarefa.porta,
-                        dominio=tarefa.dominio,
                         timeout_s=timeout_eff,
-                        aprender_flags=tarefa.aprender_flags,
-                        circuit_breaker_aberto=False,
-                        pedir_sonda_rede=pedir_sonda,
-                        harness=self._harness,
+                        binario_fallback=argv_exec[0],
+                        porta=tarefa.porta,
+                        consumir_cota=True,
                     )
-                    resultados_box.append(res_cli)
-                    ok_cli = res_cli.causa == CausaErroTerminal.SUCESSO
-                    dec_pos = (
-                        self._mother.obter_telemetria_escudo(chave_epi)
-                        if hasattr(self._mother, "obter_telemetria_escudo")
-                        else None
-                    )
-                    p_seg = float(getattr(dec_pos, "probabilidade_posterior", 0.85 if ok_cli else 0.35)) if dec_pos is not None else (0.85 if ok_cli else 0.35)
-                    par_v = float(getattr(dec_pos, "paranoia", 0.0)) if dec_pos is not None else 0.0
-                    return {
-                        "sucesso": ok_cli,
-                        "concluido": True,
-                        "recompensa": 12.0 if ok_cli else -6.0,
-                        "delta_paranoia": par_v - chassis.estado.paranoia,
-                        "prob_seguro": p_seg,
-                        "prob_armadilha": max(0.0, min(1.0, 1.0 - p_seg)),
-                        "resumo": f"{tarefa.ferramenta} rc={res_cli.returncode} ({res_cli.duracao_ms:.0f}ms)",
-                    }
-
-                ciclo_info = chassis.executar_ciclo_autonomo_campo(
-                    alvo=tarefa.alvo_recurso,
-                    missao=missao_rotulo,
-                    executor_etapa=_etapa_cli,
-                    sensores_iniciais=None,
-                    on_micro_step=_on_micro_step,
-                    evento_parada=self._stop_event,
-                    max_passos=1,
-                    exploracao=0.05,
-                )
-                if resultados_box:
-                    res = resultados_box[-1]
                 else:
-                    res = self._resultado_abortado(
-                        tarefa,
-                        f"SPORE_{ciclo_info.get('status_ciclo', 'RECUO')}: ciclo interrompido antes do despacho CLI.",
-                        causa=CausaErroTerminal.PERMISSION_DENIED,
-                        classe=ClassificacaoCausaEpigenetica.AMBIENT_HOSTILE,
+                    res = self._harness.executar_comando(
+                        argv_exec,
+                        timeout_s=timeout_eff,
+                        alvo_recurso=tarefa.alvo_recurso,
+                        porta=tarefa.porta,
+                        consumir_cota=True,
+                        ferramenta_politica=tarefa.ferramenta,
+                        modo_politica="rede" if tarefa.dominio == DominioOperacional.REDE_SONDA else "cli",
                     )
+                ok_cli = res.causa == CausaErroTerminal.SUCESSO
+                status_ciclo_fin = "CONCLUIDO" if ok_cli else "RECUO"
+                recompensa_fin = 1.0 if ok_cli else -1.0
+                conf_sprt = 0.85 if ok_cli else 0.35
 
-            # Realimenta HemisferioYuki com pesos refinados pelo MicroCerebroSpore no campo
-            lock_m = getattr(self._mother, "_state_lock", None)
-            if lock_m is not None:
-                with lock_m:
-                    bateu_rec = yuki.absorver_experiencia(casta, chassis)
-                    if bateu_rec and hasattr(self._mother, "salvar_sinapses_yuki"):
-                        opcodes_atuais = getattr(yuki, "ultimo_binario_sintetizado", None)
-                        if opcodes_atuais is None and hasattr(self._mother, "carregar_sinapses_yuki"):
-                            prev_sin = self._mother.carregar_sinapses_yuki(casta)
-                            if prev_sin is not None and len(prev_sin) >= 3:
-                                opcodes_atuais = prev_sin[2]
-                        self._mother.salvar_sinapses_yuki(
-                            perfil=casta,
-                            recorde=float(yuki.recorde_recompensa.get(casta, chassis.recompensa_acumulada)),
-                            pesos=[linha[:] for linha in chassis.cerebro.pesos],
-                            opcodes_sintetizados=opcodes_atuais,
-                        )
-            else:
-                yuki.absorver_experiencia(casta, chassis)
+            # Persiste estado final e Genoma Operacional fenotípico em Spores_Genoma/spore_<dna>.json
+            gen_op_final = payload_box.get("genoma_operacional") or gen_in
+            if arq_genoma_str and self._genoma_mgr is not None:
+                try:
+                    self._genoma_mgr.finalizar_genoma(
+                        arq_genoma_str,
+                        status_ciclo=status_ciclo_fin,
+                        estado_cognitivo={
+                            "energia": energia_fin,
+                            "paranoia": par_slot,
+                            "confianca": conf_sprt,
+                            "ruido": ruido_fin,
+                        },
+                        recompensa=recompensa_fin,
+                        resumo=status_ciclo_fin,
+                        genoma_operacional=gen_op_final if isinstance(gen_op_final, dict) else None,
+                    )
+                except Exception as exc_go:
+                    logger.debug("[COLONIA] Persistência final de genoma ignorada: %s", exc_go)
 
             env.extra_campo.update(payload_box)
             env.extra_campo["spore_ciclo"] = {
-                "dna": chassis.dna,
+                "dna": dna_curto,
                 "casta": casta,
                 "peso_chassi": peso_chassi,
                 "postura": postura,
                 "arquivo_genoma": arq_genoma_str,
-                "delta_sinaptico": ciclo_info.get("delta_sinaptico", 0.0),
-                "recompensa": ciclo_info.get("recompensa", 0.0),
-                "status_ciclo": ciclo_info.get("status_ciclo", "CONCLUIDO"),
+                "delta_sinaptico": 0.0,
+                "recompensa": recompensa_fin,
+                "status_ciclo": status_ciclo_fin,
             }
 
             self._registrar_desfecho_cb(tarefa, res)
             desfecho_registrado = True
 
-            dec_esc = (
-                self._mother.obter_telemetria_escudo(chave_epi)
-                if hasattr(self._mother, "obter_telemetria_escudo")
-                else None
-            )
-            conf_sprt = float(getattr(dec_esc, "probabilidade_posterior", chassis.estado.confianca)) if dec_esc is not None else float(chassis.estado.confianca)
-            par_slot = max(
-                float(getattr(dec_esc, "paranoia", 0.0)) if dec_esc is not None else 0.0,
-                float(chassis.estado.paranoia),
-            )
-            hac_str = "HAC" if (dec_esc is not None and bool(getattr(dec_esc, "modo_contingencia_hac", False))) else "NORMAL"
+            hac_str = "CAUTELA" if par_slot >= 0.40 else "NORMAL"
             err_up = (res.stderr or "").upper()
             if res.causa == CausaErroTerminal.SUCESSO:
                 if tarefa.ferramenta == "escritor_lab":
@@ -984,20 +861,20 @@ class OrquestradorColoniaViva:
                         ultimo_codigo_saida=res.returncode,
                         ultimo_resumo=resumo_txt,
                         fase_viva=fase_fim,
-                        dna_curto=chassis.dna,
+                        dna_curto=dna_curto,
                         casta=casta,
                         peso_chassi=peso_chassi,
                         postura=postura,
                         arquivo_genoma=arq_genoma_str,
-                        energia=round(float(chassis.estado.energia), 3),
-                        ruido=round(float(chassis.estado.ruido), 3),
+                        energia=round(energia_fin, 3),
+                        ruido=round(ruido_fin, 3),
                         micro_decisao=cur_slot.micro_decisao if cur_slot else "fim",
                         concluido_monotonic_ns=concl_ns,
                     )
             self._emitir_telemetria(
                 nivel_ev,
-                f"[SPORE-{slot if slot is not None else '?'}] [{chassis.dna}] {tarefa.ferramenta} ({tarefa.alvo_recurso}) -> {resumo_txt}",
-                {"slot": slot, "dna": chassis.dna, "causa": res.causa.value, "rc": res.returncode},
+                f"[SPORE-{slot if slot is not None else '?'}] [{dna_curto}] {tarefa.ferramenta} ({tarefa.alvo_recurso}) -> {resumo_txt}",
+                {"slot": slot, "dna": dna_curto, "causa": res.causa.value, "rc": res.returncode},
             )
             env.resultado = res
         except Exception as exc:
