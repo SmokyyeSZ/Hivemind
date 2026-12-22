@@ -1,0 +1,28 @@
+{
+  "receita_id": "hardening_diretiva_config_servico",
+  "versao": "1.0",
+  "descricao": "Substitui diretivas inseguras (ex.: PermitRootLogin yes -> no, PasswordAuthentication yes -> no) em arquivo de configuração de serviço com validação sintática opcional e rollback por snapshot 0o600.",
+  "tipo_operacao": "CONTEUDO_PATCH",
+  "estrategia_patch": "substituir_diretiva",
+  "categorias_achado_compativeis": [
+    "POSTURA_SISTEMA",
+    "SOCKETS_E_PERMISSOES",
+    "EXPOSICAO_CREDENCIAIS"
+  ],
+  "substituicoes_padrao": [
+    {
+      "chave": "PermitRootLogin",
+      "valor_inseguro": "yes",
+      "valor_seguro": "no"
+    },
+    {
+      "chave": "PasswordAuthentication",
+      "valor_inseguro": "yes",
+      "valor_seguro": "no"
+    }
+  ],
+  "validador_sintaxe_argv_padrao": [],
+  "sonda_verificacao_padrao": "",
+  "requer_snapshot": true,
+  "ativa": true
+}

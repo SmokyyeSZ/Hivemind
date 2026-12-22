@@ -78,6 +78,7 @@ try:
         fornecer_enunciado_missao,
         iniciar_missao,
         listar_missoes_ro,
+        obter_artefatos_missao_ro,
         obter_missao_ro,
         obter_relatorio_missao_ro,
         replanejar_missao,
@@ -100,6 +101,7 @@ except ImportError:
         fornecer_enunciado_missao,
         iniciar_missao,
         listar_missoes_ro,
+        obter_artefatos_missao_ro,
         obter_missao_ro,
         obter_relatorio_missao_ro,
         replanejar_missao,
@@ -997,6 +999,11 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                     res_rep["em_execucao"] = self.server.gerenciador_missoes.esta_em_execucao(mid)
                     self._enviar_json(HTTPStatus.OK, res_rep)
                     return
+                if len(partes_m) == 2 and partes_m[1] == "artifacts":
+                    mid = urllib.parse.unquote(partes_m[0])
+                    res_art = obter_artefatos_missao_ro(self.server.db_path, mid)
+                    self._enviar_json(HTTPStatus.OK, res_art)
+                    return
 
             if rota == "/api/logs/sessions":
                 self._enviar_json(
@@ -1318,6 +1325,10 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                         tt_raw = body.get("timeout_total_s")
                         if isinstance(tt_raw, bool):
                             raise ValueError("timeout_total_s não pode ser booleano.")
+                        perm_blue_raw = body.get("permitir_remediacao_blue")
+                        if perm_blue_raw is not None and not isinstance(perm_blue_raw, bool):
+                            raise ValueError("permitir_remediacao_blue deve ser booleano.")
+                        risco_max_raw = body.get("risco_operacional_max")
                         res_ed = editar_missao(
                             self.server.db_path,
                             mid,
@@ -1326,6 +1337,8 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                             max_spores=int(ms_raw) if ms_raw is not None and str(ms_raw).strip() != "" else None,
                             timeout_total_s=float(tt_raw) if tt_raw is not None and str(tt_raw).strip() != "" else None,
                             postura=str(body.get("postura")).strip() if body.get("postura") else None,
+                            risco_operacional_max=str(risco_max_raw).strip() if risco_max_raw else None,
+                            permitir_remediacao_blue=perm_blue_raw,
                             reexecutar_preflight=bool(body.get("reexecutar_preflight", False)),
                             publicar_sse=self.server.gerenciador_missoes.publicar_sse,
                         )
@@ -1419,6 +1432,61 @@ class _CommandCenterRequestHandler(BaseHTTPRequestHandler):
                         self._enviar_json(
                             HTTPStatus.OK if sincrono else HTTPStatus.ACCEPTED,
                             res_ex,
+                        )
+                        return
+
+                    if acao_m == "remediate":
+                        sincrono_rem = bool(body.get("sincrono", False))
+                        porta_rem_raw = body.get("porta")
+                        if isinstance(porta_rem_raw, bool):
+                            raise ValueError("porta não pode ser booleana.")
+                        porta_rem = (
+                            int(porta_rem_raw)
+                            if porta_rem_raw is not None and str(porta_rem_raw).strip() != ""
+                            else None
+                        )
+                        to_rem_raw = body.get("timeout_s")
+                        if isinstance(to_rem_raw, bool):
+                            raise ValueError("timeout_s não pode ser booleano.")
+                        to_rem = (
+                            float(to_rem_raw)
+                            if to_rem_raw is not None and str(to_rem_raw).strip() != ""
+                            else None
+                        )
+                        ssh_map_rem = construir_ssh_configs_de_payload(body)
+                        ssh_cfg_rem = next(iter(ssh_map_rem.values()), None) if ssh_map_rem else None
+                        dh_rem_raw = body.get("sondas_host_dir")
+                        dh_rem = Path(str(dh_rem_raw)).expanduser().resolve() if dh_rem_raw else None
+                        dr_rem_raw = body.get("receitas_blue_dir")
+                        dr_rem = Path(str(dr_rem_raw)).expanduser().resolve() if dr_rem_raw else None
+                        cofre_rem_raw = body.get("cofre_dir")
+                        res_rem = self.server.gerenciador_missoes.iniciar_remediacao(
+                            mid,
+                            receita_id=str(body.get("receita_id") or "").strip(),
+                            caminho_alvo=str(body.get("caminho_alvo") or "").strip(),
+                            alvo_recurso=str(body.get("alvo_recurso") or "").strip() or None,
+                            porta=porta_rem,
+                            parametros_patch=(
+                                dict(body.get("parametros_patch"))
+                                if isinstance(body.get("parametros_patch"), Mapping)
+                                else None
+                            ),
+                            sonda_verificacao_spec=body.get("sonda_verificacao_spec"),
+                            sonda_verificacao_id=str(body.get("sonda_verificacao_id") or "").strip(),
+                            evidencia_antes_sha256=str(body.get("evidencia_antes_sha256") or "").strip(),
+                            rollback_se_incompleta=bool(body.get("rollback_se_incompleta", True)),
+                            ssh_config=ssh_cfg_rem,
+                            sincrono=sincrono_rem,
+                            timeout_s=to_rem,
+                            cortex_db_path=str(body.get("cortex_db_path") or "").strip() or None,
+                            diretorio_cofre=str(cofre_rem_raw).strip() if cofre_rem_raw else None,
+                            diretorio_receitas=dr_rem,
+                            diretorio_sondas_host=dh_rem,
+                            idempotency_key=idemp_key,
+                        )
+                        self._enviar_json(
+                            HTTPStatus.OK if sincrono_rem else HTTPStatus.ACCEPTED,
+                            res_rem,
                         )
                         return
 

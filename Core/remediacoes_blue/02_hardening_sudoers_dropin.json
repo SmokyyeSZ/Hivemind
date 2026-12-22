@@ -1,0 +1,24 @@
+{
+  "receita_id": "hardening_sudoers_dropin",
+  "versao": "1.0",
+  "descricao": "Comenta diretivas NOPASSWD/SETENV inseguras em arquivo drop-in sudoers com validação sintática obrigatória (visudo -cf) e rollback garantido por snapshot 0o600.",
+  "tipo_operacao": "CONTEUDO_PATCH",
+  "estrategia_patch": "comentar_padroes_inseguros",
+  "categorias_achado_compativeis": [
+    "SUDOERS"
+  ],
+  "padroes_comentar_padrao": [
+    "NOPASSWD:",
+    "SETENV:"
+  ],
+  "prefixo_comentario": "# [HIVEMIND-BLUE-HARDENED] ",
+  "modo_destino_padrao": "0440",
+  "validador_sintaxe_argv_padrao": [
+    "visudo",
+    "-cf",
+    "{caminho_alvo}"
+  ],
+  "sonda_verificacao_padrao": "host_regras_sudo_nao_interativo",
+  "requer_snapshot": true,
+  "ativa": true
+}

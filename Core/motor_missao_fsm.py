@@ -39,6 +39,7 @@ import secrets
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
+    from Core.classificador_risco_operacional import ClasseRiscoOperacional
     from Core.leitor_contexto_missao import (
         AcaoRecomendadaLeitura,
         CodigoFalhaLeitura,
@@ -78,6 +79,7 @@ try:
     from Core.policy_engine import avaliar_politica_fail_closed
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
 except ImportError:
+    from classificador_risco_operacional import ClasseRiscoOperacional  # type: ignore
     from leitor_contexto_missao import (  # type: ignore
         AcaoRecomendadaLeitura,
         CodigoFalhaLeitura,
@@ -1054,6 +1056,8 @@ class MotorMissaoFSM:
         max_ciclos_ooda: Optional[int] = None,
         max_passos_react_host: Optional[int] = None,
         persistir_sintetizadas: Optional[bool] = None,
+        risco_operacional_max: Optional[str] = None,
+        permitir_remediacao_blue: Optional[bool] = None,
         promover_hipoteses_escaladas: Sequence[str] = (),
     ) -> SnapshotMissaoFSM:
         """
@@ -1177,6 +1181,25 @@ class MotorMissaoFSM:
                 raise ErroValidacaoEstrategia("permitir_alvo_sem_porta deve ser booleano.")
             sem_porta_novo = permitir_alvo_sem_porta
 
+        risco_novo = env_atual.risco_operacional_max
+        if risco_operacional_max is not None:
+            try:
+                risco_novo = ClasseRiscoOperacional(str(risco_operacional_max).strip().upper())
+            except ValueError as exc:
+                raise ErroValidacaoEstrategia(
+                    f"risco_operacional_max inválido: {risco_operacional_max!r}."
+                ) from exc
+            if risco_novo == ClasseRiscoOperacional.DESCONHECIDO:
+                raise ErroValidacaoEstrategia(
+                    "risco_operacional_max não pode ser DESCONHECIDO (fail-closed)."
+                )
+
+        perm_blue_novo = env_atual.permitir_remediacao_blue
+        if permitir_remediacao_blue is not None:
+            if not isinstance(permitir_remediacao_blue, bool):
+                raise ErroValidacaoEstrategia("permitir_remediacao_blue deve ser booleano.")
+            perm_blue_novo = permitir_remediacao_blue
+
         novo_env = EnvelopeMandatoMissao(
             alvos_autorizados=tuple(alvos_env),
             portas_autorizadas=tuple(portas_env),
@@ -1186,6 +1209,8 @@ class MotorMissaoFSM:
             max_ciclos_ooda=ciclos_novo,
             max_passos_react_host=react_novo,
             persistir_sintetizadas=pers_novo,
+            risco_operacional_max=risco_novo,
+            permitir_remediacao_blue=perm_blue_novo,
         )
 
         # Promoção explícita de hipóteses escaladas (somente se agora cobertas pelo novo Envelope!)

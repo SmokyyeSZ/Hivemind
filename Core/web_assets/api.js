@@ -187,6 +187,7 @@ export function conectarSSE(handlers = {}) {
       "mission_spore_update",
       "mission_consolidated",
       "mission_job_update",
+      "mission_remediation_update",
     ]) {
       es.addEventListener(evName, (evt) => {
         let parsed = {};

@@ -2853,12 +2853,14 @@ class DespachanteSporesMissao:
         )
         prazo_estrategia = t0_global + float(estrategia.orcamento_global.timeout_total_s)
         if deadline is not None:
-            prazo_global = min(prazo_estrategia, float(deadline.expires_at))
+            # DeadlineContext propagado pelo chamador (ex.: override explícito --timeout do operador) é soberano
+            prazo_global = float(deadline.expires_at)
             deadline_missao = DeadlineContext.de_prazo_monotonic(
                 prazo_global,
                 cancel_event=stop_ev,
                 origem=deadline.origem or f"missao:{fsm.missao_id}",
             )
+            orcamento_global_efetivo_s = round(max(0.0, prazo_global - t0_global), 2)
         else:
             prazo_global = prazo_estrategia
             deadline_missao = DeadlineContext.de_prazo_monotonic(
@@ -2866,6 +2868,7 @@ class DespachanteSporesMissao:
                 cancel_event=stop_ev,
                 origem=f"missao:{fsm.missao_id}",
             )
+            orcamento_global_efetivo_s = round(float(estrategia.orcamento_global.timeout_total_s), 2)
         max_spores_est = max(1, int(estrategia.orcamento_global.max_spores))
         max_ciclos_ooda = max(1, int(envelope.max_ciclos_ooda))
         obj_padrao_id = estrategia.objetivos[0].objetivo_id if estrategia.objetivos else "OBJ1"
@@ -3059,7 +3062,10 @@ class DespachanteSporesMissao:
 
                 if deadline_missao.expirado() or time.monotonic() >= prazo_global:
                     abortada = True
-                    motivo_aborto = f"Orçamento global timeout_total_s={estrategia.orcamento_global.timeout_total_s}s excedido."
+                    motivo_aborto = (
+                        f"Orçamento global timeout_total_s={orcamento_global_efetivo_s}s "
+                        f"(estrategia={estrategia.orcamento_global.timeout_total_s}s) excedido."
+                    )
                     motivo_parada_ooda = MOTIVO_PARADA_TIMEOUT
                     _marcar_pendentes_interrompidas(STATUS_TAREFA_TIMEOUT, motivo_aborto)
                     break

@@ -1152,3 +1152,84 @@ def avaliar_politica_fail_closed(
 
     return True, str(getattr(dec, "motivo", "") or "PERMITIDO"), dec
 
+
+def avaliar_remediacao_blue_fail_closed(
+    policy_engine: Optional[Any],
+    *,
+    alvo_recurso: str,
+    porta: Optional[int] = None,
+    receita_id: str,
+    avaliacao_risco: Any,
+    envelope_mandato: Any,
+    consumir_cota: bool = True,
+    origem: str = "motor_remediacao_blue",
+) -> Tuple[bool, str, Optional[Any]]:
+    """
+    Portão determinístico combinado (EnvelopeMandatoMissao selado + PolicyEngine fail-closed)
+    para operações de remediação Blue Team. Zero alterações no schema SQLite (audita em
+    `policy_audit_log` existente).
+    """
+    if envelope_mandato is None or not callable(
+        getattr(envelope_mandato, "avaliar_conformidade_remediacao", None)
+    ):
+        return False, "ENVELOPE_MANDATO_AUSENTE_FAIL_CLOSED", None
+    if avaliacao_risco is None:
+        return False, "AVALIACAO_RISCO_AUSENTE_FAIL_CLOSED", None
+
+    ok_env, mot_env = envelope_mandato.avaliar_conformidade_remediacao(
+        alvo_recurso=alvo_recurso,
+        porta=porta,
+        avaliacao_risco=avaliacao_risco,
+    )
+    if not ok_env:
+        reg_aud = getattr(policy_engine, "registrar_evento_auditoria", None) if policy_engine is not None else None
+        if callable(reg_aud):
+            try:
+                reg_aud(
+                    "REMEDIACAO_BLUE_BLOQUEADA_ENVELOPE",
+                    {
+                        "alvo": str(alvo_recurso or ""),
+                        "porta": porta,
+                        "receita_id": str(receita_id or ""),
+                        "classe_risco": str(getattr(getattr(avaliacao_risco, "classe", None), "value", "")),
+                        "motivo": mot_env,
+                        "origem": str(origem or ""),
+                    },
+                )
+            except Exception as exc_aud:
+                logger.debug("[POLICY-BLUE] Falha ao registrar auditoria de bloqueio de envelope: %s", exc_aud)
+        return False, mot_env, None
+
+    ok_pol, mot_pol, dec_pol = avaliar_politica_fail_closed(
+        policy_engine,
+        alvo_recurso=alvo_recurso,
+        ferramenta="remediacao_blue",
+        porta=porta,
+        modo="blue_remediation",
+        consumir_cota=consumir_cota,
+        auditar_negacao=True,
+        acao_auditoria="REMEDIACAO_BLUE_BLOQUEADA_POLICY",
+        origem=origem,
+    )
+    if not ok_pol:
+        return False, mot_pol, dec_pol
+
+    reg_aud = getattr(policy_engine, "registrar_evento_auditoria", None) if policy_engine is not None else None
+    if callable(reg_aud):
+        try:
+            reg_aud(
+                "REMEDIACAO_BLUE_AUTORIZADA",
+                {
+                    "alvo": str(alvo_recurso or ""),
+                    "porta": porta,
+                    "receita_id": str(receita_id or ""),
+                    "classe_risco": str(getattr(getattr(avaliacao_risco, "classe", None), "value", "")),
+                    "regra": getattr(dec_pol, "regra_aplicada", None),
+                    "origem": str(origem or ""),
+                },
+            )
+        except Exception as exc_aud:
+            logger.debug("[POLICY-BLUE] Falha ao registrar auditoria de autorização Blue: %s", exc_aud)
+    return True, mot_pol, dec_pol
+
+

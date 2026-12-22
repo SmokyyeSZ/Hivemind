@@ -1,0 +1,30 @@
+{
+  "receita_id": "hardening_permissoes_arquivo_critico",
+  "versao": "1.0",
+  "descricao": "Remove permissões de escrita excessivas (world/group writable) em arquivo crítico ou de configuração, aplicando modo restritivo seguro após snapshot 0o600.",
+  "tipo_operacao": "PERMISSAO",
+  "estrategia_patch": "chmod_restritivo",
+  "categorias_achado_compativeis": [
+    "SOCKETS_E_PERMISSOES",
+    "PERSISTENCIA_AGENDADA",
+    "PATH_GRAVAVEL",
+    "EXPOSICAO_CREDENCIAIS"
+  ],
+  "modo_destino_padrao": "0600",
+  "modos_permitidos": [
+    "0400",
+    "0440",
+    "0600",
+    "0640",
+    "0644",
+    "0700",
+    "0750",
+    "0755",
+    "o-w",
+    "go-w"
+  ],
+  "validador_sintaxe_argv_padrao": [],
+  "sonda_verificacao_padrao": "host_sockets_privilegiados_e_permissoes_criticas",
+  "requer_snapshot": true,
+  "ativa": true
+}

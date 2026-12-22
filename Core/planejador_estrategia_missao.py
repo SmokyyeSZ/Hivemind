@@ -45,6 +45,11 @@ import unicodedata
 import urllib.parse
 
 try:
+    from Core.classificador_risco_operacional import (
+        AvaliacaoRiscoOperacional,
+        ClasseRiscoOperacional,
+        ordem_classe_risco,
+    )
     from Core.deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S
     from Core.leitor_contexto_missao import (
         AcaoRecomendadaLeitura,
@@ -70,6 +75,11 @@ try:
         selecionar_modelo_leve_ollama,
     )
 except ImportError:
+    from classificador_risco_operacional import (  # type: ignore
+        AvaliacaoRiscoOperacional,
+        ClasseRiscoOperacional,
+        ordem_classe_risco,
+    )
     from deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S  # type: ignore
     from leitor_contexto_missao import (  # type: ignore
         AcaoRecomendadaLeitura,
@@ -969,6 +979,8 @@ class EnvelopeMandatoMissao:
     max_ciclos_ooda: int = MAX_CICLOS_OODA_PADRAO
     max_passos_react_host: int = MAX_PASSOS_REACT_HOST_PADRAO_ENVELOPE
     persistir_sintetizadas: bool = True
+    risco_operacional_max: ClasseRiscoOperacional = ClasseRiscoOperacional.SEGURO_NAO_DESTRUTIVO
+    permitir_remediacao_blue: bool = False
 
     def __post_init__(self) -> None:
         alvos_norm = tuple(
@@ -1017,14 +1029,36 @@ class EnvelopeMandatoMissao:
             raise ErroValidacaoEstrategia(
                 f"envelope_mandato.permitir_alvo_sem_porta deve ser booleano, recebido {self.permitir_alvo_sem_porta!r}."
             )
+        if not isinstance(self.permitir_remediacao_blue, bool):
+            raise ErroValidacaoEstrategia(
+                f"envelope_mandato.permitir_remediacao_blue deve ser booleano, recebido {self.permitir_remediacao_blue!r}."
+            )
+        if isinstance(self.risco_operacional_max, ClasseRiscoOperacional):
+            risco_norm = self.risco_operacional_max
+        else:
+            risco_txt = str(
+                self.risco_operacional_max or ClasseRiscoOperacional.SEGURO_NAO_DESTRUTIVO.value
+            ).strip().upper()
+            try:
+                risco_norm = ClasseRiscoOperacional(risco_txt)
+            except ValueError as exc:
+                raise ErroValidacaoEstrategia(
+                    f"envelope_mandato.risco_operacional_max inválido: {self.risco_operacional_max!r}."
+                ) from exc
+        if risco_norm == ClasseRiscoOperacional.DESCONHECIDO:
+            raise ErroValidacaoEstrategia(
+                "envelope_mandato.risco_operacional_max não pode autorizar DESCONHECIDO (fail-closed)."
+            )
         object.__setattr__(self, "alvos_autorizados", alvos_norm)
         object.__setattr__(self, "portas_autorizadas", portas_norm)
         object.__setattr__(self, "castas_autorizadas", castas_norm)
         object.__setattr__(self, "nivel_privilegio_max", priv_norm)
         object.__setattr__(self, "max_ciclos_ooda", max_ciclos)
         object.__setattr__(self, "max_passos_react_host", max_react)
+        object.__setattr__(self, "risco_operacional_max", risco_norm)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_canonical_dict(self) -> Dict[str, Any]:
+        """Representação canônica selada no SHA-256 da aprovação humana (Opção A)."""
         return {
             "alvos_autorizados": list(self.alvos_autorizados),
             "portas_autorizadas": [int(p) for p in self.portas_autorizadas],
@@ -1034,7 +1068,12 @@ class EnvelopeMandatoMissao:
             "max_ciclos_ooda": int(self.max_ciclos_ooda),
             "max_passos_react_host": int(self.max_passos_react_host),
             "persistir_sintetizadas": bool(self.persistir_sintetizadas),
+            "risco_operacional_max": self.risco_operacional_max.value,
+            "permitir_remediacao_blue": bool(self.permitir_remediacao_blue),
         }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return self.to_canonical_dict()
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "EnvelopeMandatoMissao":
@@ -1084,6 +1123,22 @@ class EnvelopeMandatoMissao:
         pers_sint = raw.get("persistir_sintetizadas", True)
         if not isinstance(pers_sint, bool):
             raise ErroValidacaoEstrategia("envelope_mandato.persistir_sintetizadas deve ser booleano.")
+        perm_blue = raw.get("permitir_remediacao_blue", False)
+        if not isinstance(perm_blue, bool):
+            raise ErroValidacaoEstrategia("envelope_mandato.permitir_remediacao_blue deve ser booleano.")
+        risco_raw = str(
+            raw.get("risco_operacional_max") or ClasseRiscoOperacional.SEGURO_NAO_DESTRUTIVO.value
+        ).strip().upper()
+        try:
+            risco_enum = ClasseRiscoOperacional(risco_raw)
+        except ValueError as exc:
+            raise ErroValidacaoEstrategia(
+                f"envelope_mandato.risco_operacional_max inválido: {risco_raw!r}."
+            ) from exc
+        if risco_enum == ClasseRiscoOperacional.DESCONHECIDO:
+            raise ErroValidacaoEstrategia(
+                "envelope_mandato.risco_operacional_max não pode autorizar DESCONHECIDO (fail-closed)."
+            )
 
         return cls(
             alvos_autorizados=tuple(alvos_limpos),
@@ -1104,6 +1159,8 @@ class EnvelopeMandatoMissao:
                 MAX_PASSOS_REACT_HOST_LIMITE_ENVELOPE,
             ),
             persistir_sintetizadas=pers_sint,
+            risco_operacional_max=risco_enum,
+            permitir_remediacao_blue=perm_blue,
         )
 
     @classmethod
@@ -1185,6 +1242,47 @@ class EnvelopeMandatoMissao:
             parametros=tarefa.parametros,
         )
 
+    def avaliar_conformidade_remediacao(
+        self,
+        *,
+        alvo_recurso: str,
+        porta: Optional[int],
+        avaliacao_risco: AvaliacaoRiscoOperacional,
+    ) -> Tuple[bool, str]:
+        """
+        Valida fail-closed se uma remediação Blue Team está autorizada pelo Envelope selado:
+          1. Exige `permitir_remediacao_blue=True`;
+          2. Rejeita incondicionalmente `ClasseRiscoOperacional.DESCONHECIDO`;
+          3. Exige `ordem_classe_risco(avaliacao_risco.classe) <= ordem_classe_risco(self.risco_operacional_max)`;
+          4. Valida fronteiras de `alvo_recurso` e `porta` contra `alvos_autorizados` / `portas_autorizadas`.
+        """
+        if not self.permitir_remediacao_blue:
+            return False, "REMEDIACAO_BLUE_NAO_AUTORIZADA_NO_ENVELOPE"
+        if not isinstance(avaliacao_risco, AvaliacaoRiscoOperacional):
+            return False, "AVALIACAO_RISCO_AUSENTE_FAIL_CLOSED"
+        if avaliacao_risco.classe == ClasseRiscoOperacional.DESCONHECIDO:
+            return False, "RISCO_DESCONHECIDO_FAIL_CLOSED"
+        if ordem_classe_risco(avaliacao_risco.classe) > ordem_classe_risco(self.risco_operacional_max):
+            return (
+                False,
+                f"RISCO_FORA_ENVELOPE:{avaliacao_risco.classe.value}>{self.risco_operacional_max.value}",
+            )
+        try:
+            porta_eff, _, host_extr = resolver_porta_e_esquema_alvo(
+                alvo_recurso, porta, "EnvelopeMandato.avaliar_remediacao"
+            )
+        except ErroValidacaoEstrategia as exc_al:
+            return False, f"ALVO_OU_PORTA_INVALIDO:{exc_al}"
+        host_norm = (host_extr or str(alvo_recurso or "")).strip().lower()
+        if not host_norm or host_norm not in self.alvos_autorizados:
+            return False, f"ALVO_FORA_ENVELOPE:{host_norm or '(vazio)'}"
+        if porta_eff is None:
+            if not self.permitir_alvo_sem_porta:
+                return False, "PORTA_NULA_FORA_ENVELOPE"
+        elif porta_eff not in self.portas_autorizadas:
+            return False, f"PORTA_FORA_ENVELOPE:{porta_eff}"
+        return True, "REMEDIACAO_DENTRO_ENVELOPE"
+
 
 @dataclass(frozen=True)
 class EstrategiaMissao:
@@ -1226,7 +1324,7 @@ class EstrategiaMissao:
             "versao": int(self.versao),
             "postura": self.postura,
             "orcamento_global": self.orcamento_global.to_dict(),
-            "envelope_mandato": self.obter_envelope_mandato().to_dict(),
+            "envelope_mandato": self.obter_envelope_mandato().to_canonical_dict(),
             "objetivos": [o.to_dict() for o in self.objetivos],
             "tarefas": [t.to_canonical_dict() for t in self.tarefas],
         }
@@ -1481,7 +1579,7 @@ _SYSTEM_PROMPT_ESTRATEGIA_MISSAO: str = (
     "4. Nunca copie hosts, portas ou ferramentas ficticias; use APENAS alvos e portas observados.\n"
     "5. Responda SOMENTE um unico objeto JSON valido no esquema exato:\n"
     '{"postura":"RED|BLUE","racional_estrategico":"...",'
-    '"orcamento_global":{"max_spores":3,"max_ondas":4,"timeout_total_s":300,"max_tarefas":12},'
+    '"orcamento_global":{"max_spores":3,"max_ondas":4,"timeout_total_s":600,"max_tarefas":12},'
     '"objetivos":[{"objetivo_id":"OBJ1","descricao":"...","prioridade":1,"criterio_sucesso":"..."}],'
     '"tarefas":[{"tarefa_id":"T01","objetivo_id":"OBJ1","casta_spore":"<CASTA_ESCOLHIDA>",'
     '"hipotese":"...","alvo_recurso":"<ALVO_IDENTIFICADO>","porta":"<PORTA_OU_NULL>",'
@@ -2348,7 +2446,7 @@ class PlanejadorEstrategiaMissao:
             temperature=0.0,
             format_schema=SCHEMA_ESTRATEGIA_MISSAO,
         )
-        return validar_esquema_estrategia_bruta(
+        est_validada = validar_esquema_estrategia_bruta(
             obj,
             versao_override=int(versao),
             postura_override=postura_sob,
@@ -2358,6 +2456,21 @@ class PlanejadorEstrategiaMissao:
             origem_modelo=orig_mod,
             latencia_ms=lat_ms,
         )
+        if (
+            timeout_s is not None
+            and not isinstance(timeout_s, bool)
+            and float(timeout_s) >= TIMEOUT_GLOBAL_MIN_S
+        ):
+            piso_operador = round(min(float(timeout_s), TIMEOUT_GLOBAL_MAX_S), 3)
+            if float(est_validada.orcamento_global.timeout_total_s) < piso_operador:
+                est_validada = replace(
+                    est_validada,
+                    orcamento_global=replace(
+                        est_validada.orcamento_global,
+                        timeout_total_s=piso_operador,
+                    ),
+                )
+        return est_validada
 
     @staticmethod
     def _parsear_decisao_ciclo_ooda(

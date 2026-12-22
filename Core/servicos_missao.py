@@ -27,6 +27,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -38,6 +39,10 @@ import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
+    from Core.analisador_servidor import ConectorInternoServidor
+    from Core.biblioteca_estudo import NUM_CTX_ESTUDO_PADRAO
+    from Core.classificador_risco_operacional import ClassificadorRiscoOperacional
+    from Core.cofre_artefatos import CofreArtefatosMissao, SUBDIRETORIO_COFRE_PADRAO
     from Core.consolidador_missao import (
         ConsolidadorMissao,
         ResultadoConsolidacaoMissao,
@@ -60,17 +65,22 @@ try:
         ResultadoLeituraContexto,
     )
     from Core.llm_gateway import LLMGateway
+    from Core.memoria_coletiva import MemoriaColetiva
     from Core.ml_murphy_opsec import MotorMLOpsecMurphy
     from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
     from Core.ml_yuki_taticas import MotorMLTaticasYuki
     from Core.mother_mind import MotherMindSoberana
-    from Core.motor_host_declarativo import redigir_evidencia_host_opsec
+    from Core.motor_host_declarativo import HostProbeRunner, redigir_evidencia_host_opsec
     from Core.motor_missao_fsm import (
         ErroAprovacaoEstrategia,
         ErroTransicaoFSMInvalida,
         EstadoMissaoFSM,
         MotorMissaoFSM,
         SnapshotMissaoFSM,
+    )
+    from Core.motor_remediacao_blue import (
+        MotorRemediacaoBlue,
+        SolicitacaoRemediacaoBlue,
     )
     from Core.ollama_adapter import OllamaAdapter
     from Core.opsec_redactor import OPSEC_REDACTOR_CANONICO
@@ -79,12 +89,23 @@ try:
         ErroLLMPlanejadorIndisponivel,
         ErroValidacaoEstrategia,
         PlanejadorEstrategiaMissao,
+        calcular_sha256_estrategia,
         normalizar_alvo_envelope,
     )
     from Core.policy_engine import PolicyEngine
+    from Core.session_transport import (
+        SessaoPTYLocal,
+        SessaoSSHPersistente,
+        SessionTransport,
+    )
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
+    from Core.terminal_harness import TerminalToolHarness
     from Core.validacao_controlada import SintetizadorSondasOllama
 except ImportError:
+    from analisador_servidor import ConectorInternoServidor  # type: ignore
+    from biblioteca_estudo import NUM_CTX_ESTUDO_PADRAO  # type: ignore
+    from classificador_risco_operacional import ClassificadorRiscoOperacional  # type: ignore
+    from cofre_artefatos import CofreArtefatosMissao, SUBDIRETORIO_COFRE_PADRAO  # type: ignore
     from consolidador_missao import (  # type: ignore
         ConsolidadorMissao,
         ResultadoConsolidacaoMissao,
@@ -107,17 +128,22 @@ except ImportError:
         ResultadoLeituraContexto,
     )
     from llm_gateway import LLMGateway  # type: ignore
+    from memoria_coletiva import MemoriaColetiva  # type: ignore
     from ml_murphy_opsec import MotorMLOpsecMurphy  # type: ignore
     from ml_nythral_ferramentas import MotorMLFerramentasNythral  # type: ignore
     from ml_yuki_taticas import MotorMLTaticasYuki  # type: ignore
     from mother_mind import MotherMindSoberana  # type: ignore
-    from motor_host_declarativo import redigir_evidencia_host_opsec  # type: ignore
+    from motor_host_declarativo import HostProbeRunner, redigir_evidencia_host_opsec  # type: ignore
     from motor_missao_fsm import (  # type: ignore
         ErroAprovacaoEstrategia,
         ErroTransicaoFSMInvalida,
         EstadoMissaoFSM,
         MotorMissaoFSM,
         SnapshotMissaoFSM,
+    )
+    from motor_remediacao_blue import (  # type: ignore
+        MotorRemediacaoBlue,
+        SolicitacaoRemediacaoBlue,
     )
     from ollama_adapter import OllamaAdapter  # type: ignore
     from opsec_redactor import OPSEC_REDACTOR_CANONICO  # type: ignore
@@ -126,10 +152,17 @@ except ImportError:
         ErroLLMPlanejadorIndisponivel,
         ErroValidacaoEstrategia,
         PlanejadorEstrategiaMissao,
+        calcular_sha256_estrategia,
         normalizar_alvo_envelope,
     )
     from policy_engine import PolicyEngine  # type: ignore
+    from session_transport import (  # type: ignore
+        SessaoPTYLocal,
+        SessaoSSHPersistente,
+        SessionTransport,
+    )
     from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
+    from terminal_harness import TerminalToolHarness  # type: ignore
     from validacao_controlada import SintetizadorSondasOllama  # type: ignore
 
 logger = logging.getLogger("Hivemind.ServicosMissao")
@@ -146,6 +179,7 @@ EVENTOS_SSE_MISSAO: Tuple[str, ...] = (
     "mission_spore_update",
     "mission_consolidated",
     "mission_job_update",
+    "mission_remediation_update",
 )
 
 
@@ -1111,6 +1145,8 @@ def editar_missao(
     max_ciclos_ooda: Optional[int] = None,
     max_passos_react_host: Optional[int] = None,
     persistir_sintetizadas: Optional[bool] = None,
+    risco_operacional_max: Optional[str] = None,
+    permitir_remediacao_blue: Optional[bool] = None,
     promover_hipoteses_escaladas: Sequence[str] = (),
     reexecutar_preflight: bool = False,
     publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
@@ -1139,6 +1175,8 @@ def editar_missao(
             or max_ciclos_ooda is not None
             or max_passos_react_host is not None
             or persistir_sintetizadas is not None
+            or risco_operacional_max is not None
+            or permitir_remediacao_blue is not None
             or promover_hipoteses_escaladas
         )
         if reexecutar_preflight and not tem_edicao:
@@ -1164,6 +1202,8 @@ def editar_missao(
                 max_ciclos_ooda=max_ciclos_ooda,
                 max_passos_react_host=max_passos_react_host,
                 persistir_sintetizadas=persistir_sintetizadas,
+                risco_operacional_max=risco_operacional_max,
+                permitir_remediacao_blue=permitir_remediacao_blue,
                 promover_hipoteses_escaladas=promover_hipoteses_escaladas,
             )
             det = "estrategia_editada"
@@ -1333,6 +1373,259 @@ def _resolver_cortex_db_para_missao(
     return str(Path(bruto).expanduser().resolve().parent / "hivemind_cortex.db")
 
 
+def _resolver_diretorio_cofre_para_missao(
+    db_path: str,
+    diretorio_cofre: Optional[str | Path] = None,
+) -> Path:
+    """Resolve `<raiz>/artefatos_missoes` (ou diretório do `db_path` em testes isolados)."""
+    if diretorio_cofre is not None and str(diretorio_cofre).strip():
+        return Path(diretorio_cofre).expanduser().resolve()
+    bruto = str(db_path or "").strip()
+    if not bruto or bruto == ":memory:":
+        return (Path(__file__).resolve().parent.parent / SUBDIRETORIO_COFRE_PADRAO).resolve()
+    return (Path(bruto).expanduser().resolve().parent / SUBDIRETORIO_COFRE_PADRAO).resolve()
+
+
+def obter_artefatos_missao_ro(
+    db_path: str,
+    missao_id: str,
+    *,
+    diretorio_cofre: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """
+    Lista exclusivamente metadados (sem conteúdo bruto) do cofre isolado `0o600` da missão
+    em modo estritamente `?mode=ro` (compatível com `--somente-leitura` e banco `0o444`).
+    """
+    dados = GerenciadorSQLiteWAL.ler_missao_estrategica_ro(db_path, missao_id)
+    if dados is None:
+        raise LookupError(f"Missão '{missao_id}' não encontrada.")
+    dir_cofre = _resolver_diretorio_cofre_para_missao(db_path, diretorio_cofre)
+    res_cofre = CofreArtefatosMissao.ler_metadados_ro(missao_id, diretorio_cofre=dir_cofre)
+    return {
+        "ok": True,
+        "missao_id": str(dados["missao_id"]),
+        "estado_fsm": str(dados["estado_fsm"]),
+        **res_cofre,
+    }
+
+
+def _validar_missao_autorizada_para_remediacao(fsm: MotorMissaoFSM) -> None:
+    """Valida fail-closed estado + selo SHA-256 aprovado + permissão Blue Team no Envelope."""
+    if fsm.estado not in (EstadoMissaoFSM.DESPACHO_SPORES, EstadoMissaoFSM.CONCLUIDA):
+        raise ErroTransicaoFSMInvalida(
+            f"Remediação Blue Team exige missão aprovada em DESPACHO_SPORES ou CONCLUIDA (atual: {fsm.estado.value})."
+        )
+    if fsm.estrategia is None:
+        raise ErroAprovacaoEstrategia("Missão sem estratégia persistida; remediação bloqueada.")
+    sha_atual = calcular_sha256_estrategia(fsm.estrategia)
+    if not fsm.estrategia_sha256_aprovado or not hmac.compare_digest(sha_atual, fsm.estrategia_sha256_aprovado):
+        raise ErroAprovacaoEstrategia(
+            "Integridade SHA-256 da aprovação humana não verificada; re-aprove a estratégia antes de remediar."
+        )
+    env = fsm.estrategia.obter_envelope_mandato()
+    if not env.permitir_remediacao_blue:
+        raise ErroAprovacaoEstrategia(
+            "EnvelopeMandatoMissao não autoriza remediação Blue Team (permitir_remediacao_blue=False)."
+        )
+
+
+def executar_remediacao_missao(
+    db_path: str,
+    missao_id: str,
+    *,
+    receita_id: str,
+    caminho_alvo: str,
+    alvo_recurso: Optional[str] = None,
+    porta: Optional[int] = None,
+    parametros_patch: Optional[Mapping[str, Any]] = None,
+    sonda_verificacao_spec: Optional[Any] = None,
+    sonda_verificacao_id: str = "",
+    evidencia_antes_sha256: str = "",
+    rollback_se_incompleta: bool = True,
+    ssh_config: Optional[Any] = None,
+    sessao: Optional[SessionTransport] = None,
+    classificador_risco: Optional[ClassificadorRiscoOperacional] = None,
+    llm_gateway: Optional[LLMGateway] = None,
+    deadline: Optional[DeadlineContext] = None,
+    timeout_s: Optional[float] = None,
+    stop_event: Optional[threading.Event] = None,
+    cortex_db_path: Optional[str] = None,
+    diretorio_cofre: Optional[str | Path] = None,
+    diretorio_receitas: Optional[Path] = None,
+    diretorio_sondas_host: Optional[Path] = None,
+    publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
+    callback_progresso: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Executa remediação Blue Team em ciclo fechado (Snapshot 0o600 -> Patch -> Sintaxe ->
+    Rollback automático -> Re-Verificação Independente -> Consolidação ExpeL/Voyager) sob
+    `EnvelopeMandatoMissao` selado por SHA-256, `PolicyEngine` fail-closed e `DeadlineContext` único.
+
+    Pontos de extensão Ports & Adapters:
+      - `sessao: Optional[SessionTransport]` (padrão: `SessaoSSHPersistente` ou `SessaoPTYLocal`);
+      - `classificador_risco: Optional[ClassificadorRiscoOperacional]`;
+      - `llm_gateway: Optional[LLMGateway]` (canal opcional para futuros módulos cognitivos,
+        jamais interferindo na classificação determinística de risco ou no PolicyEngine);
+      - `deadline: Optional[DeadlineContext]` (orçamento temporal + cancelamento cooperativo único).
+    """
+    if timeout_s is not None and isinstance(timeout_s, bool):
+        raise ValueError("timeout_s não pode ser booleano.")
+    if porta is not None and isinstance(porta, bool):
+        raise ValueError("porta não pode ser booleana.")
+    if llm_gateway is not None and not isinstance(llm_gateway, LLMGateway):
+        raise TypeError("llm_gateway deve satisfazer o protocolo estrutural LLMGateway.")
+
+    gw = GerenciadorSQLiteWAL(db_path)
+    mem_cortex: Optional[MemoriaColetiva] = None
+    sessao_propria: Optional[SessionTransport] = None
+    try:
+        gw.inicializar_tabelas_missoes()
+        pe = PolicyEngine(gw)
+        try:
+            fsm = MotorMissaoFSM.carregar(missao_id, db_gateway=gw, policy_engine=pe)
+        except FileNotFoundError as exc:
+            raise LookupError(str(exc)) from exc
+
+        _validar_missao_autorizada_para_remediacao(fsm)
+        assert fsm.estrategia is not None
+        envelope = fsm.estrategia.obter_envelope_mandato()
+
+        alvo_eff = str(alvo_recurso or "").strip()
+        if not alvo_eff:
+            if ssh_config is not None:
+                alvo_eff = str(getattr(ssh_config, "host", "") or "").strip()
+            if not alvo_eff and envelope.alvos_autorizados:
+                alvo_eff = envelope.alvos_autorizados[0]
+            if not alvo_eff:
+                alvo_eff = "127.0.0.1"
+
+        porta_eff: Optional[int] = int(porta) if porta is not None else None
+        if porta_eff is None:
+            if ssh_config is not None:
+                porta_eff = int(getattr(ssh_config, "porta", 22))
+            elif not envelope.permitir_alvo_sem_porta and envelope.portas_autorizadas:
+                porta_eff = int(envelope.portas_autorizadas[0])
+
+        stop_ev_eff = (
+            stop_event
+            if stop_event is not None
+            else (
+                deadline.cancel_event
+                if (deadline is not None and deadline.cancel_event is not None)
+                else threading.Event()
+            )
+        )
+        dl_eff = (
+            deadline
+            if deadline is not None
+            else DeadlineContext.criar(
+                max(5.0, float(timeout_s) if timeout_s is not None else 120.0),
+                cancel_event=stop_ev_eff,
+                origem=f"remediar_missao:{fsm.missao_id}",
+            )
+        )
+
+        dir_cofre = _resolver_diretorio_cofre_para_missao(db_path, diretorio_cofre)
+        cofre = CofreArtefatosMissao(fsm.missao_id, diretorio_cofre=dir_cofre)
+
+        cortex_eff = _resolver_cortex_db_para_missao(db_path, cortex_db_path)
+        mem_cortex = MemoriaColetiva(cortex_db_path=cortex_eff)
+
+        harness = TerminalToolHarness(db_gateway=gw, policy_engine=pe)
+        conector_ssh = ConectorInternoServidor(harness, policy_engine=pe) if ssh_config is not None else None
+        runner_ro = HostProbeRunner(
+            pe,
+            harness=harness,
+            conector_ssh=conector_ssh,
+            diretorio_sondas=diretorio_sondas_host,
+        )
+
+        sessao_eff = sessao
+        if sessao_eff is None:
+            if ssh_config is not None:
+                sessao_propria = SessaoSSHPersistente(
+                    ssh_config=ssh_config,
+                    policy_engine=pe,
+                )
+            else:
+                sessao_propria = SessaoPTYLocal(
+                    policy_engine=pe,
+                    alvo=alvo_eff,
+                    porta=porta_eff,
+                )
+            sessao_propria.abrir(deadline=dl_eff)
+            sessao_eff = sessao_propria
+
+        if callback_progresso is not None:
+            callback_progresso(
+                f"[MISSAO-BLUE] Executando remediação '{receita_id}' em {alvo_eff}:{porta_eff or 'local'} ({caminho_alvo})..."
+            )
+
+        motor = MotorRemediacaoBlue(
+            policy_engine=pe,
+            classificador_risco=classificador_risco,
+            diretorio_receitas=diretorio_receitas,
+            diretorio_sondas_host=diretorio_sondas_host,
+        )
+        sol = SolicitacaoRemediacaoBlue(
+            missao_id=fsm.missao_id,
+            alvo_recurso=alvo_eff,
+            porta=porta_eff,
+            receita_id=str(receita_id or "").strip(),
+            caminho_alvo=str(caminho_alvo or "").strip(),
+            envelope_mandato=envelope,
+            parametros_patch=dict(parametros_patch or {}),
+            sonda_verificacao_spec=sonda_verificacao_spec,
+            sonda_verificacao_id=str(sonda_verificacao_id or "").strip(),
+            evidencia_antes_sha256=str(evidencia_antes_sha256 or "").strip(),
+            rollback_se_incompleta=bool(rollback_se_incompleta),
+            ssh_config=ssh_config,
+        )
+        res_blue = motor.executar_remediacao(
+            sol,
+            sessao=sessao_eff,
+            cofre=cofre,
+            host_probe_runner=runner_ro,
+            memoria_coletiva=mem_cortex,
+            deadline=dl_eff,
+        )
+
+        res_dict = res_blue.to_dict()
+        ev_sse = {
+            "missao_id": fsm.missao_id,
+            "receita_id": res_blue.receita_id,
+            "caminho_alvo": res_blue.caminho_alvo,
+            "status": res_blue.status,
+            "transicao": res_blue.transicao,
+            "classe_risco": res_blue.classe_risco,
+            "mutacao_aplicada": bool(res_blue.mutacao_aplicada),
+            "rollback_executado": bool(res_blue.rollback_executado),
+            "prova_remediacao_sha256": (
+                res_blue.prova_remediacao.prova_remediacao_sha256
+                if res_blue.prova_remediacao is not None
+                else ""
+            ),
+            "snapshot_artefato_id": res_blue.snapshot_artefato_id,
+            "timestamp": _agora_iso(),
+        }
+        _publicar_evento_sse(publicar_sse, "mission_remediation_update", ev_sse)
+
+        return {
+            "ok": bool(res_blue.sucesso),
+            "missao_id": fsm.missao_id,
+            "estado_fsm": fsm.estado.value,
+            "remediacao": res_dict,
+            "cofre_metadados": cofre.listar_metadados_sem_conteudo(),
+            "llm_gateway_injetado": llm_gateway is not None,
+        }
+    finally:
+        if sessao_propria is not None:
+            sessao_propria.fechar()
+        if mem_cortex is not None:
+            mem_cortex.fechar()
+        gw.fechar()
+
+
 def executar_missao(
     db_path: str,
     missao_id: str,
@@ -1410,10 +1703,19 @@ def executar_missao(
         if timeout_llm_s is not None and isinstance(timeout_llm_s, bool):
             raise ValueError("timeout_llm_s não pode ser booleano.")
         timeout_llm_eff = float(timeout_llm_s) if timeout_llm_s is not None else None
+        if timeout_llm_eff is not None and timeout_llm_eff <= 0.0:
+            raise ValueError(f"timeout_llm_s deve ser > 0 (recebido: {timeout_llm_s!r}).")
         timeout_estrategia_s = (
             float(fsm.estrategia.orcamento_global.timeout_total_s)
             if fsm.estrategia is not None
             else float(TIMEOUT_MISSAO_CPU_PADRAO_S)
+        )
+        # Precedência única do DeadlineContext raiz:
+        # 1) deadline explícito do chamador; 2) timeout_llm_s explícito do operador (CLI/Web); 3) timeout da estratégia (600s padrão).
+        timeout_efetivo_missao_s = (
+            max(1.0, float(timeout_llm_eff))
+            if timeout_llm_eff is not None
+            else timeout_estrategia_s
         )
         stop_ev_eff = (
             stop_event
@@ -1428,18 +1730,19 @@ def executar_missao(
             deadline
             if deadline is not None
             else DeadlineContext.criar(
-                timeout_estrategia_s,
+                timeout_efetivo_missao_s,
                 cancel_event=stop_ev_eff,
                 origem=f"executar_missao:{fsm.missao_id}",
             )
         )
 
-        # Único OllamaAdapter (LLMGateway) compartilhado pela missão inteira (Circuit Breaker + aborto cooperativo)
+        # Único OllamaAdapter (LLMGateway) compartilhado pela missão inteira com num_ctx uniforme (KV-Cache)
         ollama_compartilhado = OllamaAdapter(
             db_gateway=gw,
             endpoint_url=ep_eff,
             modelo=mod_eff or "qwen2.5-coder:3b",
-            timeout_segundos=float(timeout_llm_eff) if timeout_llm_eff is not None else float(TIMEOUT_MISSAO_CPU_PADRAO_S),
+            timeout_segundos=timeout_efetivo_missao_s,
+            num_ctx=NUM_CTX_ESTUDO_PADRAO if not dual_model else 4096,
             max_tentativas=1,
         )
 
@@ -1455,11 +1758,8 @@ def executar_missao(
             ollama_endpoint=ep_eff,
             modelo=mod_eff or None,
             dual_model=bool(dual_model),
-            timeout_padrao_s=(
-                float(timeout_llm_eff)
-                if timeout_llm_eff is not None
-                else min(float(TIMEOUT_MISSAO_CPU_PADRAO_S), max(120.0, timeout_estrategia_s))
-            ),
+            num_ctx=NUM_CTX_ESTUDO_PADRAO,
+            timeout_padrao_s=max(120.0, timeout_efetivo_missao_s),
         )
 
         plan_ooda_eff = planejador_ooda
@@ -2218,7 +2518,7 @@ class GerenciadorMissoesWeb:
             if snap_val.estrategia is not None
             else float(TIMEOUT_MISSAO_CPU_PADRAO_S)
         )
-        to_job = max(timeout_est, float(timeout_llm_s)) if timeout_llm_s is not None else timeout_est
+        to_job = max(1.0, float(timeout_llm_s)) if timeout_llm_s is not None else timeout_est
         res_job = self._submeter_job_async(
             operacao="executar",
             missao_id=mid,
@@ -2331,6 +2631,162 @@ class GerenciadorMissoesWeb:
             publicar_sse=self.publicar_sse,
         )
 
+    def submeter_job_remediar(
+        self,
+        missao_id: str,
+        *,
+        receita_id: str,
+        caminho_alvo: str,
+        alvo_recurso: Optional[str] = None,
+        porta: Optional[int] = None,
+        parametros_patch: Optional[Mapping[str, Any]] = None,
+        sonda_verificacao_spec: Optional[Any] = None,
+        sonda_verificacao_id: str = "",
+        evidencia_antes_sha256: str = "",
+        rollback_se_incompleta: bool = True,
+        ssh_config: Optional[Any] = None,
+        timeout_s: Optional[float] = None,
+        cortex_db_path: Optional[str] = None,
+        diretorio_cofre: Optional[str | Path] = None,
+        diretorio_receitas: Optional[Path] = None,
+        diretorio_sondas_host: Optional[Path] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        mid = str(missao_id or "").strip()
+        if not str(receita_id or "").strip():
+            raise ValueError("Campo 'receita_id' obrigatório para remediação Blue Team.")
+        if not str(caminho_alvo or "").strip():
+            raise ValueError("Campo 'caminho_alvo' obrigatório para remediação Blue Team.")
+        if timeout_s is not None and isinstance(timeout_s, bool):
+            raise ValueError("timeout_s não pode ser booleano.")
+        if porta is not None and isinstance(porta, bool):
+            raise ValueError("porta não pode ser booleana.")
+
+        # Pré-validação síncrona de existência, estado, SHA-256 aprovado e permissão Blue Team
+        gw = GerenciadorSQLiteWAL(self.db_path)
+        try:
+            gw.inicializar_tabelas_missoes()
+            pe = PolicyEngine(gw)
+            try:
+                fsm = MotorMissaoFSM.carregar(mid, db_gateway=gw, policy_engine=pe)
+            except FileNotFoundError as exc:
+                raise LookupError(str(exc)) from exc
+            _validar_missao_autorizada_para_remediacao(fsm)
+            sha_ap = str(fsm.estrategia_sha256_aprovado or "")
+        finally:
+            gw.fechar()
+
+        idemp_exp = bool(str(idempotency_key or "").strip())
+        chave_idemp = (
+            f"exp:remediar:{mid}:{str(idempotency_key).strip()}"
+            if idemp_exp
+            else f"det:remediar:{mid}:"
+            + self._hash_chave_idempotencia(
+                {
+                    "sha": sha_ap,
+                    "receita_id": str(receita_id).strip(),
+                    "caminho_alvo": str(caminho_alvo).strip(),
+                    "alvo": alvo_recurso,
+                    "porta": porta,
+                }
+            )
+        )
+        to_job = max(5.0, float(timeout_s)) if timeout_s is not None else 120.0
+        return self._submeter_job_async(
+            operacao="remediar",
+            missao_id=mid,
+            timeout_s=to_job,
+            chave_idempotencia=chave_idemp,
+            idempotencia_explicita=idemp_exp,
+            reutilizar_concluido=True,
+            exigir_exclusividade_missao=True,
+            fn=lambda dl: executar_remediacao_missao(
+                self.db_path,
+                mid,
+                receita_id=receita_id,
+                caminho_alvo=caminho_alvo,
+                alvo_recurso=alvo_recurso,
+                porta=porta,
+                parametros_patch=parametros_patch,
+                sonda_verificacao_spec=sonda_verificacao_spec,
+                sonda_verificacao_id=sonda_verificacao_id,
+                evidencia_antes_sha256=evidencia_antes_sha256,
+                rollback_se_incompleta=rollback_se_incompleta,
+                ssh_config=ssh_config,
+                deadline=dl,
+                timeout_s=timeout_s,
+                stop_event=dl.cancel_event,
+                cortex_db_path=cortex_db_path,
+                diretorio_cofre=diretorio_cofre,
+                diretorio_receitas=diretorio_receitas,
+                diretorio_sondas_host=diretorio_sondas_host,
+                publicar_sse=self.publicar_sse,
+            ),
+        )
+
+    def iniciar_remediacao(
+        self,
+        missao_id: str,
+        *,
+        receita_id: str,
+        caminho_alvo: str,
+        alvo_recurso: Optional[str] = None,
+        porta: Optional[int] = None,
+        parametros_patch: Optional[Mapping[str, Any]] = None,
+        sonda_verificacao_spec: Optional[Any] = None,
+        sonda_verificacao_id: str = "",
+        evidencia_antes_sha256: str = "",
+        rollback_se_incompleta: bool = True,
+        ssh_config: Optional[Any] = None,
+        sincrono: bool = False,
+        timeout_s: Optional[float] = None,
+        cortex_db_path: Optional[str] = None,
+        diretorio_cofre: Optional[str | Path] = None,
+        diretorio_receitas: Optional[Path] = None,
+        diretorio_sondas_host: Optional[Path] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not sincrono:
+            return self.submeter_job_remediar(
+                missao_id,
+                receita_id=receita_id,
+                caminho_alvo=caminho_alvo,
+                alvo_recurso=alvo_recurso,
+                porta=porta,
+                parametros_patch=parametros_patch,
+                sonda_verificacao_spec=sonda_verificacao_spec,
+                sonda_verificacao_id=sonda_verificacao_id,
+                evidencia_antes_sha256=evidencia_antes_sha256,
+                rollback_se_incompleta=rollback_se_incompleta,
+                ssh_config=ssh_config,
+                timeout_s=timeout_s,
+                cortex_db_path=cortex_db_path,
+                diretorio_cofre=diretorio_cofre,
+                diretorio_receitas=diretorio_receitas,
+                diretorio_sondas_host=diretorio_sondas_host,
+                idempotency_key=idempotency_key,
+            )
+        return executar_remediacao_missao(
+            self.db_path,
+            missao_id,
+            receita_id=receita_id,
+            caminho_alvo=caminho_alvo,
+            alvo_recurso=alvo_recurso,
+            porta=porta,
+            parametros_patch=parametros_patch,
+            sonda_verificacao_spec=sonda_verificacao_spec,
+            sonda_verificacao_id=sonda_verificacao_id,
+            evidencia_antes_sha256=evidencia_antes_sha256,
+            rollback_se_incompleta=rollback_se_incompleta,
+            ssh_config=ssh_config,
+            timeout_s=timeout_s,
+            cortex_db_path=cortex_db_path,
+            diretorio_cofre=diretorio_cofre,
+            diretorio_receitas=diretorio_receitas,
+            diretorio_sondas_host=diretorio_sondas_host,
+            publicar_sse=self.publicar_sse,
+        )
+
     def solicitar_aborto(self, missao_id: str, *, motivo: str = "Cancelado pelo operador") -> Dict[str, Any]:
         mid = str(missao_id or "").strip()
         fut_ativo: Optional[Future[Any]] = None
@@ -2384,9 +2840,11 @@ __all__ = [
     "construir_ssh_configs_de_payload",
     "editar_missao",
     "executar_missao",
+    "executar_remediacao_missao",
     "fornecer_enunciado_missao",
     "iniciar_missao",
     "listar_missoes_ro",
+    "obter_artefatos_missao_ro",
     "obter_missao_ro",
     "obter_relatorio_missao_ro",
     "parsear_endpoint_ollama_loopback",

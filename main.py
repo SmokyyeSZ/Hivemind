@@ -2769,9 +2769,11 @@ def _cmd_missao(args: argparse.Namespace) -> int:
         aprovar_missao,
         editar_missao,
         executar_missao,
+        executar_remediacao_missao,
         fornecer_enunciado_missao,
         iniciar_missao,
         listar_missoes_ro,
+        obter_artefatos_missao_ro,
         obter_missao_ro,
         obter_relatorio_missao_ro,
         replanejar_missao,
@@ -2974,6 +2976,8 @@ def _cmd_missao(args: argparse.Namespace) -> int:
                 max_ciclos_ooda=getattr(args, "max_ciclos_ooda", None),
                 max_passos_react_host=getattr(args, "max_passos_react_host", None),
                 persistir_sintetizadas=getattr(args, "persistir_sintetizadas", None),
+                risco_operacional_max=getattr(args, "risco_operacional_max", None),
+                permitir_remediacao_blue=getattr(args, "permitir_remediacao_blue", None),
                 promover_hipoteses_escaladas=_parsear_csv_ids(getattr(args, "promover_escaladas", None)),
                 reexecutar_preflight=bool(getattr(args, "reexecutar_preflight", False)),
             )
@@ -3066,6 +3070,102 @@ def _cmd_missao(args: argparse.Namespace) -> int:
                 "falhas_conexao": res["despacho"].get("falhas_conexao", []),
             }
             return _responder(res, _formatar_texto_relatorio_missao(rel_visao), cod)
+
+        if acao == "artefatos":
+            mid = str(args.missao_id).strip()
+            cofre_dir = getattr(args, "cofre_dir", None)
+            res = obter_artefatos_missao_ro(db_path, mid, diretorio_cofre=cofre_dir)
+            arts = res.get("artefatos") or []
+            if not arts:
+                txt = (
+                    f"[MISSAO-ARTEFATOS] {mid} | Cofre={res.get('caminho_cofre')} "
+                    f"(existe={res.get('cofre_existe')}, total=0)"
+                )
+            else:
+                linhas_a = [
+                    f"=== COFRE ISOLADO DE ARTEFATOS ({mid} | perm={res.get('permissao_octal') or '-'} | total={len(arts)}) ==="
+                ]
+                for a in arts:
+                    linhas_a.append(
+                        f"  {a['artefato_id']} | {a['tipo']} | {a['caminho_alvo']} | "
+                        f"modo={a.get('modo_octal') or '-'} | bytes={a.get('tamanho_bytes', 0)} | "
+                        f"sha256={str(a.get('sha256') or '')[:16]}..."
+                    )
+                txt = "\n".join(linhas_a)
+            return _responder(res, txt, CodigoSaidaCLI.SUCESSO)
+
+        if acao == "remediar":
+            mid = str(args.missao_id).strip()
+            params_patch: Dict[str, Any] = {}
+            params_json_raw = getattr(args, "parametros_json", None)
+            if params_json_raw:
+                parsed_p = json.loads(str(params_json_raw))
+                if not isinstance(parsed_p, dict):
+                    raise ValueError("--parametros-json deve ser um objeto JSON.")
+                params_patch.update(parsed_p)
+            if getattr(args, "modo_destino", None):
+                params_patch["modo_destino"] = str(args.modo_destino).strip()
+
+            sonda_spec_cli: Optional[Any] = None
+            sonda_arq = getattr(args, "sonda_arquivo", None)
+            if sonda_arq:
+                p_sonda = Path(str(sonda_arq)).expanduser().resolve()
+                sonda_spec_cli = json.loads(p_sonda.read_text(encoding="utf-8"))
+
+            porta_ssh_raw = str(getattr(args, "porta_ssh", "22") or "22").strip()
+            if not porta_ssh_raw.isdigit():
+                raise ValueError(f"--porta-ssh inválida: {porta_ssh_raw!r}.")
+            senha_ssh_raw = getattr(args, "senha", None)
+            ssh_cfg = _parsear_ssh_cli(
+                getattr(args, "ssh", None),
+                int(porta_ssh_raw),
+                getattr(args, "chave_ssh", None),
+                senha_ssh=senha_ssh_raw,
+                senha_arquivo=getattr(args, "senha_arquivo", None),
+                ssh_legado=bool(getattr(args, "ssh_legado", False)),
+            )
+            segs_rem: Tuple[str, ...] = (str(senha_ssh_raw),) if senha_ssh_raw else ()
+
+            def _prog_rem(linha: str) -> None:
+                _emitir_progresso_stderr(linha, segredos=segs_rem)
+
+            dir_host = Path(args.sondas_host_dir).expanduser().resolve() if getattr(args, "sondas_host_dir", None) else None
+            res = executar_remediacao_missao(
+                db_path,
+                mid,
+                receita_id=str(args.receita).strip(),
+                caminho_alvo=str(args.caminho).strip(),
+                alvo_recurso=getattr(args, "alvo", None),
+                porta=getattr(args, "porta", None),
+                parametros_patch=params_patch,
+                sonda_verificacao_spec=sonda_spec_cli,
+                sonda_verificacao_id=str(getattr(args, "sonda_id", "") or ""),
+                rollback_se_incompleta=(not bool(getattr(args, "sem_rollback_incompleta", False))),
+                ssh_config=ssh_cfg,
+                timeout_s=getattr(args, "timeout", None),
+                cortex_db_path=getattr(args, "cortex_db", None),
+                diretorio_cofre=getattr(args, "cofre_dir", None),
+                diretorio_sondas_host=dir_host,
+                callback_progresso=_prog_rem,
+            )
+            rem = res["remediacao"]
+            cod = (
+                CodigoSaidaCLI.SUCESSO
+                if res.get("ok")
+                else (
+                    CodigoSaidaCLI.ALVO_REJEITADO_SEGURANCA
+                    if rem.get("status") == "BLOQUEADO_GOVERNANCA"
+                    else CodigoSaidaCLI.ERRO_OPERACIONAL
+                )
+            )
+            prova = rem.get("prova_remediacao") or {}
+            txt = (
+                f"[MISSAO-BLUE] {mid} | Receita={rem['receita_id']} | Status={rem['status']} | "
+                f"Transicao={rem['transicao']} | Risco={rem['classe_risco']} | "
+                f"Rollback={rem['rollback_executado']} | Prova={str(prova.get('prova_remediacao_sha256') or '-')[:16]}\n"
+                f"Motivo: {rem.get('motivo', '')}"
+            )
+            return _responder(res, txt, cod)
 
         if acao == "abortar":
             mid = str(args.missao_id).strip()
@@ -3637,6 +3737,16 @@ def construir_parser() -> argparse.ArgumentParser:
     grp_pers_sint = p_m_ed.add_mutually_exclusive_group()
     grp_pers_sint.add_argument("--persistir-sintetizadas", dest="persistir_sintetizadas", action="store_true", default=None, help="Habilita promoção em disco de sondas sintetizadas (via portão de 4 filtros).")
     grp_pers_sint.add_argument("--nao-persistir-sintetizadas", dest="persistir_sintetizadas", action="store_false", help="Desabilita gravação em disco de sondas sintetizadas no Envelope.")
+    p_m_ed.add_argument(
+        "--risco-operacional-max",
+        dest="risco_operacional_max",
+        default=None,
+        choices=("SEGURO_NAO_DESTRUTIVO", "INSTAVEL_OU_DESTRUTIVO"),
+        help="Teto de risco operacional autorizado no Envelope (selado no SHA-256).",
+    )
+    grp_perm_blue = p_m_ed.add_mutually_exclusive_group()
+    grp_perm_blue.add_argument("--permitir-remediacao-blue", dest="permitir_remediacao_blue", action="store_true", default=None, help="Autoriza explicitamente remediação Blue Team no Envelope selado.")
+    grp_perm_blue.add_argument("--nao-permitir-remediacao-blue", dest="permitir_remediacao_blue", action="store_false", help="Revoga autorização de remediação Blue Team no Envelope.")
     p_m_ed.add_argument("--promover-escaladas", dest="promover_escaladas", default=None, help="IDs CSV de hipóteses escaladas a promover após expandir o Envelope (ex.: H-ESC-C2-P1).")
     p_m_ed.add_argument("--reexecutar-preflight", dest="reexecutar_preflight", action="store_true", help="Reexecuta Pre-Flight PolicyEngine sem alterar tarefas.")
     _adicionar_flags_comuns_subparser(p_m_ed, False)
@@ -3684,6 +3794,40 @@ def construir_parser() -> argparse.ArgumentParser:
     p_m_rel = sub_missao.add_parser("relatorio", help="Exibe relatório consolidado, provas SHA-256 e bloqueios (?mode=ro).")
     p_m_rel.add_argument("missao_id", help="Identificador da missão.")
     _adicionar_flags_comuns_subparser(p_m_rel, False)
+
+    p_m_rem = sub_missao.add_parser(
+        "remediar",
+        help="Executa remediação Blue Team em ciclo fechado (Snapshot 0o600 -> Patch -> Rollback -> Re-Verificação).",
+    )
+    p_m_rem.add_argument("missao_id", help="Identificador da missão aprovada com permitir_remediacao_blue=True.")
+    p_m_rem.add_argument("--receita", required=True, help="ID da receita declarativa em Core/remediacoes_blue/ (ex.: hardening_permissoes_arquivo_critico).")
+    p_m_rem.add_argument("--caminho", required=True, help="Caminho absoluto do arquivo alvo no host autorizado.")
+    p_m_rem.add_argument("--alvo", default=None, help="Host/IP alvo dentro do Envelope (padrão: primeiro alvo do Envelope ou SSH).")
+    p_m_rem.add_argument("--porta", type=int, default=None, help="Porta TCP alvo dentro do Envelope (opcional se permitido sem porta).")
+    p_m_rem.add_argument("--modo-destino", dest="modo_destino", default=None, help="Modo octal/simbólico seguro para hardening de permissão (ex.: 0600).")
+    p_m_rem.add_argument("--parametros-json", dest="parametros_json", default=None, help="Objeto JSON com parâmetros estruturados do patch.")
+    p_m_rem.add_argument("--sonda-id", dest="sonda_id", default="", help="ID da sonda declarativa de verificação em Core/sondas_host_declarativas/.")
+    p_m_rem.add_argument("--sonda-arquivo", dest="sonda_arquivo", default=None, help="Arquivo JSON contendo especificação de sonda declarativa para pré/re-verificação.")
+    p_m_rem.add_argument("--sondas-host-dir", dest="sondas_host_dir", default=None, help="Diretório alternativo de sondas declarativas de Host.")
+    p_m_rem.add_argument("--sem-rollback-incompleta", dest="sem_rollback_incompleta", action="store_true", default=False, help="Não reverter automaticamente se re-verificação ainda indicar VULNERAVEL.")
+    p_m_rem.add_argument("--ssh", default=None, help="Alvo/credencial SSH '[usuario@]host' para remediação remota.")
+    p_m_rem.add_argument("--porta-ssh", dest="porta_ssh", default="22", help="Porta SSH (padrão: 22).")
+    p_m_rem.add_argument("--chave-ssh", "--chave", dest="chave_ssh", default=None, help="Arquivo de chave privada SSH.")
+    p_m_rem.add_argument("--senha", default=None, help="Senha SSH em memória (SSH_ASKPASS; nunca persistida).")
+    p_m_rem.add_argument("--senha-arquivo", dest="senha_arquivo", default=None, help="Arquivo 0600 com senha SSH.")
+    p_m_rem.add_argument("--ssh-legado", dest="ssh_legado", action="store_true", default=False, help="Habilita algoritmos ssh-rsa legados.")
+    p_m_rem.add_argument("--timeout", type=float, default=None, help="Timeout total em segundos para a remediação.")
+    p_m_rem.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho alternativo de hivemind_cortex.db.")
+    p_m_rem.add_argument("--cofre-dir", dest="cofre_dir", default=None, help="Diretório alternativo para artefatos_missoes/.")
+    _adicionar_flags_comuns_subparser(p_m_rem, False)
+
+    p_m_art = sub_missao.add_parser(
+        "artefatos",
+        help="Lista metadados do cofre isolado 0o600 da missão (?mode=ro, sem conteúdo bruto).",
+    )
+    p_m_art.add_argument("missao_id", help="Identificador da missão.")
+    p_m_art.add_argument("--cofre-dir", dest="cofre_dir", default=None, help="Diretório alternativo para artefatos_missoes/.")
+    _adicionar_flags_comuns_subparser(p_m_art, False)
 
     p_m_ab = sub_missao.add_parser("abortar", help="Encerra a missão de forma segura em ABORTADA.")
     p_m_ab.add_argument("missao_id", help="Identificador da missão.")
