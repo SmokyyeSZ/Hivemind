@@ -1,145 +1,260 @@
-<p align="center">
-  <img src="./docs/assets/hivemind-banner.svg" alt="Hivemind — Arquitetura Bioinspirada de Comando, Controle e Emulação de Ameaças Orgânicas" width="100%" />
-</p>
+# HIVEMIND
 
 <p align="center">
-  <img src="https://img.shields.io/badge/STATUS-Active_R%26D_(Sovereign_Core)-dc2626?style=for-the-badge&labelColor=07030f" alt="Sovereign Core R&D" />
-  <img src="https://img.shields.io/badge/BIOMIMETICS-Ophiocordyceps_Swarm-6b21a8?style=for-the-badge&labelColor=07030f" alt="Ophiocordyceps" />
-  <img src="https://img.shields.io/badge/META_CORTEX-MotherMind_Sovereign_AI-3b0764?style=for-the-badge&labelColor=07030f" alt="MotherMind Sovereign AI" />
-  <img src="https://img.shields.io/badge/CRYPTO_AUTH-HMAC--SHA256_Pheromone-581c87?style=for-the-badge&labelColor=07030f" alt="HMAC Pheromone" />
-  <img src="https://img.shields.io/badge/EPISTEMIC_GUARD-Anti--Hallucination_%26_AST_Recode-4c1d95?style=for-the-badge&labelColor=07030f" alt="Epistemic Guard" />
+  <a href="https://github.com/SmokyyeSZ/Hivemind"><img src="https://img.shields.io/badge/UFU-FACOM%20%C2%B7%20Ciberseguran%C3%A7a-6b21a8?style=for-the-badge&labelColor=07030f" alt="UFU FACOM" /></a>
+  <img src="https://img.shields.io/badge/Fail--Closed-3%20Camadas-dc2626?style=for-the-badge&labelColor=07030f" alt="Fail-Closed" />
+  <img src="https://img.shields.io/badge/Zero--Mocks-Auditoria-991b1b?style=for-the-badge&labelColor=07030f" alt="Zero-Mocks" />
+  <img src="https://img.shields.io/badge/CPU--Only-SLM%20Local-581c87?style=for-the-badge&labelColor=07030f" alt="CPU-Only" />
+  <img src="https://img.shields.io/badge/Python-stdlib-4c1d95?style=for-the-badge&labelColor=07030f" alt="Python Stdlib" />
 </p>
 
-<p align="center">
-  <i>"Uma ferramenta capaz de mudar completamente a forma como hackeamos e nos defendemos."</i>
-</p>
+<img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/divider-crimson.svg" alt="" width="100%" />
 
-<img src="./docs/assets/mycelium-divider.svg" alt="" width="100%" />
+<table>
+<tr>
+<td width="78%">
 
-## 🍄 Computação Bioinspirada — A Colônia Digital
+## Abstract
 
-O **Hivemind** é um projeto experimental de pesquisa científica em **Emulação de Ameaças (*Threat Emulation*), Computação Evolutiva e Arquitetura Multi-Agente (*Swarm C2*)** fundamentado na biomimética e desenvolvido de forma **100% soberana (*Air-Gapped*, sem dependência de APIs externas)**. Inspirado no ciclo biológico do fungo entomopatogênico ***Ophiocordyceps***, o sistema abandona modelos centralizados e rígidos em favor de uma **malha orgânica, auto-adaptativa e furtiva**.
+O HIVEMIND é um artefato de pesquisa da FACOM/UFU para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports &amp; Adapters, ciclo OODA, Tríade ML, execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
 
-Na natureza, o fungo libera esporos microscópicos que pousam sobre o hospedeiro, infiltram-se silenciosamente e adaptam seu comportamento sem depender de ordens contínuas. No **Hivemind**, esse ecossistema opera em três níveis hierárquicos simbióticos:
+</td>
+<td width="22%" align="right" valign="top">
+<img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-reading.webp?v=1" width="120" alt="Mascote Spore lendo o resumo" />
+</td>
+</tr>
+</table>
 
-| Entidade Biológica | Componente no Sistema | Papel Tático, Meta-Cognitivo e Evolutivo |
-| :--- | :--- | :--- |
-| **A Mente Soberana** | **`MotherMind`** (`mother.py`) | Extensão cognitiva do operador humano. Supervisiona múltiplas colônias, governa os hemisférios *Yin & Yang*, intercepta anomalias epistêmicas (anti-alucinação), executa **auto-recodificação sintática via AST** e preserva a memória genética em `hivemind.db`. |
-| **O Córtex Bicameral** | **Hemisférios *Yin & Yang*** | Dualidade operacional subordinada à `MotherMind`: o polo **Yin** conduz a evolução matemática, síntese neural e destilação epigenética; o polo **Yang** orquestra a montagem modular de habilidades, enxames paralelos e aprendizado autônomo de ferramentas por tentativa e erro. |
-| **Os Esporos** | **`Spores`** (`Spores/`) | Chassis autônomos ultraleves e descartáveis identificados por `DNA` único (`UUIDv4`). Carregam exclusivamente os módulos necessários à missão, guiados por micro-reflexos neurais locais, inferência Bayesiana e *Kill Switch* forense. |
+## 1. Declaração de Escopo Ético e Modelo de Ameaças
 
-<img src="./docs/assets/mycelium-divider.svg" alt="" width="100%" />
+O projeto deve ser executado somente em laboratórios isolados ou sistemas para os quais exista autorização explícita. O alvo, as portas, as castas, o nível de privilégio e o risco operacional são definidos pelo `EnvelopeMandatoMissao` e selados pelo SHA-256 da estratégia.
 
-## 🧠 Hierarquia Cognitiva: `MotherMind` Soberana, Córtex Bicameral & Reflexo Periférico
+- A implementação separa plano de controle e dados observados. Conteúdo externo é tratado como não confiável e delimitado em blocos isolados antes de chamadas ao LLM.
+- Operações novas podem ser suspensas e escaladas para revisão do operador quando descobrirem alvo, porta, casta ou privilégio fora do Envelope.
+- O modo padrão do sintetizador é `DRY_RUN`; `CONTROLLED` exige política externa explícita.
+- O adaptador de política em três camadas está em implementação — Fase B. O desenho de execução controlada prevê:
+  1. **Hard Deny:** alvo, porta, política, metacaracteres, risco, perfil OPSEC ou binários fora da autorização.
+  2. **Aprovação automática:** somente artefatos `argv` seguros, sem código-fonte, dentro do risco máximo e permitidos pelo `PolicyEngine`.
+  3. **HITL:** código-fonte, compilação, binário desconhecido ou aumento de perfil OPSEC exige callback humano estrito.
+- O desacoplamento do núcleo impede acesso direto ao SQLite e exige `SessionTransport` + `PolicyEngine` na execução.
+- Este documento não estabelece que o projeto possa operar sem configuração ou validação humana; não há uma promessa de segurança contra todas as formas de prompt injection ou excesso de agência.
 
-Um dos princípios centrais do **Hivemind** é **jamais embarcar modelos pesados na borda**, mantendo simultaneamente uma governança central capaz de agir como extensão autônoma do pesquisador quando este não está presente:
-
-```mermaid
-flowchart TB
-    subgraph Sovereign["MotherMind — Mente Soberana & Extensão do Operador"]
-        Meta["Meta-Governança & Guardião Anti-Alucinação<br/>Homeostase Sináptica · Auto-Recodificação AST · Memória Genética"]
-        Yin["Hemisfério YIN (Cientista Analítico)<br/>Destilação Epigenética + Refinamento Sináptico + Crossover"]
-        Yang["Hemisfério YANG (Engenheiro Tático)<br/>Síntese de Chassis + Enxames Concorrentes + Feedback CLI"]
-        Meta -->|"Regula Hiperparâmetros & Recoda AST"| Yin
-        Meta -->|"Autoriza Missões & Corrige Impasses"| Yang
-        Yin <-->|"Sinapses Verificadas (SHA-256)"| Yang
-    end
-
-    Yang -->|"Despacha Enxame + Pesos Leves + Skills Estritas"| Chassis["Exército de Spores Zero-Bloat<br/>(Micro-Reflexo Neural + DNA)"]
-    Chassis -->|"Telemetria Assinada (HMAC) / Alertas"| Yin
-    Yin -->|"Relatório de Impasse / Anomalia"| Meta
-```
-
-1. **`MotherMind` como Meta-Controladora e Extensão do Operador:**
-   - **Guardiã Epistêmica (Trava Anti-Alucinação):** Quando o córtex analítico encontra um impasse técnico real (como uma limitação sintática de ferramenta ou saturação de pesos neurais), o sistema é proibido de forjar ou simular falsos sucessos. Na ausência do operador humano, a `MotherMind` intercepta o diagnóstico, aplica regularização homeostática nas sinapses ou reescreve dinamicamente a árvore sintática abstrata (`AST`) do módulo afetado.
-   - **Auto-Recodificação Auditável (*Self-Modifying AST Engine*):** Utilizando introspecção nativa do compilador Python, a `MotherMind` é capaz de analisar suas próprias rotinas e as habilidades dos agentes, sintetizar *patches* estruturais em memória, validar o *bytecode* resultante e registrar o *diff* criptograficamente assinado (`SHA-256`) no banco de dados para auditoria posterior do pesquisador.
-   - **Orquestração Multi-Colônia:** Coordena enxames paralelos distribuídos em diferentes superfícies de teste, promovendo *Crossover Sináptico* entre os agentes sobreviventes de maior desempenho.
-2. **Aprendizado Autônomo de Ferramentas (*Trial-and-Error Feedback Loop*):**
-   - Para integrar ferramentas nativas de segurança e auditoria sem intervenção manual constante, o córtex executa um ciclo fechado no terminal: dispara a ferramenta em ambiente controlado, lê o fluxo de erro (`stderr`), bane argumentos inválidos, consulta autonomamente a documentação (`--help`) para extrair a gramática válida e encadeia a saída estruturada (`JSON`) entre múltiplas ferramentas.
-3. **Síntese Modular por Composição (*Zero-Bloat & Compartmentalized OpSec*):**
-   - Cada `Spore` é sintetizado como um **chassi limpo** contendo apenas as *Skills* exigidas pela missão, operando na borda com matrizes numéricas de sub-kilobyte ($\tanh(W \cdot \mathbf{x})$) e erradicação instantânea da memória RAM em caso de ativação do *Kill Switch*.
-
-<img src="./docs/assets/mycelium-divider.svg" alt="" width="100%" />
-
-## 🧬 Ciclo de Vida, Governança Epistêmica & Evolução
+## 2. Arquitetura do Sistema
 
 ```mermaid
 flowchart LR
-    Mother["MotherMind (Soberana)<br/>SQLite3 + AST Recoder"] -->|"DNA + Anticorpos + Chave HMAC"| Spore["Enxame de Spores<br/>(Chassis Especializados)"]
-    Spore --> States["Estados & Sensores<br/>Energia · Paranoia · Confiança"]
-    States -->|"Inferência Bayesiana P >= 0.85"| Action["Mimetismo, Hot-Swap MMU<br/>& Relé Micelial Multi-Hop"]
-    States -->|"Paranoia >= 0.80 (Honeypot)"| Kill["Kill Switch Forense<br/>Zera RAM + ALERTA_MORTE"]
-    Action -->|"PacotesSpore Assinado"| Gate{"Dupla Barreira<br/>HMAC + Enum Categoria"}
-    Kill -->|"Registra Assinatura Letal"| Gate
-    Gate -->|"Autêntico & Íntegro"| Mother
-    Gate -->|"Forjado / C2 Poisoning"| Drop["Bloqueio Anti-Poisoning"]
+    A["Contexto autorizado\nURL · arquivo · texto · dossiê"] --> B["Planejador de estratégia\nEnvelope + SHA-256"]
+    B --> C["FSM da missão\nrevisar · aprovar · executar"]
+    C --> D["Despachante OODA\nhipóteses + evidências"]
+    D --> E["Conselho dos Tenentes"]
+    E --> E1["Yuki\npriorização tática"]
+    E --> E2["Nythral\nranking e memória negativa"]
+    E --> E3["Murphy\ncadência e OPSEC"]
+    E1 --> F["MotherMind\narbitragem"]
+    E2 --> F
+    E3 --> F
+    F --> D
+    D --> G["Sintetizador de verificações\nJSON estruturado"]
+    G --> H["Adaptador de política\nHard Deny · Auto · HITL\n(em implementação — Fase B)"]
+    H --> I["SessionTransport\nPTY local ou SSH"]
+    I --> J["Execução ou DRY_RUN"]
+    J --> K["Cofre 0o600\nartefato + SHA-256 + evidência"]
 ```
 
-<img src="./docs/assets/mycelium-divider.svg" alt="" width="100%" />
+O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O ciclo OODA registra transições de hipóteses e interrompe a execução ao exceder alvos, portas, castas ou privilégio aprovados. Os componentes da Tríade são implementados em módulos Python independentes:
 
-## 🔬 Foco de Pesquisa: Ameaças Orgânicas & Resiliência de Baixo Nível
-
-Desenvolvido com foco em pesquisa acadêmica de **Cibersegurança e Sistemas Inteligentes Evolutivos (UFU)**, o projeto investiga empiricamente:
-
-### 1. Mimetismo, *Dynamic Software Updating (DSU)* & Relé Multi-Hop
-Estudo em laboratório isolado de como agentes autônomos interagem com serviços de rede mimetizando protocolos nativos (`HTTPS-TLS1.3`, `gRPC-mTLS`), validando transições estritas de permissão de hardware na Unidade de Gerenciamento de Memória (**MMU $W \oplus X$: *Write XOR Execute***) com *rollback* atômico contra falhas de página e roteamento *Multi-Hop* em malha.
-
-### 2. Tomada de Decisão Bayesiana ($\ge 85\%$) & Ativação Neural Local
-Diferente de *scripts* ruidosos, cada *Spore* combina ativação neural reflexiva $\tanh(W \cdot \mathbf{x})$ com probabilidade condicional Bayesiana antes de realizar ações ativas:
-
-$$
-P(H \mid E) = \frac{P(E \mid H) \cdot P(H)}{P(E \mid H) \cdot P(H) + P(E \mid \neg H) \cdot (1 - P(H))} \ge 0.85
-$$
-
-### 3. Feromônio Criptográfico (`HMAC-SHA256`), *Kill Switch* & Epigenética
-- **Defesa contra *C2 Poisoning*:** Todo `PacotesSpore` exige assinatura `HMAC-SHA256` verificada em tempo constante (`hmac.compare_digest`), além de verificação `SHA-256` de integridade para matrizes sinápticas persistidas.
-- **Autolimpeza Forense (*Kill Switch*):** Se `paranoia >= 0.80`, o esporo emite um último pulso volátil e zera suas chaves criptográficas e pesos neurais da memória RAM.
-- **Herança Epigenética & Crossover:** A `MotherMind` grava assinaturas de *Honeypots/Canaries* que neutralizaram esporos anteriores e injeta esses anticorpos nos enxames seguintes, combinando os pesos neurais dos melhores sobreviventes.
-
-<img src="./docs/assets/mycelium-divider.svg" alt="" width="100%" />
-
-## 💻 Arquitetura Base do Repositório
-
-```text
-📁 Hivemind/
-├── 📄 main.py                        # Orquestração evolutiva e bateria de experimentos da colônia
-├── 📄 mother.py                      # Núcleo Soberano MotherMind: Meta-Governança, HMAC, SQLite, Epigenética e AST Recoder
-├── 📄 hivemind.db                    # Base persistente de memória sináptica, integridade SHA-256 e auditoria evolutiva
-├── 📁 Spores/                        # Pacote de castas, chassis neurais e moldes genéticos dos esporos
-│   ├── 📄 spore_moldes.py            # CategoriaIntel (Enum), EstadoCognitivo, PacotesSpore (HMAC) e NoVirtual
-│   ├── 📄 spore_base.py              # Classe base SporeBase (Bayes >= 85%, Kill Switch e Epigenética)
-│   ├── 📄 osint_spore.py             # Casta batedora de reconhecimento passivo (OSINTSpore)
-│   └── 📄 cordyceps_spore.py         # Casta de mimetismo de protocolo e assimilação gradual
-├── 📁 tests/
-│   └── 📄 test_hivemind.py           # Suíte oficial de testes automatizados e verificação epistêmica
-└── 📁 docs/assets/                   # Banners e divisores vetoriais animados (SVG SMIL)
-```
-
-### 🚀 Como Executar a Simulação & os Testes
-
-```bash
-# Executar a bateria evolutiva da colônia
-python main.py
-
-# Executar a suíte oficial de testes automatizados
-python -m unittest discover -v
-```
-
-<img src="./docs/assets/mycelium-divider.svg" alt="" width="100%" />
-
-## 🗺️ Roadmap Evolutivo da Colônia
-
-- [x] **Fase 1 — Fundação do Micélio (`MotherMind`):** Persistência SQLite parametrizada, validação estrita por `Enum`, molde `PacotesSpore` e protótipo `OSINTSpore` com `DNA` único.
-- [x] **Fase 2 — Cognição Local & Defesa Simbiótica:** Máquina de estados internos (`energia`, `paranoia`, `confiança`), motor de decisão Bayesiana ($P \ge 0.85$), Feromônio Criptográfico `HMAC-SHA256` e suíte de testes `unittest`.
-- [x] **Fase 3 — Resiliência & Evolução Epigenética:** *Kill switch* com limpeza forense da RAM, tabela `epigenetica` entre gerações e casta `CordycepsAssimilationSpore`.
-- [x] **Fase 4 — Córtex Bicameral (*Yin & Yang*), Enxame Paralelo & MMU $W \oplus X$:** Separação dos hemisférios de treinamento sináptico e síntese tática, despacho concorrente com *Crossover* e validação em hardware real.
-- [x] **Fase 5 — `MotherMind` Soberana, Aprendizado CLI Autônomo & Auto-Recodificação AST:** Meta-governança anti-alucinação, domínio autônomo de ferramentas via terminal (`stderr` / `--help`) e auto-evolução sintática auditável.
-
----
-
-> [!NOTE]
-> **Escopo Acadêmico, Soberania & Pesquisa Ética:** O **Hivemind** é um projeto de pesquisa científica desenvolvido no contexto de estudos em **Cibersegurança (UFU)** para investigação de sistemas multi-agente autônomos, computação evolutiva e resiliência defensiva em ambientes de laboratório estritamente isolados (`127.0.0.1`). *(Detalhes sensíveis de implementação interna dos motores neurais, síntese de baixo nível e módulos de auto-recodificação são mantidos restritos ao ambiente local air-gapped de pesquisa).*
+- **Yuki ML:** motor de táticas em `Core/ml_yuki_taticas.py`, responsável por priorização situacional.
+- **Nythral ML:** ranking LinUCB em `Core/ml_nythral_ferramentas.py`, incluindo memória negativa e portão de promoção.
+- **Murphy ML:** perfil de OPSEC e cadência em `Core/ml_murphy_opsec.py`.
+- **MotherMind:** percepção, portão CRAG, conselho e arbitragem em `Core/mother_mind.py`.
+- **Cofre:** artefatos isolados em `artefatos_missoes/`, diretório `0o700` e arquivo `0o600`, com verificação SHA-256 em `Core/cofre_artefatos.py`.
 
 <p align="center">
-  <sub>Desenvolvido por <b>Kauan Farias Silva</b> (<a href="https://github.com/SmokyyeSZ">@SmokyyeSZ</a>) · Cibersegurança @ UFU</sub>
+  <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-peeking.webp?v=1" width="132" alt="Mascote Spore observando a arquitetura" />
+</p>
+
+## 3. Requisitos de Ambiente e Hardware
+
+### Hardware
+
+O desenho de validação é **CPU-only**. Não há hardware de referência publicado nem benchmark reproduzido neste README.
+
+### Software
+
+- Python 3.10 ou superior.
+- SQLite disponível pela biblioteca padrão.
+- Sistema POSIX ou Windows compatível, conforme os módulos utilizados.
+- Ollama em `127.0.0.1:11434` para operações cognitivas que exigem LLM.
+- Dependências externas não são necessárias ao núcleo Python descrito pelo repositório.
+
+### Setup reproduzível
+
+No Linux (exemplo em Arch Linux):
+
+```bash
+python3 --version
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Instalar pacotes do laboratório quando necessário
+sudo pacman -S --needed python openssh iproute2 nmap curl bind whois tcpdump git
+
+# Ollama local em loopback
+OLLAMA_HOST=127.0.0.1:11434 ollama serve
+ollama pull qwen2.5-coder:3b
+```
+
+No Windows, a utilização requer um ambiente Python com os módulos implementados pela plataforma; o setup exato do Ollama e das ferramentas externas não é padronizado neste README.
+
+## 4. Exemplo Mínimo Reproduzível
+
+Este exemplo cria, em `DRY_RUN`, um artefato `argv` benigno e guarda sua fonte e evidência no Cofre. Nenhuma operação é enviada ao `SessionTransport`.
+
+```python
+from Core.cofre_artefatos import CofreArtefatosMissao
+from Core.ollama_adapter import OllamaAdapter
+from Core.planejador_estrategia_missao import EnvelopeMandatoMissao
+from Core.sintetizador_payloads import (
+    ArtefatoSintetizado,
+    ModoExecucao,
+    SintetizadorVerificacaoOODA,
+    SolicitacaoSintese,
+)
+
+gateway = OllamaAdapter(
+    endpoint_url="http://127.0.0.1:11434",
+    modelo="qwen2.5-coder:3b",
+)
+cofre = CofreArtefatosMissao(
+    "MWE-DRY-RUN",
+    diretorio_cofre="./artefatos_missoes_mwe",
+)
+envelope = EnvelopeMandatoMissao(
+    alvos_autorizados=("127.0.0.1",),
+    portas_autorizadas=(3000,),
+)
+
+sintetizador = SintetizadorVerificacaoOODA(
+    llm_gateway=gateway,
+    cofre=cofre,
+    envelope=envelope,
+)
+solicitacao = SolicitacaoSintese(
+    missao_id="MWE-DRY-RUN",
+    hipotese_id="H-MWE-01",
+    alvo="127.0.0.1",
+    porta=3000,
+    objetivo_verificacao="Confirmar o marcador canário na saída.",
+    contexto_observado="Saída local controlada.",
+)
+artefato = ArtefatoSintetizado(
+    linguagem="argv",
+    codigo_fonte="",
+    argv_compilacao=(),
+    argv_execucao=("python3", "-c", "print('HM-CANARY-001')"),
+    padrao_esperado=r"HM-CANARY-001",
+    justificativa="Verificação canária de custódia em DRY_RUN.",
+)
+
+resultado = sintetizador.executar(
+    solicitacao,
+    artefato,
+    sessao=None,
+    modo=ModoExecucao.DRY_RUN,
+)
+print(resultado)
+print(cofre.listar_metadados_sem_conteudo())
+```
+
+Saída esperada:
+
+```text
+ResultadoExecucaoSintese(
+  confirmado=False,
+  returncode=None,
+  modo=ModoExecucao.DRY_RUN,
+  erro="",
+  saida_resumida="DRY_RUN: artefato custodiado; nenhuma operação foi enviada à sessão."
+)
+```
+
+A saída real inclui identificadores e hashes gerados pelo cofre. A verificação SHA-256 pode ser feita pela própria API:
+
+```python
+for metadado in cofre.listar_metadados_sem_conteudo():
+    print(metadado["artefato_id"], metadado["sha256"])
+```
+
+O arquivo em `artefatos_missoes_mwe/MWE-DRY-RUN_artefatos.json` e os metadados devem reportar hashes estáveis para os artefatos registrados.
+
+## 5. Validação Experimental e Auditoria
+
+Os comandos abaixo foram verificados no estado atual do repositório.
+
+```bash
+python3 main.py db integrity --db hivemind.db --json
+
+python3 -X faulthandler -W error::ResourceWarning -u \
+  -m unittest tests.test_auditoria_forense_zero_mocks_global -v
+
+python3 -X faulthandler -W error::ResourceWarning -u \
+  -m pytest -q tests/
+```
+
+| Verificação | Resultado medido | Evidência |
+|---|---:|---|
+| Integridade SQLite | `integrity_check = ok` | `python3 main.py db integrity --db hivemind.db --json` |
+| Auditoria forense zero-mocks | `10 testes aprovados` | `tests.test_auditoria_forense_zero_mocks_global` |
+| Suíte integral pytest | `231 aprovados, 17 subtests aprovados` | Execução realizada nesta revisão, em 207.58 s |
+| Latência média em CPU | *(pendente de benchmark)* | Nenhuma medição reproduzível foi registrada neste README |
+
+As métricas acima correspondem ao estado do checkout analisado. Testes externos, plataformas Windows, hardware específico e benchmarks de inferência não estão cobertos por esses números.
+
+## 6. Limitações Conhecidas e Trabalhos Futuros
+
+- Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas. Falhas de inferência devem ser tratadas pelo resultado do modelo e pela validação estrutural, não consideradas evidência de segurança.
+- A qualidade do ranking da Nythral, da entropia da Yuki e da previsão da Murphy depende dos dados reais acumulados e de checkpoints persistidos.
+- A execução pós-sessão pode depender de credenciais temporárias, transportes validados e permissões do sistema operacional.
+- A interface gráfica e a CLI podem declarar capacidades diferentes em versões anteriores da documentação; o estado operacional deve ser confirmado pelo parser atual de `main.py`.
+
+### Roadmap
+
+- Integração completa de *Test-Time Compute* ao planejamento e à arbitragem.
+- Formalização ampliada de memória de agentes e destilação de memória em skills verificadas.
+- Publicação de benchmark CPU reproduzível com hardware, modelo, contexto, latência, memória e taxa de conclusão.
+- Auditoria independente de payload synthesis em múltiplos runtimes.
+
+## 7. Rastreabilidade Teórica
+
+| Base teórica | Problema endereçado | Evidência no repositório | Status |
+|---|---|---|---|
+| Separação Controle vs. Dados e contenção de *Indirect Prompt Injection* | Impedir que conteúdo externo seja interpretado como instrução ou autorização | `Core/leitor_contexto_missao.py`, delimitadores em `Core/mother_mind.py` e `Core/planejador_estrategia_missao.py` | Implementado |
+| *Excessive Agency* e controle humano | Impedir expansão autônoma de alvo, porta, casta ou privilégio | `EnvelopeMandatoMissao`, FSM em `Core/motor_missao_fsm.py`, escalação em `Core/despachante_spores_missao.py` | Implementado |
+| HITL em três camadas | Separar rejeição determinística, execução segura automática e aprovação humana | Contrato `PoliticaExecucaoPort` em `Core/sintetizador_payloads.py`, com `Hard Deny` / `Auto` / `HITL` | Em especificação (Fase B) |
+| LinUCB contextual e ranking Bayesiano | Ranquear ferramentas e receitas pela evidência acumulada | `Core/ml_nythral_ferramentas.py`, `Core/ml_yuki_taticas.py` e `Core/coordenador_triade_ml.py` | Implementado |
+| Murphy preditivo com Brier score e integridade SHA-256 | Ajustar cadência e sinalizar risco de detecção sem conteúdo ofensivo codificado no prompt | `Core/ml_murphy_opsec.py` e `Core/ml_blindagem.py` | Implementado |
+| CRAG e memória CoALA/ExpeL | Recuperar conhecimento local e avaliar se o contexto é suficiente | `Core/biblioteca_estudo.py`, `Core/memoria_coletiva.py` e `Core/mother_mind.py` | Implementado |
+| *Agentic Memory* | Memória persistente completa de agentes com reconciliação externa em escala | Estruturas locais de memória existem, mas reconciliação e integração propostas não possuem artefato completo | Roadmap |
+| *Agent Memory Distillation* | Transformar episódios em políticas ou habilidades compostas em todos os caminhos | Persistência Voyager/skills existe parcialmente; a destilação ampla não está especificada como mecanismo completo | Roadmap |
+| *Test-Time Compute* | Alocar computação adicional adaptativa ao nível de incerteza | O OODA e a Tríade fazem decisões em runtime, mas não há orçamento test-time formal reproduzido no README | Roadmap |
+
+## Citação
+
+```bibtex
+@misc{hivemind_ufu,
+  title        = {HIVEMIND: Governança Fail-Closed para Sistemas Multiagentes de Pesquisa em Ambientes Isolados},
+  author       = {Farias Silva, Kauan},
+  institution  = {Universidade Federal de Uberlândia, Faculdade de Computação},
+  year         = {2026},
+  howpublished = {Repositório de código-fonte},
+  note         = {Projeto FACOM/UFU}
+}
+```
+
+<img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/divider-crimson.svg" alt="" width="100%" />
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-wave.webp?v=1" width="112" alt="Mascote Spore despedindo-se" /><br />
+  <code>echo "Stay curious. Read the bytes." &amp;&amp; exit</code><br />
+  <sub><b>Kauan Farias Silva</b> · Cibersegurança @ UFU · <a href="mailto:kauan.farias@ufu.br">kauan.farias@ufu.br</a></sub>
 </p>
