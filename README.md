@@ -25,6 +25,20 @@ O HIVEMIND é um artefato de pesquisa da FACOM/UFU para investigação de arquit
 </tr>
 </table>
 
+## Visão Geral: Motivação e Funcionamento
+
+### Por que foi criado
+
+Agentes autônomos de cibersegurança atuais costumam depender de GPUs dedicadas ou APIs pagas em nuvem, inviáveis para estudantes e profissionais em início de carreira, expõem contexto sensível a terceiros e delegam barreiras de segurança a filtros probabilísticos do próprio LLM. O HIVEMIND foi concebido na FACOM/UFU para investigar se é possível alcançar automação controlada de verificações de segurança em hardware acessível (**CPU-only**), deslocando toda a governança de segurança para mecanismos determinísticos fora do modelo de linguagem.
+
+### O que faz
+
+Opera como um orquestrador autônomo de verificação de segurança para laboratórios isolados e cenários de CTF. A partir de um mandato explícito e selado criptograficamente (`EnvelopeMandatoMissao`), o sistema gera hipóteses, seleciona sondas, sintetiza verificações sob demanda e armazena artefatos e evidências com rastreabilidade forense (`SHA-256` em cofre `0o600`).
+
+### Como faz
+
+Em vez de sobrecarregar um modelo de linguagem pequeno (SLM 3B) com todo o fluxo decisório, adota uma arquitetura híbrida em ciclo OODA. Decisões repetitivas e quantitativas — priorização tática (**Yuki**), ranqueamento de ferramentas com memória negativa (**Nythral**) e cadência/risco OPSEC (**Murphy**) — são delegadas a módulos de Machine Learning clássico em Python puro (`stdlib`). O SLM local é acionado apenas para planejamento focalizado e síntese estruturada em JSON, sempre mediado por validação determinística fail-closed e supervisão humana (HITL).
+
 ## 1. Declaração de Escopo Ético e Modelo de Ameaças
 
 O projeto deve ser executado somente em laboratórios isolados ou sistemas para os quais exista autorização explícita. O alvo, as portas, as castas, o nível de privilégio e o risco operacional são definidos pelo `EnvelopeMandatoMissao` e selados pelo SHA-256 da estratégia.
@@ -228,15 +242,28 @@ As métricas acima correspondem ao estado do checkout analisado. Testes externos
 
 | Base teórica | Problema endereçado | Evidência no repositório | Status |
 |---|---|---|---|
-| Separação Controle vs. Dados e contenção de *Indirect Prompt Injection* | Impedir que conteúdo externo seja interpretado como instrução ou autorização | `Core/leitor_contexto_missao.py`, delimitadores em `Core/mother_mind.py` e `Core/planejador_estrategia_missao.py` | Implementado |
-| *Excessive Agency* e controle humano | Impedir expansão autônoma de alvo, porta, casta ou privilégio | `EnvelopeMandatoMissao`, FSM em `Core/motor_missao_fsm.py`, escalação em `Core/despachante_spores_missao.py` | Implementado |
-| HITL em três camadas | Separar rejeição determinística, execução segura automática e aprovação humana | Contrato `PoliticaExecucaoPort` em `Core/sintetizador_payloads.py`, com `Hard Deny` / `Auto` / `HITL` | Em especificação (Fase B) |
-| LinUCB contextual e ranking Bayesiano | Ranquear ferramentas e receitas pela evidência acumulada | `Core/ml_nythral_ferramentas.py`, `Core/ml_yuki_taticas.py` e `Core/coordenador_triade_ml.py` | Implementado |
-| Murphy preditivo com Brier score e integridade SHA-256 | Ajustar cadência e sinalizar risco de detecção sem conteúdo ofensivo codificado no prompt | `Core/ml_murphy_opsec.py` e `Core/ml_blindagem.py` | Implementado |
-| CRAG e memória CoALA/ExpeL | Recuperar conhecimento local e avaliar se o contexto é suficiente | `Core/biblioteca_estudo.py`, `Core/memoria_coletiva.py` e `Core/mother_mind.py` | Implementado |
-| *Agentic Memory* | Memória persistente completa de agentes com reconciliação externa em escala | Estruturas locais de memória existem, mas reconciliação e integração propostas não possuem artefato completo | Roadmap |
-| *Agent Memory Distillation* | Transformar episódios em políticas ou habilidades compostas em todos os caminhos | Persistência Voyager/skills existe parcialmente; a destilação ampla não está especificada como mecanismo completo | Roadmap |
-| *Test-Time Compute* | Alocar computação adicional adaptativa ao nível de incerteza | O OODA e a Tríade fazem decisões em runtime, mas não há orçamento test-time formal reproduzido no README | Roadmap |
+| Separação Controle vs. Dados / *Indirect Prompt Injection* — Greshake et al. (2023) | Impedir que conteúdo externo seja interpretado como instrução ou autorização | `Core/leitor_contexto_missao.py`, delimitadores em `Core/mother_mind.py` e `Core/planejador_estrategia_missao.py` | Implementado |
+| *Excessive Agency* e controle humano — OWASP LLM Top 10 (LLM06/LLM08) &amp; NIST AI RMF (2023) | Impedir expansão autônoma de alvo, porta, casta ou privilégio | `EnvelopeMandatoMissao`, FSM em `Core/motor_missao_fsm.py`, escalação em `Core/despachante_spores_missao.py` | Implementado |
+| HITL em três camadas — OWASP LLM Top 10 (LLM06/LLM08) &amp; NIST AI RMF (2023) | Separar rejeição determinística, execução segura automática e aprovação humana | Contrato `PoliticaExecucaoPort` em `Core/sintetizador_payloads.py`, com `Hard Deny` / `Auto` / `HITL` | Em especificação (Fase B) |
+| LinUCB contextual e ranking Bayesiano — Li et al. (2010) | Ranquear ferramentas e receitas pela evidência acumulada | `Core/ml_nythral_ferramentas.py`, `Core/ml_yuki_taticas.py` e `Core/coordenador_triade_ml.py` | Implementado |
+| Murphy preditivo com Brier score — Brier (1950) | Ajustar cadência e sinalizar risco de detecção sem conteúdo ofensivo codificado no prompt | `Core/ml_murphy_opsec.py` e `Core/ml_blindagem.py` | Implementado |
+| CRAG e memória CoALA/ExpeL — Yan et al. (2024), Sumers et al. (2024) e Zhao et al. (2024) | Recuperar conhecimento local e avaliar se o contexto é suficiente | `Core/biblioteca_estudo.py`, `Core/memoria_coletiva.py` e `Core/mother_mind.py` | Implementado |
+| *Agentic Memory* — literatura recente em avaliação (2026) | Memória persistente completa de agentes com reconciliação externa em escala | Estruturas locais de memória existem, mas reconciliação e integração propostas não possuem artefato completo | Roadmap |
+| *Agent Memory Distillation* — literatura recente em avaliação (2026) | Transformar episódios em políticas ou habilidades compostas em todos os caminhos | Persistência Voyager/skills existe parcialmente; a destilação ampla não está especificada como mecanismo completo | Roadmap |
+| *Test-Time Compute* — Snell et al. (ICLR 2025) | Alocar computação adicional adaptativa ao nível de incerteza | O OODA e a Tríade fazem decisões em runtime, mas não há orçamento test-time formal reproduzido no README | Roadmap |
+
+### Referências
+
+- Greshake, K., Abdelnabi, S., Mishra, S., Endres, C., Holz, T. e Fritz, M. (2023). *Not What You've Signed Up For: Compromising Real-World LLM-Integrated Applications with Indirect Prompt Injection*. AISec.
+- OWASP Foundation. (2023). *OWASP Top 10 for Large Language Model Applications*. OWASP.
+- National Institute of Standards and Technology. (2023). *Artificial Intelligence Risk Management Framework (AI RMF 1.0)*. NIST.
+- Li, L., Chu, W., Langford, J. e Schapire, R. E. (2010). *A Contextual-Bandit Approach to Personalized News Article Recommendation*. WWW.
+- Brier, G. W. (1950). *Verification of Forecasts Expressed in Terms of Probability*. Monthly Weather Review.
+- Yan, S. Q., Gu, J., Zhu, Y. e Lin, Z. (2024). *Corrective Retrieval Augmented Generation*. 2024.
+- Sumers, T. R., Yao, S., Narasimhan, K. e Griffiths, T. L. (2024). *Cognitive Architectures for Language Agents*. 2024.
+- Zhao, Z., Huang, W., Xu, J., Lin, J. e Chen, X. (2024). *Expel: LLM Agents are Experiential Learners*. 2024.
+- Snell, C., Lee, J., Xu, K. e Kumar, A. (2025). *Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters*. ICLR.
+- Literatura recente sobre *Agentic Memory* e *Agent Memory Distillation* publicada em 2026 permanece em avaliação para o roadmap; nenhuma referência foi fixada como base implementada.
 
 ## Citação
 
