@@ -56,23 +56,23 @@ O projeto deve ser executado somente em laboratórios isolados ou sistemas para 
 ## 2. Arquitetura do Sistema
 
 ```mermaid
-flowchart LR
-    A["Contexto autorizado\nURL · arquivo · texto · dossiê"] --> B["Planejador de estratégia\nEnvelope + SHA-256"]
-    B --> C["FSM da missão\nrevisar · aprovar · executar"]
-    C --> D["Despachante OODA\nhipóteses + evidências"]
+flowchart TD
+    A["Contexto autorizado<br/>URL · arquivo · texto · dossiê"] --> B["Planejador de estratégia<br/>Envelope + SHA-256"]
+    B --> C["FSM da missão<br/>revisar · aprovar · executar"]
+    C --> D["Despachante OODA<br/>hipóteses + evidências"]
     D --> E["Conselho dos Tenentes"]
-    E --> E1["Yuki\npriorização tática"]
-    E --> E2["Nythral\nranking e memória negativa"]
-    E --> E3["Murphy\ncadência e OPSEC"]
-    E1 --> F["MotherMind\narbitragem"]
+    E --> E1["Yuki<br/>priorização tática"]
+    E --> E2["Nythral<br/>ranking e memória negativa"]
+    E --> E3["Murphy<br/>cadência e OPSEC"]
+    E1 --> F["MotherMind<br/>arbitragem"]
     E2 --> F
     E3 --> F
     F --> D
-    D --> G["Sintetizador de verificações\nJSON estruturado"]
-    G --> H["Adaptador de política\nHard Deny · Auto · HITL\n(em implementação — Fase B)"]
-    H --> I["SessionTransport\nPTY local ou SSH"]
+    D --> G["Sintetizador de verificações<br/>JSON estruturado"]
+    G --> H["Adaptador de política<br/>Hard Deny · Auto · HITL<br/>(em implementação — Fase B)"]
+    H --> I["SessionTransport<br/>PTY local ou SSH"]
     I --> J["Execução ou DRY_RUN"]
-    J --> K["Cofre 0o600\nartefato + SHA-256 + evidência"]
+    J --> K["Cofre 0o600<br/>artefato + SHA-256 + evidência"]
 ```
 
 O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O ciclo OODA registra transições de hipóteses e interrompe a execução ao exceder alvos, portas, castas ou privilégio aprovados. Os componentes da Tríade são implementados em módulos Python independentes:
