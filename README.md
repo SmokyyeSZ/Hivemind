@@ -1,7 +1,7 @@
 # HIVEMIND
 
 <p align="center">
-  <a href="https://github.com/SmokyyeSZ/Hivemind"><img src="https://img.shields.io/badge/UFU-FACOM%20%C2%B7%20Ciberseguran%C3%A7a-6b21a8?style=for-the-badge&labelColor=07030f" alt="UFU FACOM" /></a>
+  <a href="https://github.com/SmokyyeSZ/Hivemind"><img src="https://img.shields.io/badge/Pesquisa--Independente-Ciberseguran%C3%A7a-6b21a8?style=for-the-badge&labelColor=07030f" alt="Pesquisa independente em cibersegurança" /></a>
   <img src="https://img.shields.io/badge/Fail--Closed-3%20Camadas-dc2626?style=for-the-badge&labelColor=07030f" alt="Fail-Closed" />
   <img src="https://img.shields.io/badge/Zero--Mocks-Auditoria-991b1b?style=for-the-badge&labelColor=07030f" alt="Zero-Mocks" />
   <img src="https://img.shields.io/badge/CPU--Only-SLM%20Local-581c87?style=for-the-badge&labelColor=07030f" alt="CPU-Only" />
@@ -16,7 +16,7 @@
 
 ## Abstract
 
-O HIVEMIND é um artefato de pesquisa da FACOM/UFU para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports &amp; Adapters, ciclo OODA, Tríade ML, execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
+O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports &amp; Adapters, ciclo OODA, Tríade ML, execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
 
 </td>
 <td width="22%" align="right" valign="top">
@@ -29,7 +29,7 @@ O HIVEMIND é um artefato de pesquisa da FACOM/UFU para investigação de arquit
 
 ### Por que foi criado
 
-Agentes autônomos de cibersegurança atuais costumam depender de GPUs dedicadas ou APIs pagas em nuvem, inviáveis para estudantes e profissionais em início de carreira, expõem contexto sensível a terceiros e delegam barreiras de segurança a filtros probabilísticos do próprio LLM. O HIVEMIND foi concebido na FACOM/UFU para investigar se é possível alcançar automação controlada de verificações de segurança em hardware acessível (**CPU-only**), deslocando toda a governança de segurança para mecanismos determinísticos fora do modelo de linguagem.
+Agentes autônomos de cibersegurança atuais costumam depender de GPUs dedicadas ou APIs pagas em nuvem, inviáveis para estudantes e profissionais em início de carreira, expõem contexto sensível a terceiros e delegam barreiras de segurança a filtros probabilísticos do próprio LLM. O HIVEMIND foi concebido como artefato de pesquisa independente em cibersegurança para investigar se é possível alcançar automação controlada de verificações de segurança em hardware acessível (**CPU-only**), deslocando toda a governança de segurança para mecanismos determinísticos fora do modelo de linguagem.
 
 ### O que faz
 
@@ -259,22 +259,21 @@ As métricas acima correspondem ao estado do checkout analisado. Testes externos
 - National Institute of Standards and Technology. (2023). *Artificial Intelligence Risk Management Framework (AI RMF 1.0)*. NIST.
 - Li, L., Chu, W., Langford, J. e Schapire, R. E. (2010). *A Contextual-Bandit Approach to Personalized News Article Recommendation*. WWW.
 - Brier, G. W. (1950). *Verification of Forecasts Expressed in Terms of Probability*. Monthly Weather Review.
-- Yan, S. Q., Gu, J., Zhu, Y. e Lin, Z. (2024). *Corrective Retrieval Augmented Generation*. 2024.
-- Sumers, T. R., Yao, S., Narasimhan, K. e Griffiths, T. L. (2024). *Cognitive Architectures for Language Agents*. 2024.
-- Zhao, Z., Huang, W., Xu, J., Lin, J. e Chen, X. (2024). *Expel: LLM Agents are Experiential Learners*. 2024.
+- Yan, S. Q., Gu, J., Zhu, Y. e Lin, Z. (2024). *Corrective Retrieval Augmented Generation*. arXiv.
+- Sumers, T. R., Yao, S., Narasimhan, K. e Griffiths, T. L. (2024). *Cognitive Architectures for Language Agents*. TMLR.
+- Zhao, Z., Huang, W., Xu, J., Lin, J. e Chen, X. (2024). *Expel: LLM Agents are Experiential Learners*. AAAI.
 - Snell, C., Lee, J., Xu, K. e Kumar, A. (2025). *Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters*. ICLR.
 - Literatura recente sobre *Agentic Memory* e *Agent Memory Distillation* publicada em 2026 permanece em avaliação para o roadmap; nenhuma referência foi fixada como base implementada.
 
 ## Citação
 
 ```bibtex
-@misc{hivemind_ufu,
+@misc{hivemind_2026,
   title        = {HIVEMIND: Governança Fail-Closed para Sistemas Multiagentes de Pesquisa em Ambientes Isolados},
   author       = {Farias Silva, Kauan},
-  institution  = {Universidade Federal de Uberlândia, Faculdade de Computação},
   year         = {2026},
   howpublished = {Repositório de código-fonte},
-  note         = {Projeto FACOM/UFU}
+  note         = {Projeto de pesquisa independente}
 }
 ```
 
@@ -283,5 +282,5 @@ As métricas acima correspondem ao estado do checkout analisado. Testes externos
 <p align="center">
   <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-wave.webp?v=1" width="112" alt="Mascote Spore despedindo-se" /><br />
   <code>echo "Stay curious. Read the bytes." &amp;&amp; exit</code><br />
-  <sub><b>Kauan Farias Silva</b> · Cibersegurança @ UFU · <a href="mailto:kauan.farias@ufu.br">kauan.farias@ufu.br</a></sub>
+  <sub><b>Kauan Farias Silva</b> · Pesquisa Independente em Cibersegurança · SmokyyeSZ</sub>
 </p>
