@@ -1,29 +1,16 @@
 # HIVEMIND
 
-<p align="center">
-  <a href="https://github.com/SmokyyeSZ/Hivemind"><img src="https://img.shields.io/badge/Pesquisa--Independente-Ciberseguran%C3%A7a-6b21a8?style=for-the-badge&labelColor=07030f" alt="Pesquisa independente em cibersegurança" /></a>
-  <img src="https://img.shields.io/badge/Fail--Closed-3%20Camadas-dc2626?style=for-the-badge&labelColor=07030f" alt="Fail-Closed" />
-  <img src="https://img.shields.io/badge/Zero--Mocks-Auditoria-991b1b?style=for-the-badge&labelColor=07030f" alt="Zero-Mocks" />
-  <img src="https://img.shields.io/badge/CPU--Only-SLM%20Local-581c87?style=for-the-badge&labelColor=07030f" alt="CPU-Only" />
-  <img src="https://img.shields.io/badge/Python-stdlib-4c1d95?style=for-the-badge&labelColor=07030f" alt="Python Stdlib" />
-</p>
+<p align="center"> <a href="https://github.com/SmokyyeSZ/Hivemind"><img src="https://img.shields.io/badge/Pesquisa--Independente-Ciberseguran%C3%A7a-6b21a8?style=for-the-badge&labelColor=07030f" alt="Pesquisa independente em cibersegurança" /></a> <img src="https://img.shields.io/badge/Fail--Closed-3%20Camadas-dc2626?style=for-the-badge&labelColor=07030f" alt="Fail-Closed" /> <img src="https://img.shields.io/badge/Zero--Mocks-Auditoria-991b1b?style=for-the-badge&labelColor=07030f" alt="Zero-Mocks" /> <img src="https://img.shields.io/badge/CPU--Only-SLM%20Local-581c87?style=for-the-badge&labelColor=07030f" alt="CPU-Only" /> <img src="https://img.shields.io/badge/Python-stdlib-4c1d95?style=for-the-badge&labelColor=07030f" alt="Python Stdlib" /> </p>
 
 <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/divider-crimson.svg" alt="" width="100%" />
 
-<table>
-<tr>
-<td width="78%">
+<table> <tr> <td width="78%">
 
 ## Abstract
 
-O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports &amp; Adapters, ciclo OODA, Tríade ML, execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
+O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports & Adapters, ciclo OODA, Tríade ML, execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
 
-</td>
-<td width="22%" align="right" valign="top">
-<img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-reading.webp?v=1" width="120" alt="Mascote Spore lendo o resumo" />
-</td>
-</tr>
-</table>
+</td> <td width="22%" align="right" valign="top"> <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-reading.webp?v=1" width="120" alt="Mascote Spore lendo o resumo" /> </td> </tr> </table>
 
 ## Visão Geral: Motivação e Funcionamento
 
@@ -43,15 +30,15 @@ Em vez de sobrecarregar um modelo de linguagem pequeno (SLM 3B) com todo o fluxo
 
 O projeto deve ser executado somente em laboratórios isolados ou sistemas para os quais exista autorização explícita. O alvo, as portas, as castas, o nível de privilégio e o risco operacional são definidos pelo `EnvelopeMandatoMissao` e selados pelo SHA-256 da estratégia.
 
-- A implementação separa plano de controle e dados observados. Conteúdo externo é tratado como não confiável e delimitado em blocos isolados antes de chamadas ao LLM.
-- Operações novas podem ser suspensas e escaladas para revisão do operador quando descobrirem alvo, porta, casta ou privilégio fora do Envelope.
-- O modo padrão do sintetizador é `DRY_RUN`; `CONTROLLED` exige política externa explícita.
-- O adaptador de política em três camadas está em implementação — Fase B. O desenho de execução controlada prevê:
-  1. **Hard Deny:** alvo, porta, política, metacaracteres, risco, perfil OPSEC ou binários fora da autorização.
+* A implementação separa plano de controle e dados observados. Conteúdo externo é tratado como não confiável e delimitado em blocos isolados antes de chamadas ao LLM.
+* Operações novas podem ser suspensas e escaladas para revisão do operador quando descobrirem alvo, porta, casta ou privilégio fora do Envelope.
+* O modo padrão do sintetizador é `DRY_RUN`; `CONTROLLED` exige política externa explícita.
+* O adaptador de política em três camadas (Fase B) está implementado em `Core/politica_sintese_adapter.py` e opera com:
+  1. **Hard Deny:** alvo, porta, política, metacaracteres, risco, perfil OPSEC (`FANTASMA`) ou binários fora da autorização.
   2. **Aprovação automática:** somente artefatos `argv` seguros, sem código-fonte, dentro do risco máximo e permitidos pelo `PolicyEngine`.
-  3. **HITL:** código-fonte, compilação, binário desconhecido ou aumento de perfil OPSEC exige callback humano estrito.
-- O desacoplamento do núcleo impede acesso direto ao SQLite e exige `SessionTransport` + `PolicyEngine` na execução.
-- Este documento não estabelece que o projeto possa operar sem configuração ou validação humana; não há uma promessa de segurança contra todas as formas de prompt injection ou excesso de agência.
+  3. **HITL:** código-fonte, compilação, binário desconhecido ou aumento de perfil OPSEC exige callback humano estrito (`True` explícito).
+* O desacoplamento do núcleo impede acesso direto ao SQLite e exige `SessionTransport` + `PolicyEngine` na execução.
+* Este documento não estabelece que o projeto possa operar sem configuração ou validação humana; não há uma promessa de segurança contra todas as formas de prompt injection ou excesso de agência.
 
 ## 2. Arquitetura do Sistema
 
@@ -69,37 +56,36 @@ flowchart TD
     E3 --> F
     F --> D
     D --> G["Sintetizador de verificações<br/>JSON estruturado"]
-    G --> H["Adaptador de política<br/>Hard Deny · Auto · HITL<br/>(em implementação — Fase B)"]
+    G --> H["Adaptador de política<br/>Hard Deny · Auto · HITL"]
     H --> I["SessionTransport<br/>PTY local ou SSH"]
     I --> J["Execução ou DRY_RUN"]
     J --> K["Cofre 0o600<br/>artefato + SHA-256 + evidência"]
 ```
 
-O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O ciclo OODA registra transições de hipóteses e interrompe a execução ao exceder alvos, portas, castas ou privilégio aprovados. Os componentes da Tríade são implementados em módulos Python independentes:
+O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O ciclo OODA registra transições de hipóteses e interrompe a execução ao exceder alvos, portas, castas ou privilégio aprovados. Os componentes principais são implementados em módulos Python independentes:
 
-- **Yuki ML:** motor de táticas em `Core/ml_yuki_taticas.py`, responsável por priorização situacional.
-- **Nythral ML:** ranking LinUCB em `Core/ml_nythral_ferramentas.py`, incluindo memória negativa e portão de promoção.
-- **Murphy ML:** perfil de OPSEC e cadência em `Core/ml_murphy_opsec.py`.
-- **MotherMind:** percepção, portão CRAG, conselho e arbitragem em `Core/mother_mind.py`.
-- **Cofre:** artefatos isolados em `artefatos_missoes/`, diretório `0o700` e arquivo `0o600`, com verificação SHA-256 em `Core/cofre_artefatos.py`.
+* **Yuki ML:** motor de táticas em `Core/ml_yuki_taticas.py`, responsável por priorização situacional.
+* **Nythral ML:** ranking LinUCB em `Core/ml_nythral_ferramentas.py`, incluindo memória negativa e portão de promoção.
+* **Murphy ML:** perfil de OPSEC e cadência em `Core/ml_murphy_opsec.py`.
+* **MotherMind:** percepção, portão CRAG, conselho e arbitragem em `Core/mother_mind.py`.
+* **Adaptador de Política:** governança fail-closed em três camadas (`Hard Deny` / `Auto` / `HITL`) em `Core/politica_sintese_adapter.py`.
+* **Cofre:** artefatos isolados em `artefatos_missoes/`, diretório `0o700` e arquivo `0o600`, com verificação SHA-256 em `Core/cofre_artefatos.py`.
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-peeking.webp?v=1" width="132" alt="Mascote Spore observando a arquitetura" />
-</p>
+<p align="center"> <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-peeking.webp?v=1" width="132" alt="Mascote Spore observando a arquitetura" /> </p>
 
 ## 3. Requisitos de Ambiente e Hardware
 
 ### Hardware
 
-O desenho de validação é **CPU-only**. Não há hardware de referência publicado nem benchmark reproduzido neste README.
+O desenho de validação é **CPU-only**. O benchmark inicial reproduzido na Seção 5 foi medido em um **AMD Ryzen 5 7520U** (8 threads lógicas, 16 GB RAM), consumindo `55,55 MiB` de RSS no processo Python e `~2,6 GiB` de RAM no daemon Ollama com `qwen2.5-coder:3b`.
 
 ### Software
 
-- Python 3.10 ou superior.
-- SQLite disponível pela biblioteca padrão.
-- Sistema POSIX ou Windows compatível, conforme os módulos utilizados.
-- Ollama em `127.0.0.1:11434` para operações cognitivas que exigem LLM.
-- Dependências externas não são necessárias ao núcleo Python descrito pelo repositório.
+* Python 3.10 ou superior.
+* SQLite disponível pela biblioteca padrão.
+* Sistema POSIX ou Windows compatível, conforme os módulos utilizados.
+* Ollama em `127.0.0.1:11434` para operações cognitivas que exigem LLM.
+* Dependências externas não são necessárias ao núcleo Python descrito pelo repositório.
 
 ### Setup reproduzível
 
@@ -216,35 +202,37 @@ python3 -X faulthandler -W error::ResourceWarning -u \
 ```
 
 | Verificação | Resultado medido | Evidência |
-|---|---:|---|
+| --- | ---: | --- |
 | Integridade SQLite | `integrity_check = ok` | `python3 main.py db integrity --db hivemind.db --json` |
 | Auditoria forense zero-mocks | `10 testes aprovados` | `tests.test_auditoria_forense_zero_mocks_global` |
-| Suíte integral pytest | `231 aprovados, 17 subtests aprovados` | Execução realizada nesta revisão, em 207.58 s |
-| Latência média em CPU | *(pendente de benchmark)* | Nenhuma medição reproduzível foi registrada neste README |
+| Suíte integral pytest | `238 aprovados, 34 subtests aprovados` | Execução pós-Fase B, em 183.89 s (`0` `ResourceWarning`) |
+| Benchmark CPU-only (Ryzen 5 7520U, `qwen2.5-coder:3b`) | `94,69 s/chamada` (\~4,5–6,1 tok/s) · Python `55,55 MiB` RSS · Ollama `~2,6 GiB` | E2E canário `127.0.0.1:8088` (4 chamadas concluídas + 1 timeout em 434,71 s) |
 
-As métricas acima correspondem ao estado do checkout analisado. Testes externos, plataformas Windows, hardware específico e benchmarks de inferência não estão cobertos por esses números.
+As métricas acima correspondem ao estado do checkout analisado. Testes externos e plataformas Windows não estão cobertos por esses números.
 
 ## 6. Limitações Conhecidas e Trabalhos Futuros
 
-- Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas. Falhas de inferência devem ser tratadas pelo resultado do modelo e pela validação estrutural, não consideradas evidência de segurança.
-- A qualidade do ranking da Nythral, da entropia da Yuki e da previsão da Murphy depende dos dados reais acumulados e de checkpoints persistidos.
-- A execução pós-sessão pode depender de credenciais temporárias, transportes validados e permissões do sistema operacional.
-- A interface gráfica e a CLI podem declarar capacidades diferentes em versões anteriores da documentação; o estado operacional deve ser confirmado pelo parser atual de `main.py`.
+* Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas (incluindo perda ocasional de porta ou contaminação de flags entre ferramentas). Falhas de inferência devem ser contidas pela validação determinística fora do modelo, não consideradas evidência de segurança.
+* Em hardware CPU-only, chamadas sequenciais longas no Conselho dos Tenentes consomem \~98% do tempo total de missão e podem atingir o orçamento de timeout antes da arbitragem final.
+* A qualidade do ranking da Nythral, da entropia da Yuki e da previsão da Murphy depende dos dados reais acumulados e de checkpoints persistidos.
+* A interface gráfica e a CLI podem declarar capacidades diferentes em versões anteriores da documentação; o estado operacional deve ser confirmado pelo parser atual de `main.py`.
 
 ### Roadmap
 
-- Integração completa de *Test-Time Compute* ao planejamento e à arbitragem.
-- Formalização ampliada de memória de agentes e destilação de memória em skills verificadas.
-- Publicação de benchmark CPU reproduzível com hardware, modelo, contexto, latência, memória e taxa de conclusão.
-- Auditoria independente de payload synthesis em múltiplos runtimes.
+* Otimização do orçamento de chamadas/tokens do Conselho em CPU e exposição de `sintetizador_verificacao` no schema de planejamento.
+* Aprendizado por currículo em CTFs isolados e parada por saturação de ganho de informação.
+* Integração completa de *Test-Time Compute* ao planejamento e à arbitragem.
+* Formalização ampliada de memória de agentes e destilação de memória em skills verificadas.
+
+Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo em [ROADMAP.md](ROADMAP.md).
 
 ## 7. Rastreabilidade Teórica
 
 | Base teórica | Problema endereçado | Evidência no repositório | Status |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Separação Controle vs. Dados / *Indirect Prompt Injection* — Greshake et al. (2023) | Impedir que conteúdo externo seja interpretado como instrução ou autorização | `Core/leitor_contexto_missao.py`, delimitadores em `Core/mother_mind.py` e `Core/planejador_estrategia_missao.py` | Implementado |
-| *Excessive Agency* e controle humano — OWASP LLM Top 10 (LLM06/LLM08) &amp; NIST AI RMF (2023) | Impedir expansão autônoma de alvo, porta, casta ou privilégio | `EnvelopeMandatoMissao`, FSM em `Core/motor_missao_fsm.py`, escalação em `Core/despachante_spores_missao.py` | Implementado |
-| HITL em três camadas — OWASP LLM Top 10 (LLM06/LLM08) &amp; NIST AI RMF (2023) | Separar rejeição determinística, execução segura automática e aprovação humana | Contrato `PoliticaExecucaoPort` em `Core/sintetizador_payloads.py`, com `Hard Deny` / `Auto` / `HITL` | Em especificação (Fase B) |
+| *Excessive Agency* e controle humano — OWASP LLM Top 10 (LLM06/LLM08) & NIST AI RMF (2023) | Impedir expansão autônoma de alvo, porta, casta ou privilégio | `EnvelopeMandatoMissao`, FSM em `Core/motor_missao_fsm.py`, escalação em `Core/despachante_spores_missao.py` | Implementado |
+| HITL em três camadas — OWASP LLM Top 10 (LLM06/LLM08) & NIST AI RMF (2023) | Separar rejeição determinística, execução segura automática e aprovação humana | `Core/politica_sintese_adapter.py` e contrato `PoliticaExecucaoPort` em `Core/sintetizador_payloads.py` (`Hard Deny` / `Auto` / `HITL`) | Implementado |
 | LinUCB contextual e ranking Bayesiano — Li et al. (2010) | Ranquear ferramentas e receitas pela evidência acumulada | `Core/ml_nythral_ferramentas.py`, `Core/ml_yuki_taticas.py` e `Core/coordenador_triade_ml.py` | Implementado |
 | Murphy preditivo com Brier score — Brier (1950) | Ajustar cadência e sinalizar risco de detecção sem conteúdo ofensivo codificado no prompt | `Core/ml_murphy_opsec.py` e `Core/ml_blindagem.py` | Implementado |
 | CRAG e memória CoALA/ExpeL — Yan et al. (2024), Sumers et al. (2024) e Zhao et al. (2024) | Recuperar conhecimento local e avaliar se o contexto é suficiente | `Core/biblioteca_estudo.py`, `Core/memoria_coletiva.py` e `Core/mother_mind.py` | Implementado |
@@ -254,16 +242,16 @@ As métricas acima correspondem ao estado do checkout analisado. Testes externos
 
 ### Referências
 
-- Greshake, K., Abdelnabi, S., Mishra, S., Endres, C., Holz, T. e Fritz, M. (2023). *Not What You've Signed Up For: Compromising Real-World LLM-Integrated Applications with Indirect Prompt Injection*. AISec.
-- OWASP Foundation. (2023). *OWASP Top 10 for Large Language Model Applications*. OWASP.
-- National Institute of Standards and Technology. (2023). *Artificial Intelligence Risk Management Framework (AI RMF 1.0)*. NIST.
-- Li, L., Chu, W., Langford, J. e Schapire, R. E. (2010). *A Contextual-Bandit Approach to Personalized News Article Recommendation*. WWW.
-- Brier, G. W. (1950). *Verification of Forecasts Expressed in Terms of Probability*. Monthly Weather Review.
-- Yan, S. Q., Gu, J., Zhu, Y. e Lin, Z. (2024). *Corrective Retrieval Augmented Generation*. arXiv.
-- Sumers, T. R., Yao, S., Narasimhan, K. e Griffiths, T. L. (2024). *Cognitive Architectures for Language Agents*. TMLR.
-- Zhao, Z., Huang, W., Xu, J., Lin, J. e Chen, X. (2024). *Expel: LLM Agents are Experiential Learners*. AAAI.
-- Snell, C., Lee, J., Xu, K. e Kumar, A. (2025). *Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters*. ICLR.
-- Literatura recente sobre *Agentic Memory* e *Agent Memory Distillation* publicada em 2026 permanece em avaliação para o roadmap; nenhuma referência foi fixada como base implementada.
+* Greshake, K., Abdelnabi, S., Mishra, S., Endres, C., Holz, T. e Fritz, M. (2023). *Not What You've Signed Up For: Compromising Real-World LLM-Integrated Applications with Indirect Prompt Injection*. AISec.
+* OWASP Foundation. (2023). *OWASP Top 10 for Large Language Model Applications*. OWASP.
+* National Institute of Standards and Technology. (2023). *Artificial Intelligence Risk Management Framework (AI RMF 1.0)*. NIST.
+* Li, L., Chu, W., Langford, J. e Schapire, R. E. (2010). *A Contextual-Bandit Approach to Personalized News Article Recommendation*. WWW.
+* Brier, G. W. (1950). *Verification of Forecasts Expressed in Terms of Probability*. Monthly Weather Review.
+* Yan, S. Q., Gu, J., Zhu, Y. e Lin, Z. (2024). *Corrective Retrieval Augmented Generation*. arXiv.
+* Sumers, T. R., Yao, S., Narasimhan, K. e Griffiths, T. L. (2024). *Cognitive Architectures for Language Agents*. TMLR.
+* Zhao, Z., Huang, W., Xu, J., Lin, J. e Chen, X. (2024). *Expel: LLM Agents are Experiential Learners*. AAAI.
+* Snell, C., Lee, J., Xu, K. e Kumar, A. (2025). *Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters*. ICLR.
+* Literatura recente sobre *Agentic Memory* e *Agent Memory Distillation* publicada em 2026 permanece em avaliação para o roadmap; nenhuma referência foi fixada como base implementada.
 
 ## Citação
 
@@ -279,8 +267,4 @@ As métricas acima correspondem ao estado do checkout analisado. Testes externos
 
 <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/divider-crimson.svg" alt="" width="100%" />
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-wave.webp?v=1" width="112" alt="Mascote Spore despedindo-se" /><br />
-  <code>echo "Stay curious. Read the bytes." &amp;&amp; exit</code><br />
-  <sub><b>Kauan Farias Silva</b> · Pesquisa Independente em Cibersegurança · SmokyyeSZ</sub>
-</p>
+<p align="center"> <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-wave.webp?v=1" width="112" alt="Mascote Spore despedindo-se" /><br /> <code>echo "Stay curious. Read the bytes." && exit</code><br /> <sub><b>Kauan Farias Silva</b> · Pesquisa Independente em Cibersegurança · SmokyyeSZ</sub> </p>
