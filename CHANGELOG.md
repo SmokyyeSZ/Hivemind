@@ -4,17 +4,35 @@ Todas as mudanças relevantes do **HIVEMIND** são documentadas neste arquivo.
 
 O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [Semantic Versioning](https://semver.org/lang/pt-BR/) (`0.x.y` durante a fase de pesquisa ativa).
 
-## [Unreleased] — Fase B (Em andamento)
+## [Unreleased]
 
 ### Planejado
-- **Adaptador de política em três camadas (`PoliticaExecucaoPort`):** implementação concreta de `Hard Deny`, aprovação automática para `argv` seguros e callback humano estrito (`HITL`) para código-fonte, compilação ou elevação de risco OPSEC.
-- **Benchmark CPU-only:** medição padronizada de latência, uso de memória e taxa de conclusão em hardware local com `qwen2.5-coder:3b`.
+- **Benchmark CPU-only:** medição padronizada de latência, consumo de memória e taxa de conclusão em hardware local com `qwen2.5-coder:3b`.
+- **Aprendizado por currículo em CTFs:** execução em laboratórios isolados para calibração dos pesos da Tríade ML (Yuki, Nythral e Murphy) e validação do ciclo OODA de ponta a ponta.
+
+---
+
+## [0.3.0] - 2026-12-25
+
+Conclusão da **Fase B** — governança fail-closed em três camadas plugada ao ciclo OODA sem alterar o núcleo central.
+
+### Adicionado
+- **Adaptador de política em três camadas (`Core/politica_sintese_adapter.py`):** implementação concreta de `PoliticaExecucaoPort` via `PoliticaSinteseAdapter`, com:
+  - **Camada 3 (Hard Deny):** validação determinística de `EnvelopeMandatoMissao`, higiene sintática, `PolicyEngine`, classificação de risco operacional e perfil OPSEC da Murphy (`hard_deny_em_fantasma=True`).
+  - **Camada 1 (Auto-aprovado):** execução automática restrita a `argv` puros e não destrutivos dentro do mandato e perfil OPSEC seguro.
+  - **Camada 2 (HITL fail-closed):** aprovação humana estrita (`callback_aprovacao -> True`) para scripts, compilação, binários desconhecidos ou escalonamento OPSEC, com auditoria OPSEC-redigida em `policy_audit_log`.
+- **Integração OODA e retroalimentação Nythral (`Core/despachante_spores_missao.py`, `Core/servicos_missao.py`):** capacidade plugável `sintetizador_verificacao` com `DRY_RUN` padrão, `CONTROLLED` estritamente opt-in por injeção explícita e feedback estrutural agnóstico em `ml_nythral_sondas_padroes` sem poluir `ml_nythral_receitas`.
+- **Testes da Fase B (`tests/test_fase_b_politica_hitl_e_ooda.py`):** 7 testes determinísticos zero-mocks cobrindo todas as camadas de política, integração OODA e invariantes AST/DAG.
+
+### Validado
+- **Suíte integral pytest:** `238 aprovados, 34 subtests aprovados` em 183.89s (`0` falhas, `0` `ResourceWarning`).
+- **Isolamento do núcleo:** `0` linhas alteradas em `sintetizador_payloads.py`, `sqlite_gateway.py`, `policy_engine.py`, `ml_nythral_ferramentas.py`, `ml_murphy_opsec.py` e `main.py`.
 
 ---
 
 ## [0.2.0] - 2026-12-25
 
-Marco de consolidação arquitetural, governança fail-closed e auditoria sem mocks.
+Marco de consolidação arquitetural, custódia forense (Fase A) e auditoria sem mocks.
 
 ### Adicionado
 - **Sintetizador de Verificações (Fase A):** módulo `Core/sintetizador_payloads.py` com suporte a `DRY_RUN` padrão, custódia em cofre `0o600` e integridade via `SHA-256`.
@@ -24,7 +42,8 @@ Marco de consolidação arquitetural, governança fail-closed e auditoria sem mo
 
 ### Alterado
 - **Desacoplamento Ports & Adapters:** separação estrita entre núcleo decisório, persistência SQLite e transporte (`SessionTransport`), eliminando acoplamento direto.
-- 
+- **Desvinculação institucional:** reposicionamento formal do repositório como artefato de pesquisa independente em cibersegurança.
+
 ---
 
 ## [0.1.0] - 2026-10-15
