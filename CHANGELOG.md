@@ -8,9 +8,32 @@ O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.
 
 ### Planejado
 
-* **Aprendizado por currículo em CTFs:** bateria de laboratórios locais isolados para calibração dos pesos da Tríade ML (Yuki, Nythral e Murphy) e formação de memória real.
+* **Aprendizado por currículo em CTFs:** bateria de laboratórios locais isolados e salas no TryHackMe para calibração dos pesos da Tríade ML (Yuki, Nythral e Murphy) e formação de memória real.
 * **Condição de parada por saturação de informação:** detecção de esgotamento da superfície de ataque para evitar loops sem ganho epistêmico.
-* **Destilação e sanitização de memória:** separação entre evidências sensíveis de missão e *skills* táticas verificadas.
+
+---
+
+## \[0.5.0\] - 2026-12-26
+
+Implementação do pipeline pós-missão de **Memória Adaptativa** combinando **Nemori (ACL 2026)** e **A-MEM (NeurIPS 2025)** em 100% Python `stdlib` + SQLite WAL, com impacto zero na latência do ciclo OODA quente.
+
+### Adicionado
+
+* **Módulo Nemori + A-MEM (`Core/memoria_nemori_amem.py`):** 100% Python `stdlib`, zero `sqlite3`, zero HTTP direto e zero `subprocess`, implementando:
+  * **Nemori (ACL 2026):** `SegmentadorEpisodicoNemori` (quebra por domínio, ferramenta e regime operacional + filtro de ruído de infraestrutura) e `CalculadorErroPredicaoNemori` em 4 canais ortogonais (Yuki, Nythral, Murphy e CRAG) com limiar `0.45` e teto de 3 episódios por missão.
+  * **Destilação segura em CPU-only:** Constrained Decoding via `LLMGateway` (`temperature=0.0`, `think=False`, formato `Condicao | Causa | Regra operacional`, orçamento 90 s sem recarregar `num_ctx=3072`) com fallback 100% determinístico e defesa anti-poisoning (`OPSEC_REDACTOR_CANONICO` + neutralização de *Indirect Prompt Injection*).
+  * **A-MEM (NeurIPS 2025):** notas atômicas estruturadas, normalização canônica de sinônimos técnicos (`rate_limit`, `waf`, `timeout`, `auth`, `enum`), linking top-5 via Okapi BM25F suavizado + TF-IDF Cosine + Jaccard (`COMPLEMENTA`, `REFINA`, `CONTRADIZ`, `CORRELACIONA`) e evolução auditável com versionamento monotônico.
+* **Persistência WAL e Busca Híbrida (`Core/memoria_coletiva.py`):** 4 novas tabelas regulares em `hivemind_cortex.db` (`memoria_notas_atomicas`, `memoria_notas_termos`, `memoria_notas_links`, `memoria_notas_evolucao`), preservando os 4 índices FTS5 originais, mantendo `memoria_skills_voyager` byte-a-byte imutável e integrando a camada `"notas_amem"` na busca RRF (`k=60`) com links 1-hop.
+* **Integração Pós-Missão e CLI (`Core/consolidador_missao.py`, `Core/servicos_missao.py`, `Core/despachante_spores_missao.py`, `main.py`):** execução automática pós-missão, subcomandos `main.py memoria notas` (`?mode=ro`), `main.py memoria destilar --missao <id>` (idempotente) e `--camada notas_amem` em `memoria buscar`.
+* **Suíte determinística zero-mocks (`tests/test_nemori_amem_memoria.py`):** 12 novos testes cobrindo AST, erro de predição, Constrained Decoding, fallback offline, linking A-MEM, evolução auditável, imutabilidade de `SkillVoyager` e anti-poisoning.
+
+### Validado
+
+* **Suíte integral pytest:** `258 aprovados, 34 subtests aprovados` em 211.42 s (`0` falhas, `0` `ResourceWarning`) e auditoria forense `10/10`.
+* **Validação ao vivo em CPU-only (`AMD Ryzen 5 7520U`, `qwen2.5-coder:3b`):**
+  * Episódio rotineiro (`e_pred=0.1289`) descartado em **`0,11 ms`** com `0` chamadas LLM e `0` notas redundantes.
+  * Episódios surpreendentes destilados em **`57 a 63 s`** via Constrained Decoding, gerando link `CONTRADIZ`, evolução `v1 -> v2` (`conf: 0.74 -> 0.6943`) e recuperação via `buscar_hibrido("throttling waf curl")`.
+* **Isolamento do núcleo:** `0` linhas alteradas em `sintetizador_payloads.py`, `politica_sintese_adapter.py`, `policy_engine.py`, `ttc_adaptativo.py` e `sqlite_gateway.py`.
 
 ---
 
@@ -20,28 +43,15 @@ Implementação de **Test-Time Compute (TTC) Adaptativo** (Snell et al., ICLR 20
 
 ### Adicionado
 
-* **Módulo de TTC Adaptativo (`Core/ttc_adaptativo.py`):** 100% Python `stdlib`, implementando:
-  * `EstimadorDificuldadeTTC`: combina em `< 10 ms` sinais reais de incerteza da Tríade ML (entropia + margem da Yuki, Mahalanobis LinUCB + largura de Wilson da Nythral, Brier + sinais adversos da Murphy e lacuna CRAG/OOD).
-  * `AlocadorOrcamentoTTC`: roteamento *compute-optimal* em três faixas (`BAIXA`, `MEDIA`, `ALTA`) com portão proativo de admissão CPU-only calibrado por throughput real.
-  * `VerificadorDeterministicoArbitragem`: oráculo determinístico de 6 checagens (`EnvelopeMandatoMissao`, `PolicyEngine`, vetos da Murphy, catálogo/flags, grounding/anti-delimitador e memória negativa) com revisão sequencial guiada e parada antecipada.
-* **Síntese ML determinística nos Tenentes (`Core/conselho_tenentes.py`, `Core/mother_mind.py`):** pareceres Nível 1 resolvidos em `0` chamadas LLM nas faixas `BAIXA` e `MEDIA` (`TTC_TRIADE_ML_DETERMINISTICO`), concentrando o SLM na arbitragem da `MotherMind`.
-* **Stream NDJSON cancelável e EMA de throughput (`Core/ollama_adapter.py`):** fechamento ativo de socket por fatia de timeout (`SHUT_RDWR` → `EPIPE`) para cancelar gerações abortadas no servidor Ollama e eliminar travamentos da fila *single-slot* em CPU.
-* **Propagação sanitizada de corpo HTTP (`Core/analise_web_superficie.py`, `Core/despachante_spores_missao.py`):** extração segura de trechos textuais de rotas descobertas pela `web_sonda` para o `QuadroEvidenciasMissao`, preservando a separação Controle vs. Dados.
-* **Ancoragem determinística ao Envelope e ponte Fase B (`Core/conselho_tenentes.py`, `Core/planejador_estrategia_missao.py`):** `normalizar_argumentos_plano_envelope()` para prevenir perda de porta e contaminação de flags do SLM 3B, além da exposição condicional de `sintetizador_verificacao` quando habilitado e autorizado no Envelope.
-* **Novas suítes zero-mocks (`tests/test_correcoes_estruturais_e2e_cpu.py`, `tests/test_ttc_adaptativo_snell2025.py`):** 8 novos testes determinísticos cobrindo propagação HTTP, estimador TTC, portão CPU, stream cancelável e higiene AST.
-
-### Alterado
-
-* **Exposição de incerteza na Nythral (`Core/ml_nythral_ferramentas.py`):** adicionados os campos `incerteza_ucb_norm` e `wilson_largura` em `RecomendacaoFerramentaNythral`.
-* **Modo padrão do Conselho (`Core/mother_mind.py`):** `modo_ttc="adaptativo"` ativado por padrão em `deliberar_objetivo()` e `deliberar_ciclo_ooda()`, mantendo `modo_ttc="legado_conselho"` disponível para regressão.
+* **Módulo de TTC Adaptativo (`Core/ttc_adaptativo.py`):** estimador de dificuldade da Tríade ML (`< 10 ms`), alocação *compute-optimal* em 3 faixas (`BAIXA`, `MEDIA`, `ALTA`) com portão proativo de admissão CPU e verificador determinístico de 6 checagens com revisão sequencial guiada.
+* **Síntese ML determinística nos Tenentes (`Core/conselho_tenentes.py`, `Core/mother_mind.py`):** pareceres Nível 1 resolvidos em `0` chamadas LLM nas faixas `BAIXA` e `MEDIA` (`TTC_TRIADE_ML_DETERMINISTICO`).
+* **Stream NDJSON cancelável e EMA de throughput (`Core/ollama_adapter.py`):** fechamento ativo de socket (`SHUT_RDWR` → `EPIPE`) para eliminar travamentos da fila *single-slot* em CPU.
+* **Propagação sanitizada de corpo HTTP e ancoragem ao Envelope (`Core/analise_web_superficie.py`, `Core/despachante_spores_missao.py`, `Core/conselho_tenentes.py`):** extração segura de trechos textuais na `web_sonda`, `normalizar_argumentos_plano_envelope()` e exposição condicional de `sintetizador_verificacao`.
 
 ### Validado
 
-* **Suíte integral pytest:** `246 aprovados, 34 subtests aprovados` em 210.35s (`0` falhas, `0` `ResourceWarning`) e auditoria forense `10/10`.
-* **Benchmark E2E CPU-only (`AMD Ryzen 5 7520U`, `qwen2.5-coder:3b`):**
-  * **Cenário fácil/médio (`timeout=300s`):** `executar_missao` reduzido de `300,15 s` (timeout de fila) para **`53,51 s` (`-82,2%`)** em 1 passe e **`73,62 s` (`-75,5%`)** com revisão guiada via KV-Cache (`19,80 s`), com **`0` timeouts**.
-  * **Cenário difícil (OOD `modbus` + WAF/429):** classificado como `ALTA` (`d=0.7339`), rebaixando proativamente sob `180 s` (`34,88 s`, `0` timeouts) e expandindo para `CONSELHO_COMPLETO` sob `600 s` (`186,55 s`, `0` timeouts).
-* **Isolamento do núcleo:** `0` linhas alteradas em `sintetizador_payloads.py`, `sqlite_gateway.py`, `politica_sintese_adapter.py`, `policy_engine.py`, `ml_yuki_taticas.py` e `ml_murphy_opsec.py`.
+* **Suíte integral pytest:** `246 aprovados, 34 subtests aprovados` em 210.35 s (`0` `ResourceWarning`) e auditoria forense `10/10`.
+* **Benchmark E2E CPU-only:** `executar_missao` reduzido de `300,15 s` para **`53,51 s` (`-82,2%`)** com `0` timeouts.
 
 ---
 
@@ -51,17 +61,13 @@ Conclusão da **Fase B**: governança fail-closed em três camadas plugada ao ci
 
 ### Adicionado
 
-* **Adaptador de política em três camadas (`Core/politica_sintese_adapter.py`):** implementação concreta de `PoliticaExecucaoPort` via `PoliticaSinteseAdapter`, com:
-  * **Camada 3 (Hard Deny):** validação determinística de `EnvelopeMandatoMissao`, higiene sintática, `PolicyEngine`, classificação de risco operacional e perfil OPSEC da Murphy (`hard_deny_em_fantasma=True`).
-  * **Camada 1 (Auto-aprovado):** execução automática restrita a `argv` puros e não destrutivos dentro do mandato e perfil OPSEC seguro.
-  * **Camada 2 (HITL fail-closed):** aprovação humana estrita (`callback_aprovacao -> True`) para scripts, compilação, binários desconhecidos ou escalonamento OPSEC, com auditoria OPSEC-redigida em `policy_audit_log`.
-* **Integração OODA e retroalimentação Nythral (`Core/despachante_spores_missao.py`, `Core/servicos_missao.py`):** capacidade plugável `sintetizador_verificacao` com `DRY_RUN` padrão, `CONTROLLED` estritamente opt-in por injeção explícita e feedback estrutural agnóstico em `ml_nythral_sondas_padroes` sem poluir `ml_nythral_receitas`.
-* **Testes da Fase B (`tests/test_fase_b_politica_hitl_e_ooda.py`):** 7 testes determinísticos zero-mocks cobrindo todas as camadas de política, integração OODA e invariantes AST/DAG.
+* **Adaptador de política em três camadas (`Core/politica_sintese_adapter.py`):** `Hard Deny`, `Auto-aprovado` e `HITL` fail-closed com auditoria OPSEC-redigida em `policy_audit_log`.
+* **Integração OODA e retroalimentação Nythral (`Core/despachante_spores_missao.py`, `Core/servicos_missao.py`):** capacidade `sintetizador_verificacao` com `DRY_RUN` padrão e `CONTROLLED` opt-in.
+* **Testes da Fase B (`tests/test_fase_b_politica_hitl_e_ooda.py`):** 7 testes determinísticos zero-mocks.
 
 ### Validado
 
-* **Suíte integral pytest:** `238 aprovados, 34 subtests aprovados` em 183.89s (`0` falhas, `0` `ResourceWarning`).
-* **Isolamento do núcleo:** `0` linhas alteradas em `sintetizador_payloads.py`, `sqlite_gateway.py`, `policy_engine.py`, `ml_nythral_ferramentas.py`, `ml_murphy_opsec.py` e `main.py`.
+* **Suíte integral pytest:** `238 aprovados, 34 subtests aprovados` em 183.89 s (`0` `ResourceWarning`).
 
 ---
 
@@ -73,13 +79,7 @@ Marco de consolidação arquitetural, custódia forense (Fase A) e auditoria sem
 
 * **Sintetizador de Verificações (Fase A):** módulo `Core/sintetizador_payloads.py` com suporte a `DRY_RUN` padrão, custódia em cofre `0o600` e integridade via `SHA-256`.
 * **Auditoria forense zero-mocks:** suíte dedicada (`tests.test_auditoria_forense_zero_mocks_global`) com 10 testes aprovados sob `-W error::ResourceWarning`.
-* **Suíte integral de testes:** 231 testes aprovados (17 subtests) validando integridade SQLite (`WAL`), FSM da missão e componentes da Tríade ML.
-* **Documentação científica (`README.md`):** estruturação no padrão USENIX Security AE / NeurIPS, incluindo Exemplo Mínimo Reproduzível (MWE), diagrama de arquitetura e tabela de rastreabilidade teórica.
-
-### Alterado
-
-* **Desacoplamento Ports & Adapters:** separação estrita entre núcleo decisório, persistência SQLite e transporte (`SessionTransport`), eliminando acoplamento direto.
-* **Desvinculação institucional:** reposicionamento formal do repositório como artefato de pesquisa independente em cibersegurança.
+* **Suíte integral de testes:** 231 testes aprovados (17 subtests).
 
 ---
 
@@ -89,9 +89,6 @@ Protótipo inicial da arquitetura híbrida em ciclo OODA.
 
 ### Adicionado
 
-* **MotherMind e Ciclo OODA:** orquestração inicial de hipóteses, evidências e delimitação de contexto externo (separação controle vs. dados).
-* **Tríade ML em Python puro (`stdlib`):**
-  * **Yuki:** priorização tática situacional.
-  * **Nythral:** ranqueamento de ferramentas via LinUCB com memória negativa.
-  * **Murphy:** controle de cadência e risco OPSEC calibrado com Brier score.
+* **MotherMind e Ciclo OODA:** orquestração inicial de hipóteses, evidências e delimitação de contexto externo.
+* **Tríade ML em Python puro (`stdlib`):** Yuki, Nythral (LinUCB) e Murphy (Brier score).
 * **Envelope de Mandato (`EnvelopeMandatoMissao`):** definição criptográfica de alvos, portas e limites operacionais autorizados.
