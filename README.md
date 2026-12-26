@@ -8,7 +8,7 @@
 
 ## Abstract
 
-O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports & Adapters, ciclo OODA, Tríade ML, execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
+O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports & Adapters, ciclo OODA, Tríade ML, Test-Time Compute adaptativo, execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
 
 </td> <td width="22%" align="right" valign="top"> <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-reading.webp?v=1" width="120" alt="Mascote Spore lendo o resumo" /> </td> </tr> </table>
 
@@ -24,7 +24,7 @@ Opera como um orquestrador autônomo de verificação de segurança para laborat
 
 ### Como faz
 
-Em vez de sobrecarregar um modelo de linguagem pequeno (SLM 3B) com todo o fluxo decisório, adota uma arquitetura híbrida em ciclo OODA. Decisões repetitivas e quantitativas — priorização tática (**Yuki**), ranqueamento de ferramentas com memória negativa (**Nythral**) e cadência/risco OPSEC (**Murphy**) — são delegadas a módulos de Machine Learning clássico em Python puro (`stdlib`). O SLM local é acionado apenas para planejamento focalizado e síntese estruturada em JSON, sempre mediado por validação determinística fail-closed e supervisão humana (HITL).
+Em vez de sobrecarregar um modelo de linguagem pequeno (SLM 3B) com todo o fluxo decisório, adota uma arquitetura híbrida em ciclo OODA com **Test-Time Compute (TTC) Adaptativo**. Decisões repetitivas e quantitativas — priorização tática (**Yuki**), ranqueamento de ferramentas com memória negativa (**Nythral**) e cadência/risco OPSEC (**Murphy**) — são delegadas a módulos de Machine Learning clássico em Python puro (`stdlib`). O orçamento de inferência do SLM local é alocado dinamicamente conforme a incerteza da Tríade ML, sempre mediado por validação determinística fail-closed e supervisão humana (HITL).
 
 ## 1. Declaração de Escopo Ético e Modelo de Ameaças
 
@@ -47,11 +47,12 @@ flowchart TD
     A["Contexto autorizado<br/>URL · arquivo · texto · dossiê"] --> B["Planejador de estratégia<br/>Envelope + SHA-256"]
     B --> C["FSM da missão<br/>revisar · aprovar · executar"]
     C --> D["Despachante OODA<br/>hipóteses + evidências"]
-    D --> E["Conselho dos Tenentes"]
+    D --> T["TTC Adaptativo<br/>Estimador + Portão CPU"]
+    T --> E["Conselho dos Tenentes<br/>ML Determinístico ou LLM"]
     E --> E1["Yuki<br/>priorização tática"]
     E --> E2["Nythral<br/>ranking e memória negativa"]
     E --> E3["Murphy<br/>cadência e OPSEC"]
-    E1 --> F["MotherMind<br/>arbitragem"]
+    E1 --> F["MotherMind<br/>arbitragem + verificador"]
     E2 --> F
     E3 --> F
     F --> D
@@ -67,6 +68,7 @@ O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O
 * **Yuki ML:** motor de táticas em `Core/ml_yuki_taticas.py`, responsável por priorização situacional.
 * **Nythral ML:** ranking LinUCB em `Core/ml_nythral_ferramentas.py`, incluindo memória negativa e portão de promoção.
 * **Murphy ML:** perfil de OPSEC e cadência em `Core/ml_murphy_opsec.py`.
+* **TTC Adaptativo:** estimador de dificuldade, alocador *compute-optimal* com portão CPU e verificador determinístico de arbitragem em `Core/ttc_adaptativo.py`.
 * **MotherMind:** percepção, portão CRAG, conselho e arbitragem em `Core/mother_mind.py`.
 * **Adaptador de Política:** governança fail-closed em três camadas (`Hard Deny` / `Auto` / `HITL`) em `Core/politica_sintese_adapter.py`.
 * **Cofre:** artefatos isolados em `artefatos_missoes/`, diretório `0o700` e arquivo `0o600`, com verificação SHA-256 em `Core/cofre_artefatos.py`.
@@ -77,7 +79,7 @@ O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O
 
 ### Hardware
 
-O desenho de validação é **CPU-only**. O benchmark inicial reproduzido na Seção 5 foi medido em um **AMD Ryzen 5 7520U** (8 threads lógicas, 16 GB RAM), consumindo `55,55 MiB` de RSS no processo Python e `~2,6 GiB` de RAM no daemon Ollama com `qwen2.5-coder:3b`.
+O desenho de validação é **CPU-only**. O benchmark reproduzido na Seção 5 foi medido em um **AMD Ryzen 5 7520U** (8 threads lógicas, 16 GB RAM), consumindo `~55,6 MiB` de RSS no processo Python e `~2,6 GiB` de RAM no daemon Ollama com `qwen2.5-coder:3b`.
 
 ### Software
 
@@ -205,24 +207,23 @@ python3 -X faulthandler -W error::ResourceWarning -u \
 | --- | ---: | --- |
 | Integridade SQLite | `integrity_check = ok` | `python3 main.py db integrity --db hivemind.db --json` |
 | Auditoria forense zero-mocks | `10 testes aprovados` | `tests.test_auditoria_forense_zero_mocks_global` |
-| Suíte integral pytest | `238 aprovados, 34 subtests aprovados` | Execução pós-Fase B, em 183.89 s (`0` `ResourceWarning`) |
-| Benchmark CPU-only (Ryzen 5 7520U, `qwen2.5-coder:3b`) | `94,69 s/chamada` (\~4,5–6,1 tok/s) · Python `55,55 MiB` RSS · Ollama `~2,6 GiB` | E2E canário `127.0.0.1:8088` (4 chamadas concluídas + 1 timeout em 434,71 s) |
+| Suíte integral pytest | `246 aprovados, 34 subtests aprovados` | Execução pós-TTC Adaptativo, em 210.35 s (`0` `ResourceWarning`) |
+| Benchmark CPU-only — Cenário fácil/médio (`127.0.0.1:8088`, `timeout=300s`) | **`53,51 s`** (`-82,2%` vs. `300,15 s` sem TTC) · `73,62 s` com revisão KV-Cache · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `MEDIA` (`d=0.4368`), `TTC_TRIADE_ML_DETERMINISTICO` |
+| Benchmark CPU-only — Cenário difícil (OOD `modbus` + WAF/`429`) | **`34,88 s`** sob `180 s` (rebaixado CPU) · **`186,55 s`** sob `600 s` (`CONSELHO_COMPLETO`) · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `ALTA` (`d=0.7339`), stream NDJSON cancelável |
 
-As métricas acima correspondem ao estado do checkout analisado. Testes externos e plataformas Windows não estão cobertos por esses números.
+As métricas acima correspondem ao estado do checkout analisado (`v0.4.0`). Testes externos e plataformas Windows não estão cobertos por esses números.
 
 ## 6. Limitações Conhecidas e Trabalhos Futuros
 
-* Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas (incluindo perda ocasional de porta ou contaminação de flags entre ferramentas). Falhas de inferência devem ser contidas pela validação determinística fora do modelo, não consideradas evidência de segurança.
-* Em hardware CPU-only, chamadas sequenciais longas no Conselho dos Tenentes consomem \~98% do tempo total de missão e podem atingir o orçamento de timeout antes da arbitragem final.
-* A qualidade do ranking da Nythral, da entropia da Yuki e da previsão da Murphy depende dos dados reais acumulados e de checkpoints persistidos.
+* Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas (por exemplo, perda ocasional de porta ou emissão de `decisao="EXECUTAR"` com `acoes_aprovadas=[]` durante revisões). Falhas de inferência são contidas pelo `VerificadorDeterministicoArbitragem` e pela ancoragem ao Envelope, não consideradas evidência de segurança.
+* A qualidade do ranking da Nythral, da entropia da Yuki e da previsão da Murphy depende dos dados reais acumulados e de checkpoints persistidos em laboratórios controlados.
 * A interface gráfica e a CLI podem declarar capacidades diferentes em versões anteriores da documentação; o estado operacional deve ser confirmado pelo parser atual de `main.py`.
 
 ### Roadmap
 
-* Otimização do orçamento de chamadas/tokens do Conselho em CPU e exposição de `sintetizador_verificacao` no schema de planejamento.
-* Aprendizado por currículo em CTFs isolados e parada por saturação de ganho de informação.
-* Integração completa de *Test-Time Compute* ao planejamento e à arbitragem.
-* Formalização ampliada de memória de agentes e destilação de memória em skills verificadas.
+* Aprendizado por currículo em CTFs isolados para calibração dos pesos da Tríade ML e formação de memória real.
+* Condição de parada por saturação de ganho de informação e oráculos determinísticos de validação.
+* Formalização ampliada de memória de agentes (*Agentic Memory*) e destilação/sanitização de memória em *skills* verificadas.
 
 Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo em [ROADMAP.md](ROADMAP.md).
 
@@ -236,9 +237,9 @@ Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo
 | LinUCB contextual e ranking Bayesiano — Li et al. (2010) | Ranquear ferramentas e receitas pela evidência acumulada | `Core/ml_nythral_ferramentas.py`, `Core/ml_yuki_taticas.py` e `Core/coordenador_triade_ml.py` | Implementado |
 | Murphy preditivo com Brier score — Brier (1950) | Ajustar cadência e sinalizar risco de detecção sem conteúdo ofensivo codificado no prompt | `Core/ml_murphy_opsec.py` e `Core/ml_blindagem.py` | Implementado |
 | CRAG e memória CoALA/ExpeL — Yan et al. (2024), Sumers et al. (2024) e Zhao et al. (2024) | Recuperar conhecimento local e avaliar se o contexto é suficiente | `Core/biblioteca_estudo.py`, `Core/memoria_coletiva.py` e `Core/mother_mind.py` | Implementado |
+| *Test-Time Compute* — Snell et al. (ICLR 2025) | Alocar computação adicional adaptativa ao nível de dificuldade/incerteza com revisão guiada por verificador | `Core/ttc_adaptativo.py`, `Core/conselho_tenentes.py`, `Core/mother_mind.py`, `Core/ollama_adapter.py` e `tests/test_ttc_adaptativo_snell2025.py` | Implementado |
 | *Agentic Memory* — literatura recente em avaliação (2026) | Memória persistente completa de agentes com reconciliação externa em escala | Estruturas locais de memória existem, mas reconciliação e integração propostas não possuem artefato completo | Roadmap |
 | *Agent Memory Distillation* — literatura recente em avaliação (2026) | Transformar episódios em políticas ou habilidades compostas em todos os caminhos | Persistência Voyager/skills existe parcialmente; a destilação ampla não está especificada como mecanismo completo | Roadmap |
-| *Test-Time Compute* — Snell et al. (ICLR 2025) | Alocar computação adicional adaptativa ao nível de incerteza | O OODA e a Tríade fazem decisões em runtime, mas não há orçamento test-time formal reproduzido no README | Roadmap |
 
 ### Referências
 
