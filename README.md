@@ -8,7 +8,7 @@
 
 ## Abstract
 
-O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports & Adapters, ciclo OODA, Tríade ML, Test-Time Compute adaptativo, execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
+O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports & Adapters, ciclo OODA, Tríade ML, Test-Time Compute adaptativo, memória adaptativa pós-missão (Nemori + A-MEM), execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
 
 </td> <td width="22%" align="right" valign="top"> <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-reading.webp?v=1" width="120" alt="Mascote Spore lendo o resumo" /> </td> </tr> </table>
 
@@ -20,17 +20,17 @@ Agentes autônomos de cibersegurança atuais costumam depender de GPUs dedicadas
 
 ### O que faz
 
-Opera como um orquestrador autônomo de verificação de segurança para laboratórios isolados e cenários de CTF. A partir de um mandato explícito e selado criptograficamente (`EnvelopeMandatoMissao`), o sistema gera hipóteses, seleciona sondas, sintetiza verificações sob demanda e armazena artefatos e evidências com rastreabilidade forense (`SHA-256` em cofre `0o600`).
+Opera como um orquestrador autônomo de verificação de segurança para laboratórios isolados e cenários de CTF. A partir de um mandato explícito e selado criptograficamente (`EnvelopeMandatoMissao`), o sistema gera hipóteses, seleciona sondas, sintetiza verificações sob demanda, destila apenas episódios surpreendentes em memória estruturada e armazena artefatos e evidências com rastreabilidade forense (`SHA-256` em cofre `0o600`).
 
 ### Como faz
 
-Em vez de sobrecarregar um modelo de linguagem pequeno (SLM 3B) com todo o fluxo decisório, adota uma arquitetura híbrida em ciclo OODA com **Test-Time Compute (TTC) Adaptativo**. Decisões repetitivas e quantitativas (priorização tática com **Yuki**, ranqueamento de ferramentas com memória negativa com **Nythral** e cadência/risco OPSEC com **Murphy**) são delegadas a módulos de Machine Learning clássico em Python puro (`stdlib`). O orçamento de inferência do SLM local é alocado dinamicamente conforme a incerteza da Tríade ML, sempre mediado por validação determinística fail-closed e supervisão humana (HITL).
+Em vez de sobrecarregar um modelo de linguagem pequeno (SLM 3B) com todo o fluxo decisório, adota uma arquitetura híbrida em ciclo OODA com **Test-Time Compute (TTC) Adaptativo**. Decisões repetitivas e quantitativas (priorização tática com **Yuki**, ranqueamento de ferramentas com memória negativa com **Nythral** e cadência/risco OPSEC com **Murphy**) são delegadas a módulos de Machine Learning clássico em Python puro (`stdlib`). O orçamento de inferência do SLM local é alocado dinamicamente conforme a incerteza da Tríade ML, sempre mediado por validação determinística fail-closed e supervisão humana (HITL). No encerramento da missão, o pipeline **Nemori + A-MEM** descarta episódios previsíveis e destila apenas erros de predição em notas atômicas ligadas com evolução auditável.
 
 ## 1. Declaração de Escopo Ético e Modelo de Ameaças
 
 O projeto deve ser executado somente em laboratórios isolados ou sistemas para os quais exista autorização explícita. O alvo, as portas, as castas, o nível de privilégio e o risco operacional são definidos pelo `EnvelopeMandatoMissao` e selados pelo SHA-256 da estratégia.
 
-* A implementação separa plano de controle e dados observados. Conteúdo externo é tratado como não confiável e delimitado em blocos isolados antes de chamadas ao LLM.
+* A implementação separa plano de controle e dados observados. Conteúdo externo é tratado como não confiável e delimitado em blocos isolados antes de chamadas ao LLM e antes de qualquer escrita em memória (defesa anti-poisoning).
 * Operações novas podem ser suspensas e escaladas para revisão do operador quando descobrirem alvo, porta, casta ou privilégio fora do Envelope.
 * O modo padrão do sintetizador é `DRY_RUN`; `CONTROLLED` exige política externa explícita.
 * O adaptador de política em três camadas (Fase B) está implementado em `Core/politica_sintese_adapter.py` e opera com:
@@ -61,6 +61,7 @@ flowchart TD
     H --> I["SessionTransport<br/>PTY local ou SSH"]
     I --> J["Execução ou DRY_RUN"]
     J --> K["Cofre 0o600<br/>artefato + SHA-256 + evidência"]
+    D --> M["Pós-Missão: Nemori + A-MEM<br/>Erro de predição · Notas · Links"]
 ```
 
 O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O ciclo OODA registra transições de hipóteses e interrompe a execução ao exceder alvos, portas, castas ou privilégio aprovados. Os componentes principais são implementados em módulos Python independentes:
@@ -69,6 +70,7 @@ O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O
 * **Nythral ML:** ranking LinUCB em `Core/ml_nythral_ferramentas.py`, incluindo memória negativa e portão de promoção.
 * **Murphy ML:** perfil de OPSEC e cadência em `Core/ml_murphy_opsec.py`.
 * **TTC Adaptativo:** estimador de dificuldade, alocador *compute-optimal* com portão CPU e verificador determinístico de arbitragem em `Core/ttc_adaptativo.py`.
+* **Memória Adaptativa (Nemori + A-MEM):** segmentação episódica, filtro por erro de predição, notas atômicas ligadas e evolução auditável pós-missão em `Core/memoria_nemori_amem.py` e `Core/memoria_coletiva.py`.
 * **MotherMind:** percepção, portão CRAG, conselho e arbitragem em `Core/mother_mind.py`.
 * **Adaptador de Política:** governança fail-closed em três camadas (`Hard Deny` / `Auto` / `HITL`) em `Core/politica_sintese_adapter.py`.
 * **Cofre:** artefatos isolados em `artefatos_missoes/`, diretório `0o700` e arquivo `0o600`, com verificação SHA-256 em `Core/cofre_artefatos.py`.
@@ -79,7 +81,7 @@ O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O
 
 ### Hardware
 
-O desenho de validação é **CPU-only**. O benchmark reproduzido na Seção 5 foi medido em um **AMD Ryzen 5 7520U** (8 threads lógicas, 16 GB RAM), consumindo `~55,6 MiB` de RSS no processo Python e `~2,6 GiB` de RAM no daemon Ollama com `qwen2.5-coder:3b`.
+O desenho de validação é **CPU-only**. O benchmark reproduzido na Seção 5 foi medido em um **AMD Ryzen 5 7520U** (8 threads lógicas, 16 GB RAM), consumindo `~47 a 56 MiB` de RSS no processo Python e `~2,6 GiB` de RAM no daemon Ollama com `qwen2.5-coder:3b`.
 
 ### Software
 
@@ -207,23 +209,24 @@ python3 -X faulthandler -W error::ResourceWarning -u \
 | --- | ---: | --- |
 | Integridade SQLite | `integrity_check = ok` | `python3 main.py db integrity --db hivemind.db --json` |
 | Auditoria forense zero-mocks | `10 testes aprovados` | `tests.test_auditoria_forense_zero_mocks_global` |
-| Suíte integral pytest | `246 aprovados, 34 subtests aprovados` | Execução pós-TTC Adaptativo, em 210.35 s (`0` `ResourceWarning`) |
-| Benchmark CPU-only: Cenário fácil/médio (`127.0.0.1:8088`, `timeout=300s`) | **`53,51 s`** (`-82,2%` vs. `300,15 s` sem TTC) · `73,62 s` com revisão KV-Cache · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `MEDIA` (`d=0.4368`), `TTC_TRIADE_ML_DETERMINISTICO` |
-| Benchmark CPU-only: Cenário difícil (OOD `modbus` + WAF/`429`) | **`34,88 s`** sob `180 s` (rebaixado CPU) · **`186,55 s`** sob `600 s` (`CONSELHO_COMPLETO`) · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `ALTA` (`d=0.7339`), stream NDJSON cancelável |
+| Suíte integral pytest | `258 aprovados, 34 subtests aprovados` | Execução pós-Nemori + A-MEM, em 211.42 s (`0` `ResourceWarning`) |
+| Benchmark CPU-only: TTC fácil/médio (`127.0.0.1:8088`, `timeout=300s`) | **`53,51 s`** (`-82,2%` vs. `300,15 s` sem TTC) · `73,62 s` com revisão KV-Cache · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `MEDIA` (`d=0.4368`), `TTC_TRIADE_ML_DETERMINISTICO` |
+| Benchmark CPU-only: TTC difícil (OOD `modbus` + WAF/`429`) | **`34,88 s`** sob `180 s` (rebaixado CPU) · **`186,55 s`** sob `600 s` (`CONSELHO_COMPLETO`) · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `ALTA` (`d=0.7339`), stream NDJSON cancelável |
+| Validação CPU-only: Memória Nemori + A-MEM (pós-missão) | Rotineiro descartado em **`0,11 ms`** (`0` LLM) · Surpreendente destilado em **`57 a 63 s`** · Evolução `v1 -> v2` + link `CONTRADIZ` | Ryzen 5 7520U, `qwen2.5-coder:3b` (`num_ctx=3072`), RSS `47,30 MiB`, `SkillVoyager` imutável |
 
-As métricas acima correspondem ao estado do checkout analisado (`v0.4.0`). Testes externos e plataformas Windows não estão cobertos por esses números.
+As métricas acima correspondem ao estado do checkout analisado (`v0.5.0`). Testes externos e plataformas Windows não estão cobertos por esses números.
 
 ## 6. Limitações Conhecidas e Trabalhos Futuros
 
-* Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas (por exemplo, perda ocasional de porta ou emissão de `decisao="EXECUTAR"` com `acoes_aprovadas=[]` durante revisões). Falhas de inferência são contidas pelo `VerificadorDeterministicoArbitragem` e pela ancoragem ao Envelope, não consideradas evidência de segurança.
+* Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas (por exemplo, perda ocasional de porta, emissão de `decisao="EXECUTAR"` com `acoes_aprovadas=[]` ou excesso de tamanho em campos JSON durante a destilação). Falhas de inferência são contidas pelo `VerificadorDeterministicoArbitragem`, pela ancoragem ao Envelope e pelo fallback determinístico do pipeline Nemori + A-MEM.
+* Sem modelos de embedding neurais externos (restrição 100% stdlib), a ligação de notas A-MEM depende de similaridade lexical/estrutural (BM25F + TF-IDF + Jaccard + sinônimos canônicos).
 * A qualidade do ranking da Nythral, da entropia da Yuki e da previsão da Murphy depende dos dados reais acumulados e de checkpoints persistidos em laboratórios controlados.
-* A interface gráfica e a CLI podem declarar capacidades diferentes em versões anteriores da documentação; o estado operacional deve ser confirmado pelo parser atual de `main.py`.
 
 ### Roadmap
 
-* Aprendizado por currículo em CTFs isolados para calibração dos pesos da Tríade ML e formação de memória real.
+* Aprendizado por currículo em CTFs isolados (labs locais e TryHackMe) para calibração dos pesos da Tríade ML e formação de memória real.
 * Condição de parada por saturação de ganho de informação e oráculos determinísticos de validação.
-* Formalização ampliada de memória de agentes (*Agentic Memory*) e destilação/sanitização de memória em *skills* verificadas.
+* Evolução de transportes nativos e operação assíncrona (longo prazo).
 
 Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo em [ROADMAP.md](ROADMAP.md).
 
@@ -231,15 +234,15 @@ Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo
 
 | Base teórica | Problema endereçado | Evidência no repositório | Status |
 | --- | --- | --- | --- |
-| Separação Controle vs. Dados / *Indirect Prompt Injection* (Greshake et al., 2023) | Impedir que conteúdo externo seja interpretado como instrução ou autorização | `Core/leitor_contexto_missao.py`, delimitadores em `Core/mother_mind.py` e `Core/planejador_estrategia_missao.py` | Implementado |
+| Separação Controle vs. Dados / *Indirect Prompt Injection* (Greshake et al., 2023) | Impedir que conteúdo externo seja interpretado como instrução ou autorização | `Core/leitor_contexto_missao.py`, delimitadores em `Core/mother_mind.py`, `Core/planejador_estrategia_missao.py` e sanitização anti-poisoning em `Core/memoria_nemori_amem.py` | Implementado |
 | *Excessive Agency* e controle humano (OWASP LLM Top 10 LLM06/LLM08 & NIST AI RMF, 2023) | Impedir expansão autônoma de alvo, porta, casta ou privilégio | `EnvelopeMandatoMissao`, FSM em `Core/motor_missao_fsm.py`, escalação em `Core/despachante_spores_missao.py` | Implementado |
 | HITL em três camadas (OWASP LLM Top 10 LLM06/LLM08 & NIST AI RMF, 2023) | Separar rejeição determinística, execução segura automática e aprovação humana | `Core/politica_sintese_adapter.py` e contrato `PoliticaExecucaoPort` em `Core/sintetizador_payloads.py` (`Hard Deny` / `Auto` / `HITL`) | Implementado |
 | LinUCB contextual e ranking Bayesiano (Li et al., 2010) | Ranquear ferramentas e receitas pela evidência acumulada | `Core/ml_nythral_ferramentas.py`, `Core/ml_yuki_taticas.py` e `Core/coordenador_triade_ml.py` | Implementado |
 | Murphy preditivo com Brier score (Brier, 1950) | Ajustar cadência e sinalizar risco de detecção sem conteúdo ofensivo codificado no prompt | `Core/ml_murphy_opsec.py` e `Core/ml_blindagem.py` | Implementado |
 | CRAG e memória CoALA/ExpeL (Yan et al., 2024; Sumers et al., 2024; Zhao et al., 2024) | Recuperar conhecimento local e avaliar se o contexto é suficiente | `Core/biblioteca_estudo.py`, `Core/memoria_coletiva.py` e `Core/mother_mind.py` | Implementado |
 | *Test-Time Compute* (Snell et al., ICLR 2025) | Alocar computação adicional adaptativa ao nível de dificuldade/incerteza com revisão guiada por verificador | `Core/ttc_adaptativo.py`, `Core/conselho_tenentes.py`, `Core/mother_mind.py`, `Core/ollama_adapter.py` e `tests/test_ttc_adaptativo_snell2025.py` | Implementado |
-| *Agentic Memory* (literatura recente em avaliação, 2026) | Memória persistente completa de agentes com reconciliação externa em escala | Estruturas locais de memória existem, mas reconciliação e integração propostas não possuem artefato completo | Roadmap |
-| *Agent Memory Distillation* (literatura recente em avaliação, 2026) | Transformar episódios em políticas ou habilidades compostas em todos os caminhos | Persistência Voyager/skills existe parcialmente; a destilação ampla não está especificada como mecanismo completo | Roadmap |
+| *Agentic Memory* / A-MEM (Xu et al., NeurIPS 2025) | Estruturar memórias em notas atômicas com links dinâmicos e evolução auditável | `Core/memoria_nemori_amem.py`, `Core/memoria_coletiva.py` (4 tabelas WAL + BM25F/TF-IDF/Jaccard) e `tests/test_nemori_amem_memoria.py` | Implementado |
+| *Adaptive Memory Distillation* / Nemori (ACL 2026) | Filtrar episódios previsíveis e destilar apenas erros de predição no pós-missão | `Core/memoria_nemori_amem.py` (`SegmentadorEpisodicoNemori`, `CalculadorErroPredicaoNemori`) e `Core/consolidador_missao.py` | Implementado |
 
 ### Referências
 
@@ -252,7 +255,8 @@ Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo
 * Sumers, T. R., Yao, S., Narasimhan, K. e Griffiths, T. L. (2024). *Cognitive Architectures for Language Agents*. TMLR.
 * Zhao, Z., Huang, W., Xu, J., Lin, J. e Chen, X. (2024). *Expel: LLM Agents are Experiential Learners*. AAAI.
 * Snell, C., Lee, J., Xu, K. e Kumar, A. (2025). *Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters*. ICLR.
-* Literatura recente sobre *Agentic Memory* e *Agent Memory Distillation* publicada em 2026 permanece em avaliação para o roadmap; nenhuma referência foi fixada como base implementada.
+* Xu, W. et al. (2025). *A-MEM: Agentic Memory for LLM Agents*. NeurIPS.
+* Nemori (2026). *What Deserves Memory: Adaptive Memory Distillation for LLM Agents*. ACL.
 
 ## Citação
 
