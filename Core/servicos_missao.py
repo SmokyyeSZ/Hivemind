@@ -66,6 +66,11 @@ try:
     )
     from Core.llm_gateway import LLMGateway
     from Core.memoria_coletiva import MemoriaColetiva
+    from Core.memoria_nemori_amem import (
+        OrcamentoNemoriAMEM,
+        PipelineMemoriaNemoriAMEM,
+        TIMEOUT_POS_MISSAO_NEMORI_PADRAO_S,
+    )
     from Core.ml_murphy_opsec import MotorMLOpsecMurphy
     from Core.ml_nythral_ferramentas import MotorMLFerramentasNythral
     from Core.ml_yuki_taticas import MotorMLTaticasYuki
@@ -129,6 +134,11 @@ except ImportError:
     )
     from llm_gateway import LLMGateway  # type: ignore
     from memoria_coletiva import MemoriaColetiva  # type: ignore
+    from memoria_nemori_amem import (  # type: ignore
+        OrcamentoNemoriAMEM,
+        PipelineMemoriaNemoriAMEM,
+        TIMEOUT_POS_MISSAO_NEMORI_PADRAO_S,
+    )
     from ml_murphy_opsec import MotorMLOpsecMurphy  # type: ignore
     from ml_nythral_ferramentas import MotorMLFerramentasNythral  # type: ignore
     from ml_yuki_taticas import MotorMLTaticasYuki  # type: ignore
@@ -1655,6 +1665,9 @@ def executar_missao(
     sessoes_sintese_por_alvo: Optional[Mapping[str, Any]] = None,
     diretorio_cofre: Optional[str | Path] = None,
     diretorio_staging_sintese: Optional[str] = None,
+    habilitar_nemori_amem: bool = True,
+    habilitar_llm_nemori: Optional[bool] = None,
+    timeout_pos_missao_nemori_s: float = TIMEOUT_POS_MISSAO_NEMORI_PADRAO_S,
     publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
     callback_progresso: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -1868,14 +1881,29 @@ def executar_missao(
             callback_evento=_cb_despacho,
         )
 
+        # Decisão 2 (Opção A): Nemori+A-MEM sempre ativo no pós-missão; LLM Constrained Decoding
+        # ativo automaticamente quando habilitar_ooda_llm=True e a missão não foi abortada (salvo override explícito).
+        llm_nemori_eff = (
+            bool(habilitar_llm_nemori)
+            if habilitar_llm_nemori is not None
+            else (bool(habilitar_ooda_llm) and (not despacho.abortada) and (not stop_ev_eff.is_set()))
+        )
+        orc_nemori = OrcamentoNemoriAMEM(
+            timeout_total_pos_missao_s=max(1.0, float(timeout_pos_missao_nemori_s)),
+        )
         consolidador = ConsolidadorMissao(
             coordenador_ml=coord_eff,
             memoria_coletiva=mother_mind.memoria_coletiva,
+            llm_gateway_nemori=ollama_compartilhado if llm_nemori_eff else None,
+            habilitar_nemori_amem=bool(habilitar_nemori_amem),
+            habilitar_llm_nemori=llm_nemori_eff,
+            orcamento_nemori=orc_nemori,
         )
         cons: ResultadoConsolidacaoMissao = consolidador.consolidar(
             fsm,
             despacho,
             salvar_dossie=salvar_dossie,
+            cancel_event=stop_ev_eff,
         )
         snap_final = fsm.snapshot()
 
@@ -1924,6 +1952,10 @@ def executar_missao(
             "motor_ooda": motor_ooda_norm,
             "contexto_colonia_tipo": despachante.ultimo_contexto_colonia_tipo,
             "skills_voyager_promovidas": int(cons.skills_voyager_promovidas),
+            "notas_atomicas_destiladas": int(cons.notas_atomicas_destiladas),
+            "links_amem_criados": int(cons.links_amem_criados),
+            "notas_amem_evoluidas": int(cons.notas_amem_evoluidas),
+            "resumo_nemori_amem": cons.resumo_nemori_amem,
             "despacho": despacho.to_dict(),
             "consolidacao": cons.to_dict(),
             "missao": snap_final.to_dict(),
@@ -1934,6 +1966,102 @@ def executar_missao(
         if ollama_compartilhado is not None:
             ollama_compartilhado.fechar()
         gw.fechar()
+
+
+def destilar_memoria_missao(
+    db_path: str,
+    missao_id: str,
+    *,
+    cortex_db_path: Optional[str] = None,
+    habilitar_llm: bool = False,
+    ollama_endpoint: Optional[str] = None,
+    modelo: str = "",
+    timeout_pos_missao_s: float = TIMEOUT_POS_MISSAO_NEMORI_PADRAO_S,
+    limiar_erro_predicao: Optional[float] = None,
+    max_episodios: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Executa consolidação/destilação explícita pós-missão Nemori + A-MEM lendo os
+    resultados persistidos da missão em `hivemind.db` estritamente em `?mode=ro` e
+    persistindo notas atômicas, links e evoluções em `hivemind_cortex.db` (100% idempotente
+    via `sha256_episodio_origem UNIQUE`).
+    """
+    rel_ro = obter_relatorio_missao_ro(db_path, missao_id)
+    tarefas_raw = rel_ro.get("tarefas_spores") or []
+    resultados_tarefas: List[Dict[str, Any]] = []
+    for t in tarefas_raw:
+        if not isinstance(t, Mapping):
+            continue
+        res_t = t.get("resultado") if isinstance(t.get("resultado"), Mapping) else {}
+        item: Dict[str, Any] = dict(res_t)
+        item.setdefault("tarefa_id", str(t.get("tarefa_id") or ""))
+        item.setdefault("onda", int(t.get("onda", 0) or 0))
+        item.setdefault("casta_spore", str(t.get("casta_spore") or ""))
+        item.setdefault("ferramenta", str(t.get("ferramenta_ou_modo") or t.get("casta_spore") or ""))
+        item.setdefault("alvo_recurso", str(t.get("alvo_recurso") or ""))
+        item.setdefault("porta", t.get("porta"))
+        item.setdefault("status_execucao", str(t.get("status_execucao") or "CONCLUIDA"))
+        item.setdefault("sucesso", item["status_execucao"] == STATUS_TAREFA_CONCLUIDA)
+        resultados_tarefas.append(item)
+
+    despacho_reconstruido: Dict[str, Any] = {
+        "missao_id": str(rel_ro.get("missao_id") or missao_id),
+        "resultados_tarefas": resultados_tarefas,
+        "trace_ooda": list(rel_ro.get("trace_ooda") or ()),
+        "hipoteses_pendentes_escalacao": list(rel_ro.get("hipoteses_pendentes_escalacao") or ()),
+        "bloqueios_politica": list(rel_ro.get("bloqueios_politica") or ()),
+        "falhas_conexao": list(rel_ro.get("falhas_conexao") or ()),
+        "sinais_murphy_ciclos": [],
+    }
+
+    cortex_eff = _resolver_cortex_db_para_missao(db_path, cortex_db_path)
+    orc = OrcamentoNemoriAMEM(
+        limiar_erro_predicao=(
+            float(limiar_erro_predicao)
+            if limiar_erro_predicao is not None
+            else OrcamentoNemoriAMEM().limiar_erro_predicao
+        ),
+        max_episodios_por_missao=(
+            max(1, int(max_episodios))
+            if max_episodios is not None
+            else OrcamentoNemoriAMEM().max_episodios_por_missao
+        ),
+        timeout_total_pos_missao_s=max(1.0, float(timeout_pos_missao_s)),
+    )
+
+    ollama_gw: Optional[OllamaAdapter] = None
+    mem = MemoriaColetiva(cortex_eff)
+    try:
+        if habilitar_llm:
+            host_ol, porta_ol = parsear_endpoint_ollama_loopback(ollama_endpoint or "http://127.0.0.1:11434")
+            ollama_gw = OllamaAdapter(
+                db_gateway=None,
+                auditoria_interna=False,
+                endpoint_url=f"http://{host_ol}:{porta_ol}",
+                modelo=str(modelo or "qwen2.5-coder:3b").strip() or "qwen2.5-coder:3b",
+                timeout_segundos=max(1.0, float(timeout_pos_missao_s)),
+                num_ctx=NUM_CTX_ESTUDO_PADRAO,
+                max_tentativas=1,
+            )
+        pipe = PipelineMemoriaNemoriAMEM(
+            mem,
+            llm_gateway=ollama_gw if habilitar_llm else None,
+            orcamento=orc,
+            habilitar_llm=bool(habilitar_llm),
+        )
+        res = pipe.executar_pos_missao(
+            despacho_reconstruido,
+            missao_id=str(rel_ro.get("missao_id") or missao_id),
+        )
+        out = res.to_dict()
+        out["ok"] = True
+        out["cortex_db_path"] = str(Path(cortex_eff).resolve())
+        out["habilitar_llm"] = bool(habilitar_llm)
+        return out
+    finally:
+        if ollama_gw is not None:
+            ollama_gw.fechar()
+        mem.fechar()
 
 
 @dataclass

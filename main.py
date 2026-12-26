@@ -715,8 +715,81 @@ def _cmd_memoria(args: argparse.Namespace) -> int:
                     f"(contraste_expel={stats['episodios_com_contraste_expel']}) | "
                     f"skills_voyager={cnt['memoria_skills_voyager']} (verificadas={stats['skills_verificadas']}) | "
                     f"estigmergia={cnt['estigmergia_sinais']}\n"
-                    f"  biblioteca_docs={cnt['biblioteca_documentos']} | chunks={cnt['biblioteca_chunks']} | "
+                    f"  notas_amem={cnt.get('memoria_notas_atomicas', 0)} "
+                    f"(links={cnt.get('memoria_notas_links', 0)}, evolucoes={cnt.get('memoria_notas_evolucao', 0)}) | "
+                    f"biblioteca_docs={cnt['biblioteca_documentos']} | chunks={cnt['biblioteca_chunks']} | "
                     f"fts5={','.join(stats['indices_fts5'])}",
+                    usar_json=False,
+                )
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "notas":
+            dados_n = MemoriaColetiva.listar_notas_atomicas_amem_ro(
+                cortex_db,
+                dominio=getattr(args, "dominio", None),
+                missao_origem_id=getattr(args, "missao", None),
+                limite=int(getattr(args, "limite", 30) or 30),
+                incluir_links_e_evolucoes=True,
+            )
+            if usar_json:
+                _emitir_saida(dados_n, usar_json=True)
+            else:
+                _emitir_saida(
+                    f"[MEMORIA-NOTAS-AMEM] db={dados_n['cortex_db_path']} (ro) Total={dados_n['total']}",
+                    usar_json=False,
+                )
+                for nt in dados_n["notas"]:
+                    tags_s = ",".join(nt.get("tags") or ())
+                    n_lnk = len(nt.get("links") or ())
+                    n_evo = len(nt.get("evolucoes") or ())
+                    _emitir_saida(
+                        f"  - {nt['nota_id']} [{nt['dominio']}|v{nt['versao']}] "
+                        f"e_pred={nt['erro_predicao']:.3f} conf={nt['confianca']:.3f} "
+                        f"motivo={nt['motivo_surpresa']} modo={nt['modo_destilacao']} "
+                        f"links={n_lnk} evos={n_evo} tags=[{tags_s}]\n"
+                        f"    {str(nt['conteudo_destilado'])[:180]}",
+                        usar_json=False,
+                    )
+            return int(CodigoSaidaCLI.SUCESSO)
+
+        if acao == "destilar":
+            from Core.servicos_missao import destilar_memoria_missao
+
+            mid_d = str(getattr(args, "missao", "") or "").strip()
+            if not mid_d:
+                return _emitir_erro_estruturado(
+                    "memoria:destilar",
+                    "Informe --missao <MISSAO_ID> para destilação Nemori + A-MEM.",
+                    usar_json,
+                    CodigoSaidaCLI.ERRO_USO,
+                )
+            db_leg = str(getattr(args, "db", "hivemind.db") or "hivemind.db")
+            res_d = destilar_memoria_missao(
+                db_leg,
+                mid_d,
+                cortex_db_path=cortex_db,
+                habilitar_llm=bool(getattr(args, "llm", False)),
+                ollama_endpoint=getattr(args, "endpoint", None),
+                modelo=str(getattr(args, "modelo", "") or ""),
+                timeout_pos_missao_s=float(getattr(args, "timeout", 90.0) or 90.0),
+                limiar_erro_predicao=getattr(args, "limiar", None),
+                max_episodios=getattr(args, "max_episodios", None),
+            )
+            if usar_json:
+                _emitir_saida(res_d, usar_json=True)
+            else:
+                _emitir_saida(
+                    f"[MEMORIA-DESTILAR] missao={res_d['missao_id']} cortex={res_d['cortex_db_path']}\n"
+                    f"  episodios={res_d['episodios_segmentados']} "
+                    f"(filtrados_infra={res_d['episodios_filtrados_infra']}, "
+                    f"baixo_erro={res_d['episodios_descartados_baixo_erro']}, "
+                    f"duplicados_ignorados={res_d['episodios_duplicados_ignorados']}, "
+                    f"cortados_teto={res_d['episodios_cortados_teto_missao']})\n"
+                    f"  notas_destiladas={res_d['total_notas_destiladas']} | "
+                    f"links={res_d['total_links_criados']} | "
+                    f"evolucoes={res_d['total_evolucoes_registradas']} | "
+                    f"llm_calls={res_d['chamadas_llm_executadas']} | "
+                    f"fallbacks={res_d['fallbacks_deterministicos']} ({res_d['duracao_ms']:.1f}ms)",
                     usar_json=False,
                 )
             return int(CodigoSaidaCLI.SUCESSO)
@@ -830,7 +903,7 @@ def _cmd_memoria(args: argparse.Namespace) -> int:
         return _emitir_erro_estruturado(
             "memoria", f"Ação memoria desconhecida: {acao}", usar_json, CodigoSaidaCLI.ERRO_USO
         )
-    except (FileNotFoundError, OSError, ValueError, sqlite3.Error) as exc:
+    except (FileNotFoundError, LookupError, OSError, ValueError, sqlite3.Error) as exc:
         return _emitir_erro_estruturado(
             f"memoria:{acao}", str(exc), usar_json, CodigoSaidaCLI.ERRO_OPERACIONAL
         )
@@ -2681,6 +2754,14 @@ def _formatar_texto_relatorio_missao(dados: Dict[str, Any]) -> str:
     ]
     if rel.get("dossie_id") is not None:
         linhas.append(f"Dossie ID   : #{rel.get('dossie_id')}")
+    res_nem = rel.get("resumo_nemori_amem")
+    if isinstance(res_nem, dict):
+        linhas.append(
+            f"Memoria     : notas_amem={int(rel.get('notas_atomicas_destiladas', 0) or 0)} | "
+            f"links={int(rel.get('links_amem_criados', 0) or 0)} | "
+            f"evolucoes={int(rel.get('notas_amem_evoluidas', 0) or 0)} | "
+            f"descartados_baixo_erro={int(res_nem.get('episodios_descartados_baixo_erro', 0) or 0)}"
+        )
     if rel.get("foi_reconciliada_anti_contradicao"):
         linhas.append(f"Guarda      : Anti-contradicao aplicada ({rel.get('motivo_reconciliacao', '')})")
     linhas.append(f"Conclusao   : {rel.get('conclusao_final', '')}")
@@ -3053,6 +3134,9 @@ def _cmd_missao(args: argparse.Namespace) -> int:
                 ssh_configs_por_alvo=ssh_map,
                 habilitar_ooda_llm=(not bool(getattr(args, "sem_ooda_llm", False))),
                 habilitar_sintetizador=(not bool(getattr(args, "sem_sintetizador", False))),
+                habilitar_nemori_amem=(not bool(getattr(args, "sem_nemori", False))),
+                habilitar_llm_nemori=getattr(args, "nemori_llm", None),
+                timeout_pos_missao_nemori_s=float(getattr(args, "timeout_nemori", 90.0) or 90.0),
                 callback_progresso=_prog_exec,
             )
             cod = (
@@ -3510,7 +3594,7 @@ def construir_parser() -> argparse.ArgumentParser:
 
     p_mem = sub.add_parser(
         "memoria",
-        help="Memória Coletiva CoALA isolada em hivemind_cortex.db (`status`, `hidratar`, `buscar`, `skills`, `sinais`).",
+        help="Memória Coletiva CoALA + A-MEM/Nemori em hivemind_cortex.db (`status`, `hidratar`, `buscar`, `skills`, `sinais`, `notas`, `destilar`).",
     )
     p_mem.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho do banco isolado hivemind_cortex.db.")
     p_mem.add_argument("--json", action="store_true", help="Saída estruturada em JSON.")
@@ -3527,7 +3611,12 @@ def construir_parser() -> argparse.ArgumentParser:
 
     p_mem_bu = sub_mem.add_parser("buscar", help="Busca híbrida RRF (k=60) + Wilson + Recência + CRAG na Memória Coletiva.")
     p_mem_bu.add_argument("consulta", nargs="+", help="Termos técnicos de consulta.")
-    p_mem_bu.add_argument("--camada", default="todas", choices=("todas", "semantica", "episodica", "skills", "biblioteca"), help="Camada CoALA alvo.")
+    p_mem_bu.add_argument(
+        "--camada",
+        default="todas",
+        choices=("todas", "semantica", "episodica", "skills", "biblioteca", "notas_amem"),
+        help="Camada CoALA/A-MEM alvo.",
+    )
     p_mem_bu.add_argument("--dominio", default=None, help="Filtro opcional de domínio/classe.")
     p_mem_bu.add_argument("--limite", type=int, default=8, help="Máximo de resultados (padrão: 8).")
     p_mem_bu.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
@@ -3553,6 +3642,31 @@ def construir_parser() -> argparse.ArgumentParser:
     )
     p_mem_rv.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
     p_mem_rv.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_mem_nt = sub_mem.add_parser(
+        "notas",
+        help="Lista notas atômicas A-MEM, links semânticos e histórico de evolução (?mode=ro).",
+    )
+    p_mem_nt.add_argument("--dominio", default=None, help="Filtro de domínio (web, host_linux, rede, opsec, ferramenta_cli, protocolo, geral).")
+    p_mem_nt.add_argument("--missao", default=None, help="Filtro por missao_origem_id.")
+    p_mem_nt.add_argument("--limite", type=int, default=30, help="Limite de notas exibidas (padrão: 30).")
+    p_mem_nt.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_mem_nt.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_mem_ds = sub_mem.add_parser(
+        "destilar",
+        help="Executa destilação pós-missão Nemori + A-MEM idempotente a partir de uma missão salva (?mode=ro em hivemind.db).",
+    )
+    p_mem_ds.add_argument("--missao", required=True, help="Identificador da missão (ex.: MISSAO-...) a destilar.")
+    p_mem_ds.add_argument("--db", default="hivemind.db", help="Banco hivemind.db lido estritamente em ?mode=ro.")
+    p_mem_ds.add_argument("--llm", action="store_true", default=False, help="Ativa destilação via Constrained Decoding no Ollama local (fallback determinístico se offline).")
+    p_mem_ds.add_argument("--endpoint", default=None, help="Endpoint Ollama loopback (padrão: http://127.0.0.1:11434).")
+    p_mem_ds.add_argument("--modelo", default="", help="Modelo Ollama explícito (padrão: qwen2.5-coder:3b).")
+    p_mem_ds.add_argument("--timeout", type=float, default=90.0, help="Orçamento total pós-missão em segundos (padrão: 90).")
+    p_mem_ds.add_argument("--limiar", type=float, default=None, help="Limiar customizado de erro de predição Nemori (padrão: 0.45).")
+    p_mem_ds.add_argument("--max-episodios", dest="max_episodios", type=int, default=None, help="Máximo de episódios destilados (padrão: 3).")
+    p_mem_ds.add_argument("--cortex-db", dest="cortex_db", default=argparse.SUPPRESS)
+    p_mem_ds.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_policy = sub.add_parser("policy", help="Gestão PAP/PDP completa da PolicyEngine.")
     _registrar_subparsers_policy(p_policy, usar_default_global=True)
@@ -3780,6 +3894,11 @@ def construir_parser() -> argparse.ArgumentParser:
     p_m_ex.add_argument("--timeout", type=float, default=None, help="Timeout em segundos para chamadas LLM durante a execução.")
     p_m_ex.add_argument("--sem-ooda-llm", dest="sem_ooda_llm", action="store_true", default=False, help="Desativa ciclos adaptativos OODA via LLM (executa apenas o DAG aprovado + Tríade ML).")
     p_m_ex.add_argument("--sem-sintetizador", dest="sem_sintetizador", action="store_true", default=False, help="Desativa síntese de sondas via LLM (executa apenas catálogo declarativo).")
+    p_m_ex.add_argument("--sem-nemori", dest="sem_nemori", action="store_true", default=False, help="Desativa o pipeline pós-missão Nemori + A-MEM.")
+    grp_nem_llm = p_m_ex.add_mutually_exclusive_group()
+    grp_nem_llm.add_argument("--nemori-llm", dest="nemori_llm", action="store_true", default=None, help="Força destilação LLM pós-missão Nemori (mesmo se --sem-ooda-llm).")
+    grp_nem_llm.add_argument("--sem-nemori-llm", dest="nemori_llm", action="store_false", help="Executa Nemori + A-MEM em modo 100% determinístico (0 chamadas Ollama pós-missão).")
+    p_m_ex.add_argument("--timeout-nemori", dest="timeout_nemori", type=float, default=90.0, help="Orçamento total pós-missão Nemori/A-MEM em segundos (padrão: 90).")
     p_m_ex.add_argument("--cortex-db", dest="cortex_db", default=None, help="Caminho alternativo do banco isolado hivemind_cortex.db.")
     p_m_ex.add_argument("--dual-model", dest="dual_model", action="store_true", default=False, help="Opt-in: ativa Dual-Model (mothermind:latest L0 + qwen2.5-coder:3b L1).")
     p_m_ex.add_argument(

@@ -3954,6 +3954,12 @@ class DespachanteSporesMissao:
                     if getattr(dec_ooda, "estudo_crag_executado", False):
                         briefing_triade["estudo_crag_executado"] = True
                     dec_mm_d = getattr(dec_ooda, "decisao_mothermind", None)
+                    av_crag_d = dec_mm_d.get("avaliacao_crag") if isinstance(dec_mm_d, Mapping) else None
+                    if isinstance(av_crag_d, Mapping):
+                        if av_crag_d.get("estado"):
+                            briefing_triade["crag_estado"] = str(av_crag_d.get("estado"))
+                        if isinstance(av_crag_d.get("confianca"), (int, float)):
+                            briefing_triade["crag_confianca"] = round(float(av_crag_d["confianca"]), 4)
                     tel_ttc_d = dec_mm_d.get("telemetria_ttc") if isinstance(dec_mm_d, Mapping) else None
                     if isinstance(tel_ttc_d, Mapping):
                         briefing_triade["ttc"] = {

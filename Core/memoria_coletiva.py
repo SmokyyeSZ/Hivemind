@@ -53,11 +53,31 @@ try:
         sanitizar_estrutura_operacional,
         sanitizar_texto_operacional,
     )
+    from Core.memoria_nemori_amem import (
+        LinkNotaAMEM,
+        NotaAtomicaAMEM,
+        RegistroEvolucaoNotaAMEM,
+        calcular_bm25f_nota,
+        extrair_termos_por_campo_nota,
+        normalizar_lista_termos_canonicos,
+        normalizar_termo_canonico_amem,
+        sanitizar_conteudo_memoria_amem,
+    )
     from Core.sqlite_gateway import GerenciadorSQLiteWAL
 except ImportError:
     from logger_operacional import (  # type: ignore
         sanitizar_estrutura_operacional,
         sanitizar_texto_operacional,
+    )
+    from memoria_nemori_amem import (  # type: ignore
+        LinkNotaAMEM,
+        NotaAtomicaAMEM,
+        RegistroEvolucaoNotaAMEM,
+        calcular_bm25f_nota,
+        extrair_termos_por_campo_nota,
+        normalizar_lista_termos_canonicos,
+        normalizar_termo_canonico_amem,
+        sanitizar_conteudo_memoria_amem,
     )
     from sqlite_gateway import GerenciadorSQLiteWAL  # type: ignore
 
@@ -76,7 +96,7 @@ LIMIAR_COBERTURA_MINIMA_CAP: float = 0.34
 MAX_CHUNKS_CONTEXTO_LLM: int = 4
 MAX_CHARS_CHUNK_LLM: int = 1000
 
-CAMADAS_VALIDAS: Tuple[str, ...] = ("semantica", "episodica", "skills", "biblioteca")
+CAMADAS_VALIDAS: Tuple[str, ...] = ("semantica", "episodica", "skills", "biblioteca", "notas_amem")
 
 CATEGORIAS_ESTIGMERGIA_META_DECISAO: frozenset[str] = frozenset({"meta_decisao"})
 PREFIXOS_CHAVE_AUTORREFERENTES: Tuple[str, ...] = (
@@ -1117,6 +1137,119 @@ class MemoriaColetiva:
                 "ON linhagens_genoma_spores(dominio_nicho, ativo, fitness_wilson DESC, geracao DESC)"
             )
 
+            # Camada A-MEM (NeurIPS 2025) + Nemori (ACL 2026): 4 tabelas regulares WAL
+            # (preserva exatamente 4 índices FTS5 virtuais e 100% retrocompatibilidade).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memoria_notas_atomicas (
+                    nota_id TEXT PRIMARY KEY,
+                    missao_origem_id TEXT NOT NULL,
+                    dominio TEXT NOT NULL,
+                    classe_alvo TEXT NOT NULL,
+                    motivo_surpresa TEXT NOT NULL,
+                    conteudo_destilado TEXT NOT NULL,
+                    contexto_tecnico TEXT NOT NULL,
+                    palavras_chave_json TEXT NOT NULL DEFAULT '[]',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    ferramentas_json TEXT NOT NULL DEFAULT '[]',
+                    sinais_desfecho_json TEXT NOT NULL DEFAULT '{}',
+                    erro_predicao REAL NOT NULL,
+                    decomposicao_erro_json TEXT NOT NULL DEFAULT '{}',
+                    confianca REAL NOT NULL DEFAULT 0.65,
+                    importancia REAL NOT NULL DEFAULT 0.70,
+                    usos INTEGER NOT NULL DEFAULT 1,
+                    sucessos INTEGER NOT NULL DEFAULT 0,
+                    versao INTEGER NOT NULL DEFAULT 1,
+                    modo_destilacao TEXT NOT NULL DEFAULT 'deterministico',
+                    sha256_conteudo TEXT NOT NULL,
+                    sha256_episodio_origem TEXT NOT NULL UNIQUE,
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL,
+                    ultimo_acesso_em TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_atomicas_dominio_conf "
+                "ON memoria_notas_atomicas(dominio, confianca DESC, atualizado_em DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_atomicas_missao "
+                "ON memoria_notas_atomicas(missao_origem_id)"
+            )
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memoria_notas_termos (
+                    termo TEXT NOT NULL,
+                    nota_id TEXT NOT NULL,
+                    campo TEXT NOT NULL,
+                    tf INTEGER NOT NULL,
+                    PRIMARY KEY (termo, nota_id, campo),
+                    FOREIGN KEY(nota_id) REFERENCES memoria_notas_atomicas(nota_id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_termos_nota "
+                "ON memoria_notas_termos(nota_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_termos_termo "
+                "ON memoria_notas_termos(termo)"
+            )
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memoria_notas_links (
+                    link_id TEXT PRIMARY KEY,
+                    nota_origem_id TEXT NOT NULL,
+                    nota_destino_id TEXT NOT NULL,
+                    tipo_relacao TEXT NOT NULL,
+                    forca_similaridade REAL NOT NULL,
+                    racional_link TEXT NOT NULL DEFAULT '',
+                    criado_em TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL,
+                    UNIQUE(nota_origem_id, nota_destino_id),
+                    CHECK(nota_origem_id != nota_destino_id),
+                    FOREIGN KEY(nota_origem_id) REFERENCES memoria_notas_atomicas(nota_id) ON DELETE CASCADE,
+                    FOREIGN KEY(nota_destino_id) REFERENCES memoria_notas_atomicas(nota_id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_links_origem "
+                "ON memoria_notas_links(nota_origem_id, forca_similaridade DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_links_destino "
+                "ON memoria_notas_links(nota_destino_id, forca_similaridade DESC)"
+            )
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memoria_notas_evolucao (
+                    evolucao_id TEXT PRIMARY KEY,
+                    nota_alvo_id TEXT NOT NULL,
+                    nota_gatilho_id TEXT NOT NULL,
+                    versao_anterior INTEGER NOT NULL,
+                    versao_nova INTEGER NOT NULL,
+                    tipo_evolucao TEXT NOT NULL,
+                    confianca_anterior REAL NOT NULL,
+                    confianca_nova REAL NOT NULL,
+                    delta_json TEXT NOT NULL,
+                    motivo TEXT NOT NULL,
+                    criado_em TEXT NOT NULL,
+                    FOREIGN KEY(nota_alvo_id) REFERENCES memoria_notas_atomicas(nota_id) ON DELETE CASCADE,
+                    FOREIGN KEY(nota_gatilho_id) REFERENCES memoria_notas_atomicas(nota_id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notas_evolucao_alvo "
+                "ON memoria_notas_evolucao(nota_alvo_id, versao_nova DESC)"
+            )
+
     # ------------------------------------------------------------------
     # Escrita: Memória Semântica (Cards de Estudo com Contextual BM25)
     # ------------------------------------------------------------------
@@ -1631,6 +1764,7 @@ class MemoriaColetiva:
             "semantica": ("memoria_semantica", "card_id"),
             "episodica": ("memoria_episodica", "episodio_id"),
             "skills": ("memoria_skills_voyager", "skill_id"),
+            "notas_amem": ("memoria_notas_atomicas", "nota_id"),
         }
         if camada not in mapa:
             raise ValueError(f"Camada inválida para feedback de utilidade: {camada!r}")
@@ -2262,6 +2396,138 @@ class MemoriaColetiva:
                         }
                     )
 
+            if "notas_amem" in camadas_eff:
+                total_notas_amem = int(
+                    conn.execute("SELECT COUNT(*) FROM memoria_notas_atomicas").fetchone()[0]
+                )
+                if total_notas_amem > 0:
+                    termos_q_amem = list(
+                        dict.fromkeys(
+                            t
+                            for tok in tokens
+                            for t in (
+                                normalizar_termo_canonico_amem(tok),
+                                _normalizar_ascii_lower(tok).strip(".,:;()[]{}\"'"),
+                            )
+                            if t and len(t) >= 2
+                        )
+                    )[:28]
+                    if termos_q_amem:
+                        placeholders = ",".join("?" for _ in termos_q_amem)
+                        sql_n = (
+                            f"""
+                            SELECT DISTINCT n.nota_id, n.missao_origem_id, n.dominio, n.classe_alvo,
+                                   n.motivo_surpresa, n.conteudo_destilado, n.contexto_tecnico,
+                                   n.palavras_chave_json, n.tags_json, n.ferramentas_json,
+                                   n.sinais_desfecho_json, n.erro_predicao, n.decomposicao_erro_json,
+                                   n.confianca, n.importancia, n.usos, n.sucessos, n.versao,
+                                   n.modo_destilacao, n.sha256_conteudo, n.sha256_episodio_origem,
+                                   n.criado_em, n.atualizado_em, n.ultimo_acesso_em
+                            FROM memoria_notas_atomicas n
+                            JOIN memoria_notas_termos t ON t.nota_id = n.nota_id
+                            WHERE t.termo IN ({placeholders})
+                            {"AND LOWER(n.dominio) = ?" if dom_filtro else ""}
+                            LIMIT ?
+                            """
+                        )
+                        params_n: List[Any] = list(termos_q_amem)
+                        if dom_filtro:
+                            params_n.append(dom_filtro)
+                        params_n.append(pool_por_camada)
+                        rows_n = conn.execute(sql_n, params_n).fetchall()
+                        if rows_n:
+                            df_rows = conn.execute(
+                                f"SELECT termo, COUNT(DISTINCT nota_id) FROM memoria_notas_termos WHERE termo IN ({placeholders}) GROUP BY termo",
+                                termos_q_amem,
+                            ).fetchall()
+                            df_map = {str(r[0]): int(r[1]) for r in df_rows}
+                            avg_rows = conn.execute(
+                                "SELECT campo, SUM(tf) FROM memoria_notas_termos GROUP BY campo"
+                            ).fetchall()
+                            avgdl_map = {
+                                str(r[0]): max(1.0, float(r[1]) / float(max(1, total_notas_amem)))
+                                for r in avg_rows
+                            }
+                            for rn in rows_n:
+                                nota_obj = self._row_para_nota_atomica_amem(rn)
+                                campos_n = extrair_termos_por_campo_nota(
+                                    conteudo_destilado=nota_obj.conteudo_destilado,
+                                    contexto_tecnico=nota_obj.contexto_tecnico,
+                                    palavras_chave=nota_obj.palavras_chave,
+                                    tags=nota_obj.tags,
+                                    ferramentas=nota_obj.ferramentas,
+                                )
+                                bm25_pos = calcular_bm25f_nota(
+                                    termos_q_amem,
+                                    campos_n,
+                                    total_docs=total_notas_amem,
+                                    df_por_termo=df_map,
+                                    avgdl_por_campo=avgdl_map,
+                                )
+                                if bm25_pos <= 0.0:
+                                    continue
+                                # Recupera até 2 links 1-hop para enriquecer a tomada de decisão futura
+                                lnk_rows = conn.execute(
+                                    """
+                                    SELECT nota_origem_id, nota_destino_id, tipo_relacao, forca_similaridade, racional_link
+                                    FROM memoria_notas_links
+                                    WHERE nota_origem_id = ? OR nota_destino_id = ?
+                                    ORDER BY forca_similaridade DESC
+                                    LIMIT 2
+                                    """,
+                                    (nota_obj.nota_id, nota_obj.nota_id),
+                                ).fetchall()
+                                links_1hop = [
+                                    {
+                                        "nota_conectada_id": str(lr[1] if str(lr[0]) == nota_obj.nota_id else lr[0]),
+                                        "tipo_relacao": str(lr[2]),
+                                        "forca_similaridade": round(float(lr[3]), 4),
+                                        "racional": str(lr[4])[:120],
+                                    }
+                                    for lr in lnk_rows
+                                ]
+                                pref_n = construir_prefixo_contextual(
+                                    f"amem:{nota_obj.missao_origem_id}",
+                                    f"nota_{nota_obj.dominio}",
+                                    f"v{nota_obj.versao}_{nota_obj.motivo_surpresa}",
+                                )
+                                corpo_n = f"{nota_obj.conteudo_destilado}\nContexto: {nota_obj.contexto_tecnico}"
+                                if links_1hop:
+                                    resumo_l = "; ".join(
+                                        f"{lk['tipo_relacao']}->{lk['nota_conectada_id']}({lk['forca_similaridade']:.2f})"
+                                        for lk in links_1hop
+                                    )
+                                    corpo_n = f"{corpo_n}\nLinks A-MEM: {resumo_l}"
+                                cands.append(
+                                    {
+                                        "chave_global": f"notas_amem:{nota_obj.nota_id}",
+                                        "camada": "notas_amem",
+                                        "item_id": nota_obj.nota_id,
+                                        "titulo": f"Nota A-MEM [{nota_obj.dominio}/v{nota_obj.versao}] {nota_obj.motivo_surpresa}",
+                                        "dominio": nota_obj.dominio,
+                                        "fonte": f"amem:{nota_obj.missao_origem_id}",
+                                        "prefixo_contextual": pref_n,
+                                        "conteudo": corpo_n,
+                                        "tags_texto": " ".join((*nota_obj.palavras_chave, *nota_obj.tags, *nota_obj.ferramentas)),
+                                        "bm25_raw": -float(bm25_pos),
+                                        "confianca_fonte": float(nota_obj.confianca),
+                                        "importancia": float(nota_obj.importancia),
+                                        "usos": int(nota_obj.usos),
+                                        "sucessos": int(nota_obj.sucessos),
+                                        "timestamp": nota_obj.atualizado_em,
+                                        "metadados": {
+                                            "nota_id": nota_obj.nota_id,
+                                            "versao": nota_obj.versao,
+                                            "erro_predicao": nota_obj.erro_predicao,
+                                            "confianca": nota_obj.confianca,
+                                            "motivo_surpresa": nota_obj.motivo_surpresa,
+                                            "palavras_chave": list(nota_obj.palavras_chave),
+                                            "tags": list(nota_obj.tags),
+                                            "links_amem": links_1hop,
+                                        },
+                                    }
+                                )
+
             return cands
 
         candidatos = self.db_gateway.executar_leitura(_buscar_candidatos)
@@ -2461,6 +2727,9 @@ class MemoriaColetiva:
                 "biblioteca_documentos",
                 "biblioteca_chunks",
                 "linhagens_genoma_spores",
+                "memoria_notas_atomicas",
+                "memoria_notas_links",
+                "memoria_notas_evolucao",
             )
             contagens: Dict[str, int] = {}
             for tb in tabelas:
@@ -2522,6 +2791,9 @@ class MemoriaColetiva:
                 "biblioteca_documentos",
                 "biblioteca_chunks",
                 "linhagens_genoma_spores",
+                "memoria_notas_atomicas",
+                "memoria_notas_links",
+                "memoria_notas_evolucao",
             )
             contagens = {
                 tb: (int(conn.execute(f"SELECT COUNT(*) FROM {tb}").fetchone()[0]) if tb in existentes else 0)
@@ -2569,6 +2841,735 @@ class MemoriaColetiva:
                 "documentos_por_tipo": docs_por_tipo,
                 "skills_verificadas": skills_verif,
                 "episodios_com_contraste_expel": ep_contraste,
+            }
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Persistência A-MEM + Nemori (Notas Atômicas, Links & Evolução)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _json_loads_dict_seguro(raw: Any) -> Dict[str, Any]:
+        if isinstance(raw, Mapping):
+            return dict(raw)
+        try:
+            dec = json.loads(str(raw or "{}"))
+            return dict(dec) if isinstance(dec, Mapping) else {}
+        except (ValueError, TypeError) as exc:
+            logger.debug("[MEMORIA-AMEM] Falha ao decodificar JSON dict: %s", exc)
+            return {}
+
+    @classmethod
+    def _row_para_nota_atomica_amem(cls, r: Sequence[Any]) -> NotaAtomicaAMEM:
+        decomp_raw = cls._json_loads_dict_seguro(r[12])
+        decomp_float = {
+            str(k): float(v)
+            for k, v in decomp_raw.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        return NotaAtomicaAMEM(
+            nota_id=str(r[0]),
+            missao_origem_id=str(r[1]),
+            dominio=str(r[2]),
+            classe_alvo=str(r[3]),
+            motivo_surpresa=str(r[4]),
+            conteudo_destilado=str(r[5]),
+            contexto_tecnico=str(r[6]),
+            palavras_chave=_json_loads_lista(r[7]),
+            tags=_json_loads_lista(r[8]),
+            ferramentas=_json_loads_lista(r[9]),
+            sinais_desfecho=cls._json_loads_dict_seguro(r[10]),
+            erro_predicao=float(r[11] or 0.0),
+            decomposicao_erro=decomp_float,
+            confianca=float(r[13] or 0.65),
+            importancia=float(r[14] or 0.70),
+            usos=int(r[15] or 1),
+            sucessos=int(r[16] or 0),
+            versao=int(r[17] or 1),
+            modo_destilacao=str(r[18] or "deterministico"),
+            sha256_conteudo=str(r[19] or ""),
+            sha256_episodio_origem=str(r[20] or ""),
+            criado_em=str(r[21] or ""),
+            atualizado_em=str(r[22] or ""),
+            ultimo_acesso_em=str(r[23] or r[22] or ""),
+        )
+
+    @staticmethod
+    def _reindexar_termos_nota_conn(conn: sqlite3.Connection, nota: NotaAtomicaAMEM) -> None:
+        conn.execute("DELETE FROM memoria_notas_termos WHERE nota_id = ?", (nota.nota_id,))
+        campos = extrair_termos_por_campo_nota(
+            conteudo_destilado=nota.conteudo_destilado,
+            contexto_tecnico=nota.contexto_tecnico,
+            palavras_chave=nota.palavras_chave,
+            tags=nota.tags,
+            ferramentas=nota.ferramentas,
+        )
+        linhas_ins: List[Tuple[str, str, str, int]] = []
+        for campo, mapa_tf in campos.items():
+            for termo, tf in mapa_tf.items():
+                if termo and int(tf) > 0:
+                    linhas_ins.append((str(termo), nota.nota_id, str(campo), int(tf)))
+        if linhas_ins:
+            conn.executemany(
+                "INSERT INTO memoria_notas_termos (termo, nota_id, campo, tf) VALUES (?, ?, ?, ?)",
+                linhas_ins,
+            )
+
+    def existe_episodio_destilado_amem(self, sha256_episodio_origem: str) -> Optional[str]:
+        """Verifica idempotentemente se um episódio (por SHA-256) já possui nota atômica A-MEM."""
+        sha = str(sha256_episodio_origem or "").strip()
+        if not sha:
+            return None
+
+        def _ler(conn: sqlite3.Connection) -> Optional[Tuple[Any, ...]]:
+            return conn.execute(
+                "SELECT nota_id FROM memoria_notas_atomicas WHERE sha256_episodio_origem = ?",
+                (sha,),
+            ).fetchone()
+
+        row = self.db_gateway.executar_leitura(_ler)
+        return str(row[0]) if row is not None else None
+
+    def salvar_nota_atomica_amem(self, nota: NotaAtomicaAMEM) -> Tuple[NotaAtomicaAMEM, bool]:
+        """
+        Persiste uma `NotaAtomicaAMEM` de forma idempotente (deduplicação por
+        `sha256_episodio_origem UNIQUE`) e atualiza o índice lexical `memoria_notas_termos`.
+        Retorna `(nota_persistida, inserida_nova)`.
+        """
+        agora = _agora_utc_iso()
+        cont_s = sanitizar_conteudo_memoria_amem(nota.conteudo_destilado, limite=650)
+        ctx_s = sanitizar_conteudo_memoria_amem(nota.contexto_tecnico, limite=450)
+        kws_s = normalizar_lista_termos_canonicos(nota.palavras_chave, limite=12)
+        tags_s = normalizar_lista_termos_canonicos(nota.tags, limite=10)
+        ferrs_s = normalizar_lista_termos_canonicos(nota.ferramentas, limite=12)
+        if not cont_s or not ctx_s:
+            raise ValueError("conteudo_destilado e contexto_tecnico são obrigatórios para NotaAtomicaAMEM.")
+
+        sha_cont = _sha256_texto(f"{nota.dominio}|{cont_s}|{ctx_s}|{'|'.join(kws_s)}|{'|'.join(tags_s)}")
+        sha_ep = str(nota.sha256_episodio_origem or "").strip() or _sha256_texto(
+            f"{nota.missao_origem_id}|{nota.nota_id}|{sha_cont}"
+        )
+        nid = str(nota.nota_id or "").strip() or f"nota_{_sha256_texto(f'{nota.missao_origem_id}|{sha_ep}')[:16]}"
+        criado = str(nota.criado_em or "").strip() or agora
+        atualizado = str(nota.atualizado_em or "").strip() or agora
+        ult_ac = str(nota.ultimo_acesso_em or "").strip() or atualizado
+
+        nota_limpa = NotaAtomicaAMEM(
+            nota_id=nid,
+            conteudo_destilado=cont_s,
+            contexto_tecnico=ctx_s,
+            palavras_chave=kws_s,
+            tags=tags_s,
+            erro_predicao=round(max(0.0, min(1.0, float(nota.erro_predicao))), 4),
+            confianca=round(max(0.05, min(0.99, float(nota.confianca))), 4),
+            missao_origem_id=sanitizar_texto_operacional(nota.missao_origem_id).strip() or "missao_local",
+            criado_em=criado,
+            atualizado_em=atualizado,
+            dominio=_limpar_segmento_prefixo(nota.dominio, "geral", max_len=32).lower(),
+            classe_alvo=_limpar_segmento_prefixo(nota.classe_alvo, "generico", max_len=64).lower(),
+            motivo_surpresa=_limpar_segmento_prefixo(nota.motivo_surpresa, "SURPRESA_COMPOSTA", max_len=48).upper(),
+            ferramentas=ferrs_s,
+            sinais_desfecho=sanitizar_estrutura_operacional(dict(nota.sinais_desfecho or {})),
+            decomposicao_erro={
+                str(k): round(float(v), 4)
+                for k, v in (nota.decomposicao_erro or {}).items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            },
+            importancia=round(max(0.0, min(1.0, float(nota.importancia))), 4),
+            usos=max(1, int(nota.usos)),
+            sucessos=max(0, int(nota.sucessos)),
+            versao=max(1, int(nota.versao)),
+            modo_destilacao=_limpar_segmento_prefixo(nota.modo_destilacao, "deterministico", max_len=32).lower(),
+            sha256_conteudo=sha_cont,
+            sha256_episodio_origem=sha_ep,
+            ultimo_acesso_em=ult_ac,
+        )
+
+        with self.db_gateway.transacao_escrita() as conn:
+            row_ex = conn.execute(
+                """
+                SELECT nota_id, missao_origem_id, dominio, classe_alvo, motivo_surpresa,
+                       conteudo_destilado, contexto_tecnico, palavras_chave_json, tags_json,
+                       ferramentas_json, sinais_desfecho_json, erro_predicao, decomposicao_erro_json,
+                       confianca, importancia, usos, sucessos, versao, modo_destilacao,
+                       sha256_conteudo, sha256_episodio_origem, criado_em, atualizado_em, ultimo_acesso_em
+                FROM memoria_notas_atomicas
+                WHERE sha256_episodio_origem = ? OR nota_id = ?
+                """,
+                (sha_ep, nid),
+            ).fetchone()
+            if row_ex is not None:
+                return self._row_para_nota_atomica_amem(row_ex), False
+
+            conn.execute(
+                """
+                INSERT INTO memoria_notas_atomicas (
+                    nota_id, missao_origem_id, dominio, classe_alvo, motivo_surpresa,
+                    conteudo_destilado, contexto_tecnico, palavras_chave_json, tags_json,
+                    ferramentas_json, sinais_desfecho_json, erro_predicao, decomposicao_erro_json,
+                    confianca, importancia, usos, sucessos, versao, modo_destilacao,
+                    sha256_conteudo, sha256_episodio_origem, criado_em, atualizado_em, ultimo_acesso_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    nota_limpa.nota_id,
+                    nota_limpa.missao_origem_id,
+                    nota_limpa.dominio,
+                    nota_limpa.classe_alvo,
+                    nota_limpa.motivo_surpresa,
+                    nota_limpa.conteudo_destilado,
+                    nota_limpa.contexto_tecnico,
+                    _json_dumps_seguro(list(nota_limpa.palavras_chave)),
+                    _json_dumps_seguro(list(nota_limpa.tags)),
+                    _json_dumps_seguro(list(nota_limpa.ferramentas)),
+                    _json_dumps_seguro(nota_limpa.sinais_desfecho),
+                    nota_limpa.erro_predicao,
+                    _json_dumps_seguro(nota_limpa.decomposicao_erro),
+                    nota_limpa.confianca,
+                    nota_limpa.importancia,
+                    nota_limpa.usos,
+                    nota_limpa.sucessos,
+                    nota_limpa.versao,
+                    nota_limpa.modo_destilacao,
+                    nota_limpa.sha256_conteudo,
+                    nota_limpa.sha256_episodio_origem,
+                    nota_limpa.criado_em,
+                    nota_limpa.atualizado_em,
+                    nota_limpa.ultimo_acesso_em,
+                ),
+            )
+            self._reindexar_termos_nota_conn(conn, nota_limpa)
+        return nota_limpa, True
+
+    def buscar_candidatas_notas_amem(
+        self,
+        termos: Sequence[str],
+        *,
+        dominio: Optional[str] = None,
+        excluir_nota_id: str = "",
+        limite: int = 40,
+    ) -> List[NotaAtomicaAMEM]:
+        """Recupera notas candidatas por índice invertido `memoria_notas_termos` + domínio."""
+        lim_eff = max(1, min(128, int(limite)))
+        termos_norm = list(
+            dict.fromkeys(normalizar_termo_canonico_amem(str(t)) for t in termos if str(t).strip())
+        )
+        termos_norm = [t for t in termos_norm if t][:36]
+        dom_s = _limpar_segmento_prefixo(dominio, "", max_len=32).lower() if dominio else ""
+        excluir_s = str(excluir_nota_id or "").strip()
+
+        def _ler(conn: sqlite3.Connection) -> List[Tuple[Any, ...]]:
+            vistos: Set[str] = set()
+            linhas: List[Tuple[Any, ...]] = []
+            if termos_norm:
+                ph = ",".join("?" for _ in termos_norm)
+                params: List[Any] = list(termos_norm)
+                sql_ex = ""
+                if excluir_s:
+                    sql_ex = "AND n.nota_id != ?"
+                    params.append(excluir_s)
+                params.append(lim_eff)
+                rows_t = conn.execute(
+                    f"""
+                    SELECT n.nota_id, n.missao_origem_id, n.dominio, n.classe_alvo, n.motivo_surpresa,
+                           n.conteudo_destilado, n.contexto_tecnico, n.palavras_chave_json, n.tags_json,
+                           n.ferramentas_json, n.sinais_desfecho_json, n.erro_predicao, n.decomposicao_erro_json,
+                           n.confianca, n.importancia, n.usos, n.sucessos, n.versao, n.modo_destilacao,
+                           n.sha256_conteudo, n.sha256_episodio_origem, n.criado_em, n.atualizado_em,
+                           n.ultimo_acesso_em, COUNT(DISTINCT t.termo) AS hits_termos
+                    FROM memoria_notas_atomicas n
+                    JOIN memoria_notas_termos t ON t.nota_id = n.nota_id
+                    WHERE t.termo IN ({ph}) {sql_ex}
+                    GROUP BY n.nota_id
+                    ORDER BY hits_termos DESC, n.atualizado_em DESC
+                    LIMIT ?
+                    """,
+                    params,
+                ).fetchall()
+                for rt in rows_t:
+                    nid = str(rt[0])
+                    if nid not in vistos:
+                        vistos.add(nid)
+                        linhas.append(rt[:24])
+
+            if dom_s and len(linhas) < lim_eff:
+                falta = lim_eff - len(linhas)
+                params_d: List[Any] = [dom_s]
+                sql_ex_d = ""
+                if excluir_s:
+                    sql_ex_d = "AND nota_id != ?"
+                    params_d.append(excluir_s)
+                params_d.append(falta * 2)
+                rows_d = conn.execute(
+                    f"""
+                    SELECT nota_id, missao_origem_id, dominio, classe_alvo, motivo_surpresa,
+                           conteudo_destilado, contexto_tecnico, palavras_chave_json, tags_json,
+                           ferramentas_json, sinais_desfecho_json, erro_predicao, decomposicao_erro_json,
+                           confianca, importancia, usos, sucessos, versao, modo_destilacao,
+                           sha256_conteudo, sha256_episodio_origem, criado_em, atualizado_em, ultimo_acesso_em
+                    FROM memoria_notas_atomicas
+                    WHERE LOWER(dominio) = ? {sql_ex_d}
+                    ORDER BY atualizado_em DESC
+                    LIMIT ?
+                    """,
+                    params_d,
+                ).fetchall()
+                for rd in rows_d:
+                    nid = str(rd[0])
+                    if nid not in vistos:
+                        vistos.add(nid)
+                        linhas.append(rd)
+                        if len(linhas) >= lim_eff:
+                            break
+            return linhas
+
+        rows = self.db_gateway.executar_leitura(_ler)
+        return [self._row_para_nota_atomica_amem(r) for r in rows]
+
+    def estatisticas_vocabulario_notas_amem(
+        self,
+        termos: Sequence[str],
+    ) -> Tuple[int, Dict[str, int], Dict[str, float]]:
+        """Retorna `(total_notas, df_por_termo, avgdl_por_campo)` para Okapi BM25F e TF-IDF."""
+        termos_u = list(dict.fromkeys(str(t) for t in termos if str(t).strip()))
+
+        def _ler(conn: sqlite3.Connection) -> Tuple[int, Dict[str, int], Dict[str, float]]:
+            total = int(conn.execute("SELECT COUNT(*) FROM memoria_notas_atomicas").fetchone()[0])
+            if total <= 0:
+                return 0, {}, {"keyword": 1.0, "tag": 1.0, "contexto": 1.0, "conteudo": 1.0}
+            df_map: Dict[str, int] = {}
+            if termos_u:
+                for i in range(0, len(termos_u), 80):
+                    fatia = termos_u[i : i + 80]
+                    ph = ",".join("?" for _ in fatia)
+                    for t_r, cnt_r in conn.execute(
+                        f"SELECT termo, COUNT(DISTINCT nota_id) FROM memoria_notas_termos WHERE termo IN ({ph}) GROUP BY termo",
+                        fatia,
+                    ).fetchall():
+                        df_map[str(t_r)] = int(cnt_r)
+            avg_map: Dict[str, float] = {}
+            for campo_r, soma_tf in conn.execute(
+                "SELECT campo, SUM(tf) FROM memoria_notas_termos GROUP BY campo"
+            ).fetchall():
+                avg_map[str(campo_r)] = max(1.0, float(soma_tf or 0) / float(total))
+            for c_pad in ("keyword", "tag", "contexto", "conteudo"):
+                avg_map.setdefault(c_pad, 1.0)
+            return total, df_map, avg_map
+
+        return self.db_gateway.executar_leitura(_ler)
+
+    def salvar_link_nota_amem(self, link: LinkNotaAMEM) -> LinkNotaAMEM:
+        """Persiste ou atualiza um link semântico direcionado entre notas atômicas A-MEM."""
+        if link.nota_origem_id == link.nota_destino_id:
+            raise ValueError("Link A-MEM não pode conectar uma nota a ela mesma.")
+        agora = _agora_utc_iso()
+        lid = str(link.link_id or "").strip() or f"lnk_{_sha256_texto(f'{link.nota_origem_id}->{link.nota_destino_id}')[:16]}"
+        rel = str(link.tipo_relacao or "CORRELACIONA").strip().upper()
+        forca = round(max(0.0, min(1.0, float(link.forca_similaridade))), 4)
+        rac = sanitizar_conteudo_memoria_amem(link.racional_link, limite=220)
+        criado = str(link.criado_em or "").strip() or agora
+
+        with self.db_gateway.transacao_escrita() as conn:
+            row_ex = conn.execute(
+                "SELECT link_id, criado_em FROM memoria_notas_links WHERE nota_origem_id = ? AND nota_destino_id = ?",
+                (link.nota_origem_id, link.nota_destino_id),
+            ).fetchone()
+            if row_ex is not None:
+                lid = str(row_ex[0])
+                criado = str(row_ex[1])
+            conn.execute(
+                """
+                INSERT INTO memoria_notas_links (
+                    link_id, nota_origem_id, nota_destino_id, tipo_relacao,
+                    forca_similaridade, racional_link, criado_em, atualizado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(nota_origem_id, nota_destino_id) DO UPDATE SET
+                    tipo_relacao = excluded.tipo_relacao,
+                    forca_similaridade = excluded.forca_similaridade,
+                    racional_link = excluded.racional_link,
+                    atualizado_em = excluded.atualizado_em
+                """,
+                (lid, link.nota_origem_id, link.nota_destino_id, rel, forca, rac, criado, agora),
+            )
+        return LinkNotaAMEM(
+            link_id=lid,
+            nota_origem_id=link.nota_origem_id,
+            nota_destino_id=link.nota_destino_id,
+            tipo_relacao=rel,
+            forca_similaridade=forca,
+            racional_link=rac,
+            criado_em=criado,
+            atualizado_em=agora,
+        )
+
+    def evoluir_nota_atomica_amem(
+        self,
+        *,
+        nota_alvo_id: str,
+        nota_gatilho_id: str,
+        tipo_evolucao: str,
+        novo_contexto_tecnico: str,
+        novas_palavras_chave: Sequence[str],
+        novas_tags: Sequence[str],
+        nova_confianca: float,
+        motivo: str,
+        delta: Mapping[str, Any],
+    ) -> RegistroEvolucaoNotaAMEM:
+        """
+        Evolui de forma auditável uma `NotaAtomicaAMEM` existente em transação WAL atômica:
+        incrementa `versao`, atualiza contexto/keywords/tags/confiança, reindexa
+        `memoria_notas_termos` e grava registro append-only em `memoria_notas_evolucao`.
+        JAMAIS altera `memoria_skills_voyager` ou `memoria_skills_fts`.
+        """
+        agora = _agora_utc_iso()
+        ctx_san = sanitizar_conteudo_memoria_amem(novo_contexto_tecnico, limite=450)
+        kws_norm = normalizar_lista_termos_canonicos(novas_palavras_chave, limite=12)
+        tags_norm = normalizar_lista_termos_canonicos(novas_tags, limite=10)
+        conf_nova = round(max(0.05, min(0.99, float(nova_confianca))), 4)
+        mot_san = sanitizar_conteudo_memoria_amem(motivo, limite=220)
+        tipo_ev = str(tipo_evolucao or "ENRIQUECER_CONTEXTO").strip().upper()
+
+        with self.db_gateway.transacao_escrita() as conn:
+            row = conn.execute(
+                """
+                SELECT nota_id, missao_origem_id, dominio, classe_alvo, motivo_surpresa,
+                       conteudo_destilado, contexto_tecnico, palavras_chave_json, tags_json,
+                       ferramentas_json, sinais_desfecho_json, erro_predicao, decomposicao_erro_json,
+                       confianca, importancia, usos, sucessos, versao, modo_destilacao,
+                       sha256_conteudo, sha256_episodio_origem, criado_em, atualizado_em, ultimo_acesso_em
+                FROM memoria_notas_atomicas
+                WHERE nota_id = ?
+                """,
+                (nota_alvo_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Nota A-MEM '{nota_alvo_id}' não encontrada para evolução.")
+
+            atual = self._row_para_nota_atomica_amem(row)
+            v_ant = int(atual.versao)
+            v_nova = v_ant + 1
+            c_ant = round(float(atual.confianca), 4)
+            novo_sha = _sha256_texto(
+                f"{atual.dominio}|{atual.conteudo_destilado}|{ctx_san}|{'|'.join(kws_norm)}|{'|'.join(tags_norm)}"
+            )
+
+            conn.execute(
+                """
+                UPDATE memoria_notas_atomicas
+                SET contexto_tecnico = ?,
+                    palavras_chave_json = ?,
+                    tags_json = ?,
+                    confianca = ?,
+                    versao = ?,
+                    sha256_conteudo = ?,
+                    atualizado_em = ?
+                WHERE nota_id = ?
+                """,
+                (
+                    ctx_san,
+                    _json_dumps_seguro(list(kws_norm)),
+                    _json_dumps_seguro(list(tags_norm)),
+                    conf_nova,
+                    v_nova,
+                    novo_sha,
+                    agora,
+                    nota_alvo_id,
+                ),
+            )
+
+            nota_atualizada = NotaAtomicaAMEM(
+                nota_id=atual.nota_id,
+                conteudo_destilado=atual.conteudo_destilado,
+                contexto_tecnico=ctx_san,
+                palavras_chave=kws_norm,
+                tags=tags_norm,
+                erro_predicao=atual.erro_predicao,
+                confianca=conf_nova,
+                missao_origem_id=atual.missao_origem_id,
+                criado_em=atual.criado_em,
+                atualizado_em=agora,
+                dominio=atual.dominio,
+                classe_alvo=atual.classe_alvo,
+                motivo_surpresa=atual.motivo_surpresa,
+                ferramentas=atual.ferramentas,
+                sinais_desfecho=atual.sinais_desfecho,
+                decomposicao_erro=atual.decomposicao_erro,
+                importancia=atual.importancia,
+                usos=atual.usos,
+                sucessos=atual.sucessos,
+                versao=v_nova,
+                modo_destilacao=atual.modo_destilacao,
+                sha256_conteudo=novo_sha,
+                sha256_episodio_origem=atual.sha256_episodio_origem,
+                ultimo_acesso_em=atual.ultimo_acesso_em,
+            )
+            self._reindexar_termos_nota_conn(conn, nota_atualizada)
+
+            delta_obj = sanitizar_estrutura_operacional(dict(delta or {}))
+            delta_obj["sha256_novo"] = novo_sha
+            evo_id = f"evo_{_sha256_texto(f'{nota_alvo_id}|{nota_gatilho_id}|{v_nova}|{agora}')[:16]}"
+            conn.execute(
+                """
+                INSERT INTO memoria_notas_evolucao (
+                    evolucao_id, nota_alvo_id, nota_gatilho_id, versao_anterior, versao_nova,
+                    tipo_evolucao, confianca_anterior, confianca_nova, delta_json, motivo, criado_em
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    evo_id,
+                    nota_alvo_id,
+                    nota_gatilho_id,
+                    v_ant,
+                    v_nova,
+                    tipo_ev,
+                    c_ant,
+                    conf_nova,
+                    _json_dumps_seguro(delta_obj),
+                    mot_san,
+                    agora,
+                ),
+            )
+        return RegistroEvolucaoNotaAMEM(
+            evolucao_id=evo_id,
+            nota_alvo_id=nota_alvo_id,
+            nota_gatilho_id=nota_gatilho_id,
+            versao_anterior=v_ant,
+            versao_nova=v_nova,
+            tipo_evolucao=tipo_ev,
+            confianca_anterior=c_ant,
+            confianca_nova=conf_nova,
+            delta=delta_obj,
+            motivo=mot_san,
+            criado_em=agora,
+        )
+
+    def listar_links_nota_amem(self, nota_id: str, *, limite: int = 12) -> List[LinkNotaAMEM]:
+        nid = str(nota_id or "").strip()
+        if not nid:
+            return []
+
+        def _ler(conn: sqlite3.Connection) -> List[Tuple[Any, ...]]:
+            return conn.execute(
+                """
+                SELECT link_id, nota_origem_id, nota_destino_id, tipo_relacao,
+                       forca_similaridade, racional_link, criado_em, atualizado_em
+                FROM memoria_notas_links
+                WHERE nota_origem_id = ? OR nota_destino_id = ?
+                ORDER BY forca_similaridade DESC, atualizado_em DESC
+                LIMIT ?
+                """,
+                (nid, nid, max(1, int(limite))),
+            ).fetchall()
+
+        rows = self.db_gateway.executar_leitura(_ler)
+        return [
+            LinkNotaAMEM(
+                link_id=str(r[0]),
+                nota_origem_id=str(r[1]),
+                nota_destino_id=str(r[2]),
+                tipo_relacao=str(r[3]),
+                forca_similaridade=float(r[4] or 0.0),
+                racional_link=str(r[5] or ""),
+                criado_em=str(r[6] or ""),
+                atualizado_em=str(r[7] or ""),
+            )
+            for r in rows
+        ]
+
+    def listar_notas_atomicas_amem(
+        self,
+        *,
+        dominio: Optional[str] = None,
+        missao_origem_id: Optional[str] = None,
+        limite: int = 30,
+    ) -> List[NotaAtomicaAMEM]:
+        clausulas: List[str] = []
+        params: List[Any] = []
+        if dominio:
+            clausulas.append("LOWER(dominio) = ?")
+            params.append(_normalizar_ascii_lower(dominio).strip())
+        if missao_origem_id:
+            clausulas.append("missao_origem_id = ?")
+            params.append(str(missao_origem_id).strip())
+        where_sql = ("WHERE " + " AND ".join(clausulas)) if clausulas else ""
+
+        def _ler(conn: sqlite3.Connection) -> List[Tuple[Any, ...]]:
+            return conn.execute(
+                f"""
+                SELECT nota_id, missao_origem_id, dominio, classe_alvo, motivo_surpresa,
+                       conteudo_destilado, contexto_tecnico, palavras_chave_json, tags_json,
+                       ferramentas_json, sinais_desfecho_json, erro_predicao, decomposicao_erro_json,
+                       confianca, importancia, usos, sucessos, versao, modo_destilacao,
+                       sha256_conteudo, sha256_episodio_origem, criado_em, atualizado_em, ultimo_acesso_em
+                FROM memoria_notas_atomicas
+                {where_sql}
+                ORDER BY atualizado_em DESC, erro_predicao DESC
+                LIMIT ?
+                """,
+                (*params, max(1, int(limite))),
+            ).fetchall()
+
+        rows = self.db_gateway.executar_leitura(_ler)
+        return [self._row_para_nota_atomica_amem(r) for r in rows]
+
+    def listar_evolucoes_nota_amem(self, nota_id: str, *, limite: int = 20) -> List[RegistroEvolucaoNotaAMEM]:
+        nid = str(nota_id or "").strip()
+        if not nid:
+            return []
+
+        def _ler(conn: sqlite3.Connection) -> List[Tuple[Any, ...]]:
+            return conn.execute(
+                """
+                SELECT evolucao_id, nota_alvo_id, nota_gatilho_id, versao_anterior, versao_nova,
+                       tipo_evolucao, confianca_anterior, confianca_nova, delta_json, motivo, criado_em
+                FROM memoria_notas_evolucao
+                WHERE nota_alvo_id = ?
+                ORDER BY versao_nova DESC, criado_em DESC
+                LIMIT ?
+                """,
+                (nid, max(1, int(limite))),
+            ).fetchall()
+
+        rows = self.db_gateway.executar_leitura(_ler)
+        return [
+            RegistroEvolucaoNotaAMEM(
+                evolucao_id=str(r[0]),
+                nota_alvo_id=str(r[1]),
+                nota_gatilho_id=str(r[2]),
+                versao_anterior=int(r[3]),
+                versao_nova=int(r[4]),
+                tipo_evolucao=str(r[5]),
+                confianca_anterior=float(r[6]),
+                confianca_nova=float(r[7]),
+                delta=self._json_loads_dict_seguro(r[8]),
+                motivo=str(r[9]),
+                criado_em=str(r[10]),
+            )
+            for r in rows
+        ]
+
+    @classmethod
+    def listar_notas_atomicas_amem_ro(
+        cls,
+        cortex_db_path: Optional[str | Path] = None,
+        *,
+        dominio: Optional[str] = None,
+        missao_origem_id: Optional[str] = None,
+        limite: int = 30,
+        incluir_links_e_evolucoes: bool = True,
+    ) -> Dict[str, Any]:
+        """Lê notas atômicas A-MEM, links e histórico de evolução em `?mode=ro` estrito."""
+        caminho = resolver_caminho_cortex_db(cortex_db_path)
+        if not caminho.is_file():
+            raise FileNotFoundError(
+                f"Banco isolado hivemind_cortex.db não encontrado em '{caminho}' (leitura fail-closed)."
+            )
+        uri_ro = caminho.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri_ro, uri=True, timeout=5.0, isolation_level=None)
+        try:
+            existentes = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "memoria_notas_atomicas" not in existentes:
+                return {
+                    "cortex_db_path": str(caminho.resolve()),
+                    "modo_leitura": "ro",
+                    "total": 0,
+                    "notas": [],
+                }
+            clausulas: List[str] = []
+            params: List[Any] = []
+            if dominio:
+                clausulas.append("LOWER(dominio) = ?")
+                params.append(_normalizar_ascii_lower(dominio).strip())
+            if missao_origem_id:
+                clausulas.append("missao_origem_id = ?")
+                params.append(str(missao_origem_id).strip())
+            where_sql = ("WHERE " + " AND ".join(clausulas)) if clausulas else ""
+            rows = conn.execute(
+                f"""
+                SELECT nota_id, missao_origem_id, dominio, classe_alvo, motivo_surpresa,
+                       conteudo_destilado, contexto_tecnico, palavras_chave_json, tags_json,
+                       ferramentas_json, sinais_desfecho_json, erro_predicao, decomposicao_erro_json,
+                       confianca, importancia, usos, sucessos, versao, modo_destilacao,
+                       sha256_conteudo, sha256_episodio_origem, criado_em, atualizado_em, ultimo_acesso_em
+                FROM memoria_notas_atomicas
+                {where_sql}
+                ORDER BY atualizado_em DESC, erro_predicao DESC
+                LIMIT ?
+                """,
+                (*params, max(1, int(limite))),
+            ).fetchall()
+
+            notas_out: List[Dict[str, Any]] = []
+            tem_links = "memoria_notas_links" in existentes
+            tem_evos = "memoria_notas_evolucao" in existentes
+            for r in rows:
+                nota = cls._row_para_nota_atomica_amem(r)
+                item = nota.to_dict()
+                if incluir_links_e_evolucoes:
+                    if tem_links:
+                        l_rows = conn.execute(
+                            """
+                            SELECT link_id, nota_origem_id, nota_destino_id, tipo_relacao,
+                                   forca_similaridade, racional_link, criado_em, atualizado_em
+                            FROM memoria_notas_links
+                            WHERE nota_origem_id = ? OR nota_destino_id = ?
+                            ORDER BY forca_similaridade DESC
+                            LIMIT 10
+                            """,
+                            (nota.nota_id, nota.nota_id),
+                        ).fetchall()
+                        item["links"] = [
+                            {
+                                "link_id": str(lr[0]),
+                                "nota_origem_id": str(lr[1]),
+                                "nota_destino_id": str(lr[2]),
+                                "tipo_relacao": str(lr[3]),
+                                "forca_similaridade": round(float(lr[4] or 0.0), 4),
+                                "racional_link": str(lr[5] or ""),
+                            }
+                            for lr in l_rows
+                        ]
+                    else:
+                        item["links"] = []
+                    if tem_evos:
+                        e_rows = conn.execute(
+                            """
+                            SELECT evolucao_id, nota_gatilho_id, versao_anterior, versao_nova,
+                                   tipo_evolucao, confianca_anterior, confianca_nova, motivo, criado_em
+                            FROM memoria_notas_evolucao
+                            WHERE nota_alvo_id = ?
+                            ORDER BY versao_nova DESC
+                            LIMIT 10
+                            """,
+                            (nota.nota_id,),
+                        ).fetchall()
+                        item["evolucoes"] = [
+                            {
+                                "evolucao_id": str(er[0]),
+                                "nota_gatilho_id": str(er[1]),
+                                "versao_anterior": int(er[2]),
+                                "versao_nova": int(er[3]),
+                                "tipo_evolucao": str(er[4]),
+                                "confianca_anterior": round(float(er[5]), 4),
+                                "confianca_nova": round(float(er[6]), 4),
+                                "motivo": str(er[7]),
+                                "criado_em": str(er[8]),
+                            }
+                            for er in e_rows
+                        ]
+                    else:
+                        item["evolucoes"] = []
+                notas_out.append(item)
+
+            return {
+                "cortex_db_path": str(caminho.resolve()),
+                "modo_leitura": "ro",
+                "total": len(notas_out),
+                "notas": notas_out,
             }
         finally:
             conn.close()

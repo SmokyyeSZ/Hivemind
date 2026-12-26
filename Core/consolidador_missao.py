@@ -31,6 +31,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 import unicodedata
 
@@ -49,6 +50,11 @@ try:
         STATUS_TAREFA_CONCLUIDA,
         STATUS_TAREFA_DESABILITADA,
         STATUS_TAREFA_ERRO_CONEXAO,
+    )
+    from Core.memoria_nemori_amem import (
+        OrcamentoNemoriAMEM,
+        PipelineMemoriaNemoriAMEM,
+        RepositorioNotasAMEMPort,
     )
     from Core.motor_host_declarativo import redigir_evidencia_host_opsec
     from Core.motor_missao_fsm import (
@@ -71,6 +77,11 @@ except ImportError:
         STATUS_TAREFA_CONCLUIDA,
         STATUS_TAREFA_DESABILITADA,
         STATUS_TAREFA_ERRO_CONEXAO,
+    )
+    from memoria_nemori_amem import (  # type: ignore
+        OrcamentoNemoriAMEM,
+        PipelineMemoriaNemoriAMEM,
+        RepositorioNotasAMEMPort,
     )
     from motor_host_declarativo import redigir_evidencia_host_opsec  # type: ignore
     from motor_missao_fsm import (  # type: ignore
@@ -211,6 +222,10 @@ class ResultadoConsolidacaoMissao:
     hipoteses_pendentes_escalacao: Tuple[Dict[str, Any], ...] = ()
     episodios_memoria_registrados: int = 0
     skills_voyager_promovidas: int = 0
+    notas_atomicas_destiladas: int = 0
+    links_amem_criados: int = 0
+    notas_amem_evoluidas: int = 0
+    resumo_nemori_amem: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -238,6 +253,10 @@ class ResultadoConsolidacaoMissao:
             "hipoteses_pendentes_escalacao": [dict(h) for h in self.hipoteses_pendentes_escalacao],
             "episodios_memoria_registrados": int(self.episodios_memoria_registrados),
             "skills_voyager_promovidas": int(self.skills_voyager_promovidas),
+            "notas_atomicas_destiladas": int(self.notas_atomicas_destiladas),
+            "links_amem_criados": int(self.links_amem_criados),
+            "notas_amem_evoluidas": int(self.notas_amem_evoluidas),
+            "resumo_nemori_amem": dict(self.resumo_nemori_amem) if self.resumo_nemori_amem is not None else None,
         }
 
 
@@ -420,10 +439,65 @@ class ConsolidadorMissao:
         *,
         coordenador_ml: Optional[Any] = None,
         memoria_coletiva: Optional[Any] = None,
+        llm_gateway_nemori: Optional[Any] = None,
+        habilitar_nemori_amem: bool = True,
+        habilitar_llm_nemori: bool = False,
+        orcamento_nemori: Optional[OrcamentoNemoriAMEM] = None,
     ) -> None:
         self.coordenador_ml = coordenador_ml
         self.memoria_coletiva = memoria_coletiva
+        self.llm_gateway_nemori = llm_gateway_nemori
+        self.habilitar_nemori_amem = bool(habilitar_nemori_amem)
+        self.habilitar_llm_nemori = bool(habilitar_llm_nemori)
+        self.orcamento_nemori = orcamento_nemori if orcamento_nemori is not None else OrcamentoNemoriAMEM()
         self._chaves_ml_registradas: Set[Tuple[Any, ...]] = set()
+
+    def _executar_destilacao_nemori_amem(
+        self,
+        fsm: MotorMissaoFSM,
+        despacho: ResultadoDespachoMissao,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[int, int, int, Optional[Dict[str, Any]]]:
+        """
+        Executa estritamente no pós-missão o pipeline Nemori (erro de predição) +
+        A-MEM (notas atômicas ligadas e evolução auditável), sem impacto no OODA quente.
+        """
+        if not self.habilitar_nemori_amem or self.memoria_coletiva is None:
+            return 0, 0, 0, None
+        if not isinstance(self.memoria_coletiva, RepositorioNotasAMEMPort):
+            return 0, 0, 0, None
+        try:
+            usar_llm = bool(
+                self.habilitar_llm_nemori
+                and self.llm_gateway_nemori is not None
+                and (not despacho.abortada)
+                and (cancel_event is None or not cancel_event.is_set())
+            )
+            pipe = PipelineMemoriaNemoriAMEM(
+                self.memoria_coletiva,
+                llm_gateway=self.llm_gateway_nemori if usar_llm else None,
+                orcamento=self.orcamento_nemori,
+                habilitar_llm=usar_llm,
+            )
+            res_n = pipe.executar_pos_missao(
+                despacho,
+                missao_id=fsm.missao_id,
+                cancel_event=cancel_event,
+            )
+            return (
+                len(res_n.notas_destiladas),
+                len(res_n.links_criados),
+                len(res_n.evolucoes_registradas),
+                res_n.to_dict(),
+            )
+        except Exception as exc_nem:
+            logger.warning(
+                "[CONSOLIDADOR-MISSAO] Pipeline pós-missão Nemori/A-MEM ignorado (%s): %s",
+                fsm.missao_id,
+                exc_nem,
+            )
+            return 0, 0, 0, None
 
     def _registrar_experiencia_memoria_coletiva(
         self,
@@ -959,6 +1033,7 @@ class ConsolidadorMissao:
         *,
         conclusao_proposta_llm: str = "",
         salvar_dossie: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> ResultadoConsolidacaoMissao:
         """
         Executa a consolidação final da missão com guarda anti-contradição, atualiza a FSM
@@ -1031,6 +1106,11 @@ class ConsolidadorMissao:
             despacho,
             provas_ok=provas_ok,
         )
+        n_notas_amem, n_links_amem, n_evos_amem, resumo_nemori = self._executar_destilacao_nemori_amem(
+            fsm,
+            despacho,
+            cancel_event=cancel_event,
+        )
 
         dossie_id_salvo: Optional[int] = fsm.dossie_id
         if salvar_dossie:
@@ -1079,6 +1159,10 @@ class ConsolidadorMissao:
             hipoteses_pendentes_escalacao=hip_esc_raw,
             episodios_memoria_registrados=n_mem,
             skills_voyager_promovidas=n_voyager,
+            notas_atomicas_destiladas=n_notas_amem,
+            links_amem_criados=n_links_amem,
+            notas_amem_evoluidas=n_evos_amem,
+            resumo_nemori_amem=resumo_nemori,
         )
         fsm.relatorio_consolidado = resultado_final.to_dict()
 
