@@ -379,11 +379,14 @@ class ResumoSuperficieWeb:
     fluxo_profundo: Optional[Dict[str, Any]] = None
     http_2xx_count: int = 0
     http_403_count: int = 0
+    http_429_count: int = 0
+    respostas_http_validas: int = 0
     waf_detectado: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         c_2xx_rotas = sum(1 for r in self.rotas_descobertas if 200 <= int(r.status_http) < 300)
         c_403_rotas = sum(1 for r in self.rotas_descobertas if int(r.status_http) == 403)
+        c_429_rotas = sum(1 for r in self.rotas_descobertas if int(r.status_http) == 429)
         return {
             "alvo": self.alvo,
             "porta": int(self.porta),
@@ -392,6 +395,12 @@ class ResumoSuperficieWeb:
             "rotas_testadas": int(self.rotas_testadas),
             "http_2xx_count": max(int(self.http_2xx_count), c_2xx_rotas),
             "http_403_count": max(int(self.http_403_count), c_403_rotas),
+            "http_429_count": max(int(self.http_429_count), c_429_rotas),
+            "respostas_http_validas": max(
+                int(self.respostas_http_validas),
+                len(self.rotas_descobertas),
+                c_2xx_rotas + c_403_rotas + c_429_rotas,
+            ),
             "waf_detectado": bool(self.waf_detectado),
             "rotas_descobertas": [r.to_dict() for r in self.rotas_descobertas],
             "formularios": [f.to_dict() for f in self.formularios],
@@ -422,8 +431,11 @@ class ResumoSuperficieWeb:
         )
         c_2xx_rotas = sum(1 for r in rotas if 200 <= int(r.status_http) < 300)
         c_403_rotas = sum(1 for r in rotas if int(r.status_http) == 403)
+        c_429_rotas = sum(1 for r in rotas if int(r.status_http) == 429)
         c_2xx_raw = int(raw.get("http_2xx_count") or 0)
         c_403_raw = int(raw.get("http_403_count") or 0)
+        c_429_raw = int(raw.get("http_429_count") or 0)
+        resp_ok_raw = int(raw.get("respostas_http_validas") or 0)
         return cls(
             alvo=str(raw.get("alvo", "")),
             porta=int(raw.get("porta", 80)),
@@ -453,6 +465,8 @@ class ResumoSuperficieWeb:
             fluxo_profundo=dict(raw_fp) if isinstance(raw_fp, Mapping) else None,
             http_2xx_count=max(c_2xx_raw, c_2xx_rotas),
             http_403_count=max(c_403_raw, c_403_rotas),
+            http_429_count=max(c_429_raw, c_429_rotas),
+            respostas_http_validas=max(resp_ok_raw, len(rotas), c_2xx_rotas + c_403_rotas + c_429_rotas),
             waf_detectado=bool(raw.get("waf_detectado", False)),
         )
 
@@ -1564,6 +1578,71 @@ def _carregar_limites_dinamicos(
     return max_rotas, prof
 
 
+_VENDORS_WAF_GENERICOS: Tuple[str, ...] = (
+    "cloudflare",
+    "cf-ray",
+    "mod_security",
+    "modsecurity",
+    "x-sucuri",
+    "awswaf",
+    "x-amzn-waf",
+    "incapsula",
+    "akamai",
+    "x-iinfo",
+    "f5-bigip",
+    "barracuda",
+)
+
+_PREFIXOS_HEADER_WAF_GENERICOS: Tuple[str, ...] = (
+    "x-waf",
+    "x-firewall",
+)
+
+_NOMES_HEADER_BLOQUEIO_GENERICOS: Tuple[str, ...] = (
+    "x-security-block",
+    "x-denied-reason",
+    "x-block-reason",
+)
+
+
+def _detectar_sinal_waf_resposta(
+    status_http: int,
+    headers: Sequence[Tuple[str, str]],
+    corpo_texto: str = "",
+) -> bool:
+    """
+    Detecta sinais genéricos de WAF/bloqueio defensivo a partir de cabeçalhos HTTP e
+    corpo de resposta em códigos de bloqueio (100% agnóstico de alvo — Regra 5).
+    """
+    hdrs_low = " ".join(f"{k}:{v}".lower() for k, v in headers)
+    if any(mk in hdrs_low for mk in _VENDORS_WAF_GENERICOS):
+        return True
+    for k_raw, v_raw in headers:
+        kl = str(k_raw or "").strip().lower()
+        vl = str(v_raw or "").strip().lower()
+        if any(kl.startswith(pref) for pref in _PREFIXOS_HEADER_WAF_GENERICOS):
+            return True
+        if kl in _NOMES_HEADER_BLOQUEIO_GENERICOS and vl:
+            return True
+        if kl == "x-blueteam-sensor" and "waf" in vl:
+            return True
+    if int(status_http) in (403, 406, 429, 503):
+        if any(tok in hdrs_low for tok in ("web application firewall", "waf-block", "waf_block", "request blocked")):
+            return True
+        corpo_low = str(corpo_texto or "")[:2048].lower()
+        if any(
+            tok in corpo_low
+            for tok in (
+                "web application firewall",
+                "blocked by waf",
+                "waf block",
+                "access denied by security policy",
+            )
+        ):
+            return True
+    return False
+
+
 def analisar_superficie_web_alvo(
     host: str,
     porta: Optional[int] = None,
@@ -1709,6 +1788,8 @@ def analisar_superficie_web_alvo(
     sitemap_ok = False
     security_ok = False
     rotas_testadas = 0
+    respostas_http_validas = 0
+    respostas_nao_http_consec = 0
     http_2xx_total = 0
     http_403_total = 0
     http_429_total = 0
@@ -1830,8 +1911,15 @@ def analisar_superficie_web_alvo(
         lat_req_ms = round((time.monotonic() - t0_req) * 1000.0, 2)
         rotas_testadas += 1
 
-        if status_http == 0:
+        if status_http == 0 or not (100 <= int(status_http) <= 599):
+            respostas_nao_http_consec += 1
+            erros.append(f"{caminho}: protocolo_nao_http_ou_sem_status_valido")
+            if respostas_http_validas == 0 and respostas_nao_http_consec >= 2:
+                break
             continue
+
+        respostas_http_validas += 1
+        respostas_nao_http_consec = 0
 
         retry_after_429_s = 0.0
         if status_http == 403:
@@ -1848,8 +1936,11 @@ def analisar_superficie_web_alvo(
         elif status_http == 503:
             http_503_total += 1
 
-        hdrs_low = " ".join(f"{k}:{v}".lower() for k, v in headers)
-        if any(mk in hdrs_low for mk in ("cloudflare", "cf-ray", "mod_security", "x-sucuri", "awswaf", "incapsula", "akamai")):
+        content_type = next((v for k, v in headers if k.lower() == "content-type"), "")
+        location = next((v for k, v in headers if k.lower() == "location"), "")
+        corpo_texto = corpo_bytes.decode("utf-8", errors="replace")
+
+        if _detectar_sinal_waf_resposta(status_http, headers, corpo_texto):
             waf_detectado = True
 
         # Retenta rota atingida por 429 puramente de rate-limit (sem assinatura WAF), após backoff
@@ -1862,10 +1953,6 @@ def analisar_superficie_web_alvo(
             retentativas_429.add(caminho)
             visitadas.discard(caminho)
             fila.appendleft((caminho, profundidade))
-
-        content_type = next((v for k, v in headers if k.lower() == "content-type"), "")
-        location = next((v for k, v in headers if k.lower() == "location"), "")
-        corpo_texto = corpo_bytes.decode("utf-8", errors="replace")
 
         # Descarta catch-all SPA idêntico ao soft-404 baseline quando não for raiz '/'
         if caminho != "/" and baseline_404.corresponde_soft404(status_http, content_type, corpo_bytes):
@@ -2268,6 +2355,8 @@ def analisar_superficie_web_alvo(
         fluxo_profundo=fluxo_profundo_dict,
         http_2xx_count=max(http_2xx_total, sum(1 for r in descobertas if 200 <= int(r.status_http) < 300)),
         http_403_count=max(http_403_total, sum(1 for r in descobertas if int(r.status_http) == 403)),
+        http_429_count=max(http_429_total, sum(1 for r in descobertas if int(r.status_http) == 429)),
+        respostas_http_validas=max(int(respostas_http_validas), len(descobertas)),
         waf_detectado=bool(waf_detectado),
     )
 

@@ -1802,14 +1802,22 @@ class DespachanteSporesMissao:
         *,
         postura: str,
         sinais_opsec_globais: Mapping[str, Any],
+        perfil_opsec: str = "NORMAL",
+        paranoia_campo: float = 0.0,
+        session_id: str = "",
     ) -> None:
-        if self.murphy_ml is None or not hasattr(self.murphy_ml, "registrar_observacao_real"):
+        if self.murphy_ml is None:
             return
-        if (
-            res.http_403_observados <= 0
-            and res.http_429_observados <= 0
-            and not res.waf_detectado
-            and not res.armadilha_detectada
+        fn_campo = getattr(self.murphy_ml, "registrar_observacao_campo", None)
+        fn_legado = getattr(self.murphy_ml, "registrar_observacao_real", None)
+        if not callable(fn_campo) and not callable(fn_legado):
+            return
+        # Grava observação real (y=1 e y=0) apenas para tarefas efetivamente executadas em campo;
+        # exclui tarefas não executadas (política negada, desabilitada, abortada ou erro puro de conexão).
+        if not res.permitido_politica or res.status_execucao not in (
+            STATUS_TAREFA_CONCLUIDA,
+            STATUS_TAREFA_FALHA_EXECUCAO,
+            STATUS_TAREFA_TIMEOUT,
         ):
             return
         try:
@@ -1826,15 +1834,29 @@ class DespachanteSporesMissao:
                 rate_429_observado=int(res.http_429_observados),
                 postura_missao=postura,
             )
-            self.murphy_ml.registrar_observacao_real(
-                alvo=res.alvo_recurso or "127.0.0.1",
-                ctx_opsec=ctx_m,
-                http_429=int(res.http_429_observados),
-                http_403=int(res.http_403_observados),
-                waf_detectado=bool(res.waf_detectado),
-                armadilha_detectada=bool(res.armadilha_detectada),
-            )
-        except (ValueError, RuntimeError, AttributeError) as exc_mr:
+            if callable(fn_campo):
+                fn_campo(
+                    alvo=res.alvo_recurso or "127.0.0.1",
+                    ctx_opsec=ctx_m,
+                    perfil_opsec=str(perfil_opsec or "NORMAL"),
+                    http_429=int(res.http_429_observados),
+                    http_403=int(res.http_403_observados),
+                    waf_detectado=bool(res.waf_detectado),
+                    timeouts=1 if res.status_execucao == STATUS_TAREFA_TIMEOUT else 0,
+                    armadilha_detectada=bool(res.armadilha_detectada),
+                    paranoia_campo=float(paranoia_campo or 0.0),
+                    session_id=str(session_id or ""),
+                )
+            elif callable(fn_legado):
+                fn_legado(
+                    alvo=res.alvo_recurso or "127.0.0.1",
+                    ctx_opsec=ctx_m,
+                    http_429=int(res.http_429_observados),
+                    http_403=int(res.http_403_observados),
+                    waf_detectado=bool(res.waf_detectado),
+                    armadilha_detectada=bool(res.armadilha_detectada),
+                )
+        except (ValueError, RuntimeError, AttributeError, TypeError) as exc_mr:
             logger.debug("[OODA-MURPHY] Feedback de observação ignorado: %s", exc_mr)
 
     def _ranquear_hipoteses_yuki(
@@ -2092,10 +2114,11 @@ class DespachanteSporesMissao:
             int(getattr(resumo, "http_403_count", 0) or 0),
             sum(1 for r in resumo.rotas_descobertas if int(getattr(r, "status_http", 0) or 0) == 403),
         )
-        c429_obs = (
+        c429_obs = max(
+            int(getattr(resumo, "http_429_count", 0) or 0),
             sum(1 for r in resumo.rotas_descobertas if int(getattr(r, "status_http", 0) or 0) == 429)
             + sum(1 for e in resumo.erros_nao_fatais if "429" in str(e))
-            + sum(1 for a in resumo.achados_web if "429" in str(a) or "rate limit" in str(a).lower())
+            + sum(1 for a in resumo.achados_web if "429" in str(a) or "rate limit" in str(a).lower()),
         )
         waf_obs = bool(getattr(resumo, "waf_detectado", False)) or (c429_obs > 0)
         mem_neg_t = tuple(
@@ -2105,6 +2128,9 @@ class DespachanteSporesMissao:
         )[:8]
 
         ev_novas = len(rotas_ok) + len(endpoints_js) + len(forms)
+        resp_http_validas = int(
+            getattr(resumo, "respostas_http_validas", len(rotas_ok) + c403_obs + c429_obs) or 0
+        )
         if resumo.rotas_testadas == 0 and resumo.erros_nao_fatais:
             return ResultadoTarefaSpore(
                 tarefa_id=tarefa.tarefa_id,
@@ -2119,6 +2145,46 @@ class DespachanteSporesMissao:
                 returncode=None,
                 duracao_ms=dur_ms,
                 erro_redigido=redigir_evidencia_host_opsec("; ".join(resumo.erros_nao_fatais[:3]), limite=240, colapsar_linhas=True),
+                depende_de_recebido=tarefa.depende_de,
+                http_403_observados=c403_obs,
+                http_429_observados=c429_obs,
+                waf_detectado=waf_obs,
+            )
+
+        if (
+            resumo.rotas_testadas > 0
+            and resp_http_validas == 0
+            and not rotas_ok
+            and c403_obs == 0
+            and c429_obs == 0
+        ):
+            err_proto = (
+                "; ".join(resumo.erros_nao_fatais[:2])
+                if resumo.erros_nao_fatais
+                else "protocolo_nao_http_ou_sem_status_valido"
+            )
+            return ResultadoTarefaSpore(
+                tarefa_id=tarefa.tarefa_id,
+                onda=tarefa.onda,
+                casta_spore=tarefa.casta_spore.value,
+                ferramenta=tarefa.ferramenta_policy_efetiva(),
+                alvo_recurso=tarefa.alvo_recurso,
+                porta=porta_eff,
+                status_execucao=STATUS_TAREFA_FALHA_EXECUCAO,
+                sucesso=False,
+                permitido_politica=True,
+                returncode=1,
+                duracao_ms=dur_ms,
+                erro_redigido=redigir_evidencia_host_opsec(
+                    f"Servico nao respondeu HTTP valido ({err_proto}); considerar reconhecimento via SPORE_CLI_RECON.",
+                    limite=240,
+                    colapsar_linhas=True,
+                ),
+                resumo_redigido=redigir_evidencia_host_opsec(
+                    f"Incompatibilidade HTTP em {host_web}:{porta_eff}: rotas_testadas={resumo.rotas_testadas}, respostas_http_validas=0.",
+                    limite=300,
+                    colapsar_linhas=True,
+                ),
                 depende_de_recebido=tarefa.depende_de,
                 http_403_observados=c403_obs,
                 http_429_observados=c429_obs,
@@ -2327,6 +2393,50 @@ class DespachanteSporesMissao:
                         "amostra_norm": f"confirmada=True|motivo={item_p.get('motivo', '')}",
                     }
                 )
+
+        incomp_http_val = bool(
+            getattr(res_v, "incompativel_http", False)
+            or (
+                int(res_v.requisicoes_realizadas or 0) > 0
+                and int(getattr(res_v, "respostas_http_validas", 1) or 0) == 0
+                and not provas
+                and bool(res_v.erros)
+            )
+        )
+        if incomp_http_val:
+            err_proto_v = "; ".join(str(e) for e in (res_v.erros or ())[:2]) or "protocolo_nao_http"
+            return ResultadoTarefaSpore(
+                tarefa_id=tarefa.tarefa_id,
+                onda=tarefa.onda,
+                casta_spore=tarefa.casta_spore.value,
+                ferramenta=tarefa.ferramenta_policy_efetiva(),
+                alvo_recurso=tarefa.alvo_recurso,
+                porta=porta_eff,
+                status_execucao=STATUS_TAREFA_FALHA_EXECUCAO,
+                sucesso=False,
+                permitido_politica=True,
+                returncode=1,
+                duracao_ms=dur_ms,
+                erro_redigido=redigir_evidencia_host_opsec(
+                    f"Servico nao respondeu HTTP valido (incompativel_http: {err_proto_v}); pivotar para SPORE_CLI_RECON.",
+                    limite=240,
+                    colapsar_linhas=True,
+                ),
+                resumo_redigido=redigir_evidencia_host_opsec(
+                    f"Validacao HTTP incompativel em {host_web}:{porta_eff}: requisicoes={res_v.requisicoes_realizadas}, respostas_http_validas=0, provas=0",
+                    limite=300,
+                    colapsar_linhas=True,
+                ),
+                evidencias_novas=0,
+                depende_de_recebido=tarefa.depende_de,
+                contexto_propagado_chaves=tuple(sorted(k for k, v in contexto_up.items() if v)),
+                http_403_observados=int(res_v.http_403 or 0),
+                http_429_observados=int(res_v.http_429 or 0),
+                waf_detectado=bool(res_v.waf_detectado),
+                armadilha_detectada=bool(res_v.armadilha_detectada),
+                memoria_negativa_tarefa=mem_neg_v,
+                promocoes_nythral=tuple(promocoes_aud),
+            )
 
         resumo_txt = (
             f"Validacao web em {host_web}:{porta_eff}: "
@@ -4328,6 +4438,9 @@ class DespachanteSporesMissao:
                             r_cap,
                             postura=estrategia.postura,
                             sinais_opsec_globais=quadro.obter_sinais_opsec(),
+                            perfil_opsec=str(murphy_info.get("perfil_murphy") or "NORMAL"),
+                            paranoia_campo=float(murphy_info.get("paranoia_estimada") or 0.0),
+                            session_id=str(fsm.missao_id),
                         )
 
                         if ganho_t:

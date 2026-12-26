@@ -363,6 +363,8 @@ class ResultadoValidacaoControlada:
     sintetizador_indisponivel: bool = False
     modelo_sintetizador: str = ""
     trace_sintetizador: Optional[Dict[str, Any]] = None
+    respostas_http_validas: int = 0
+    incompativel_http: bool = False
 
     @property
     def total_provas_verificadas(self) -> int:
@@ -392,6 +394,8 @@ class ResultadoValidacaoControlada:
             "sondas_sintetizadas_aprovadas": list(self.sondas_sintetizadas_aprovadas),
             "sintetizador_indisponivel": bool(self.sintetizador_indisponivel),
             "modelo_sintetizador": str(self.modelo_sintetizador or ""),
+            "respostas_http_validas": int(self.respostas_http_validas),
+            "incompativel_http": bool(self.incompativel_http),
             **(
                 {"trace_sintetizador": dict(self.trace_sintetizador)}
                 if isinstance(self.trace_sintetizador, Mapping)
@@ -2160,7 +2164,19 @@ def _analisar_sinais_resposta(status: int, headers: Mapping[str, str], corpo: st
     eh_waf = bool(
         "waf" in sensor_hdr
         or "x-waf-block" in headers
-        or ("403" in str(status) and ("waf" in corpo_low or "destino_fora_loopback_lab" in corpo_low))
+        or any(
+            str(k).lower().startswith(("x-waf", "x-firewall"))
+            or str(k).lower() in ("x-security-block", "x-denied-reason", "x-block-reason")
+            for k in headers
+        )
+        or (
+            int(status) in (403, 406, 429, 503)
+            and (
+                "waf" in corpo_low
+                or "web application firewall" in corpo_low
+                or "destino_fora_loopback_lab" in corpo_low
+            )
+        )
     )
     return {
         "http_429": 1 if eh_429 else 0,
@@ -2896,6 +2912,16 @@ class ProbeRunner:
             _reg_trace(path_tr=caminho_interp, status_tr=st, etapa_ok_tr=False, confirmada_tr=False, motivo_tr="erro_rede", ct_tr=ct_resp)
             return False, None, reqs_et, ""
 
+        if 100 <= int(st) <= 599:
+            sinais_tot["respostas_http_validas"] = int(sinais_tot.get("respostas_http_validas", 0) or 0) + 1
+            if 200 <= int(st) < 300 and "json" in ct_resp.lower() and corpo_txt:
+                rotas_spec = _extrair_rotas_especificacao_json(corpo_txt, ct_resp, limite=12)
+                if rotas_spec:
+                    acum_spec = sinais_tot.setdefault("rotas_especificacao", [])
+                    for rs_item in rotas_spec:
+                        if rs_item not in acum_spec and len(acum_spec) < 16:
+                            acum_spec.append(rs_item)
+
         if historico_etapas is not None and etapa_nome:
             historico_etapas[etapa_nome] = {
                 "status": int(st),
@@ -3457,6 +3483,9 @@ class ProbeRunner:
         provas_tot: List[ProvaValidacaoVerificada] = []
         sondas_ok: List[str] = []
         reqs_tot = 0
+        respostas_http_ok = 0
+        erros_nao_http_consec = 0
+        rotas_spec_cat: List[str] = []
         c429 = 0
         c403 = 0
         waf = False
@@ -3482,6 +3511,11 @@ class ProbeRunner:
             if n_reqs > 0:
                 sondas_exec += 1
             reqs_tot += n_reqs
+            ok_s = int(sin.get("respostas_http_validas", 0) or 0)
+            respostas_http_ok += ok_s
+            for rs_it in (sin.get("rotas_especificacao") or ()):
+                if rs_it not in rotas_spec_cat and len(rotas_spec_cat) < 16:
+                    rotas_spec_cat.append(rs_it)
             c429 += int(sin["http_429"])
             c403 += int(sin["http_403"])
             waf = waf or bool(sin["waf_detectado"])
@@ -3491,13 +3525,35 @@ class ProbeRunner:
                 provas_tot.extend(pvs)
                 if spec.id not in sondas_ok:
                     sondas_ok.append(spec.id)
+            if n_reqs > 0 and ok_s == 0 and errs_s:
+                erros_nao_http_consec += 1
+                if respostas_http_ok == 0 and erros_nao_http_consec >= 3:
+                    break
+            elif ok_s > 0:
+                erros_nao_http_consec = 0
 
+        if trace_execucoes is not None and rotas_spec_cat and len(trace_execucoes) < 60:
+            trace_execucoes.append(
+                {
+                    "sonda_id": "_spec_rotas_observadas",
+                    "origem": "catalogo",
+                    "metodo": "GET",
+                    "path": "/",
+                    "status_http": 200,
+                    "etapa_ok": True,
+                    "confirmada": False,
+                    "motivo": "rotas_especificacao_extraidas",
+                    "content_type": "application/json",
+                    "rotas_especificacao": list(rotas_spec_cat),
+                }
+            )
         if trace_execucoes is not None and segredos_tot:
             for idx_t in range(len(trace_execucoes)):
                 trace_execucoes[idx_t] = redigir_estrutura_com_segredos(
                     trace_execucoes[idx_t], segredos_tot, limite_str=200
                 )
         erros_limpos = tuple(redigir_texto_com_segredos(e, segredos_tot) for e in erros_tot[:10])
+        incomp_http = bool(reqs_tot > 0 and respostas_http_ok == 0 and not provas_tot and bool(erros_limpos))
 
         return ResultadoValidacaoControlada(
             alvo=alvo,
@@ -3514,6 +3570,8 @@ class ProbeRunner:
             erros=erros_limpos,
             sondas_executadas=sondas_exec,
             sondas_aprovadas=tuple(sondas_ok),
+            respostas_http_validas=respostas_http_ok,
+            incompativel_http=incomp_http,
         )
 
 
@@ -3857,6 +3915,165 @@ def preaquecer_modelos_ollama(
     }
 
 
+def _extrair_rotas_especificacao_json(
+    corpo_txt: str,
+    content_type: str,
+    *,
+    limite: int = 12,
+) -> Tuple[str, ...]:
+    """
+    Extrai rotas e parâmetros de query documentados em especificações JSON genéricas
+    (OAS/Swagger `paths` ou manifestos `endpoints`/`routes`), sem hardcoding de alvo (Regra 5).
+    """
+    if "json" not in str(content_type or "").lower():
+        return ()
+    bruto = str(corpo_txt or "").strip()
+    if not bruto.startswith("{") or len(bruto) > 131072:
+        return ()
+    try:
+        obj = json.loads(bruto)
+    except (ValueError, TypeError):
+        return ()
+    if not isinstance(obj, Mapping):
+        return ()
+
+    rotas_out: List[str] = []
+
+    def _add(met: str, caminho: str) -> None:
+        m = str(met or "GET").strip().upper()
+        if m not in METODOS_HTTP_PERMITIDOS:
+            m = "GET"
+        c = str(caminho or "").strip()
+        if not c.startswith("/") or c == "/" or ".." in c or "://" in c or " " in c:
+            return
+        ent = f"{m} {c}"
+        if ent not in rotas_out and len(rotas_out) < max(1, int(limite)):
+            rotas_out.append(ent)
+
+    paths_map = obj.get("paths")
+    if isinstance(paths_map, Mapping):
+        for path_k, ops in paths_map.items():
+            if not isinstance(path_k, str) or not path_k.startswith("/"):
+                continue
+            if isinstance(ops, Mapping):
+                metodos_op = [k for k in ops.keys() if str(k).upper() in METODOS_HTTP_PERMITIDOS]
+                if not metodos_op:
+                    _add("GET", path_k)
+                for mk in metodos_op:
+                    met_u = str(mk).upper()
+                    _add(met_u, path_k)
+                    op_val = ops.get(mk)
+                    if isinstance(op_val, Mapping):
+                        for prm in (op_val.get("parameters") or ()):
+                            if not isinstance(prm, Mapping):
+                                continue
+                            if str(prm.get("in") or "").strip().lower() != "query":
+                                continue
+                            p_nome = str(prm.get("name") or "").strip()
+                            if not p_nome or not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", p_nome):
+                                continue
+                            sch = prm.get("schema") if isinstance(prm.get("schema"), Mapping) else {}
+                            enum_vals = sch.get("enum") if isinstance(sch.get("enum"), list) else []
+                            if enum_vals:
+                                for ev in enum_vals[:3]:
+                                    sv = str(ev or "").strip()
+                                    if sv and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", sv):
+                                        _add(met_u, f"{path_k}?{p_nome}={sv}")
+                            elif sch.get("example") is not None or prm.get("example") is not None:
+                                ex_v = str(sch.get("example") if sch.get("example") is not None else prm.get("example")).strip()
+                                if ex_v and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", ex_v):
+                                    _add(met_u, f"{path_k}?{p_nome}={ex_v}")
+            else:
+                _add("GET", path_k)
+
+    for chave_lst in ("endpoints", "routes"):
+        lst_v = obj.get(chave_lst)
+        if isinstance(lst_v, list):
+            for it in lst_v[:limite]:
+                if isinstance(it, str):
+                    _add("GET", it)
+                elif isinstance(it, Mapping):
+                    c_it = str(it.get("path") or it.get("route") or it.get("endpoint") or "").strip()
+                    m_it = str(it.get("method") or it.get("metodo") or "GET").strip().upper()
+                    _add(m_it, c_it)
+
+    return tuple(rotas_out)
+
+
+_RE_PLACEHOLDER_ROTA_SINTETICA = re.compile(
+    r"(?:rota_real|alvo_prioritario|endpoint_exemplo|exemplo_rota|rota/real|dummy_path|fake_route|placeholder)",
+    re.IGNORECASE,
+)
+
+
+def _normalizar_entrada_alvo_rota(item: Any) -> Tuple[str, str]:
+    """Separa opcionalmente `'METODO /caminho'` ou `'/caminho'` em `(metodo, caminho)`."""
+    bruto = str(item or "").strip()
+    if not bruto:
+        return "GET", ""
+    partes = bruto.split(None, 1)
+    if len(partes) == 2 and partes[0].upper() in METODOS_HTTP_PERMITIDOS and partes[1].startswith("/"):
+        return partes[0].upper(), partes[1].strip()
+    return "GET", bruto
+
+
+def _extrair_rotas_ancoradas_contexto(
+    contexto_alvo: Mapping[str, Any],
+    alvos_top: Sequence[Mapping[str, Any]] = (),
+) -> Tuple[str, ...]:
+    """
+    Extrai todas as rotas literais realmente observadas no contexto do alvo (sem inventar
+    caminhos) para Dynamic Grounding e Constrained Decoding (Geng et al., EMNLP 2023).
+    """
+    rotas: List[str] = []
+
+    def _add(caminho_raw: Any) -> None:
+        _, c = _normalizar_entrada_alvo_rota(caminho_raw)
+        if not c or not c.startswith("/") or ".." in c or "://" in c or " " in c:
+            return
+        if _RE_PLACEHOLDER_ROTA_SINTETICA.search(c):
+            return
+        if c not in rotas:
+            rotas.append(c)
+        base_c = c.split("?", 1)[0]
+        if base_c and base_c != c and base_c not in rotas:
+            rotas.append(base_c)
+
+    for a in alvos_top:
+        _add(a.get("rota") if isinstance(a, Mapping) else a)
+
+    for chave in (
+        "rotas_403",
+        "rotas_200",
+        "rotas_descobertas",
+        "rotas_web",
+        "endpoints_api_ou_docs",
+        "alvos_prioritarios",
+        "rotas_especificacao",
+    ):
+        for it in (contexto_alvo.get(chave, ()) or ()):
+            _add(it)
+
+    for fm in (contexto_alvo.get("formularios", ()) or ()):
+        if isinstance(fm, Mapping):
+            _add(fm.get("action"))
+
+    eps_por_met = contexto_alvo.get("endpoints_js_por_metodo")
+    if isinstance(eps_por_met, Mapping):
+        for lista_r in eps_por_met.values():
+            if isinstance(lista_r, (list, tuple)):
+                for r_ep in lista_r:
+                    _add(r_ep)
+
+    for r_ep in (contexto_alvo.get("endpoints_js", ()) or ()):
+        if isinstance(r_ep, Mapping):
+            _add(r_ep.get("rota"))
+        else:
+            _add(r_ep)
+
+    return tuple(rotas[:24])
+
+
 def selecionar_alvos_prioritarios_sintese(
     contexto_alvo: Mapping[str, Any],
     *,
@@ -3938,10 +4155,27 @@ def selecionar_alvos_prioritarios_sintese(
         else:
             _registrar(met_u, rs, 70 if tem_alto_valor else 64, "endpoint_rest_js")
 
-    # (e) Rotas 200 / descobertas relevantes
-    for chave_r in ("rotas_200", "rotas_descobertas"):
+    # (e) Endpoints de API/docs e alvos explícitos do contexto
+    for chave_api in ("endpoints_api_ou_docs", "alvos_prioritarios", "rotas_especificacao"):
+        for r_api in (contexto_alvo.get(chave_api, ()) or ()):
+            met_api, rs = _normalizar_entrada_alvo_rota(r_api)
+            if not rs:
+                continue
+            r_low = rs.split("?", 1)[0].lower()
+            tem_param = ("?" in rs) or ("{param}" in rs) or (":" in rs)
+            tem_alto_valor = any(tok in r_low for tok in _PALAVRAS_ALTO_VALOR_ENDPOINT)
+            if met_api in ("POST", "PUT", "DELETE", "PATCH"):
+                sc = 92 if tem_alto_valor else 85
+            elif tem_param:
+                sc = 88 if tem_alto_valor else 82
+            else:
+                sc = 76 if tem_alto_valor else 68
+            _registrar(met_api, rs, sc, "endpoint_api_doc")
+
+    # (f) Rotas 200 / descobertas relevantes
+    for chave_r in ("rotas_200", "rotas_descobertas", "rotas_web"):
         for r200 in (contexto_alvo.get(chave_r, ()) or ()):
-            rs = str(r200 or "").strip()
+            met_r, rs = _normalizar_entrada_alvo_rota(r200)
             r_low = rs.split("?", 1)[0].lower()
             if r_low in ("/", "/robots.txt", "/favicon.ico", "/.well-known/security.txt"):
                 continue
@@ -3949,7 +4183,7 @@ def selecionar_alvos_prioritarios_sintese(
                 continue
             tem_param = ("?" in rs) or (":" in rs)
             sc = 80 if tem_param else (68 if any(tok in r_low for tok in _PALAVRAS_ALTO_VALOR_ENDPOINT) else 52)
-            _registrar("GET", rs, sc, "rota_200")
+            _registrar(met_r, rs, sc, "rota_200")
 
     ordenados = sorted(
         candidatos.items(),
@@ -4430,6 +4664,51 @@ class SintetizadorSondasOllama:
         self._auto_selecionar = False
         return self.modelo
 
+    @classmethod
+    def _construir_schema_sintese_dinamico(
+        cls,
+        rotas_ancoradas: Sequence[str] = (),
+        *,
+        permitir_multistep: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Constrói JSON Schema dinâmico para Constrained Decoding no Ollama (Geng et al., EMNLP 2023):
+        - Usa `enum` plano direto em `path_template` raiz quando houver rotas literais ancoradas
+          (evitando `anyOf` que degrada o compilador GBNF do Ollama);
+        - Mantém `type: "string"` em `etapas[].path_template` para permitir templates multi-step
+          com `{{var}}`, sempre validados deterministicamente pelo verificador de grounding.
+        """
+        schema_dyn = json.loads(json.dumps(cls._SCHEMA_SINTESE_SONDAS))
+        rotas_literais = [
+            str(r).strip()
+            for r in rotas_ancoradas
+            if isinstance(r, str)
+            and str(r).strip().startswith("/")
+            and "{" not in str(r)
+            and "}" not in str(r)
+            and not _RE_PLACEHOLDER_ROTA_SINTETICA.search(str(r))
+        ]
+        rotas_unicas: List[str] = []
+        for rl in rotas_literais:
+            if rl not in rotas_unicas:
+                rotas_unicas.append(rl)
+            if len(rotas_unicas) >= 16:
+                break
+        if rotas_unicas and not permitir_multistep:
+            schema_dyn["properties"]["sondas"]["items"]["properties"]["path_template"] = {
+                "type": "string",
+                "enum": rotas_unicas,
+            }
+        elif rotas_unicas:
+            # No modo híbrido (single-step + multi-step), `path_template` raiz aplica enum plano
+            # direto sobre as rotas literais observadas; sondas multi-step usam `etapas[].path_template`
+            # (string livre validada deterministicamente com suporte a `{{var}}`).
+            schema_dyn["properties"]["sondas"]["items"]["properties"]["path_template"] = {
+                "type": "string",
+                "enum": rotas_unicas,
+            }
+        return schema_dyn
+
     def _consultar_ollama_direto(
         self,
         prompt_ou_mensagens: Any,
@@ -4438,6 +4717,7 @@ class SintetizadorSondasOllama:
         temperature: float = 0.1,
         num_predict: int = 450,
         deadline: Optional[DeadlineContext] = None,
+        schema_override: Optional[Mapping[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         try:
             from Core.ollama_adapter import OllamaAdapter
@@ -4468,11 +4748,12 @@ class SintetizadorSondasOllama:
             )
             gw_eff = gw_own
 
+        schema_eff = dict(schema_override) if isinstance(schema_override, Mapping) else self._SCHEMA_SINTESE_SONDAS
         try:
             resp = gw_eff.chamar_chat_schema(
                 self._SYSTEM_PROMPT_SINTESE,
                 msgs_user,
-                self._SCHEMA_SINTESE_SONDAS,
+                schema_eff,
                 modelo_override=modelo_eff,
                 timeout_s=max(0.5, float(timeout_s)),
                 deadline=deadline,
@@ -4503,6 +4784,7 @@ class SintetizadorSondasOllama:
         *,
         temperature: float = 0.1,
         num_predict: int = 450,
+        schema_override: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if self.llm_adapter is not None and hasattr(self.llm_adapter, "planejar_passo_cognitivo"):
             try:
@@ -4524,6 +4806,7 @@ class SintetizadorSondasOllama:
             timeout_s=float(timeout_s),
             temperature=float(temperature),
             num_predict=int(num_predict),
+            schema_override=schema_override,
         )
         if not isinstance(obj, Mapping):
             det_ol = str(self._ultimo_erro_ollama_direto or "").strip()
@@ -4576,6 +4859,88 @@ class SintetizadorSondasOllama:
         return None
 
     @staticmethod
+    def _erro_grounding_caminhos(
+        spec: EspecificacaoSondaDeclarativa,
+        rotas_ancoradas: Sequence[str],
+    ) -> Optional[str]:
+        """
+        Valida deterministicamente que todas as rotas propostas estão livres de placeholders
+        sintéticos (Min et al., EMNLP 2022) e ancoradas no conjunto observado `rotas_ancoradas`.
+        """
+        caminhos_chk: List[str] = []
+        if spec.etapas:
+            for et in spec.etapas:
+                if et.path_template:
+                    caminhos_chk.append(str(et.path_template))
+                if et.comparar_com_path:
+                    caminhos_chk.append(str(et.comparar_com_path))
+        else:
+            if spec.path_template:
+                caminhos_chk.append(str(spec.path_template))
+            if spec.comparar_com_path:
+                caminhos_chk.append(str(spec.comparar_com_path))
+
+        for cam in caminhos_chk:
+            if _RE_PLACEHOLDER_ROTA_SINTETICA.search(cam):
+                return (
+                    f"rota sintetica/placeholder proibida ({cam!r}); "
+                    "use exclusivamente rotas reais de rotas_ancoradas/alvos_prioritarios"
+                )
+
+        if not rotas_ancoradas:
+            return None
+
+        anc_bases: set[str] = set()
+        for r_anc in rotas_ancoradas:
+            rb = str(r_anc or "").strip().split("?", 1)[0].rstrip("/") or "/"
+            anc_bases.add(rb)
+
+        def _ancorada(cam_raw: str) -> bool:
+            c_sem_q = str(cam_raw or "").strip().split("?", 1)[0]
+            if not c_sem_q:
+                return False
+            c_norm = c_sem_q.rstrip("/") or "/"
+            if c_norm in anc_bases:
+                return True
+            if "{{" in c_sem_q:
+                pref_var = c_sem_q.split("{{", 1)[0].rstrip("/") or "/"
+                if pref_var in anc_bases:
+                    return True
+                for anc in anc_bases:
+                    if anc != "/" and (pref_var.startswith(anc + "/") or anc.startswith(pref_var + "/")):
+                        return True
+            for anc in anc_bases:
+                if anc != "/" and c_norm.startswith(anc + "/"):
+                    return True
+            return False
+
+        # Em sondas single-step, todas as rotas precisam estar ancoradas.
+        # Em cadeias multi-step, toda etapa geradora de prova (`gerar_prova=True`) e seu
+        # `comparar_com_path` precisam estar ancorados, permitindo etapa preparatória
+        # (`gerar_prova=False`, ex.: coleta de CSRF de formulário) livre de placeholders.
+        if spec.etapas:
+            caminhos_obrigatorios: List[str] = []
+            for et in spec.etapas:
+                if bool(getattr(et, "gerar_prova", False)):
+                    if et.path_template:
+                        caminhos_obrigatorios.append(str(et.path_template))
+                    if et.comparar_com_path:
+                        caminhos_obrigatorios.append(str(et.comparar_com_path))
+            if not caminhos_obrigatorios:
+                caminhos_obrigatorios = list(caminhos_chk)
+            for cam in caminhos_obrigatorios:
+                if not _ancorada(cam):
+                    amostra_anc = ", ".join(list(rotas_ancoradas)[:6])
+                    return f"rota {cam!r} fora de rotas_ancoradas ({amostra_anc})"
+            return None
+
+        for cam in caminhos_chk:
+            if not _ancorada(cam):
+                amostra_anc = ", ".join(list(rotas_ancoradas)[:6])
+                return f"rota {cam!r} fora de rotas_ancoradas ({amostra_anc})"
+        return None
+
+    @staticmethod
     def _avaliar_envelope_propostas(
         obj_resp: Mapping[str, Any],
         *,
@@ -4584,6 +4949,7 @@ class SintetizadorSondasOllama:
         max_sondas: int,
         deduplicar_estrutural: bool = False,
         assinaturas_invalidas_out: Optional[List[AssinaturaEstruturalSonda]] = None,
+        rotas_ancoradas: Sequence[str] = (),
     ) -> Tuple[List[EspecificacaoSondaDeclarativa], int, List[str], int]:
         lista_raw = obj_resp.get("sondas")
         if lista_raw is None and "id" in obj_resp and ("path_template" in obj_resp or "etapas" in obj_resp):
@@ -4610,11 +4976,18 @@ class SintetizadorSondasOllama:
                     if sig_inv is not None:
                         assinaturas_invalidas_out.append(sig_inv)
                 continue
-            # Rejeita cópias literais do placeholder do exemplo
+            # Rejeita cópias literais do placeholder do exemplo e rotas fora do grounding observado
             caminhos_chk = [spec.path_template] + [e.path_template for e in spec.etapas]
             if any("ROTA_REAL" in c for c in caminhos_chk):
                 n_invalidas += 1
                 erros.append(f"proposta[{idx_s}] invalida: substitua /ROTA_REAL por uma rota real de alvos_prioritarios")
+                if assinaturas_invalidas_out is not None:
+                    assinaturas_invalidas_out.append(extrair_assinatura_estrutural_sonda(spec))
+                continue
+            err_ground = SintetizadorSondasOllama._erro_grounding_caminhos(spec, rotas_ancoradas)
+            if err_ground is not None:
+                n_invalidas += 1
+                erros.append(f"proposta[{idx_s}] invalida: {err_ground}")
                 if assinaturas_invalidas_out is not None:
                     assinaturas_invalidas_out.append(extrair_assinatura_estrutural_sonda(spec))
                 continue
@@ -4758,7 +5131,10 @@ class SintetizadorSondasOllama:
             if len(ids_unicos) >= 12:
                 break
 
-        prefixo = "Contexto Top-8:\n"
+        prefixo = (
+            "REGRA: Use EXCLUSIVAMENTE caminhos de rotas_ancoradas/alvos_prioritarios; "
+            "NUNCA invente rotas genericas.\nContexto Top-8:\n"
+        )
         n_hip = max(1, min(3, int(max_sondas or 2)))
         if modo_divergente and n_hip >= 2:
             sufixo = (
@@ -4795,7 +5171,9 @@ class SintetizadorSondasOllama:
         def _dump_ctx(d: Mapping[str, Any]) -> str:
             return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
 
+        rotas_anc_u = list(_extrair_rotas_ancoradas_contexto(contexto_alvo, alvos_top)[:top_k])
         resumo_ctx: Dict[str, Any] = {
+            "rotas_ancoradas": rotas_anc_u,
             "alvos_prioritarios": alvos_formatados[:top_k],
         }
         if rotas_spa_unicas:
@@ -4806,6 +5184,9 @@ class SintetizadorSondasOllama:
             resumo_ctx["ja_falhou"] = list(ja_falhou_norm)
 
         corpo_json = _dump_ctx(resumo_ctx)
+        if len(corpo_json) > max_json and "rotas_ancoradas" in resumo_ctx:
+            resumo_ctx.pop("rotas_ancoradas", None)
+            corpo_json = _dump_ctx(resumo_ctx)
         if len(corpo_json) > max_json and "rotas_spa" in resumo_ctx:
             resumo_ctx.pop("rotas_spa", None)
             corpo_json = _dump_ctx(resumo_ctx)
@@ -4892,6 +5273,7 @@ class SintetizadorSondasOllama:
         deduplicar_assinatura_estrutural: Optional[bool] = None,
         nythral_ml: Optional[Any] = None,
         exemplos_aprovados: Optional[Sequence[Any]] = None,
+        exigir_grounding_rotas: bool = True,
     ) -> Tuple[Tuple[EspecificacaoSondaDeclarativa, ...], int, Tuple[str, ...]]:
         """
         Consulta o modelo leve do Ollama local com seleção Top-K (< 2.500 chars), Few-Shot dinâmico
@@ -4934,6 +5316,38 @@ class SintetizadorSondasOllama:
         )
 
         alvos_top = selecionar_alvos_prioritarios_sintese(contexto_alvo, k=8)
+        rotas_ancoradas = _extrair_rotas_ancoradas_contexto(contexto_alvo, alvos_top)
+
+        # Abstinência determinística (Zero Hallucination on Empty Grounding):
+        # sem nenhuma rota real observada no alvo, não invoca o SLM 3B.
+        if exigir_grounding_rotas and not rotas_ancoradas:
+            self.ultimo_prompt_chars = 0
+            self.ultimo_trace_sintese = {
+                "modelo_escolhido": str(self.modelo or ""),
+                "origem_modelo": str(self.origem_modelo or ""),
+                "timeout_efetivo_s": round(float(timeout_eff), 2),
+                "origem_timeout": str(origem_timeout),
+                "modo_divergente": bool(div_ativo),
+                "temperatura_usada": float(temp_inicial),
+                "num_predict_usado": int(num_predict_eff),
+                "ja_falhou_entrada": list(ja_falhou_in),
+                "duplicatas_estruturais_removidas": 0,
+                "top_k_alvos": [],
+                "rotas_ancoradas": [],
+                "motivo_abstinencia": "sem_rotas_observadas",
+                "prompt_chars": 0,
+                "proposta_raw_redigida": "",
+                "erros_schema": [],
+                "retry_usado": False,
+                "tentativas_autocorrecao": 0,
+                "sondas_validas_ids": [],
+                "esquemas_invalidos": 0,
+                "erros_esquema_propagados_nythral": 0,
+                "indisponivel": False,
+                "latencia_ms": round((time.perf_counter() - t0_sint) * 1000.0, 2),
+            }
+            return (), 0, ()
+
         prompt_u = self.construir_prompt_usuario(
             contexto_alvo,
             ids_existentes=ids_existentes,
@@ -4943,6 +5357,10 @@ class SintetizadorSondasOllama:
             max_sondas=max_sondas_eff,
             exemplos_aprovados=exemplos_aprovados,
             nythral_ml=ny_eff,
+        )
+        schema_dinamico = self._construir_schema_sintese_dinamico(
+            rotas_ancoradas,
+            permitir_multistep=True,
         )
         if self.llm_adapter is not None:
             mod_adp = str(getattr(self.llm_adapter, "modelo", "") or "").strip()
@@ -5026,6 +5444,7 @@ class SintetizadorSondasOllama:
             timeout_s=timeout_eff,
             temperature=temp_inicial,
             num_predict=num_predict_eff,
+            schema_override=schema_dinamico,
         )
         if obj_resp is None:
             self.ultimo_erro_indisponibilidade = True
@@ -5051,6 +5470,7 @@ class SintetizadorSondasOllama:
             max_sondas=max_sondas_eff,
             deduplicar_estrutural=dedup_est,
             assinaturas_invalidas_out=sigs_inv_1,
+            rotas_ancoradas=rotas_ancoradas if exigir_grounding_rotas else (),
         )
 
         # 1 tentativa de autocorreção devolvendo os erros exatos de esquema ao modelo leve (temperature=0.1)
@@ -5060,8 +5480,13 @@ class SintetizadorSondasOllama:
             self.ultimas_tentativas_autocorrecao = 1
             prev_json = json.dumps(obj_resp, ensure_ascii=False, separators=(",", ":"))[:1000]
             msg_correcao = (
-                "Erros de esquema na resposta anterior:\n- "
+                "Erros de esquema/grounding na resposta anterior:\n- "
                 + "\n- ".join(erros[:5])
+                + (
+                    f"\nUse EXCLUSIVAMENTE caminhos de rotas_ancoradas: {list(rotas_ancoradas[:8])}"
+                    if rotas_ancoradas
+                    else ""
+                )
                 + '\nRetorne apenas JSON compacto em 1 linha corrigido no envelope {"sondas":[...]}.'
             )
             msgs_retry = [
@@ -5074,6 +5499,7 @@ class SintetizadorSondasOllama:
                 timeout_s=timeout_eff,
                 temperature=0.1,
                 num_predict=num_predict_eff,
+                schema_override=schema_dinamico,
             )
             if obj_retry is not None:
                 obj_retry_cap = obj_retry
@@ -5085,6 +5511,7 @@ class SintetizadorSondasOllama:
                     max_sondas=max_sondas_eff,
                     deduplicar_estrutural=dedup_est,
                     assinaturas_invalidas_out=sigs_inv_r,
+                    rotas_ancoradas=rotas_ancoradas if exigir_grounding_rotas else (),
                 )
                 dups_est += dups_est_r
                 if validas_r:
@@ -5275,6 +5702,7 @@ class ValidadorControlado:
         porta_int_alvo = int(porta)
 
         reqs = 0
+        respostas_http_ok = 0
         c429 = 0
         c403 = 0
         waf = False
@@ -5287,6 +5715,7 @@ class ValidadorControlado:
         sondas_salvas: List[str] = []
         pausa = max(0.0, min(1.0, float(delay_s or 0.0)))
         bloqueado_meio_fluxo = False
+        incompativel_http = False
 
         def _acumular(s: Dict[str, Any]) -> None:
             nonlocal c429, c403, waf, armadilha
@@ -5316,6 +5745,8 @@ class ValidadorControlado:
                 alvo, porta_int_alvo, rota_status, usar_tls=usar_tls, timeout_s=to_st
             )
             reqs += 1
+            if 100 <= int(st_s) <= 599:
+                respostas_http_ok += 1
             _acumular(_analisar_sinais_resposta(st_s, hdr_s, body_s))
             if err_s:
                 erros.append(err_s)
@@ -5347,6 +5778,8 @@ class ValidadorControlado:
                     alvo, porta_int_alvo, rota_config_js, usar_tls=usar_tls, timeout_s=to_js
                 )
                 reqs += 1
+                if 100 <= int(st_j) <= 599:
+                    respostas_http_ok += 1
                 _acumular(_analisar_sinais_resposta(st_j, hdr_j, body_j))
                 if err_j:
                     erros.append(err_j)
@@ -5386,6 +5819,8 @@ class ValidadorControlado:
                     alvo, porta_int_alvo, rota_diag, headers=hdrs_env, usar_tls=usar_tls, timeout_s=to_dg
                 )
                 reqs += 1
+                if 100 <= int(st_d) <= 599:
+                    respostas_http_ok += 1
                 _acumular(_analisar_sinais_resposta(st_d, hdr_d, body_d))
                 if err_d:
                     erros.append(err_d)
@@ -5462,6 +5897,7 @@ class ValidadorControlado:
                 trace_execucoes=trace_probes,
             )
             reqs += res_cat.requisicoes_realizadas
+            respostas_http_ok += int(getattr(res_cat, "respostas_http_validas", 0) or 0)
             c429 += res_cat.http_429
             c403 += res_cat.http_403
             waf = waf or res_cat.waf_detectado
@@ -5472,6 +5908,10 @@ class ValidadorControlado:
                     sondas_ok.append(sid)
             provas.extend(res_cat.provas)
             erros.extend(res_cat.erros)
+            incompativel_http = bool(
+                getattr(res_cat, "incompativel_http", False)
+                or (reqs > 0 and respostas_http_ok == 0 and not provas and bool(erros))
+            )
 
             # 3) Síntese divergente via Ollama local + Gate Conselho (Nythral + Murphy) + execução imediata
             ja_falhou_base: List[str] = list(memoria_negativa or ())
@@ -5507,7 +5947,31 @@ class ValidadorControlado:
                 "latencia_ms": 0.0,
                 "indisponivel": False,
             }
-            if sintetizador_llm is not None and isinstance(contexto_dossie, Mapping):
+            if sintetizador_llm is not None and isinstance(contexto_dossie, Mapping) and not incompativel_http:
+                # Enriquece contexto de síntese com rotas realmente observadas no catálogo (`trace_probes`)
+                ctx_sintese: Dict[str, Any] = dict(contexto_dossie)
+                rotas_obs_cat: List[str] = list(ctx_sintese.get("rotas_descobertas") or ())
+                rotas_spec_obs: List[str] = list(ctx_sintese.get("rotas_especificacao") or ())
+                for tr_p in trace_probes:
+                    if not isinstance(tr_p, Mapping):
+                        continue
+                    for rs_item in (tr_p.get("rotas_especificacao") or ()):
+                        if isinstance(rs_item, str) and rs_item not in rotas_spec_obs:
+                            rotas_spec_obs.append(rs_item)
+                    st_tp = int(tr_p.get("status_http", 0) or 0)
+                    p_tp = str(tr_p.get("path") or "").strip()
+                    if (
+                        st_tp in (200, 201, 204, 301, 302, 401, 403, 405)
+                        and p_tp.startswith("/")
+                        and p_tp != "/"
+                        and p_tp not in rotas_obs_cat
+                    ):
+                        rotas_obs_cat.append(p_tp)
+                if rotas_obs_cat:
+                    ctx_sintese["rotas_descobertas"] = rotas_obs_cat[:24]
+                if rotas_spec_obs:
+                    ctx_sintese["rotas_especificacao"] = rotas_spec_obs[:16]
+
                 sint_obj = (
                     sintetizador_llm
                     if isinstance(sintetizador_llm, SintetizadorSondasOllama)
@@ -5518,7 +5982,7 @@ class ValidadorControlado:
                     )
                 )
                 specs_prop, n_inv, errs_sint = sint_obj.propor_sondas(
-                    contexto_dossie,
+                    ctx_sintese,
                     ids_existentes=[s.id for s in specs_cat],
                     assinaturas_existentes=[calcular_assinatura_canonica_sonda(s) for s in specs_cat],
                     memoria_negativa=ja_falhou_in,
@@ -5638,6 +6102,7 @@ class ValidadorControlado:
                     if n_reqs_s > 0:
                         sondas_exec += 1
                     reqs += n_reqs_s
+                    respostas_http_ok += int(sin_s.get("respostas_http_validas", 0) or 0)
                     _acumular(sin_s)
                     erros.extend(errs_sp)
                     if pvs_s:
@@ -5670,25 +6135,38 @@ class ValidadorControlado:
                                 prova_confirmada=confirmada_cand,
                                 status_http=pvs_s[0].status_http if pvs_s else ultimo_st_s,
                             )
-                    if negada_politica_s and murphy_ml is not None and hasattr(murphy_ml, "registrar_observacao_real"):
-                        try:
-                            from Core.ml_murphy_opsec import construir_contexto_opsec as _c_op_pol
+                    if negada_politica_s and murphy_ml is not None:
+                        fn_reg_m = getattr(murphy_ml, "registrar_observacao_campo", None) or getattr(
+                            murphy_ml, "registrar_observacao_real", None
+                        )
+                        if callable(fn_reg_m):
+                            try:
+                                from Core.ml_murphy_opsec import construir_contexto_opsec as _c_op_pol
 
-                            ctx_pol_m = _c_op_pol(
-                                ferramenta="validador_ofensivo",
-                                args=("--sonda", sp_sint.id),
-                                alvo=alvo,
-                                tatica_id="validacao_ofensiva_controlada",
-                                tem_tls_ou_web=True,
-                                postura_missao=postura_missao,
-                            )
-                            murphy_ml.registrar_observacao_real(
-                                alvo=alvo,
-                                ctx_opsec=ctx_pol_m,
-                                armadilha_detectada=True,
-                            )
-                        except (ImportError, ValueError, RuntimeError, AttributeError) as exc_mp_pol:
-                            logger.debug("[VALIDACAO] Feedback Murphy de negação ignorado: %s", exc_mp_pol)
+                                ctx_pol_m = _c_op_pol(
+                                    ferramenta="validador_ofensivo",
+                                    args=("--sonda", sp_sint.id),
+                                    alvo=alvo,
+                                    tatica_id="validacao_ofensiva_controlada",
+                                    tem_tls_ou_web=True,
+                                    postura_missao=postura_missao,
+                                )
+                                if getattr(murphy_ml, "registrar_observacao_campo", None) is fn_reg_m:
+                                    fn_reg_m(
+                                        alvo=alvo,
+                                        ctx_opsec=ctx_pol_m,
+                                        perfil_opsec=str(perf_murphy or "NORMAL"),
+                                        armadilha_detectada=True,
+                                        paranoia_campo=float(paranoia_atual),
+                                    )
+                                else:
+                                    fn_reg_m(
+                                        alvo=alvo,
+                                        ctx_opsec=ctx_pol_m,
+                                        armadilha_detectada=True,
+                                    )
+                            except (ImportError, ValueError, RuntimeError, AttributeError, TypeError) as exc_mp_pol:
+                                logger.debug("[VALIDACAO] Feedback Murphy de negação ignorado: %s", exc_mp_pol)
 
                     conselho_trace.append(
                         {
@@ -5743,6 +6221,11 @@ class ValidadorControlado:
             sintetizador_indisponivel=sint_indisp if rodar_decl else False,
             modelo_sintetizador=modelo_sint_usado if rodar_decl else "",
             trace_sintetizador=trace_sint_final,
+            respostas_http_validas=int(respostas_http_ok),
+            incompativel_http=bool(
+                incompativel_http
+                or (reqs > 0 and respostas_http_ok == 0 and not provas and bool(erros))
+            ),
         )
 
 

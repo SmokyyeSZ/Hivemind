@@ -1168,8 +1168,18 @@ class EnvelopeMandatoMissao:
         cls,
         tarefas: Sequence[TarefaSporePlanejada],
         orcamento_global: OrcamentoGlobalMissao,
+        *,
+        incluir_castas_recon_complementares: bool = True,
     ) -> "EnvelopeMandatoMissao":
-        """Deriva Envelope canônico determinístico a partir das tarefas iniciais e orçamento global."""
+        """
+        Deriva Envelope canônico determinístico a partir das tarefas iniciais e orçamento global.
+
+        Quando `incluir_castas_recon_complementares=True` e o plano derivado contiver tarefa
+        de serviço de rede (`SPORE_WEB_SUPERFICIE`, `SPORE_WEB_VALIDACAO` ou `SPORE_CLI_RECON`),
+        inclui a tríade segura de serviço `(SPORE_WEB_SUPERFICIE, SPORE_WEB_VALIDACAO, SPORE_CLI_RECON)`
+        para o mesmo alvo e porta já autorizados, preservando `nivel_privilegio_max=PADRAO`
+        e sem nunca adicionar `SPORE_HOST_LPE` automaticamente.
+        """
         ativas = [t for t in tarefas if t.habilitada] or list(tarefas)
         alvos: List[str] = []
         portas: List[int] = []
@@ -1190,6 +1200,16 @@ class EnvelopeMandatoMissao:
             priv_t = inferir_nivel_privilegio_tarefa(t.casta_spore, t.parametros)
             if ordem_nivel_privilegio(priv_t) > ordem_nivel_privilegio(priv_max):
                 priv_max = priv_t
+
+        castas_servico_rede = (
+            CastaSporeMissao.SPORE_WEB_SUPERFICIE,
+            CastaSporeMissao.SPORE_WEB_VALIDACAO,
+            CastaSporeMissao.SPORE_CLI_RECON,
+        )
+        if incluir_castas_recon_complementares and any(c in castas_servico_rede for c in castas):
+            for c_comp in castas_servico_rede:
+                if c_comp not in castas:
+                    castas.append(c_comp)
 
         ciclos_default = min(MAX_CICLOS_OODA_LIMITE, max(int(orcamento_global.max_ondas), MAX_CICLOS_OODA_PADRAO))
         return cls(
@@ -1577,7 +1597,9 @@ _SYSTEM_PROMPT_ESTRATEGIA_MISSAO: str = (
     "   - SPORE_CLI_RECON (ferramenta_ou_modo=<binario seguro, nunca sh/bash/cmd>)\n"
     "3. Nunca use strings livres de shell em 'parametros'. Use apenas parametros estruturados.\n"
     "4. Nunca copie hosts, portas ou ferramentas ficticias; use APENAS alvos e portas observados.\n"
-    "5. Responda SOMENTE um unico objeto JSON valido no esquema exato:\n"
+    "5. Quando o servico/protocolo de uma porta exposta ainda nao tiver sido confirmado, inicie por reconhecimento "
+    "(SPORE_CLI_RECON ou SPORE_WEB_SUPERFICIE) antes de validacao direta (SPORE_WEB_VALIDACAO).\n"
+    "6. Responda SOMENTE um unico objeto JSON valido no esquema exato:\n"
     '{"postura":"RED|BLUE","racional_estrategico":"...",'
     '"orcamento_global":{"max_spores":3,"max_ondas":4,"timeout_total_s":600,"max_tarefas":12},'
     '"objetivos":[{"objetivo_id":"OBJ1","descricao":"...","prioridade":1,"criterio_sucesso":"..."}],'
