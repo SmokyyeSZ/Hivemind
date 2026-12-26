@@ -191,6 +191,8 @@ class RecomendacaoFerramentaNythral:
     usos: int
     penalidade_flags: float
     motivo: str
+    incerteza_ucb_norm: float = 0.0
+    wilson_largura: float = 1.0
 
 
 def normalizar_assinatura_estrutural_sonda(assinatura: Any) -> Tuple[str, Dict[str, Any]]:
@@ -1344,6 +1346,9 @@ class MotorMLFerramentasNythral:
                 media = _dot(theta, x)
                 a_inv_x = _matvec(rec.A_inv, x)
                 incerteza = math.sqrt(max(0.0, _dot(x, a_inv_x)))
+                norma_x = math.sqrt(max(1.0, _dot(x, x)))
+                incerteza_norm = min(1.0, max(0.0, incerteza / norma_x))
+                wilson_larg = max(0.0, min(1.0, float(rec.wilson_upper_bound) - float(rec.wilson_lower_bound)))
                 pen = self._calcular_penalidade_flags(ferr_low, rec.args_template, ctx)
                 to_cap = min(rec.timeout_sugerido_s, _teto_timeout_receita(rec.origem, rec.args_template))
                 to_res = self._ajustar_timeout_por_politica(to_cap, ctx)
@@ -1374,6 +1379,8 @@ class MotorMLFerramentasNythral:
                     usos=rec.usos,
                     penalidade_flags=round(pen, 4),
                     motivo=f"LinUCB(mu={media_eff:+.2f},ucb={self.alpha * incerteza_eff:.2f},pen={pen:.2f})",
+                    incerteza_ucb_norm=round(incerteza_norm, 4),
+                    wilson_largura=round(wilson_larg, 4),
                 )
                 avaliadas.append((cand, rec, pen, pen_to_auto))
                 if melhor is None or cand.score_ucb > melhor.score_ucb:

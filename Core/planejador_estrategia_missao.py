@@ -1853,6 +1853,7 @@ def construir_json_schema_ciclo_ooda(
     envelope_mandato: EnvelopeMandatoMissao,
     *,
     max_propostas: int = 3,
+    habilitar_sintetizador_verificacao: bool = False,
 ) -> Dict[str, Any]:
     """
     Constrói JSON Schema dinâmico para Constrained Decoding (`format` em Ollama `/api/chat`):
@@ -1902,6 +1903,10 @@ def construir_json_schema_ciclo_ooda(
         )
     else:
         ferr_schema_env = {"type": "string", "minLength": 1}
+        if habilitar_sintetizador_verificacao:
+            ferr_schema_env["description"] = (
+                "Ferramenta CLI autorizada ou capacidade plugavel 'sintetizador_verificacao' sob politica HITL."
+            )
 
     orc_schema: Dict[str, Any] = {
         "type": "object",

@@ -1650,6 +1650,11 @@ def executar_missao(
     ssh_configs_por_alvo: Optional[Mapping[str, Any]] = None,
     habilitar_ooda_llm: bool = True,
     habilitar_sintetizador: bool = True,
+    habilitar_execucao_sintese_controlada: bool = False,
+    politica_sintese_execucao: Optional[Any] = None,
+    sessoes_sintese_por_alvo: Optional[Mapping[str, Any]] = None,
+    diretorio_cofre: Optional[str | Path] = None,
+    diretorio_staging_sintese: Optional[str] = None,
     publicar_sse: Optional[Callable[[str, Mapping[str, Any]], None]] = None,
     callback_progresso: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -1666,6 +1671,8 @@ def executar_missao(
         raise ValueError(
             f"motor_ooda inválido: {motor_ooda!r} (esperado 'mothermind' ou 'legado_planejador')."
         )
+    if isinstance(habilitar_execucao_sintese_controlada, bool) is False:
+        raise TypeError("habilitar_execucao_sintese_controlada deve ser booleano.")
     gw = GerenciadorSQLiteWAL(db_path)
     mother_mind: Optional[MotherMindSoberana] = None
     ollama_compartilhado: Optional[OllamaAdapter] = None
@@ -1825,6 +1832,7 @@ def executar_missao(
                 f"ooda_llm={'ON' if habilitar_ooda_llm else 'OFF'}, ssh_alvos={len(ssh_map_eff)})..."
             )
 
+        dir_cofre_eff = _resolver_diretorio_cofre_para_missao(db_path, diretorio_cofre)
         despachante = DespachanteSporesMissao(
             policy_engine=pe,
             colonia=colonia,
@@ -1846,6 +1854,12 @@ def executar_missao(
             diretorio_sondas_host=diretorio_sondas_host,
             motor_ooda=motor_ooda_norm,
             habilitar_ooda_llm=bool(habilitar_ooda_llm),
+            llm_gateway_sintese=ollama_compartilhado,
+            diretorio_cofre=dir_cofre_eff,
+            politica_sintese_execucao=politica_sintese_execucao,
+            habilitar_execucao_sintese_controlada=habilitar_execucao_sintese_controlada,
+            sessoes_sintese_por_alvo=sessoes_sintese_por_alvo,
+            diretorio_staging_sintese=diretorio_staging_sintese,
         )
         despacho: ResultadoDespachoMissao = despachante.despachar(
             fsm,

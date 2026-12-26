@@ -52,13 +52,18 @@ try:
         analisar_superficie_web_alvo,
         normalizar_alvo_web,
     )
+    from Core.cofre_artefatos import CofreArtefatosMissao
     from Core.colonia_viva import DominioOperacional, OrquestradorColoniaViva, TarefaColonia
     from Core.conselho_tenentes import ErroConselhoLLMIndisponivel
     from Core.coordenador_triade_ml import (
         ContextoFerramentaML,
         EstadoSituacionalAlvo,
     )
-    from Core.deadline_context import DeadlineContext
+    from Core.deadline_context import (
+        DeadlineContext,
+        ErroDeadlineExpirado,
+        ErroOperacaoCancelada,
+    )
     from Core.executor_unificado_spore import (
         ContextoExecucaoCampo,
         ExecutorUnificadoSpore,
@@ -91,11 +96,33 @@ try:
         avaliar_coerencia_proposta_ooda,
         extrair_alvo_porta_esquema,
         inferir_nivel_privilegio_tarefa,
+        normalizar_alvo_envelope,
         resolver_timeout_planejador_s,
     )
     from Core.policy_engine import (
         MOTIVO_ERRO_AVALIACAO_POLITICA,
         avaliar_politica_fail_closed,
+    )
+    from Core.politica_sintese_adapter import (
+        HardDenyPolicyError,
+        HitlApprovalDeniedError,
+    )
+    from Core.session_transport import (
+        EstadoSessaoHost,
+        SessaoPTYLocal,
+        SessaoSSHPersistente,
+    )
+    from Core.sintetizador_payloads import (
+        ArtefatoSintetizado,
+        ExecutionDenied,
+        GatewayError,
+        ModoExecucao,
+        ResultadoExecucaoSintese,
+        ScopeViolation,
+        SinteseError,
+        SinteseValidationError,
+        SintetizadorVerificacaoOODA,
+        SolicitacaoSintese,
     )
     from Core.terminal_harness import (
         CausaErroTerminal,
@@ -123,13 +150,18 @@ except ImportError:
         analisar_superficie_web_alvo,
         normalizar_alvo_web,
     )
+    from cofre_artefatos import CofreArtefatosMissao  # type: ignore
     from colonia_viva import DominioOperacional, OrquestradorColoniaViva, TarefaColonia  # type: ignore
     from conselho_tenentes import ErroConselhoLLMIndisponivel  # type: ignore
     from coordenador_triade_ml import (  # type: ignore
         ContextoFerramentaML,
         EstadoSituacionalAlvo,
     )
-    from deadline_context import DeadlineContext  # type: ignore
+    from deadline_context import (  # type: ignore
+        DeadlineContext,
+        ErroDeadlineExpirado,
+        ErroOperacaoCancelada,
+    )
     from executor_unificado_spore import (  # type: ignore
         ContextoExecucaoCampo,
         ExecutorUnificadoSpore,
@@ -162,11 +194,33 @@ except ImportError:
         avaliar_coerencia_proposta_ooda,
         extrair_alvo_porta_esquema,
         inferir_nivel_privilegio_tarefa,
+        normalizar_alvo_envelope,
         resolver_timeout_planejador_s,
     )
     from policy_engine import (  # type: ignore
         MOTIVO_ERRO_AVALIACAO_POLITICA,
         avaliar_politica_fail_closed,
+    )
+    from politica_sintese_adapter import (  # type: ignore
+        HardDenyPolicyError,
+        HitlApprovalDeniedError,
+    )
+    from session_transport import (  # type: ignore
+        EstadoSessaoHost,
+        SessaoPTYLocal,
+        SessaoSSHPersistente,
+    )
+    from sintetizador_payloads import (  # type: ignore
+        ArtefatoSintetizado,
+        ExecutionDenied,
+        GatewayError,
+        ModoExecucao,
+        ResultadoExecucaoSintese,
+        ScopeViolation,
+        SinteseError,
+        SinteseValidationError,
+        SintetizadorVerificacaoOODA,
+        SolicitacaoSintese,
     )
     from terminal_harness import (  # type: ignore
         CausaErroTerminal,
@@ -770,6 +824,7 @@ class ResultadoTarefaSpore:
     duracao_ms: float = 0.0
     provas_confirmadas: Tuple[ProvaMissaoConsolidada, ...] = ()
     rotas_descobertas: Tuple[str, ...] = ()
+    amostras_rotas_web: Tuple[Dict[str, Any], ...] = ()
     endpoints_js_descobertos: Tuple[str, ...] = ()
     formularios_descobertos: Tuple[Dict[str, Any], ...] = ()
     resumo_redigido: str = ""
@@ -814,6 +869,7 @@ class ResultadoTarefaSpore:
             "duracao_ms": round(float(self.duracao_ms), 2),
             "provas_confirmadas": [p.to_dict() for p in self.provas_confirmadas],
             "rotas_descobertas": list(self.rotas_descobertas),
+            "amostras_rotas_web": [dict(a) for a in self.amostras_rotas_web],
             "endpoints_js_descobertos": list(self.endpoints_js_descobertos),
             "formularios_descobertos": [dict(f) for f in self.formularios_descobertos],
             "resumo_redigido": self.resumo_redigido,
@@ -905,6 +961,7 @@ class QuadroEvidenciasMissao:
         self.missao_id = missao_id
         self._lock = threading.RLock()
         self._rotas_web_por_chave: Dict[str, List[str]] = {}
+        self._amostras_rotas_por_chave: Dict[str, List[Dict[str, Any]]] = {}
         self._endpoints_js_por_chave: Dict[str, List[str]] = {}
         self._formularios_por_chave: Dict[str, List[Dict[str, Any]]] = {}
         self._provas_por_chave: Dict[Tuple[str, str], ProvaMissaoConsolidada] = {}
@@ -1046,6 +1103,33 @@ class QuadroEvidenciasMissao:
                     if r_limpo and r_limpo not in dest_r and len(dest_r) < 128:
                         dest_r.append(r_limpo)
                         ganho_material = True
+            if res.amostras_rotas_web:
+                dest_am = self._amostras_rotas_por_chave.setdefault(chave, [])
+                vistos_am = {
+                    (str(x.get("caminho") or ""), int(x.get("status_http") or 0))
+                    for x in dest_am
+                }
+                for am in res.amostras_rotas_web:
+                    if not isinstance(am, Mapping):
+                        continue
+                    cam_a = redigir_evidencia_host_opsec(str(am.get("caminho") or ""), limite=180, colapsar_linhas=True)
+                    st_a = int(am.get("status_http") or 0)
+                    tr_a = redigir_evidencia_host_opsec(
+                        str(am.get("trecho_nao_confiavel") or ""), limite=320, colapsar_linhas=True
+                    )
+                    if not cam_a or not tr_a:
+                        continue
+                    if (cam_a, st_a) not in vistos_am and len(dest_am) < 16:
+                        vistos_am.add((cam_a, st_a))
+                        dest_am.append(
+                            {
+                                "caminho": cam_a,
+                                "status_http": st_a,
+                                "content_type": str(am.get("content_type") or "")[:60],
+                                "trecho_nao_confiavel": tr_a,
+                            }
+                        )
+                        ganho_material = True
             if res.endpoints_js_descobertos:
                 dest_e = self._endpoints_js_por_chave.setdefault(chave, [])
                 for ep in res.endpoints_js_descobertos:
@@ -1105,6 +1189,7 @@ class QuadroEvidenciasMissao:
                 and not res.provas_confirmadas
                 and not res.rotas_descobertas
                 and res.resumo_redigido.strip()
+                and not res.resumo_redigido.startswith("DRY_RUN")
                 and res.casta_spore in (CastaSporeMissao.SPORE_CLI_RECON.value, CastaSporeMissao.SPORE_HOST_LPE.value)
             ):
                 fp_c, tam_c = calcular_fingerprint_epistemico_sinal(
@@ -1179,6 +1264,7 @@ class QuadroEvidenciasMissao:
         chave = self._chave_alvo(alvo_recurso, porta)
         with self._lock:
             rotas = list(self._rotas_web_por_chave.get(chave, ()))
+            amostras_rotas = [dict(a) for a in self._amostras_rotas_por_chave.get(chave, ())]
             endpoints_js = list(self._endpoints_js_por_chave.get(chave, ()))
             formularios = [dict(f) for f in self._formularios_por_chave.get(chave, ())]
             resumos_up = {
@@ -1188,6 +1274,7 @@ class QuadroEvidenciasMissao:
             }
             return {
                 "rotas_descobertas": rotas,
+                "amostras_rotas_web": amostras_rotas,
                 "endpoints_js": endpoints_js,
                 "formularios": formularios,
                 "upstream_resumos": resumos_up,
@@ -1210,6 +1297,9 @@ class QuadroEvidenciasMissao:
             return {
                 "missao_id": self.missao_id,
                 "rotas_web_por_alvo": {k: list(v) for k, v in self._rotas_web_por_chave.items()},
+                "amostras_rotas_web_por_alvo": {
+                    k: [dict(a) for a in v] for k, v in self._amostras_rotas_por_chave.items()
+                },
                 "endpoints_js_por_alvo": {k: list(v) for k, v in self._endpoints_js_por_chave.items()},
                 "total_provas_confirmadas": len(self._provas_por_chave),
                 "total_bloqueios_politica": len(self._bloqueios),
@@ -1279,12 +1369,24 @@ class DespachanteSporesMissao:
         motor_evolutivo: Optional[MotorEvolutivoGenoma] = None,
         motor_ooda: str = "mothermind",
         habilitar_ooda_llm: bool = True,
+        llm_gateway_sintese: Optional[Any] = None,
+        cofre_artefatos: Optional[Any] = None,
+        diretorio_cofre: Optional[Path] = None,
+        politica_sintese_execucao: Optional[Any] = None,
+        habilitar_execucao_sintese_controlada: bool = False,
+        sessoes_sintese_por_alvo: Optional[Mapping[str, Any]] = None,
+        diretorio_staging_sintese: Optional[str] = None,
+        max_tentativas_reparo_sintese: int = 1,
     ) -> None:
         motor_ooda_norm = str(motor_ooda or "mothermind").strip().lower()
         if motor_ooda_norm not in ("mothermind", "legado_planejador"):
             raise ValueError(
                 f"motor_ooda inválido: {motor_ooda!r} (esperado 'mothermind' ou 'legado_planejador')."
             )
+        if isinstance(habilitar_execucao_sintese_controlada, bool) is False:
+            raise TypeError("habilitar_execucao_sintese_controlada deve ser booleano.")
+        if isinstance(max_tentativas_reparo_sintese, bool) or not isinstance(max_tentativas_reparo_sintese, int) or max_tentativas_reparo_sintese < 0:
+            raise ValueError("max_tentativas_reparo_sintese deve ser inteiro >= 0.")
         self.motor_ooda: str = motor_ooda_norm
         self.habilitar_ooda_llm: bool = bool(habilitar_ooda_llm)
         self.policy_engine = policy_engine
@@ -1357,6 +1459,15 @@ class DespachanteSporesMissao:
         self.ssh_configs_por_alvo = dict(ssh_configs_por_alvo or {})
         self.diretorio_sondas_web = diretorio_sondas_web
         self.diretorio_sondas_host = diretorio_sondas_host
+        self.llm_gateway_sintese = llm_gateway_sintese
+        self._cofre_artefatos = cofre_artefatos
+        self.diretorio_cofre = Path(diretorio_cofre) if diretorio_cofre is not None else None
+        self.politica_sintese_execucao = politica_sintese_execucao
+        self.habilitar_execucao_sintese_controlada: bool = habilitar_execucao_sintese_controlada
+        self.sessoes_sintese_por_alvo: Dict[str, Any] = dict(sessoes_sintese_por_alvo or {})
+        self.diretorio_staging_sintese: Optional[str] = diretorio_staging_sintese
+        self.max_tentativas_reparo_sintese: int = max_tentativas_reparo_sintese
+        self._missao_id_atual: str = ""
 
         # Registro plugável de capacidades (Onda 3 — desmonta a esteira fixa de 4 castas)
         self.registro_executores = RegistroExecutoresSpore()
@@ -1374,6 +1485,11 @@ class DespachanteSporesMissao:
             "host_declarativo",
             self._plugin_host_lpe,
             aliases=("host_probe_runner", "motor_host_declarativo"),
+        )
+        self.registro_executores.registrar(
+            "sintetizador_verificacao",
+            self._plugin_sintetizador_verificacao,
+            aliases=("sintetizador_ooda", "verificacao_sintetizada"),
         )
         self.executor_unificado = ExecutorUnificadoSpore(
             registro=self.registro_executores,
@@ -1413,6 +1529,16 @@ class DespachanteSporesMissao:
             ctx.stop_event,
             envelope_mandato=ctx.envelope_mandato,
             prazo_global=ctx.prazo_global,
+        )
+
+    def _plugin_sintetizador_verificacao(self, ctx: ContextoExecucaoCampo) -> ResultadoTarefaSpore:
+        return self.executar_verificacao_sintetizada(
+            ctx.tarefa,
+            envelope_mandato=ctx.envelope_mandato,
+            contexto_up=ctx.contexto_up,
+            stop_event=ctx.stop_event,
+            prazo_global=ctx.prazo_global,
+            missao_id=self._missao_id_atual or "MISSAO-OODA",
         )
 
     @staticmethod
@@ -1786,7 +1912,17 @@ class DespachanteSporesMissao:
         if self.nythral_ml is None:
             return out
         try:
+            ferr_pol_ny = tarefa.ferramenta_policy_efetiva()
             if (
+                ferr_pol_ny in ("sintetizador_verificacao", "sintetizador_ooda", "verificacao_sintetizada")
+                and hasattr(self.nythral_ml, "pontuar_candidata_sonda")
+            ):
+                sig_s = ("HOST", False, False, False, "sintese_argv", "verificacao_ooda", False)
+                pont_s = self.nythral_ml.pontuar_candidata_sonda(sig_s, prob_det_murphy=prob_det_murphy)
+                if isinstance(pont_s, Mapping):
+                    out["nythral_score"] = round(float(pont_s.get("score_cand", 0.5) or 0.5), 4)
+                    out["nythral_b_nov"] = round(float(pont_s.get("b_nov", 0.0) or 0.0), 4)
+            elif (
                 tarefa.casta_spore == CastaSporeMissao.SPORE_WEB_VALIDACAO
                 and hasattr(self.nythral_ml, "pontuar_candidata_sonda")
             ):
@@ -1913,6 +2049,21 @@ class DespachanteSporesMissao:
             for r in resumo.rotas_descobertas
             if int(getattr(r, "status_http", 0) or 0) not in (404, 410)
         )
+        amostras_rotas = tuple(
+            {
+                "caminho": redigir_evidencia_host_opsec(str(r.caminho), limite=180, colapsar_linhas=True),
+                "status_http": int(getattr(r, "status_http", 0) or 0),
+                "content_type": str(getattr(r, "content_type", "") or "").split(";", 1)[0].strip().lower()[:60],
+                "trecho_nao_confiavel": redigir_evidencia_host_opsec(
+                    str(getattr(r, "trecho_corpo_sanitizado", "") or ""),
+                    limite=320,
+                    colapsar_linhas=True,
+                ),
+            }
+            for r in resumo.rotas_descobertas[:16]
+            if int(getattr(r, "status_http", 0) or 0) not in (404, 410)
+            and str(getattr(r, "trecho_corpo_sanitizado", "") or "").strip()
+        )
         endpoints_js = tuple(
             redigir_evidencia_host_opsec(str(ep), limite=180, colapsar_linhas=True)
             for ep in resumo.endpoints_api_ou_docs
@@ -1992,6 +2143,7 @@ class DespachanteSporesMissao:
             returncode=0,
             duracao_ms=dur_ms,
             rotas_descobertas=rotas_ok,
+            amostras_rotas_web=amostras_rotas,
             endpoints_js_descobertos=endpoints_js,
             formularios_descobertos=forms,
             resumo_redigido=redigir_evidencia_host_opsec(resumo_txt, limite=300, colapsar_linhas=True),
@@ -2495,6 +2647,509 @@ class DespachanteSporesMissao:
             contexto_propagado_chaves=tuple(sorted(k for k, v in contexto_up.items() if v)),
         )
 
+    def _registrar_feedback_nythral_sintese(
+        self,
+        *,
+        linguagem: str,
+        eh_multistep: bool,
+        usa_codigo_fonte: bool,
+        eh_sessao_ssh: bool,
+        prova_confirmada: bool = False,
+        erro_esquema: bool = False,
+        negacao_politica: bool = False,
+    ) -> None:
+        """
+        Alimenta `ml_nythral_sondas_padroes` (ADR-037) com assinatura estrutural agnóstica de alvo
+        sem poluir `ml_nythral_receitas` nem `ml_nythral_flag_penalidades`.
+        """
+        if self.nythral_ml is None or not hasattr(self.nythral_ml, "registrar_resultado_sonda_padrao"):
+            return
+        sig = (
+            "HOST",
+            bool(eh_multistep),
+            False,
+            bool(usa_codigo_fonte),
+            f"sintese_{str(linguagem or 'desconhecida').strip().lower()}",
+            "verificacao_ooda",
+            bool(eh_sessao_ssh),
+        )
+        try:
+            self.nythral_ml.registrar_resultado_sonda_padrao(
+                sig,
+                prova_confirmada=bool(prova_confirmada),
+                erro_esquema=bool(erro_esquema),
+                negacao_politica=bool(negacao_politica),
+            )
+        except (ValueError, RuntimeError, AttributeError) as exc_ny:
+            logger.debug("[OODA-SINTESE-NYTHRAL] Feedback ignorado: %s", exc_ny)
+
+    def _obter_sessao_sintese_injetada(self, alvo_recurso: str) -> Optional[Any]:
+        if not self.sessoes_sintese_por_alvo:
+            return None
+        if alvo_recurso in self.sessoes_sintese_por_alvo:
+            return self.sessoes_sintese_por_alvo[alvo_recurso]
+        alvo_norm = normalizar_alvo_envelope(alvo_recurso)
+        for chave, sess in self.sessoes_sintese_por_alvo.items():
+            if normalizar_alvo_envelope(str(chave)) == alvo_norm:
+                return sess
+        return None
+
+    def executar_verificacao_sintetizada(
+        self,
+        tarefa: TarefaSporePlanejada,
+        *,
+        envelope_mandato: EnvelopeMandatoMissao,
+        contexto_up: Mapping[str, Any],
+        stop_event: threading.Event,
+        prazo_global: float,
+        missao_id: str = "MISSAO-OODA",
+    ) -> ResultadoTarefaSpore:
+        """
+        Executa uma hipótese via `SintetizadorVerificacaoOODA` sob dupla governança fail-closed:
+        - `ModoExecucao.DRY_RUN` é o padrão operacional;
+        - `ModoExecucao.CONTROLLED` exige `habilitar_execucao_sintese_controlada=True` E
+          `politica_sintese_execucao` explicitamente injetada.
+        """
+        t0 = time.monotonic()
+        ferr = tarefa.ferramenta_policy_efetiva() or "sintetizador_verificacao"
+        params = tarefa.parametros or {}
+
+        if self.habilitar_execucao_sintese_controlada and self.politica_sintese_execucao is None:
+            mot_sem_pol = "CONTROLLED exige PoliticaExecucaoPort injetada; nenhuma política foi fornecida."
+            return ResultadoTarefaSpore(
+                tarefa_id=tarefa.tarefa_id,
+                onda=tarefa.onda,
+                casta_spore=tarefa.casta_spore.value,
+                ferramenta=ferr,
+                alvo_recurso=tarefa.alvo_recurso,
+                porta=tarefa.porta,
+                status_execucao=STATUS_TAREFA_BLOQUEADA_POLITICA,
+                sucesso=False,
+                permitido_politica=False,
+                motivo_politica=mot_sem_pol,
+                returncode=None,
+                duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                erro_redigido=redigir_evidencia_host_opsec(mot_sem_pol, limite=220, colapsar_linhas=True),
+                depende_de_recebido=tarefa.depende_de,
+            )
+
+        modo_eff = (
+            ModoExecucao.CONTROLLED
+            if (self.habilitar_execucao_sintese_controlada and self.politica_sintese_execucao is not None)
+            else ModoExecucao.DRY_RUN
+        )
+
+        llm_gw = (
+            self.llm_gateway_sintese
+            or self.llm_adapter_react_host
+            or (getattr(self.mother_mind, "ollama_adapter", None) if self.mother_mind is not None else None)
+        )
+        if llm_gw is None:
+            msg_gw = "LLMGateway indisponível para SintetizadorVerificacaoOODA."
+            return ResultadoTarefaSpore(
+                tarefa_id=tarefa.tarefa_id,
+                onda=tarefa.onda,
+                casta_spore=tarefa.casta_spore.value,
+                ferramenta=ferr,
+                alvo_recurso=tarefa.alvo_recurso,
+                porta=tarefa.porta,
+                status_execucao=STATUS_TAREFA_FALHA_EXECUCAO,
+                sucesso=False,
+                permitido_politica=True,
+                returncode=None,
+                duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                erro_redigido=msg_gw,
+                depende_de_recebido=tarefa.depende_de,
+            )
+
+        cofre_eff = (
+            self._cofre_artefatos
+            if self._cofre_artefatos is not None
+            else CofreArtefatosMissao(missao_id, diretorio_cofre=self.diretorio_cofre)
+        )
+        sintetizador = SintetizadorVerificacaoOODA(
+            llm_gateway=llm_gw,
+            cofre=cofre_eff,
+            envelope=envelope_mandato,
+            politica_execucao=self.politica_sintese_execucao,
+            diretorio_staging=self.diretorio_staging_sintese,
+            permitir_fallback_json=False,
+            max_tentativas_reparo=self.max_tentativas_reparo_sintese,
+        )
+
+        deadline_t = DeadlineContext.de_prazo_monotonic(
+            prazo_global,
+            cancel_event=stop_event,
+            origem=f"sintese_ooda:{tarefa.tarefa_id}",
+        )
+        restante_s = max(1.0, prazo_global - time.monotonic())
+        timeout_exec_s = max(1.0, min(float(tarefa.orcamento.timeout_s), restante_s))
+
+        partes_ctx: List[str] = []
+        ctx_param = str(params.get("contexto_observado") or "").strip()
+        if ctx_param:
+            partes_ctx.append(ctx_param)
+        for v_up in (contexto_up.get("upstream_resumos") or {}).values():
+            if isinstance(v_up, Mapping) and str(v_up.get("resumo") or "").strip():
+                partes_ctx.append(str(v_up.get("resumo")))
+        rotas_up = contexto_up.get("rotas_descobertas") or ()
+        if rotas_up:
+            partes_ctx.append("rotas=" + ",".join(str(r) for r in list(rotas_up)[:10]))
+        amostras_up = contexto_up.get("amostras_rotas_web") or ()
+        if amostras_up:
+            resumos_am = [
+                f"{a.get('caminho')}({a.get('status_http')}): {str(a.get('trecho_nao_confiavel') or '')[:160]}"
+                for a in list(amostras_up)[:6]
+                if isinstance(a, Mapping) and a.get("trecho_nao_confiavel")
+            ]
+            if resumos_am:
+                partes_ctx.append("amostras_http_nao_confiaveis=" + " ; ".join(resumos_am))
+        ctx_obs_red = redigir_evidencia_host_opsec(" | ".join(partes_ctx), limite=1200, colapsar_linhas=True)
+
+        objetivo_ver = str(params.get("objetivo_verificacao") or tarefa.hipotese or f"Verificar {tarefa.tarefa_id}").strip()
+        sol = SolicitacaoSintese(
+            missao_id=missao_id,
+            hipotese_id=f"H-{tarefa.tarefa_id}",
+            alvo=tarefa.alvo_recurso,
+            porta=tarefa.porta,
+            objetivo_verificacao=objetivo_ver,
+            contexto_observado=ctx_obs_red,
+            timeout_execucao_s=timeout_exec_s,
+        )
+
+        sessao_injetada = self._obter_sessao_sintese_injetada(tarefa.alvo_recurso)
+        ssh_cfg = self.ssh_configs_por_alvo.get(tarefa.alvo_recurso)
+        alvo_norm = normalizar_alvo_envelope(tarefa.alvo_recurso)
+        if ssh_cfg is None and alvo_norm:
+            ssh_cfg = self.ssh_configs_por_alvo.get(alvo_norm)
+
+        sessao_propria: Optional[Any] = None
+        sessao_eff: Any = sessao_injetada
+        eh_sessao_ssh = ssh_cfg is not None
+        estado_sessao: Any
+
+        try:
+            if sessao_eff is not None:
+                estado_sessao = sessao_eff.estado_atual()
+                eh_sessao_ssh = eh_sessao_ssh or (getattr(estado_sessao, "tipo_transporte", "") == "ssh_persistente")
+            elif modo_eff == ModoExecucao.DRY_RUN:
+                sessao_eff = SessaoPTYLocal(
+                    policy_engine=self.policy_engine,
+                    alvo=tarefa.alvo_recurso,
+                    porta=tarefa.porta,
+                )
+                estado_sessao = sessao_eff.estado_atual()
+            else:
+                if ssh_cfg is not None:
+                    sessao_propria = SessaoSSHPersistente(
+                        ssh_config=ssh_cfg,
+                        policy_engine=self.policy_engine,
+                    )
+                    sessao_propria.abrir(deadline=deadline_t)
+                    sessao_eff = sessao_propria
+                    estado_sessao = sessao_eff.estado_atual()
+                    eh_sessao_ssh = True
+                elif alvo_norm in ("127.0.0.1", "localhost", "::1", "local"):
+                    sessao_propria = SessaoPTYLocal(
+                        policy_engine=self.policy_engine,
+                        alvo=tarefa.alvo_recurso,
+                        porta=tarefa.porta,
+                    )
+                    sessao_propria.abrir(deadline=deadline_t)
+                    sessao_eff = sessao_propria
+                    estado_sessao = sessao_eff.estado_atual()
+                else:
+                    msg_conn = f"Alvo remoto '{tarefa.alvo_recurso}' sem SessionTransport ou credencial SSH para modo CONTROLLED."
+                    return ResultadoTarefaSpore(
+                        tarefa_id=tarefa.tarefa_id,
+                        onda=tarefa.onda,
+                        casta_spore=tarefa.casta_spore.value,
+                        ferramenta=ferr,
+                        alvo_recurso=tarefa.alvo_recurso,
+                        porta=tarefa.porta,
+                        status_execucao=STATUS_TAREFA_ERRO_CONEXAO,
+                        sucesso=False,
+                        permitido_politica=True,
+                        returncode=None,
+                        duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                        erro_redigido=redigir_evidencia_host_opsec(msg_conn, limite=220, colapsar_linhas=True),
+                        depende_de_recebido=tarefa.depende_de,
+                    )
+
+            try:
+                artefato = sintetizador.sintetizar(sol, estado_sessao, deadline=deadline_t)
+            except SinteseValidationError as exc_val:
+                self._registrar_feedback_nythral_sintese(
+                    linguagem="invalida",
+                    eh_multistep=False,
+                    usa_codigo_fonte=False,
+                    eh_sessao_ssh=eh_sessao_ssh,
+                    erro_esquema=True,
+                )
+                return ResultadoTarefaSpore(
+                    tarefa_id=tarefa.tarefa_id,
+                    onda=tarefa.onda,
+                    casta_spore=tarefa.casta_spore.value,
+                    ferramenta=ferr,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    porta=tarefa.porta,
+                    status_execucao=STATUS_TAREFA_FALHA_EXECUCAO,
+                    sucesso=False,
+                    permitido_politica=True,
+                    returncode=None,
+                    duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    erro_redigido=redigir_evidencia_host_opsec(str(exc_val), limite=220, colapsar_linhas=True),
+                    depende_de_recebido=tarefa.depende_de,
+                    memoria_negativa_tarefa=(f"SINTESE_ESQUEMA_INVALIDO@{alvo_norm or tarefa.alvo_recurso}",),
+                )
+            except ScopeViolation as exc_sc:
+                self._registrar_feedback_nythral_sintese(
+                    linguagem="escopo",
+                    eh_multistep=False,
+                    usa_codigo_fonte=False,
+                    eh_sessao_ssh=eh_sessao_ssh,
+                    negacao_politica=True,
+                )
+                return ResultadoTarefaSpore(
+                    tarefa_id=tarefa.tarefa_id,
+                    onda=tarefa.onda,
+                    casta_spore=tarefa.casta_spore.value,
+                    ferramenta=ferr,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    porta=tarefa.porta,
+                    status_execucao=STATUS_TAREFA_BLOQUEADA_POLITICA,
+                    sucesso=False,
+                    permitido_politica=False,
+                    motivo_politica=str(exc_sc),
+                    returncode=None,
+                    duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    erro_redigido=redigir_evidencia_host_opsec(str(exc_sc), limite=220, colapsar_linhas=True),
+                    depende_de_recebido=tarefa.depende_de,
+                )
+            except (ErroOperacaoCancelada, ErroDeadlineExpirado, TimeoutError) as exc_dl:
+                eh_ab = stop_event.is_set() or isinstance(exc_dl, ErroOperacaoCancelada)
+                return ResultadoTarefaSpore(
+                    tarefa_id=tarefa.tarefa_id,
+                    onda=tarefa.onda,
+                    casta_spore=tarefa.casta_spore.value,
+                    ferramenta=ferr,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    porta=tarefa.porta,
+                    status_execucao=STATUS_TAREFA_ABORTADA if eh_ab else STATUS_TAREFA_TIMEOUT,
+                    sucesso=False,
+                    permitido_politica=True,
+                    returncode=None,
+                    duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    erro_redigido=redigir_evidencia_host_opsec(str(exc_dl), limite=220, colapsar_linhas=True),
+                    depende_de_recebido=tarefa.depende_de,
+                )
+            except (GatewayError, SinteseError) as exc_gw:
+                return ResultadoTarefaSpore(
+                    tarefa_id=tarefa.tarefa_id,
+                    onda=tarefa.onda,
+                    casta_spore=tarefa.casta_spore.value,
+                    ferramenta=ferr,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    porta=tarefa.porta,
+                    status_execucao=STATUS_TAREFA_FALHA_EXECUCAO,
+                    sucesso=False,
+                    permitido_politica=True,
+                    returncode=None,
+                    duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    erro_redigido=redigir_evidencia_host_opsec(str(exc_gw), limite=220, colapsar_linhas=True),
+                    depende_de_recebido=tarefa.depende_de,
+                )
+
+            try:
+                res_sint: ResultadoExecucaoSintese = sintetizador.executar(
+                    sol,
+                    artefato,
+                    sessao_eff,
+                    modo=modo_eff,
+                    deadline=deadline_t,
+                )
+            except HitlApprovalDeniedError as exc_hitl:
+                self._registrar_feedback_nythral_sintese(
+                    linguagem=artefato.linguagem,
+                    eh_multistep=bool(artefato.argv_compilacao),
+                    usa_codigo_fonte=bool(artefato.codigo_fonte),
+                    eh_sessao_ssh=eh_sessao_ssh,
+                    negacao_politica=True,
+                )
+                return ResultadoTarefaSpore(
+                    tarefa_id=tarefa.tarefa_id,
+                    onda=tarefa.onda,
+                    casta_spore=tarefa.casta_spore.value,
+                    ferramenta=ferr,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    porta=tarefa.porta,
+                    status_execucao=STATUS_TAREFA_BLOQUEADA_POLITICA,
+                    sucesso=False,
+                    permitido_politica=False,
+                    motivo_politica=str(exc_hitl),
+                    returncode=None,
+                    duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    erro_redigido=redigir_evidencia_host_opsec(str(exc_hitl), limite=220, colapsar_linhas=True),
+                    depende_de_recebido=tarefa.depende_de,
+                    memoria_negativa_tarefa=(f"HITL_NEGADO:{artefato.linguagem}@{alvo_norm or tarefa.alvo_recurso}",),
+                )
+            except (HardDenyPolicyError, ExecutionDenied, ScopeViolation) as exc_deny:
+                self._registrar_feedback_nythral_sintese(
+                    linguagem=artefato.linguagem,
+                    eh_multistep=bool(artefato.argv_compilacao),
+                    usa_codigo_fonte=bool(artefato.codigo_fonte),
+                    eh_sessao_ssh=eh_sessao_ssh,
+                    negacao_politica=True,
+                )
+                return ResultadoTarefaSpore(
+                    tarefa_id=tarefa.tarefa_id,
+                    onda=tarefa.onda,
+                    casta_spore=tarefa.casta_spore.value,
+                    ferramenta=ferr,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    porta=tarefa.porta,
+                    status_execucao=STATUS_TAREFA_BLOQUEADA_POLITICA,
+                    sucesso=False,
+                    permitido_politica=False,
+                    motivo_politica=str(exc_deny),
+                    returncode=None,
+                    duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    erro_redigido=redigir_evidencia_host_opsec(str(exc_deny), limite=220, colapsar_linhas=True),
+                    depende_de_recebido=tarefa.depende_de,
+                    memoria_negativa_tarefa=(f"HARD_DENY:{artefato.linguagem}@{alvo_norm or tarefa.alvo_recurso}",),
+                )
+            except (ErroOperacaoCancelada, ErroDeadlineExpirado, TimeoutError) as exc_dl2:
+                eh_ab2 = stop_event.is_set() or isinstance(exc_dl2, ErroOperacaoCancelada)
+                return ResultadoTarefaSpore(
+                    tarefa_id=tarefa.tarefa_id,
+                    onda=tarefa.onda,
+                    casta_spore=tarefa.casta_spore.value,
+                    ferramenta=ferr,
+                    alvo_recurso=tarefa.alvo_recurso,
+                    porta=tarefa.porta,
+                    status_execucao=STATUS_TAREFA_ABORTADA if eh_ab2 else STATUS_TAREFA_TIMEOUT,
+                    sucesso=False,
+                    permitido_politica=True,
+                    returncode=None,
+                    duracao_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    erro_redigido=redigir_evidencia_host_opsec(str(exc_dl2), limite=220, colapsar_linhas=True),
+                    depende_de_recebido=tarefa.depende_de,
+                )
+        finally:
+            if sessao_propria is not None:
+                try:
+                    sessao_propria.fechar()
+                except Exception as exc_fech:
+                    logger.debug("[OODA-SINTESE] Falha ao fechar sessão própria: %s", exc_fech)
+
+        dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if res_sint.modo == ModoExecucao.DRY_RUN:
+            return ResultadoTarefaSpore(
+                tarefa_id=tarefa.tarefa_id,
+                onda=tarefa.onda,
+                casta_spore=tarefa.casta_spore.value,
+                ferramenta=ferr,
+                alvo_recurso=tarefa.alvo_recurso,
+                porta=tarefa.porta,
+                status_execucao=STATUS_TAREFA_CONCLUIDA,
+                sucesso=True,
+                permitido_politica=True,
+                returncode=None,
+                duracao_ms=dur_ms,
+                provas_confirmadas=(),
+                resumo_redigido=redigir_evidencia_host_opsec(
+                    f"DRY_RUN sintese_ooda ({artefato.linguagem}): custodiado sha256={res_sint.artefato_fonte_sha256[:12]}",
+                    limite=280,
+                    colapsar_linhas=True,
+                ),
+                evidencias_novas=0,
+                depende_de_recebido=tarefa.depende_de,
+                contexto_propagado_chaves=tuple(sorted(k for k, v in contexto_up.items() if v)),
+                ganho_epistemico=False,
+            )
+
+        if res_sint.confirmado and len(str(res_sint.evidencia_verificacao_sha256 or "")) == 64:
+            self._registrar_feedback_nythral_sintese(
+                linguagem=artefato.linguagem,
+                eh_multistep=bool(artefato.argv_compilacao),
+                usa_codigo_fonte=bool(artefato.codigo_fonte),
+                eh_sessao_ssh=eh_sessao_ssh,
+                prova_confirmada=True,
+            )
+            prova_s = ProvaMissaoConsolidada(
+                prova_id=f"SINT-{tarefa.tarefa_id}-{res_sint.evidencia_verificacao_sha256[:8]}",
+                tarefa_id=tarefa.tarefa_id,
+                casta_spore=tarefa.casta_spore.value,
+                origem="HOST",
+                categoria=f"verificacao_sintetizada_{artefato.linguagem}",
+                severidade="ALTA",
+                alvo=tarefa.alvo_recurso,
+                porta=tarefa.porta,
+                endpoint_ou_sonda=f"sintetizador_verificacao:{artefato.linguagem}",
+                evidencia_sha256=res_sint.evidencia_verificacao_sha256,
+                amostra_redigida=redigir_evidencia_host_opsec(
+                    res_sint.saida_resumida, limite=260, colapsar_linhas=True
+                ),
+                verificada=True,
+                coletado_em=_agora_iso(),
+            )
+            return ResultadoTarefaSpore(
+                tarefa_id=tarefa.tarefa_id,
+                onda=tarefa.onda,
+                casta_spore=tarefa.casta_spore.value,
+                ferramenta=ferr,
+                alvo_recurso=tarefa.alvo_recurso,
+                porta=tarefa.porta,
+                status_execucao=STATUS_TAREFA_CONCLUIDA,
+                sucesso=True,
+                permitido_politica=True,
+                returncode=res_sint.returncode,
+                duracao_ms=dur_ms,
+                provas_confirmadas=(prova_s,),
+                resumo_redigido=redigir_evidencia_host_opsec(
+                    f"Sintese OODA confirmada ({artefato.linguagem}): sha256={res_sint.evidencia_verificacao_sha256[:12]} | {res_sint.saida_resumida}",
+                    limite=300,
+                    colapsar_linhas=True,
+                ),
+                evidencias_novas=1,
+                depende_de_recebido=tarefa.depende_de,
+                contexto_propagado_chaves=tuple(sorted(k for k, v in contexto_up.items() if v)),
+                ganho_epistemico=True,
+            )
+
+        self._registrar_feedback_nythral_sintese(
+            linguagem=artefato.linguagem,
+            eh_multistep=bool(artefato.argv_compilacao),
+            usa_codigo_fonte=bool(artefato.codigo_fonte),
+            eh_sessao_ssh=eh_sessao_ssh,
+            prova_confirmada=False,
+        )
+        ok_rc = res_sint.returncode == 0
+        return ResultadoTarefaSpore(
+            tarefa_id=tarefa.tarefa_id,
+            onda=tarefa.onda,
+            casta_spore=tarefa.casta_spore.value,
+            ferramenta=ferr,
+            alvo_recurso=tarefa.alvo_recurso,
+            porta=tarefa.porta,
+            status_execucao=STATUS_TAREFA_CONCLUIDA if ok_rc else STATUS_TAREFA_FALHA_EXECUCAO,
+            sucesso=ok_rc,
+            permitido_politica=True,
+            returncode=res_sint.returncode,
+            duracao_ms=dur_ms,
+            provas_confirmadas=(),
+            resumo_redigido=redigir_evidencia_host_opsec(
+                res_sint.saida_resumida or f"Sintese OODA ({artefato.linguagem}) sem confirmacao (rc={res_sint.returncode})",
+                limite=280,
+                colapsar_linhas=True,
+            ),
+            erro_redigido=redigir_evidencia_host_opsec(res_sint.erro, limite=220, colapsar_linhas=True),
+            evidencias_novas=0,
+            depende_de_recebido=tarefa.depende_de,
+            contexto_propagado_chaves=tuple(sorted(k for k, v in contexto_up.items() if v)),
+            memoria_negativa_tarefa=(f"SINTESE_SEM_PROVA:{artefato.linguagem}@{alvo_norm or tarefa.alvo_recurso}",),
+        )
+
     def _construir_tarefa_colonia(
         self,
         tarefa: TarefaSporePlanejada,
@@ -2837,6 +3492,7 @@ class DespachanteSporesMissao:
         # 1. Portão criptográfico e de estado obrigatório (zero execução se falhar!)
         fsm.validar_pronto_para_despacho()
         assert fsm.estrategia is not None
+        self._missao_id_atual = fsm.missao_id
 
         t0_global = time.monotonic()
         estrategia = fsm.estrategia
@@ -3221,6 +3877,10 @@ class DespachanteSporesMissao:
                                 deadline=sub_dl_ooda,
                                 permitir_estudo_crag=True,
                                 destilar_estudo_llm=False,
+                                habilitar_sintetizador_verificacao=bool(
+                                    self.habilitar_execucao_sintese_controlada
+                                    and self.politica_sintese_execucao is not None
+                                ),
                             )
                         else:
                             import inspect as _inspect_ooda
@@ -3293,6 +3953,19 @@ class DespachanteSporesMissao:
                         briefing_triade["modo_conselho"] = str(dec_ooda.modo_conselho)
                     if getattr(dec_ooda, "estudo_crag_executado", False):
                         briefing_triade["estudo_crag_executado"] = True
+                    dec_mm_d = getattr(dec_ooda, "decisao_mothermind", None)
+                    tel_ttc_d = dec_mm_d.get("telemetria_ttc") if isinstance(dec_mm_d, Mapping) else None
+                    if isinstance(tel_ttc_d, Mapping):
+                        briefing_triade["ttc"] = {
+                            "modo": tel_ttc_d.get("modo_ttc"),
+                            "faixa_estimada": tel_ttc_d.get("faixa_estimada"),
+                            "faixa_efetiva": tel_ttc_d.get("faixa_efetiva"),
+                            "dificuldade_score": tel_ttc_d.get("dificuldade_score"),
+                            "chamadas_llm_total": tel_ttc_d.get("chamadas_llm_total"),
+                            "revisoes": tel_ttc_d.get("revisoes_executadas"),
+                            "rebaixamento_cpu": tel_ttc_d.get("rebaixamento_orcamento_cpu"),
+                            "score_verificador_final": tel_ttc_d.get("score_verificador_final"),
+                        }
 
                     if dec_ooda.decisao_ciclo == "ENCERRAR_SATURADO":
                         for n_st in grafo.values():
@@ -3796,6 +4469,7 @@ class DespachanteSporesMissao:
                         else MOTIVO_PARADA_LIMITE_CICLOS
                     )
         finally:
+            self._missao_id_atual = ""
             if colonia_gerenciada and colonia is not None:
                 colonia.parar(aguardar_s=5.0)
 

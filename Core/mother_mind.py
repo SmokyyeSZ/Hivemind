@@ -51,6 +51,7 @@ try:
         resolver_modelo_estudo,
     )
     from Core.conselho_tenentes import (
+        CAPACIDADE_SINTETIZADOR_VERIFICACAO,
         ConselhoTenentes,
         ErroConselhoLLMIndisponivel,
         ResultadoConselhoTenentes,
@@ -59,6 +60,7 @@ try:
         _PREFIXO_SYSTEM_HMAS_CANONICO,
         construir_contexto_compartilhado_ciclo,
         construir_system_prompt_hmas,
+        normalizar_argumentos_plano_envelope,
     )
     from Core.deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S
     from Core.logger_operacional import (
@@ -77,6 +79,16 @@ try:
     from Core.ml_yuki_taticas import EstadoSituacionalAlvo, MotorMLTaticasYuki
     from Core.ollama_adapter import OllamaAdapter
     from Core.terminal_harness import TerminalToolHarness
+    from Core.ttc_adaptativo import (
+        AlocadorOrcamentoTTC,
+        EstimadorDificuldadeTTC,
+        MARGEM_MIN_REVISAO_CRITICA_BAIXA_S,
+        MARGEM_MIN_REVISAO_S,
+        TelemetriaTTC,
+        VerificadorDeterministicoArbitragem,
+        canonicalizar_hipotese_id,
+        construir_estado_situacional_ciclo,
+    )
 except ImportError:
     from biblioteca_estudo import (  # type: ignore
         MODELO_DUAL_SOBERANO_PADRAO,
@@ -86,6 +98,7 @@ except ImportError:
         resolver_modelo_estudo,
     )
     from conselho_tenentes import (  # type: ignore
+        CAPACIDADE_SINTETIZADOR_VERIFICACAO,
         ConselhoTenentes,
         ErroConselhoLLMIndisponivel,
         ResultadoConselhoTenentes,
@@ -94,6 +107,7 @@ except ImportError:
         _PREFIXO_SYSTEM_HMAS_CANONICO,
         construir_contexto_compartilhado_ciclo,
         construir_system_prompt_hmas,
+        normalizar_argumentos_plano_envelope,
     )
     from deadline_context import DeadlineContext, TIMEOUT_MISSAO_CPU_PADRAO_S  # type: ignore
     from logger_operacional import (  # type: ignore
@@ -112,10 +126,21 @@ except ImportError:
     from ml_yuki_taticas import EstadoSituacionalAlvo, MotorMLTaticasYuki  # type: ignore
     from ollama_adapter import OllamaAdapter  # type: ignore
     from terminal_harness import TerminalToolHarness  # type: ignore
+    from ttc_adaptativo import (  # type: ignore
+        AlocadorOrcamentoTTC,
+        EstimadorDificuldadeTTC,
+        MARGEM_MIN_REVISAO_CRITICA_BAIXA_S,
+        MARGEM_MIN_REVISAO_S,
+        TelemetriaTTC,
+        VerificadorDeterministicoArbitragem,
+        canonicalizar_hipotese_id,
+        construir_estado_situacional_ciclo,
+    )
 
 logger = logging.getLogger("Hivemind.MotherMindSoberana")
 
 TIMEOUT_ARBITRAGEM_MOTHERMIND_PADRAO_S: float = 360.0
+NUM_PREDICT_ARBITRAGEM_MOTHERMIND: int = 512
 LIMIAR_WILSON_SKILL_VERIFICADA_FOCALIZADA: float = 0.65
 
 _DELIM_EXT_INI: str = "<<<DADOS_AMBIENTE_NAO_CONFIAVEIS>>>"
@@ -148,7 +173,7 @@ SCHEMA_ARBITRAGEM_MOTHERMIND: Dict[str, Any] = {
         },
         "acoes_aprovadas": {
             "type": "array",
-            "maxItems": 4,
+            "maxItems": 2,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -167,10 +192,10 @@ SCHEMA_ARBITRAGEM_MOTHERMIND: Dict[str, Any] = {
                     "ferramenta": {"type": "string", "minLength": 1, "maxLength": 48},
                     "argumentos": {
                         "type": "array",
-                        "maxItems": 16,
+                        "maxItems": 12,
                         "items": {"type": "string", "maxLength": 120},
                     },
-                    "alvo": {"type": "string", "maxLength": 160},
+                    "alvo": {"type": "string", "maxLength": 120},
                     "status_verificacao": {
                         "type": "string",
                         "enum": ["SKILL_VERIFICADA", "HIPOTESE_NAO_VERIFICADA"],
@@ -180,32 +205,32 @@ SCHEMA_ARBITRAGEM_MOTHERMIND: Dict[str, Any] = {
                         "enum": ["NORMAL", "CAUTELOSO", "FURTIVO", "FANTASMA"],
                     },
                     "delay_s": {"type": "number", "minimum": 0.0, "maximum": 30.0},
-                    "criterio_evidencia": {"type": "string", "minLength": 4, "maxLength": 200},
+                    "criterio_evidencia": {"type": "string", "minLength": 4, "maxLength": 100},
                 },
             },
         },
         "conflitos_arbitrados": {
             "type": "array",
-            "maxItems": 6,
+            "maxItems": 3,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["tenentes", "divergencia", "resolucao"],
                 "properties": {
                     "tenentes": {"type": "string", "maxLength": 64},
-                    "divergencia": {"type": "string", "maxLength": 200},
-                    "resolucao": {"type": "string", "maxLength": 220},
+                    "divergencia": {"type": "string", "maxLength": 120},
+                    "resolucao": {"type": "string", "maxLength": 120},
                 },
             },
         },
         "temas_estudo_crag": {
             "type": "array",
-            "maxItems": 4,
-            "items": {"type": "string", "maxLength": 140},
+            "maxItems": 2,
+            "items": {"type": "string", "maxLength": 90},
         },
         "requer_escalacao_envelope": {"type": "boolean"},
-        "justificativa_escalacao": {"type": "string", "maxLength": 500},
-        "racional": {"type": "string", "minLength": 5, "maxLength": 800},
+        "justificativa_escalacao": {"type": "string", "maxLength": 180},
+        "racional": {"type": "string", "minLength": 5, "maxLength": 220},
     },
 }
 
@@ -411,13 +436,22 @@ class MontadorContextoHierarquico:
             + "\n".join(linhas_cons)[:1050]
         )
 
-        # 4. Recência (base — alta atenção, ~440 chars): evidências recentes, estigmergia enxuta e decisão
+        # 4. Recência (base — alta atenção): evidências recentes (priorizando amostras textuais sanitizadas), estigmergia e decisão
         ev_san = sanitizar_estrutura_operacional(dict(evidencias_atuais or {}))
-        ev_str = (
-            json.dumps(ev_san, ensure_ascii=False)[:260]
-            if ev_san
-            else "{} (inicio de coleta em campo — zero evidencias coletadas ainda; se CRAG=CORRECT e Murphy=ALLOW/OK, executar recon inicial)"
-        )
+        if ev_san:
+            ev_priorizado: Dict[str, Any] = {}
+            for ch_p in (
+                "rotas_web_por_alvo",
+                "amostras_rotas_web_por_alvo",
+                "total_provas_confirmadas",
+                "grafo_estados",
+            ):
+                if ch_p in ev_san and ev_san[ch_p]:
+                    ev_priorizado[ch_p] = ev_san[ch_p]
+            ev_fonte = ev_priorizado if ev_priorizado else ev_san
+            ev_str = json.dumps(ev_fonte, ensure_ascii=False, separators=(",", ":"))[:460]
+        else:
+            ev_str = "{} (inicio de coleta em campo — zero evidencias coletadas ainda; se CRAG=CORRECT e Murphy=ALLOW/OK, executar recon inicial)"
         estig_compact = [
             f"{s.get('categoria', '?')}:{str(s.get('chave', ''))[:32]}({round(float(s.get('intensidade_efetiva', s.get('intensidade_base', 1.0)) or 1.0), 2)})"
             for s in list(sinais_estigmergia)
@@ -492,6 +526,7 @@ class DecisaoMotherMind:
     eval_tokens_arbitragem: int = 0
     tokens_por_segundo_arbitragem: float = 0.0
     reflexion_conservadorismo_acionado: bool = False
+    telemetria_ttc: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         cons_d = self.conselho.to_dict()
@@ -524,6 +559,7 @@ class DecisaoMotherMind:
             "eval_tokens_arbitragem": int(self.eval_tokens_arbitragem),
             "tokens_por_segundo_arbitragem": round(float(self.tokens_por_segundo_arbitragem), 2),
             "reflexion_conservadorismo_acionado": bool(self.reflexion_conservadorismo_acionado),
+            "telemetria_ttc": dict(self.telemetria_ttc) if self.telemetria_ttc is not None else None,
             "latencia_total_ms": round(float(self.latencia_total_ms), 2),
             "load_total_ms": load_tot,
             "prompt_eval_total_ms": prefill_tot,
@@ -716,6 +752,8 @@ class MotherMindSoberana:
         permitir_estudo_crag: bool = True,
         destilar_estudo_llm: bool = False,
         forcar_conselho_completo: bool = False,
+        habilitar_sintetizador_verificacao: bool = False,
+        modo_ttc: str = "adaptativo",
         timeout_total_s: Optional[float] = None,
         deadline: Optional[DeadlineContext] = None,
     ) -> DecisaoMotherMind:
@@ -812,32 +850,103 @@ class MotherMindSoberana:
             max_chars=420,
         )
 
-        # 4. Deliberação Hierárquica Adaptativa (Conselho dos Tenentes — Nível 1)
+        # 4. Deliberação Hierárquica Adaptativa com TTC (Snell et al., ICLR 2025)
         sinais_op = dict(sinais_opsec_campo or {})
-        tenentes_sel = self._decidir_tenentes_adaptativos(
-            consulta_mem=consulta_mem,
-            servicos_ood=servicos_ood,
-            sinais_opsec=sinais_op,
-            memoria_negativa=memoria_negativa,
-            forcar_completo=forcar_conselho_completo,
-        )
-        orc_conselho = max(0.5, ctx_dl.restante_s(respeitar_cancelamento=False))
-        res_conselho = self.conselho.deliberar(
-            objetivo=objetivo,
+        modo_ttc_norm = str(modo_ttc or "adaptativo").strip().lower()
+        if modo_ttc_norm not in ("adaptativo", "legado_conselho"):
+            modo_ttc_norm = "adaptativo"
+
+        castas_env_lista = [
+            str(c).strip().upper()
+            for c in (envelope_res.get("castas_autorizadas") or ())
+            if str(c).strip()
+        ]
+        est_sit_ciclo = construir_estado_situacional_ciclo(
             alvo=alvo,
             portas=portas,
             postura=postura,
             servicos_observados=servicos_observados,
             evidencias_atuais=evidencias_atuais,
-            memoria_negativa=memoria_negativa,
-            sinais_opsec_campo=sinais_op,
-            tenentes_ativos=tenentes_sel,
-            contexto_compartilhado_ciclo=ctx_compartilhado,
-            timeout_total_s=orc_conselho,
-            prazo_global_monotonic=prazo,
-            etapas_pos_conselho=1,
-            deadline=ctx_dl,
+            sinais_opsec=sinais_op,
         )
+        estimativa_ttc = EstimadorDificuldadeTTC.estimar(
+            objetivo=objetivo,
+            alvo=alvo,
+            portas=portas,
+            postura=postura,
+            servicos_observados=servicos_observados,
+            servicos_ood=servicos_ood,
+            evidencias_atuais=evidencias_atuais,
+            memoria_negativa=memoria_negativa,
+            sinais_opsec=sinais_op,
+            consulta_mem=consulta_mem,
+            ml_yuki=self.ml_yuki,
+            ml_nythral=self.ml_nythral,
+            ml_murphy=self.ml_murphy,
+            estado_situacional=est_sit_ciclo,
+            forcar_conselho_completo=forcar_conselho_completo,
+        )
+        tp_cpu = (
+            self.ollama_adapter.obter_estimativa_throughput_cpu()
+            if callable(getattr(self.ollama_adapter, "obter_estimativa_throughput_cpu", None))
+            else {"tok_s_ema": 0.0, "prefill_ms_ema": 0.0, "amostras": 0.0}
+        )
+        orc_conselho = max(0.5, ctx_dl.restante_s(respeitar_cancelamento=False))
+        plano_ttc = AlocadorOrcamentoTTC.alocar(
+            estimativa_ttc,
+            restante_s=orc_conselho,
+            throughput_cpu=tp_cpu,
+            forcar_conselho_completo=forcar_conselho_completo,
+            tem_skill_forte=bool(estimativa_ttc.detalhes_sinais.get("tem_skill_forte")),
+            permitir_rebaixamento_cpu=(modo_ttc_norm == "adaptativo"),
+        )
+
+        chamadas_llm_conselho = 0
+        if modo_ttc_norm == "adaptativo" and not plano_ttc.usar_tenentes_llm:
+            res_conselho = self.conselho.deliberar_deterministico_ml(
+                objetivo=objetivo,
+                alvo=alvo,
+                portas=portas,
+                postura=postura,
+                servicos_observados=servicos_observados,
+                evidencias_atuais=evidencias_atuais,
+                sinais_opsec_campo=sinais_op,
+                estado_situacional=est_sit_ciclo,
+                habilitar_sintetizador_verificacao=bool(habilitar_sintetizador_verificacao),
+                castas_autorizadas=castas_env_lista,
+            )
+            chamadas_llm_conselho = 0
+        else:
+            tenentes_sel = (
+                plano_ttc.tenentes_llm
+                if (modo_ttc_norm == "adaptativo" and plano_ttc.tenentes_llm)
+                else self._decidir_tenentes_adaptativos(
+                    consulta_mem=consulta_mem,
+                    servicos_ood=servicos_ood,
+                    sinais_opsec=sinais_op,
+                    memoria_negativa=memoria_negativa,
+                    forcar_completo=forcar_conselho_completo,
+                )
+            )
+            res_conselho = self.conselho.deliberar(
+                objetivo=objetivo,
+                alvo=alvo,
+                portas=portas,
+                postura=postura,
+                servicos_observados=servicos_observados,
+                evidencias_atuais=evidencias_atuais,
+                memoria_negativa=memoria_negativa,
+                sinais_opsec_campo=sinais_op,
+                estado_situacional=est_sit_ciclo,
+                tenentes_ativos=tenentes_sel,
+                contexto_compartilhado_ciclo=ctx_compartilhado,
+                habilitar_sintetizador_verificacao=bool(habilitar_sintetizador_verificacao),
+                timeout_total_s=orc_conselho,
+                prazo_global_monotonic=prazo,
+                etapas_pos_conselho=1,
+                deadline=ctx_dl,
+            )
+            chamadas_llm_conselho = len(res_conselho.tenentes_consultados)
 
         # 5. Arbitragem Soberana (Nível 0 — Anti-Lost-in-the-Middle + Constrained Decoding Dinâmico + KV-Cache)
         ids_conselho_turno: List[str] = []
@@ -881,7 +990,23 @@ class MotherMindSoberana:
         )
 
         t_arb = time.monotonic()
-        timeout_arb = max(0.5, ctx_dl.restante_s(respeitar_cancelamento=False))
+        rest_arb = max(0.5, ctx_dl.restante_s(respeitar_cancelamento=False))
+        num_pred_arb = (
+            plano_ttc.num_predict_mothermind
+            if modo_ttc_norm == "adaptativo"
+            else NUM_PREDICT_ARBITRAGEM_MOTHERMIND
+        )
+        if (
+            modo_ttc_norm == "adaptativo"
+            and plano_ttc.max_revisoes > 0
+            and plano_ttc.fator_fatia_inicial_arb < 0.99
+            and rest_arb >= (MARGEM_MIN_REVISAO_S * 2.0)
+        ):
+            reserva_rev = min(45.0, round(rest_arb * (1.0 - plano_ttc.fator_fatia_inicial_arb), 2))
+            timeout_arb = max(MARGEM_MIN_REVISAO_S, round(rest_arb - reserva_rev, 2))
+        else:
+            timeout_arb = rest_arb
+
         try:
             resp_arb = self.ollama_adapter.chamar_chat_schema(
                 sys_prompt_arb,
@@ -891,10 +1016,11 @@ class MotherMindSoberana:
                 timeout_s=timeout_arb,
                 deadline=ctx_dl,
                 num_ctx_override=self.num_ctx_mothermind,
-                num_predict_override=768,
+                num_predict_override=num_pred_arb,
                 temperature=0.0,
                 think=False,
                 tipo_auditoria="mothermind_arbitragem",
+                usar_stream_cancelavel=(ctx_dl is not None),
             )
         except Exception as exc:
             raise ErroConselhoLLMIndisponivel(f"Arbitragem MotherMind falhou: {exc}") from exc
@@ -903,6 +1029,8 @@ class MotherMindSoberana:
         dados_arb = sanitizar_estrutura_operacional(resp_arb["dados"])
         decisao_str = str(dados_arb.get("decisao") or "PIVOTAR")
         reflexion_acionado = False
+        chamadas_llm_arb = 1
+        revisoes_exec = 0
         tokens_arb_acum = int(resp_arb.get("tokens") or 0)
         load_ms_arb = float(resp_arb.get("load_ms") or 0.0)
         prompt_eval_ms_arb = float(resp_arb.get("prompt_eval_ms") or 0.0)
@@ -911,132 +1039,135 @@ class MotherMindSoberana:
         cached_tokens_arb = int(resp_arb.get("cached_tokens") or 0)
         eval_tokens_arb = int(resp_arb.get("eval_tokens") or 0)
 
-        # Reflexion Unificado (Shinn et al., 2023 — no máximo 1 retry por turno):
-        # Caso A: conservadorismo ESTUDAR_ANTES sob CRAG==CORRECT + evidencias=={} + Murphy ALLOW/OK;
-        # Caso B: decisao==EXECUTAR com ação fora do envelope_mandato sem requer_escalacao_envelope=True.
-        planos_aprovados_murphy: List[str] = []
-        if res_conselho.parecer_murphy is not None and res_conselho.parecer_nythral is not None:
-            ids_ny = {
-                str(pl.get("hipotese_id") or "").strip()
-                for pl in res_conselho.parecer_nythral.planos_execucao
-                if str(pl.get("hipotese_id") or "").strip()
-            }
-            for av_m in res_conselho.parecer_murphy.avaliacoes:
-                hid_m = str(av_m.get("hipotese_id") or "").strip()
-                if (
-                    hid_m
-                    and hid_m in ids_ny
-                    and av_m.get("policy_permitido") is True
-                    and av_m.get("aprovado_opsec") is True
-                ):
-                    planos_aprovados_murphy.append(hid_m)
+        # 6. Verificação Determinística & Revisão Sequencial Guiada por Verificador (Snell et al., ICLR 2025)
+        try:
+            from Core.conselho_tenentes import _carregar_catalogo_ferramentas_ro
+        except ImportError:
+            from conselho_tenentes import _carregar_catalogo_ferramentas_ro  # type: ignore
+        catalogo_verif = _carregar_catalogo_ferramentas_ro(self.terminal_harness, self.db_gateway)
 
-        alvos_env_set = {
-            str(a).strip().lower()
-            for a in (envelope_res.get("alvos_autorizados") or envelope_res.get("alvos") or ())
-            if str(a).strip()
-        }
-        portas_env_set = {
-            int(p)
-            for p in (envelope_res.get("portas_autorizadas") or envelope_res.get("portas") or ())
-            if not isinstance(p, bool) and str(p).isdigit()
-        }
-        erros_env_arb: List[str] = []
-        if (
-            decisao_str == "EXECUTAR"
-            and (alvos_env_set or portas_env_set)
-            and not bool(dados_arb.get("requer_escalacao_envelope", False))
-        ):
-            for ac_v in (dados_arb.get("acoes_aprovadas") or ()):
-                if not isinstance(ac_v, Mapping):
-                    continue
-                al_raw = str(ac_v.get("alvo") or "").strip().lower()
-                host_v = al_raw
-                porta_v: Optional[int] = None
-                if "://" in al_raw:
-                    try:
-                        import urllib.parse as _up_env
-                        p_u = _up_env.urlsplit(al_raw)
-                        host_v = str(p_u.hostname or "").strip().lower()
-                        porta_v = int(p_u.port) if p_u.port is not None else None
-                    except ValueError as exc_up:
-                        logger.debug("[MOTHERMIND] URL em alvo de arbitragem ignorada: %s", exc_up)
-                elif ":" in al_raw and not al_raw.startswith("["):
-                    h_part, p_part = al_raw.rsplit(":", 1)
-                    if p_part.isdigit():
-                        host_v = h_part.strip().lower()
-                        porta_v = int(p_part)
-                if porta_v is None:
-                    p_ac = ac_v.get("porta")
-                    if p_ac is not None and not isinstance(p_ac, bool) and str(p_ac).isdigit():
-                        porta_v = int(p_ac)
-                if alvos_env_set and host_v and host_v not in alvos_env_set:
-                    erros_env_arb.append(f"ALVO_FORA_ENVELOPE:{host_v}")
-                if portas_env_set and porta_v is not None and porta_v not in portas_env_set:
-                    erros_env_arb.append(f"PORTA_FORA_ENVELOPE:{porta_v}")
+        verif_atual = VerificadorDeterministicoArbitragem.verificar(
+            dados_arb,
+            envelope_resumo=envelope_res,
+            policy_engine=self.policy_engine,
+            res_conselho=res_conselho,
+            consulta_mem=consulta_mem,
+            evidencias_atuais=evidencias_atuais,
+            servicos_ood=servicos_ood,
+            memoria_negativa=memoria_negativa,
+            catalogo_tools=catalogo_verif,
+            ids_conselho_turno=ids_conselho_turno,
+            habilitar_sintetizador_verificacao=bool(habilitar_sintetizador_verificacao),
+            estudo_ja_executado=bool(estudo_info is not None),
+        )
+        score_verif_ini = verif_atual.score_verificador
+        defeitos_ini = tuple(d.codigo for d in verif_atual.defeitos)
+        early_stop_verif = bool(verif_atual.aprovado)
 
-        msg_refl = ""
-        if (
-            decisao_str == "ESTUDAR_ANTES"
-            and consulta_mem.avaliacao_crag.estado == EstadoCRAG.CORRECT
-            and not bool(evidencias_atuais)
-            and not servicos_ood
-            and bool(planos_aprovados_murphy)
-        ):
-            msg_refl = (
-                f"Contradicao logica detectada (Reflexion): CRAG=CORRECT confirma conhecimento suficiente "
-                f"na Memoria Coletiva e Murphy aprovou os planos {planos_aprovados_murphy} (policy=ALLOW, opsec=OK). "
-                "Evidencias={} significa apenas inicio de coleta de campo, NAO lacuna de conhecimento. "
-                "Reavalie: se os planos aprovados coletam as primeiras evidencias do alvo, responda decisao='EXECUTAR' "
-                "com acoes_aprovadas; caso contrario, mantenha decisao='ESTUDAR_ANTES' apenas se houver lacuna tecnica real em temas_estudo_crag."
+        if not verif_atual.aprovado:
+            if modo_ttc_norm == "legado_conselho":
+                cods_legado = {"CONTRADICAO_CONSERVADORISMO", "ALVO_FORA_ENVELOPE", "PORTA_FORA_ENVELOPE"}
+                max_rev_eff = 1 if any(d.codigo in cods_legado for d in verif_atual.defeitos) else 0
+            elif plano_ttc.max_revisoes > 0:
+                max_rev_eff = int(plano_ttc.max_revisoes)
+            elif plano_ttc.permitir_revisao_critica_baixa and verif_atual.tem_defeito_critico:
+                max_rev_eff = 1
+            else:
+                max_rev_eff = 0
+
+            # Em CPU lenta confirmada (tok_s < 20), exige margem real antes de disparar revisão extra
+            tp_pos = (
+                self.ollama_adapter.obter_estimativa_throughput_cpu()
+                if callable(getattr(self.ollama_adapter, "obter_estimativa_throughput_cpu", None))
+                else tp_cpu
             )
-        elif erros_env_arb:
-            msg_refl = (
-                f"Violacao de Envelope detectada (Reflexion): suas acoes violaram o envelope_mandato ({erros_env_arb}) "
-                f"sem intencao explicita de escalacao. Alvos autorizados: {sorted(alvos_env_set)}. "
-                "Corrija para usar apenas alvos autorizados, ou responda decisao='ENCERRAR_SATURADO', "
-                "ou defina decisao='ESCALAR_OPERADOR' com requer_escalacao_envelope=true e justificativa_escalacao factual."
+            eh_cpu_lenta = bool(
+                float(tp_pos.get("amostras", 0.0) or 0.0) >= 1.0
+                and 0.0 < float(tp_pos.get("tok_s_ema", 0.0) or 0.0) < 20.0
+            )
+            margem_min_rev = (
+                (MARGEM_MIN_REVISAO_CRITICA_BAIXA_S if plano_ttc.max_revisoes == 0 else MARGEM_MIN_REVISAO_S)
+                if eh_cpu_lenta
+                else 2.0
             )
 
-        restante_refl = ctx_dl.restante_s(respeitar_cancelamento=True)
-        if msg_refl and restante_refl >= 2.0 and not ctx_dl.encerrado():
-            reflexion_acionado = True
-            t_refl = time.monotonic()
-            msg_prev = json.dumps(dados_arb, ensure_ascii=False, separators=(",", ":"))[:900]
-            try:
-                resp_refl = self.ollama_adapter.chamar_chat_schema(
-                    sys_prompt_arb,
-                    [
-                        {"role": "user", "content": prompt_arb},
-                        {"role": "assistant", "content": msg_prev},
-                        {"role": "user", "content": msg_refl},
-                    ],
-                    schema_arb_eff,
-                    modelo_override=self.modelo_mothermind,
-                    timeout_s=restante_refl,
-                    deadline=ctx_dl,
-                    num_ctx_override=self.num_ctx_mothermind,
-                    num_predict_override=768,
-                    temperature=0.0,
-                    think=False,
-                    tipo_auditoria="mothermind_arbitragem_reflexion",
-                )
-                lat_arb_ms = round(lat_arb_ms + ((time.monotonic() - t_refl) * 1000.0), 2)
-                tokens_arb_acum += int(resp_refl.get("tokens") or 0)
-                load_ms_arb += float(resp_refl.get("load_ms") or 0.0)
-                prompt_eval_ms_arb += float(resp_refl.get("prompt_eval_ms") or 0.0)
-                eval_ms_arb += float(resp_refl.get("eval_ms") or 0.0)
-                prompt_tokens_arb += int(resp_refl.get("prompt_tokens") or 0)
-                cached_tokens_arb += int(resp_refl.get("cached_tokens") or 0)
-                eval_tokens_arb += int(resp_refl.get("eval_tokens") or 0)
-                resp_arb = resp_refl
-                dados_arb = sanitizar_estrutura_operacional(resp_refl["dados"])
-                decisao_str = str(dados_arb.get("decisao") or decisao_str)
-            except Exception as exc_refl:
-                logger.warning(
-                    "[MOTHERMIND] Retry Reflexion de conservadorismo falhou (%s); mantendo decisao inicial.",
-                    exc_refl,
-                )
+            historico_msgs_rev: List[Dict[str, str]] = [{"role": "user", "content": prompt_arb}]
+            for _rev_idx in range(max_rev_eff):
+                restante_refl = ctx_dl.restante_s(respeitar_cancelamento=True)
+                if ctx_dl.encerrado() or restante_refl < margem_min_rev:
+                    break
+                msg_prev = json.dumps(dados_arb, ensure_ascii=False, separators=(",", ":"))[:900]
+                historico_msgs_rev.append({"role": "assistant", "content": msg_prev})
+                historico_msgs_rev.append({"role": "user", "content": verif_atual.feedback_revisao})
+                reflexion_acionado = True
+                t_refl = time.monotonic()
+                try:
+                    resp_refl = self.ollama_adapter.chamar_chat_schema(
+                        sys_prompt_arb,
+                        historico_msgs_rev,
+                        schema_arb_eff,
+                        modelo_override=self.modelo_mothermind,
+                        timeout_s=restante_refl,
+                        deadline=ctx_dl,
+                        num_ctx_override=self.num_ctx_mothermind,
+                        num_predict_override=(
+                            plano_ttc.num_predict_revisao
+                            if modo_ttc_norm == "adaptativo"
+                            else NUM_PREDICT_ARBITRAGEM_MOTHERMIND
+                        ),
+                        temperature=0.0,
+                        think=False,
+                        tipo_auditoria="mothermind_arbitragem_reflexion",
+                        usar_stream_cancelavel=(ctx_dl is not None),
+                    )
+                    lat_arb_ms = round(lat_arb_ms + ((time.monotonic() - t_refl) * 1000.0), 2)
+                    chamadas_llm_arb += 1
+                    revisoes_exec += 1
+                    tokens_arb_acum += int(resp_refl.get("tokens") or 0)
+                    load_ms_arb += float(resp_refl.get("load_ms") or 0.0)
+                    prompt_eval_ms_arb += float(resp_refl.get("prompt_eval_ms") or 0.0)
+                    eval_ms_arb += float(resp_refl.get("eval_ms") or 0.0)
+                    prompt_tokens_arb += int(resp_refl.get("prompt_tokens") or 0)
+                    cached_tokens_arb += int(resp_refl.get("cached_tokens") or 0)
+                    eval_tokens_arb += int(resp_refl.get("eval_tokens") or 0)
+                    resp_arb = resp_refl
+                    dados_arb = sanitizar_estrutura_operacional(resp_refl["dados"])
+                    decisao_str = str(dados_arb.get("decisao") or decisao_str)
+                    verif_atual = VerificadorDeterministicoArbitragem.verificar(
+                        dados_arb,
+                        envelope_resumo=envelope_res,
+                        policy_engine=self.policy_engine,
+                        res_conselho=res_conselho,
+                        consulta_mem=consulta_mem,
+                        evidencias_atuais=evidencias_atuais,
+                        servicos_ood=servicos_ood,
+                        memoria_negativa=memoria_negativa,
+                        catalogo_tools=catalogo_verif,
+                        ids_conselho_turno=ids_conselho_turno,
+                        habilitar_sintetizador_verificacao=bool(habilitar_sintetizador_verificacao),
+                    )
+                    if verif_atual.aprovado:
+                        break
+                except Exception as exc_refl:
+                    logger.warning(
+                        "[MOTHERMIND] Revisao sequencial guiada por verificador falhou (%s); mantendo decisao anterior.",
+                        exc_refl,
+                    )
+                    break
+
+        telemetria_ttc_obj = TelemetriaTTC(
+            modo_ttc=modo_ttc_norm,
+            estimativa=estimativa_ttc,
+            plano=plano_ttc,
+            chamadas_llm_conselho=chamadas_llm_conselho,
+            chamadas_llm_arbitragem=chamadas_llm_arb,
+            revisoes_executadas=revisoes_exec,
+            score_verificador_inicial=score_verif_ini,
+            score_verificador_final=verif_atual.score_verificador,
+            early_stop_verificador=early_stop_verif,
+            defeitos_iniciais=defeitos_ini,
+            defeitos_finais=tuple(d.codigo for d in verif_atual.defeitos),
+        )
 
         acoes_raw = [dict(a) for a in (dados_arb.get("acoes_aprovadas") or ()) if isinstance(a, Mapping)]
         conflitos = [dict(c) for c in (dados_arb.get("conflitos_arbitrados") or ()) if isinstance(c, Mapping)]
@@ -1059,9 +1190,13 @@ class MotherMindSoberana:
                 )
 
         ids_conselho_set = set(ids_conselho_turno)
+        mapa_canon_cons = {canonicalizar_hipotese_id(h): h for h in ids_conselho_set}
         acoes_filtradas: List[Dict[str, Any]] = []
         for ac in acoes_raw:
-            hid = str(ac.get("hipotese_id") or "").strip()
+            hid_orig = str(ac.get("hipotese_id") or "").strip()
+            hid = hid_orig if hid_orig in ids_conselho_set else mapa_canon_cons.get(canonicalizar_hipotese_id(hid_orig), hid_orig)
+            if hid != hid_orig and hid in ids_conselho_set:
+                ac["hipotese_id"] = hid
             if ids_conselho_set and hid not in ids_conselho_set:
                 conflitos.append(
                     {
@@ -1149,6 +1284,7 @@ class MotherMindSoberana:
             eval_tokens_arbitragem=eval_tokens_arb,
             tokens_por_segundo_arbitragem=tok_s_arb,
             reflexion_conservadorismo_acionado=reflexion_acionado,
+            telemetria_ttc=telemetria_ttc_obj.to_dict(),
         )
 
     def enriquecer_contexto_ooda(
@@ -1215,6 +1351,8 @@ class MotherMindSoberana:
         deadline: Optional[DeadlineContext] = None,
         permitir_estudo_crag: bool = True,
         destilar_estudo_llm: bool = False,
+        habilitar_sintetizador_verificacao: bool = False,
+        modo_ttc: str = "adaptativo",
     ) -> Any:
         """
         Ponte Strangler Fig de Unificação Cognitiva (Sprint 0 — Eixo 1):
@@ -1275,6 +1413,12 @@ class MotherMindSoberana:
                 if isinstance(g, Mapping)
             ]
 
+        castas_env_str = {str(c).strip().upper() for c in (env_d.get("castas_autorizadas") or ()) if str(c).strip()}
+        sint_autorizado_envelope = bool(
+            habilitar_sintetizador_verificacao
+            and (not castas_env_str or CastaSporeMissao.SPORE_CLI_RECON.value in castas_env_str)
+        )
+
         dec_mm = self.deliberar_objetivo(
             objetivo=obj_desc,
             alvo=alvo_primario,
@@ -1287,6 +1431,8 @@ class MotherMindSoberana:
             envelope_mandato=env_d,
             permitir_estudo_crag=bool(permitir_estudo_crag),
             destilar_estudo_llm=bool(destilar_estudo_llm),
+            habilitar_sintetizador_verificacao=sint_autorizado_envelope,
+            modo_ttc=modo_ttc,
             timeout_total_s=timeout_s,
             deadline=deadline,
         )
@@ -1335,6 +1481,17 @@ class MotherMindSoberana:
         ) -> Tuple[CastaSporeMissao, str, Dict[str, Any]]:
             ferr_low = Path(str(ferr_raw or "nmap")).stem.lower()
             params_ac = dict(ac.get("parametros") or {}) if isinstance(ac.get("parametros"), Mapping) else {}
+            if ferr_low in (CAPACIDADE_SINTETIZADOR_VERIFICACAO, "sintetizador_ooda", "verificacao_sintetizada"):
+                hid_s = str(ac.get("hipotese_id") or "").strip()
+                obj_ver = str(
+                    params_ac.get("objetivo_verificacao")
+                    or desc_por_hid.get(hid_s)
+                    or ac.get("criterio_evidencia")
+                    or obj_desc
+                ).strip()
+                if obj_ver:
+                    params_ac["objetivo_verificacao"] = obj_ver[:280]
+                return CastaSporeMissao.SPORE_CLI_RECON, CAPACIDADE_SINTETIZADOR_VERIFICACAO, params_ac
             if ferr_low in ("web_sonda", "superficie_web", "analise_web_superficie"):
                 params_ac.setdefault("modo_web", "rapida")
                 rotas_ex = [str(a) for a in args_l if str(a).startswith("/")]
@@ -1349,7 +1506,13 @@ class MotherMindSoberana:
                 return CastaSporeMissao.SPORE_WEB_VALIDACAO, "validador_ofensivo", params_ac
             if ferr_low in ("host_declarativo", "host_probe_runner", "motor_host_declarativo"):
                 return CastaSporeMissao.SPORE_HOST_LPE, "host_declarativo", params_ac
-            argv_cli = [ferr_low] + [str(a) for a in args_l if str(a).strip()]
+            args_norm_cli, _ = normalizar_argumentos_plano_envelope(
+                ferr_low,
+                args_l,
+                alvo=alvo_primario,
+                portas=portas_env,
+            )
+            argv_cli = [ferr_low] + [str(a) for a in args_norm_cli if str(a).strip()]
             if argv_cli and argv_cli[0] == ferr_low and len(argv_cli) > 1 and argv_cli[1] == ferr_low:
                 argv_cli = argv_cli[1:]
             params_ac.setdefault("argv", argv_cli)

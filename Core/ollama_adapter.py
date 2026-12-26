@@ -438,6 +438,9 @@ class OllamaAdapter(BaseLLMAdapter):
         self._respostas_ativas_lock = threading.Lock()
         self._respostas_ativas: Dict[int, Any] = {}
         self.ultima_metrica_inferencia: Optional[Dict[str, Any]] = None
+        self._tok_s_ema: float = 0.0
+        self._prefill_ms_ema: float = 0.0
+        self._amostras_throughput: int = 0
         self._sessoes_finalizer: Optional[weakref.finalize] = weakref.finalize(
             self, _encerrar_sessoes_finalizer, self._sessoes_abertas, self.lock
         )
@@ -1265,6 +1268,15 @@ class OllamaAdapter(BaseLLMAdapter):
         }
         with self.lock:
             self.ultima_metrica_inferencia = dict(metrica)
+            if tok_s > 0.0:
+                if self._amostras_throughput <= 0:
+                    self._tok_s_ema = float(tok_s)
+                    self._prefill_ms_ema = float(prompt_ms)
+                else:
+                    alpha_ema = 0.35
+                    self._tok_s_ema = (1.0 - alpha_ema) * self._tok_s_ema + alpha_ema * float(tok_s)
+                    self._prefill_ms_ema = (1.0 - alpha_ema) * self._prefill_ms_ema + alpha_ema * float(prompt_ms)
+                self._amostras_throughput += 1
         logger.info(
             "[OLLAMA-METRICS] model=%s load_ms=%.2f prompt_tok=%d cached_tok=%d "
             "prompt_ms=%.2f eval_tok=%d eval_ms=%.2f tok_s=%.2f wall_ms=%d",
@@ -1280,6 +1292,50 @@ class OllamaAdapter(BaseLLMAdapter):
         )
         self._auditar_metrica_sqlite(metrica)
         return metrica
+
+    def obter_estimativa_throughput_cpu(self) -> Dict[str, float]:
+        """
+        Retorna EMA em memória de `tok_s` e `prefill_ms` observados na sessão.
+        Quando ainda não houve inferência nesta instância (`amostras == 0`) e há `db_gateway`,
+        consulta em modo leitura as últimas 3 amostras reais de `historico_llm_metricas` para
+        o mesmo modelo (calibrando o portão CPU-only do TTC sem assumir valores fixos).
+        """
+        with self.lock:
+            if self._amostras_throughput > 0:
+                return {
+                    "tok_s_ema": round(float(self._tok_s_ema), 3),
+                    "prefill_ms_ema": round(float(self._prefill_ms_ema), 2),
+                    "amostras": float(self._amostras_throughput),
+                }
+        if self.db_gateway is not None and callable(getattr(self.db_gateway, "executar_leitura", None)):
+            try:
+                def _ler_tp(conn: sqlite3.Connection) -> List[Tuple[Any, Any]]:
+                    tab = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='historico_llm_metricas'"
+                    ).fetchone()
+                    if tab is None:
+                        return []
+                    return conn.execute(
+                        """
+                        SELECT tok_s, prompt_ms FROM historico_llm_metricas
+                        WHERE modelo = ? AND tok_s > 0
+                        ORDER BY id DESC LIMIT 3
+                        """,
+                        (str(self.modelo),),
+                    ).fetchall()
+
+                rows = self.db_gateway.executar_leitura(_ler_tp)
+                if rows:
+                    tok_med = sum(float(r[0]) for r in rows) / float(len(rows))
+                    pre_med = sum(float(r[1] or 0.0) for r in rows) / float(len(rows))
+                    return {
+                        "tok_s_ema": round(tok_med, 3),
+                        "prefill_ms_ema": round(pre_med, 2),
+                        "amostras": float(len(rows)),
+                    }
+            except Exception as exc_tp:
+                logger.debug("[OLLAMA-METRICS] Leitura historica de throughput ignorada: %s", exc_tp)
+        return {"tok_s_ema": 0.0, "prefill_ms_ema": 0.0, "amostras": 0.0}
 
     @staticmethod
     def _extrair_socket_resposta(resp: Any) -> Optional[socket.socket]:
@@ -2245,6 +2301,7 @@ class OllamaAdapter(BaseLLMAdapter):
         fallback_generate: bool = False,
         tipo_auditoria: str = "hierarquia_cognitiva",
         callback_progresso: Optional[Callable[[float, int], None]] = None,
+        usar_stream_cancelavel: bool = False,
     ) -> Dict[str, Any]:
         """
         Invoca `POST /api/chat` com Constrained Decoding nativo via JSON Schema no campo
@@ -2283,7 +2340,7 @@ class OllamaAdapter(BaseLLMAdapter):
                 raise ValueError(f"num_predict_override inválido: {num_predict_override!r}")
             opts_extra["num_predict"] = int(num_predict_override)
 
-        usar_stream = callback_progresso is not None
+        usar_stream = bool(callback_progresso is not None or usar_stream_cancelavel)
         eh_schema_dict = isinstance(json_schema, Mapping) and bool(json_schema)
         usou_schema = eh_schema_dict
         fmt_ativo: Any = dict(json_schema) if eh_schema_dict else "json"
@@ -2314,6 +2371,11 @@ class OllamaAdapter(BaseLLMAdapter):
                     f"Falha HTTP/CB em chamar_chat_schema ({self.endpoint_url}, modelo={modelo_eff}): {mot_dl}"
                 )
             restante_tent = max(0.3, prazo_chamada - time.monotonic())
+            dl_tent = (
+                deadline.sub_deadline(max_timeout_s=restante_tent, origem="ollama_schema_fatia")
+                if deadline is not None
+                else None
+            )
             msgs_envio = list(msgs_norm)
             opts_tent = dict(opts_extra)
             if tentativa_parse == 1:
@@ -2344,7 +2406,7 @@ class OllamaAdapter(BaseLLMAdapter):
                 restante_tent,
                 callback_progresso=callback_progresso,
                 tentativas_override=tent_http,
-                deadline=deadline,
+                deadline=dl_tent,
             )
             # Fallback controlado quando o endpoint rejeita objeto JSON Schema com HTTP 400/422/500
             if (erro or not dados) and usou_schema and erro and re_http_schema_rej.search(str(erro)):

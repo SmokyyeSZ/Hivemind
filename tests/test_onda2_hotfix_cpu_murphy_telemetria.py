@@ -792,6 +792,7 @@ class TestOnda2HotfixCPUMurphyTelemetria(unittest.TestCase):
                             postura="RED",
                             permitir_estudo_crag=False,
                             forcar_conselho_completo=False,
+                            modo_ttc="legado_conselho",
                         )
                     self.assertEqual(dec.avaliacao_crag["estado"], "CORRECT")
                     self.assertEqual(dec.conselho.modo_deliberacao, "DELIBERACAO_FOCALIZADA")

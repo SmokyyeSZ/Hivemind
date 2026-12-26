@@ -166,7 +166,7 @@ def construir_schema_parecer_nythral_dinamico(
     ids = list(dict.fromkeys(str(h).strip() for h in hipotese_ids_yuki if str(h).strip()))
     if ids:
         schema["properties"]["planos_execucao"]["minItems"] = 1
-        schema["properties"]["planos_execucao"]["maxItems"] = max(4, len(ids))
+        schema["properties"]["planos_execucao"]["maxItems"] = max(2, len(ids))
         schema["properties"]["planos_execucao"]["items"]["properties"]["hipotese_id"] = {
             "type": "string",
             "enum": ids,
@@ -186,7 +186,7 @@ def construir_schema_parecer_murphy_dinamico(
     ids = list(dict.fromkeys(str(h).strip() for h in hipotese_ids_nythral if str(h).strip()))
     if ids:
         schema["properties"]["avaliacoes"]["minItems"] = len(ids)
-        schema["properties"]["avaliacoes"]["maxItems"] = max(4, len(ids))
+        schema["properties"]["avaliacoes"]["maxItems"] = max(2, len(ids))
         schema["properties"]["avaliacoes"]["items"]["properties"]["hipotese_id"] = {
             "type": "string",
             "enum": ids,
@@ -236,6 +236,105 @@ def _resolver_porta_para_plano(
     return None
 
 
+NUM_PREDICT_TENENTE_YUKI: int = 512
+NUM_PREDICT_TENENTE_NYTHRAL: int = 512
+NUM_PREDICT_TENENTE_MURPHY: int = 384
+CAPACIDADE_SINTETIZADOR_VERIFICACAO: str = "sintetizador_verificacao"
+
+
+def normalizar_argumentos_plano_envelope(
+    ferramenta: str,
+    args_propostos: Sequence[str],
+    *,
+    alvo: str,
+    portas: Sequence[int] = (),
+    flags_banidas: Sequence[str] = (),
+) -> Tuple[List[str], List[str]]:
+    """
+    Ancoragem determinística de argumentos propostos pelo SLM aos limites do
+    `EnvelopeMandatoMissao` (agnóstica de alvo — Regra 5):
+      1. Preserva/injeta porta explícita em URLs direcionadas ao alvo autorizado quando a
+         URL omitir a porta e a porta padrão do esquema não estiver no Envelope;
+      2. Remove contaminação da flag `-u` de fuzzers quando seguida diretamente por URL em `curl`;
+      3. Reescreve varredura irrestrita `-p-` em `nmap` para as portas explícitas do Envelope
+         e anexa o alvo caso omitido;
+      4. Remove flags presentes na lista de `flags_banidas` da ferramenta.
+    Retorna `(args_normalizados, ajustes_aplicados)`.
+    """
+    ferr_norm = Path(str(ferramenta or "")).stem.lower()
+    alvo_clean = str(alvo or "").strip()
+    portas_ord = sorted(
+        {int(p) for p in (portas or ()) if not isinstance(p, bool) and 1 <= int(p) <= 65535}
+    )
+    ban_set = {str(f).strip() for f in (flags_banidas or ()) if str(f).strip().startswith("-")}
+    brutos = [str(a).strip() for a in (args_propostos or ()) if str(a).strip()]
+    ajustes: List[str] = []
+
+    if ferr_norm == CAPACIDADE_SINTETIZADOR_VERIFICACAO:
+        return brutos[:8], ajustes
+
+    # 1. Descontaminação de `-u http(s)://...` em `curl` (onde `-u` significa --user)
+    args_etapa1: List[str] = []
+    idx = 0
+    while idx < len(brutos):
+        tok = brutos[idx]
+        if (
+            ferr_norm == "curl"
+            and tok in ("-u", "--user")
+            and idx + 1 < len(brutos)
+            and brutos[idx + 1].lower().startswith(("http://", "https://"))
+        ):
+            ajustes.append("curl_removido_flag_u_antes_url")
+            args_etapa1.append(brutos[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("-") and tok.split("=", 1)[0] in ban_set:
+            ajustes.append(f"removida_flag_banida:{tok.split('=', 1)[0]}")
+            idx += 1
+            continue
+        args_etapa1.append(tok)
+        idx += 1
+
+    # 2. Ancoragem determinística de porta em URLs e em flags `-p-`
+    args_finais: List[str] = []
+    porta_principal = portas_ord[0] if portas_ord else None
+    tem_alvo_no_argv = False
+    for tok in args_etapa1:
+        if "://" in tok and porta_principal is not None:
+            try:
+                parsed = urllib.parse.urlsplit(tok)
+                host_u = (parsed.hostname or "").strip().lower()
+                if alvo_clean and host_u == alvo_clean.lower():
+                    tem_alvo_no_argv = True
+                    porta_default_esq = 443 if parsed.scheme.lower() == "https" else 80
+                    if parsed.port is None and porta_default_esq not in portas_ord:
+                        host_netloc = f"[{parsed.hostname}]" if ":" in (parsed.hostname or "") else (parsed.hostname or "")
+                        netloc_novo = f"{host_netloc}:{porta_principal}"
+                        if parsed.username:
+                            auth = parsed.username + (f":{parsed.password}" if parsed.password else "")
+                            netloc_novo = f"{auth}@{netloc_novo}"
+                        tok = urllib.parse.urlunsplit(
+                            (parsed.scheme, netloc_novo, parsed.path, parsed.query, parsed.fragment)
+                        )
+                        ajustes.append(f"url_porta_injetada:{porta_principal}")
+            except ValueError as exc_u:
+                logger.debug("[CONSELHO] URL ignorada na normalizacao de envelope (%r): %s", tok, exc_u)
+        elif ferr_norm == "nmap" and tok in ("-p-", "-p1-65535", "-p0-65535") and portas_ord:
+            spec_portas = ",".join(str(p) for p in portas_ord)
+            args_finais.extend(["-p", spec_portas])
+            ajustes.append(f"nmap_portas_alinhadas_envelope:{spec_portas}")
+            continue
+        if alvo_clean and alvo_clean.lower() in tok.lower():
+            tem_alvo_no_argv = True
+        args_finais.append(tok)
+
+    if ferr_norm == "nmap" and alvo_clean and not tem_alvo_no_argv:
+        args_finais.append(alvo_clean)
+        ajustes.append("nmap_alvo_anexado")
+
+    return args_finais, ajustes
+
+
 def _selecionar_ferramentas_relevantes_nythral(
     catalogo_tools: Mapping[str, Dict[str, Any]],
     *,
@@ -245,9 +344,11 @@ def _selecionar_ferramentas_relevantes_nythral(
     skills_verificadas_map: Mapping[str, Dict[str, Any]],
     portas: Sequence[int] = (),
     limite: int = MAX_FERRAMENTAS_PROMPT_NYTHRAL,
+    ferramentas_prioritarias: Sequence[str] = (),
 ) -> List[str]:
     """
     Tool Retrieval híbrido para o prompt da `TenenteNythral` (teto <= `limite`):
+      0. Capacidades plugáveis prioritárias explicitamente habilitadas (ex.: `sintetizador_verificacao`);
       1. Ferramentas citadas nas hipóteses da Yuki ou no objetivo;
       2. Top ferramentas recomendadas pelo LinUCB (ordenadas por `score_ucb`) e pelas
          `skills_verificadas` da `MemoriaColetiva` (ordenadas por `wilson_lower_bound`);
@@ -261,6 +362,10 @@ def _selecionar_ferramentas_relevantes_nythral(
         nm = str(nome or "").strip().lower()
         if nm and nm in catalogo_tools and nm not in selecionadas and len(selecionadas) < teto:
             selecionadas.append(nm)
+
+    # 0. Capacidades plugáveis habilitadas explicitamente para a missão
+    for nm_p in ferramentas_prioritarias:
+        _add(nm_p)
 
     # 1. Ferramentas explicitamente mencionadas nas hipóteses da Yuki ou no objetivo
     texto_hips = " ".join(
@@ -336,24 +441,24 @@ _PREFIXO_SYSTEM_HMAS_CANONICO: str = (
 _ESPECIALIZACAO_PAPEL_HMAS: Dict[str, str] = {
     "yuki": (
         "Papel Ativo: Voce e o Tenente Yuki (Nivel 1 — Estrategia, Hipoteses e Lacunas Epistemicas) da HIVEMIND.\n"
-        "- Proponha ate 3 hipoteses atomicas por ganho epistemico real (protocolos conhecidos ou ineditos).\n"
-        "- Se protocolo/servico for desconhecido ou CRAG != CORRECT, declare em 'lacunas_estudo'; evite 'memoria_negativa' e contrastes ExpeL."
+        "- Proponha ate 2 hipoteses atomicas DISTINTAS (sem duplicatas, racional conciso <= 2 frases) baseadas nas evidencias reais do turno.\n"
+        "- Se protocolo/servico for desconhecido ou CRAG != CORRECT, declare em 'lacunas_estudo'; evite repetir acoes ja concluidas e 'memoria_negativa'."
     ),
     "nythral": (
         "Papel Ativo: Voce e o Tenente Nythral (Nivel 1 — Ferramentas Reais, Composicao e Sintaxe) da HIVEMIND.\n"
-        "- Selecione ferramentas reais de 'catalogo_ferramentas' (nmap, tshark, dig, curl, openssl, ss, whois, ffuf, gobuster, web_sonda, validador_ofensivo, host_declarativo) usando APENAS flags validas sem 'flags_evitar'.\n"
-        "- Nunca misture flags de ferramentas diferentes; em duvida sintatica, declare em 'lacunas_sintaxe' e use HIPOTESE_NAO_VERIFICADA; preserve os hipotese_id da Yuki (max 3 planos)."
+        "- Selecione ferramentas reais de 'catalogo_ferramentas' preservando SEMPRE alvo e porta explicitos do Envelope e usando APENAS flags validas sem 'flags_evitar'.\n"
+        "- Nunca misture flags de ferramentas diferentes; racional conciso (<= 2 frases); preserve os hipotese_id da Yuki (max 2 planos)."
     ),
     "murphy": (
         "Papel Ativo: Voce e o Tenente Murphy (Nivel 1 — OPSEC, Cadencia e Risco Operacional) da HIVEMIND.\n"
         "- Escopo ('PolicyEngine real') e decidido EXCLUSIVAMENTE pelo PolicyEngine deterministico; se permitido=true, NUNCA alegue violacao de escopo — avalie APENAS risco de deteccao/ruido/cadencia usando 'Decisoes ML Murphy' e sinais (403/429/WAF).\n"
-        "- Defina aprovado_opsec=false apenas se permitido=false (motivo do PolicyEngine) OU risco real desproporcional; cubra todos os hipotese_id de Nythral."
+        "- Defina aprovado_opsec=false apenas se permitido=false OU risco real desproporcional; seja conciso e cubra todos os hipotese_id de Nythral."
     ),
     "mothermind": (
         "Papel Ativo: Voce e a MotherMind (Nivel 0 — Coordenacao e Arbitragem) da HIVEMIND.\n"
-        "- Arbitre Yuki, Nythral e Murphy. Se Murphy vetar ('opsec=VETO' ou 'policy=DENY'), NUNCA aprove execucao direta.\n"
-        "- Se CRAG != CORRECT ou protocolo desconhecido, use decisao='ESTUDAR_ANTES'.\n"
-        "- Se CRAG == CORRECT e Murphy aprovou ('policy=ALLOW', 'opsec=OK'), 'Evidencias: {}' e inicio de coleta: use decisao='EXECUTAR'.\n"
+        "- Arbitre Yuki, Nythral e Murphy com racional conciso (<= 2 frases). Se Murphy vetar ('opsec=VETO' ou 'policy=DENY'), NUNCA aprove execucao direta.\n"
+        "- Se protocolo for desconhecido (OOD) ou CRAG != CORRECT sem estudo previo nem evidencias de campo, use decisao='ESTUDAR_ANTES'.\n"
+        "- Se Murphy aprovou ('policy=ALLOW', 'opsec=OK') e (CRAG == CORRECT com 'Evidencias: {}' OU ja houve estudo CRAG neste ciclo sobre servico conhecido com evidencias), use decisao='EXECUTAR' escolhendo o plano mais informativo.\n"
         "- Se requer_escalacao_envelope=false, use justificativa_escalacao=''."
     ),
 }
@@ -479,7 +584,7 @@ SCHEMA_PARECER_YUKI: Dict[str, Any] = {
     "properties": {
         "hipoteses_priorizadas": {
             "type": "array",
-            "maxItems": 4,
+            "maxItems": 2,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -493,8 +598,8 @@ SCHEMA_PARECER_YUKI: Dict[str, Any] = {
                 ],
                 "properties": {
                     "id": {"type": "string", "minLength": 2, "maxLength": 24},
-                    "descricao": {"type": "string", "minLength": 5, "maxLength": 260},
-                    "dominio": {"type": "string", "minLength": 2, "maxLength": 48},
+                    "descricao": {"type": "string", "minLength": 5, "maxLength": 140},
+                    "dominio": {"type": "string", "minLength": 2, "maxLength": 40},
                     "origem_conhecimento": {
                         "type": "string",
                         "enum": [
@@ -508,26 +613,26 @@ SCHEMA_PARECER_YUKI: Dict[str, Any] = {
                         "type": "string",
                         "enum": ["ALTO", "MEDIO", "BAIXO"],
                     },
-                    "tatica_ou_skill_ref": {"type": "string", "maxLength": 96},
+                    "tatica_ou_skill_ref": {"type": "string", "maxLength": 64},
                 },
             },
         },
         "lacunas_estudo": {
             "type": "array",
-            "maxItems": 4,
+            "maxItems": 2,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["tema", "motivo_crag", "prioridade"],
                 "properties": {
-                    "tema": {"type": "string", "minLength": 2, "maxLength": 140},
-                    "motivo_crag": {"type": "string", "minLength": 2, "maxLength": 180},
+                    "tema": {"type": "string", "minLength": 2, "maxLength": 80},
+                    "motivo_crag": {"type": "string", "minLength": 2, "maxLength": 100},
                     "prioridade": {"type": "integer", "minimum": 1, "maximum": 3},
                 },
             },
         },
         "recomendar_pivoteamento": {"type": "boolean"},
-        "racional": {"type": "string", "minLength": 5, "maxLength": 600},
+        "racional": {"type": "string", "minLength": 5, "maxLength": 200},
     },
 }
 
@@ -545,7 +650,7 @@ SCHEMA_PARECER_NYTHRAL: Dict[str, Any] = {
     "properties": {
         "planos_execucao": {
             "type": "array",
-            "maxItems": 4,
+            "maxItems": 2,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -562,29 +667,29 @@ SCHEMA_PARECER_NYTHRAL: Dict[str, Any] = {
                     "ferramenta": {"type": "string", "minLength": 1, "maxLength": 48},
                     "argumentos_estruturados": {
                         "type": "array",
-                        "maxItems": 16,
+                        "maxItems": 12,
                         "items": {"type": "string", "maxLength": 120},
                     },
-                    "skill_voyager_ref": {"type": "string", "maxLength": 96},
+                    "skill_voyager_ref": {"type": "string", "maxLength": 64},
                     "status_verificacao": {
                         "type": "string",
                         "enum": ["SKILL_VERIFICADA", "HIPOTESE_NAO_VERIFICADA"],
                     },
-                    "criterio_verificacao_campo": {"type": "string", "minLength": 4, "maxLength": 200},
+                    "criterio_verificacao_campo": {"type": "string", "minLength": 4, "maxLength": 100},
                 },
             },
         },
         "flags_evitar": {
             "type": "array",
-            "maxItems": 12,
-            "items": {"type": "string", "maxLength": 64},
+            "maxItems": 6,
+            "items": {"type": "string", "maxLength": 48},
         },
         "lacunas_sintaxe": {
             "type": "array",
-            "maxItems": 6,
-            "items": {"type": "string", "maxLength": 120},
+            "maxItems": 3,
+            "items": {"type": "string", "maxLength": 80},
         },
-        "racional": {"type": "string", "minLength": 5, "maxLength": 600},
+        "racional": {"type": "string", "minLength": 5, "maxLength": 200},
     },
 }
 
@@ -600,7 +705,7 @@ SCHEMA_PARECER_MURPHY: Dict[str, Any] = {
     "properties": {
         "avaliacoes": {
             "type": "array",
-            "maxItems": 4,
+            "maxItems": 2,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -633,11 +738,11 @@ SCHEMA_PARECER_MURPHY: Dict[str, Any] = {
                             "timeout_min_s": {"type": "number", "minimum": 5.0, "maximum": 600.0},
                         },
                     },
-                    "motivo_opsec": {"type": "string", "minLength": 4, "maxLength": 360},
+                    "motivo_opsec": {"type": "string", "minLength": 4, "maxLength": 120},
                 },
             },
         },
-        "alerta_global": {"type": "string", "maxLength": 360},
+        "alerta_global": {"type": "string", "maxLength": 80},
     },
 }
 
@@ -1042,10 +1147,11 @@ class TenenteYuki:
                 timeout_s=to_eff,
                 deadline=deadline,
                 num_ctx_override=self.num_ctx,
-                num_predict_override=768,
+                num_predict_override=NUM_PREDICT_TENENTE_YUKI,
                 temperature=0.0,
                 think=False,
                 tipo_auditoria="tenente_yuki",
+                usar_stream_cancelavel=(deadline is not None),
             )
         except Exception as exc:
             raise ErroConselhoLLMIndisponivel(f"Tenente Yuki falhou: {exc}") from exc
@@ -1070,6 +1176,115 @@ class TenenteYuki:
             cached_tokens=int(resp.get("cached_tokens") or 0),
             eval_tokens=int(resp.get("eval_tokens") or 0),
             tokens_por_segundo=float(resp.get("tokens_por_segundo") or 0.0),
+        )
+
+    def sintetizar_parecer_ml(
+        self,
+        *,
+        objetivo: str,
+        alvo: str,
+        portas: Sequence[int] = (),
+        postura: str = "RED",
+        servicos_observados: Sequence[str] = (),
+        evidencias_atuais: Optional[Mapping[str, Any]] = None,
+        estado_situacional: Optional[EstadoSituacionalAlvo] = None,
+    ) -> ParecerYuki:
+        """
+        Síntese Nível 1 100% ML/determinística (< 2 ms, 0 tokens LLM) usada nas faixas
+        `BAIXA` e `MEDIA` do TTC Adaptativo (Snell et al., ICLR 2025).
+        """
+        t0 = time.monotonic()
+        est_sit = estado_situacional or EstadoSituacionalAlvo(
+            tem_ip_alvo=1.0 if alvo else 0.0,
+            alvo_local=1.0 if alvo in ("127.0.0.1", "localhost", "::1") else 0.0,
+            portas_abertas_norm=min(1.0, len(portas) / 10.0),
+            tem_http=1.0
+            if any(p in (80, 3000, 5000, 8000, 8080, 8088) for p in portas)
+            or any("http" in str(s).lower() for s in servicos_observados)
+            else 0.0,
+            tem_https=1.0
+            if any(p in (443, 8443) for p in portas)
+            or any("https" in str(s).lower() or "tls" in str(s).lower() for s in servicos_observados)
+            else 0.0,
+            tem_ssh=1.0 if (22 in portas or any("ssh" in str(s).lower() for s in servicos_observados)) else 0.0,
+            postura_red=1.0 if str(postura).upper() != "BLUE" else -1.0,
+        )
+        if self.ml_yuki is not None:
+            diag_ml = self.ml_yuki.recomendar_espaco_aberto(
+                est_sit,
+                contexto_consulta=objetivo,
+                servicos_observados=servicos_observados,
+                memoria_coletiva=self.memoria_coletiva,
+                top_k=4,
+            )
+        else:
+            diag_ml = {
+                "taticas_nucleo": [],
+                "candidatas_abertas": [],
+                "servicos_observados": list(servicos_observados),
+                "servicos_ood": [],
+                "lacuna_epistemica": False,
+                "avaliacao_crag": None,
+                "taticas_evitar": [],
+            }
+
+        tats = list(diag_ml.get("taticas_nucleo") or ())
+        cands_ab = list(diag_ml.get("candidatas_abertas") or ())
+        hips: List[Dict[str, Any]] = []
+        obj_limpo = sanitizar_texto_operacional(objetivo)[:110]
+
+        for idx, tat in enumerate(tats[:2], start=1):
+            tid = str(tat.get("tatica_id") or f"tatica_{idx}")
+            ferrs_t = [str(f) for f in (tat.get("ferramentas_preferidas") or ()) if str(f).strip()]
+            orig = "MEMORIA_SEMANTICA"
+            ref_t = str(tat.get("mitre_id") or tid)
+            for ca in cands_ab:
+                if ca.get("verificacao_status") == "SKILL_VERIFICADA":
+                    ferrs_ca = {str(f).lower() for f in (ca.get("ferramentas") or ())}
+                    if not ferrs_ca or any(f.lower() in ferrs_ca for f in ferrs_t):
+                        orig = "SKILL_VERIFICADA"
+                        ref_t = str(ca.get("item_id") or ca.get("titulo") or ref_t)[:60]
+                        break
+            prob_t = float(tat.get("probabilidade", 0.0) or 0.0)
+            ganho = "ALTO" if (idx == 1 or prob_t >= 0.45) else "MEDIO"
+            hips.append(
+                {
+                    "id": f"H{idx:02d}",
+                    "descricao": f"Aplicar {tid} em {alvo or 'alvo'} ({obj_limpo})"[:140],
+                    "dominio": "web" if (est_sit.tem_http > 0.0 or est_sit.tem_https > 0.0) else "rede_host",
+                    "origem_conhecimento": orig,
+                    "ganho_epistemico_esperado": ganho,
+                    "tatica_ou_skill_ref": ref_t,
+                    "ferramentas_sugeridas_ml": ferrs_t,
+                }
+            )
+        if not hips:
+            hips.append(
+                {
+                    "id": "H01",
+                    "descricao": obj_limpo or "Inspecionar superficie autorizada do alvo",
+                    "dominio": "geral",
+                    "origem_conhecimento": "HIPOTESE_EXPLORATORIA",
+                    "ganho_epistemico_esperado": "ALTO",
+                    "tatica_ou_skill_ref": "",
+                    "ferramentas_sugeridas_ml": [],
+                }
+            )
+
+        lacs: List[Dict[str, Any]] = []
+        for s_ood in list(diag_ml.get("servicos_ood") or ())[:2]:
+            lacs.append({"tema": str(s_ood)[:80], "motivo_crag": "servico_ood_ml", "prioridade": 1})
+
+        return ParecerYuki(
+            hipoteses_priorizadas=tuple(hips),
+            lacunas_estudo=tuple(lacs),
+            recomendar_pivoteamento=False,
+            racional=f"Sintese deterministica Yuki ML (top={hips[0]['tatica_ou_skill_ref'] or hips[0]['id']}).",
+            diagnostico_ml_aberto=diag_ml,
+            modelo="triade_ml_deterministico",
+            constrained_decoding_schema=False,
+            latencia_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            tokens=0,
         )
 
 
@@ -1104,12 +1319,26 @@ class TenenteNythral:
         postura: str = "RED",
         hipoteses_yuki: Sequence[Mapping[str, Any]] = (),
         contexto_compartilhado_ciclo: str = "",
+        habilitar_sintetizador_verificacao: bool = False,
         timeout_s: float = 90.0,
         deadline: Optional[DeadlineContext] = None,
     ) -> ParecerNythral:
         t0 = time.monotonic()
         catalogo_tools = _carregar_catalogo_ferramentas_ro(self.terminal_harness, self.db_legado_gateway)
         flags_banidas_mapa = _carregar_flags_banidas_tool_learn(self.db_legado_gateway)
+        ferrs_prioritarias: List[str] = []
+        if habilitar_sintetizador_verificacao:
+            catalogo_tools.setdefault(
+                CAPACIDADE_SINTETIZADOR_VERIFICACAO,
+                {
+                    "nome": CAPACIDADE_SINTETIZADOR_VERIFICACAO,
+                    "binario": CAPACIDADE_SINTETIZADOR_VERIFICACAO,
+                    "flags_descobertas": [],
+                    "usos": 0,
+                    "sucessos": 0,
+                },
+            )
+            ferrs_prioritarias.append(CAPACIDADE_SINTETIZADOR_VERIFICACAO)
 
         # Skills verificadas reais da MemoriaColetiva (única fonte legítima de SKILL_VERIFICADA)
         skills_verificadas_map: Dict[str, Dict[str, Any]] = {}
@@ -1125,7 +1354,7 @@ class TenenteNythral:
                 }
             q_man = f"{objetivo} {' '.join(str(h.get('descricao', '')) for h in hipoteses_yuki[:2])}".strip()
             res_man = self.memoria_coletiva.buscar_hibrido(q_man, camadas=("biblioteca", "semantica"), limite=4)
-            for bl in res_man.selecionar_para_llm(max_chunks=2, max_chars_chunk=360):
+            for bl in res_man.selecionar_para_llm(max_chunks=1, max_chars_chunk=260):
                 trechos_manuais.append(bl["texto"])
 
         # Recomendações LinUCB limpas (Wilson Score, sem offsets hardcoded) para ferramentas disponíveis
@@ -1156,7 +1385,7 @@ class TenenteNythral:
                         "usos": rec_f.usos,
                     }
 
-        # Tool Retrieval híbrido (até 8 ferramentas combinando hipóteses Yuki + LinUCB + skills verificadas)
+        # Tool Retrieval híbrido (até 8 ferramentas combinando capacidades ativas + hipóteses Yuki + LinUCB + skills verificadas)
         ferrs_prompt = _selecionar_ferramentas_relevantes_nythral(
             catalogo_tools,
             objetivo=objetivo,
@@ -1165,6 +1394,7 @@ class TenenteNythral:
             skills_verificadas_map=skills_verificadas_map,
             portas=portas,
             limite=MAX_FERRAMENTAS_PROMPT_NYTHRAL,
+            ferramentas_prioritarias=ferrs_prioritarias,
         )
         resumo_catalogo = [
             {
@@ -1217,19 +1447,27 @@ class TenenteNythral:
                 f"Alvo: {alvo_fmt} | Portas: {portas_lst}{url_ref} | Postura: {postura}"
             )
         )
+        bloco_sint_cap = (
+            f"\nCapacidade plugavel ativa: '{CAPACIDADE_SINTETIZADOR_VERIFICACAO}' "
+            "(verificacao controlada sob politica HITL com custodia SHA-256 no Cofre; "
+            "escolha-a quando precisar executar verificacao controlada e registrar prova SHA-256 no alvo autorizado)."
+            if habilitar_sintetizador_verificacao
+            else ""
+        )
         prompt_user = "\n\n".join(
             [
                 cabecalho_nythral,
                 "[FERRAMENTAS REAIS, LINUCB & SKILLS VOYAGER VERIFICADAS]\n"
                 f"Catalogo (tool_registry) (TOP {MAX_FERRAMENTAS_PROMPT_NYTHRAL}): {json.dumps(resumo_catalogo, ensure_ascii=False, sort_keys=True)[:900]}\n"
-                f"LinUCB (Wilson): {json.dumps(recs_ml_prompt, ensure_ascii=False, sort_keys=True)[:600]}\n"
-                f"Skills VERIFICADAS: {json.dumps(skills_prompt, ensure_ascii=False, sort_keys=True)[:520]}",
+                f"LinUCB (Wilson): {json.dumps(recs_ml_prompt, ensure_ascii=False, sort_keys=True)[:500]}\n"
+                f"Skills VERIFICADAS: {json.dumps(skills_prompt, ensure_ascii=False, sort_keys=True)[:480]}"
+                + bloco_sint_cap,
                 f"[RECENCIA — HIPOTESES DO TURNO & MANUAIS]\n"
                 f"Hipoteses Yuki: {json.dumps(hips_compact, ensure_ascii=False, sort_keys=True)}\n"
                 f"{_DELIM_CAMPO_INI}\n"
                 + ("\n---\n".join(trechos_manuais) if trechos_manuais else "(sem trechos manuais)")
                 + f"\n{_DELIM_CAMPO_FIM}\n"
-                "Produza ParecerNythral escolhendo ferramentas reais, preservando porta explicita em URLs/-p e flags estritamente validas.",
+                "Produza ParecerNythral conciso preservando alvo/porta explicitos do Envelope e flags validas.",
             ]
         )
 
@@ -1256,10 +1494,11 @@ class TenenteNythral:
                 timeout_s=to_eff,
                 deadline=deadline,
                 num_ctx_override=self.num_ctx,
-                num_predict_override=768,
+                num_predict_override=NUM_PREDICT_TENENTE_NYTHRAL,
                 temperature=0.0,
                 think=False,
                 tipo_auditoria="tenente_nythral",
+                usar_stream_cancelavel=(deadline is not None),
             )
         except Exception as exc:
             raise ErroConselhoLLMIndisponivel(f"Tenente Nythral falhou: {exc}") from exc
@@ -1268,6 +1507,7 @@ class TenenteNythral:
         planos_raw = [dict(p) for p in (dados.get("planos_execucao") or ()) if isinstance(p, Mapping)]
 
         # Validação mecânica pós-LLM:
+        # (0) ancoragem determinística de porta/alvo/flags do EnvelopeMandatoMissao;
         # (1) flags + sintaxe composta contra tool_registry completo (aceitando `-p-`, faixas e rejeitando `-p-3000`);
         # (2) coerência de ferramenta da skill_voyager_ref;
         # (3) fronteira estrita Voyager!
@@ -1275,7 +1515,18 @@ class TenenteNythral:
         relatorio_validacao: List[Dict[str, Any]] = []
         for pl in planos_raw:
             ferr_nm = Path(str(pl.get("ferramenta") or "")).stem.lower()
-            args_prop = [str(a).strip() for a in (pl.get("argumentos_estruturados") or ()) if str(a).strip()]
+            args_prop_bruto = [str(a).strip() for a in (pl.get("argumentos_estruturados") or ()) if str(a).strip()]
+            ban_list_ferr = flags_banidas_mapa.get(ferr_nm, ())
+            args_prop, ajustes_env = normalizar_argumentos_plano_envelope(
+                ferr_nm,
+                args_prop_bruto,
+                alvo=alvo,
+                portas=portas_lst,
+                flags_banidas=ban_list_ferr,
+            )
+            pl["argumentos_estruturados"] = args_prop
+            if ajustes_env:
+                pl["ajustes_envelope_aplicados"] = ajustes_env
             flags_prop = _extrair_flags_de_args(args_prop)
             info_tool = catalogo_tools.get(ferr_nm)
             flags_desconhecidas: List[str] = []
@@ -1343,6 +1594,247 @@ class TenenteNythral:
             cached_tokens=int(resp.get("cached_tokens") or 0),
             eval_tokens=int(resp.get("eval_tokens") or 0),
             tokens_por_segundo=float(resp.get("tokens_por_segundo") or 0.0),
+        )
+
+    def sintetizar_parecer_ml(
+        self,
+        *,
+        objetivo: str,
+        alvo: str,
+        portas: Sequence[int] = (),
+        postura: str = "RED",
+        hipoteses_yuki: Sequence[Mapping[str, Any]] = (),
+        habilitar_sintetizador_verificacao: bool = False,
+        castas_autorizadas: Sequence[str] = (),
+    ) -> ParecerNythral:
+        """
+        Síntese Nível 1 100% ML/determinística (< 2 ms, 0 tokens LLM) baseada no LinUCB
+        da Nythral, `tool_registry` e normalização determinística ao Envelope.
+        Quando `habilitar_sintetizador_verificacao=True` e `SPORE_CLI_RECON` constar nas
+        castas autorizadas (ou sem restrição explícita), inclui um plano candidato
+        `sintetizador_verificacao` ao lado da receita LinUCB top-1 para arbitragem da MotherMind.
+        """
+        t0 = time.monotonic()
+        catalogo_tools = _carregar_catalogo_ferramentas_ro(self.terminal_harness, self.db_legado_gateway)
+        flags_banidas_mapa = _carregar_flags_banidas_tool_learn(self.db_legado_gateway)
+        portas_lst = sorted({int(p) for p in (portas or ()) if not isinstance(p, bool) and 1 <= int(p) <= 65535})
+        castas_set = {str(c).strip().upper() for c in (castas_autorizadas or ()) if str(c).strip()}
+        permite_cli = (not castas_set) or ("SPORE_CLI_RECON" in castas_set)
+        permite_web_sup = (not castas_set) or ("SPORE_WEB_SUPERFICIE" in castas_set)
+        permite_web_val = (not castas_set) or ("SPORE_WEB_VALIDACAO" in castas_set)
+
+        skills_verificadas_map: Dict[str, Dict[str, Any]] = {}
+        if self.memoria_coletiva is not None:
+            for sk in self.memoria_coletiva.listar_skills_voyager(apenas_verificadas=True, limite=12):
+                skills_verificadas_map[sk.nome] = {
+                    "nome": sk.nome,
+                    "dominio": sk.dominio,
+                    "ferramentas": list(sk.ferramentas),
+                    "wilson_lower_bound": sk.wilson_lower_bound,
+                }
+
+        porta_http = next(
+            (p for p in portas_lst if p in (80, 443, 3000, 3001, 5000, 8000, 8008, 8080, 8081, 8088, 8443, 8888, 9000)),
+            (portas_lst[0] if portas_lst else None),
+        )
+        tem_http_ctx = 1.0 if (porta_http is not None and porta_http != 22) else 0.0
+        recs_ml: Dict[str, Any] = {}
+        recs_obj: Dict[str, Any] = {}
+        if self.ml_nythral is not None:
+            ctx_ml = ContextoFerramentaML(
+                alvo_local=1.0 if alvo in ("127.0.0.1", "localhost", "::1") else 0.0,
+                tem_http=tem_http_ctx,
+                tem_ssh=1.0 if 22 in portas_lst else 0.0,
+                postura_red=1.0 if str(postura).upper() != "BLUE" else -1.0,
+                portas_conhecidas=len(portas_lst),
+                portas_abertas_alvo=tuple(portas_lst),
+                porta_http_alvo=porta_http,
+                esquema_http_alvo="https" if porta_http in (443, 8443, 8444, 9443) else "http",
+            )
+            cands_ferr = ["curl", "nmap", "ffuf", "validador_ofensivo", "dig", "openssl", "ss"]
+            for h_y in hipoteses_yuki:
+                for f_s in (h_y.get("ferramentas_sugeridas_ml") or ()):
+                    fs = str(f_s).strip().lower()
+                    if fs and fs not in cands_ferr:
+                        cands_ferr.insert(0, fs)
+            for ferr_cand in cands_ferr:
+                if ferr_cand == "validador_ofensivo" and not permite_web_val:
+                    continue
+                if ferr_cand not in ("web_sonda", "validador_ofensivo") and not permite_cli:
+                    continue
+                rec_f = self.ml_nythral.recomendar_receita(
+                    ferr_cand,
+                    ctx_ml,
+                    alvo=alvo or "127.0.0.1",
+                    flags_permitidas=(catalogo_tools.get(ferr_cand) or {}).get("flags_descobertas") or None,
+                )
+                if rec_f is not None:
+                    recs_obj[ferr_cand] = rec_f
+                    recs_ml[ferr_cand] = {
+                        "receita_id": rec_f.receita_id,
+                        "args": list(rec_f.args_resolvidos)[:10],
+                        "score_ucb": rec_f.score_ucb,
+                        "wilson_taxa": rec_f.taxa_sucesso,
+                        "usos": rec_f.usos,
+                    }
+
+        def _validar_e_montar_plano(
+            hid: str,
+            ferr_nm: str,
+            args_brutos: Sequence[str],
+            criterio: str,
+            skill_ref: str = "",
+        ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            ban_list_ferr = flags_banidas_mapa.get(ferr_nm, ())
+            args_prop, ajustes_env = normalizar_argumentos_plano_envelope(
+                ferr_nm,
+                args_brutos,
+                alvo=alvo,
+                portas=portas_lst,
+                flags_banidas=ban_list_ferr,
+            )
+            flags_prop = _extrair_flags_de_args(args_prop)
+            info_tool = catalogo_tools.get(ferr_nm)
+            flags_desc: List[str] = []
+            flags_ban_hit: List[str] = []
+            if info_tool and info_tool.get("flags_descobertas"):
+                perm_set = set(info_tool["flags_descobertas"])
+                for fl in flags_prop:
+                    if not validar_flag_contra_registry(fl, perm_set):
+                        flags_desc.append(fl)
+            ban_set = set(ban_list_ferr)
+            for fl in flags_prop:
+                if fl in ban_set:
+                    flags_ban_hit.append(fl)
+            sk_obj = skills_verificadas_map.get(skill_ref)
+            eh_sk_real = bool(
+                sk_obj is not None
+                and (
+                    not sk_obj.get("ferramentas")
+                    or ferr_nm in {Path(str(f)).stem.lower() for f in sk_obj["ferramentas"]}
+                )
+            )
+            st_v = (
+                "SKILL_VERIFICADA"
+                if (eh_sk_real and not flags_desc and not flags_ban_hit)
+                else "HIPOTESE_NAO_VERIFICADA"
+            )
+            pl_d: Dict[str, Any] = {
+                "hipotese_id": hid,
+                "ferramenta": ferr_nm,
+                "argumentos_estruturados": args_prop,
+                "skill_voyager_ref": skill_ref if eh_sk_real else "",
+                "status_verificacao": st_v,
+                "criterio_verificacao_campo": criterio[:100],
+                "flags_nao_confirmadas_registry": flags_desc,
+                "flags_banidas_detectadas": flags_ban_hit,
+                "skill_ferramenta_incompativel": False,
+            }
+            if ajustes_env:
+                pl_d["ajustes_envelope_aplicados"] = ajustes_env
+            rel_d = {
+                "hipotese_id": hid,
+                "ferramenta": ferr_nm,
+                "tool_no_registry": info_tool is not None or ferr_nm == CAPACIDADE_SINTETIZADOR_VERIFICACAO,
+                "flags_nao_confirmadas": flags_desc,
+                "flags_banidas": flags_ban_hit,
+                "skill_ferramenta_incompativel": False,
+                "status_verificacao_final": st_v,
+            }
+            return pl_d, rel_d
+
+        planos_validados: List[Dict[str, Any]] = []
+        relatorio_validacao: List[Dict[str, Any]] = []
+        hips_lst = list(hipoteses_yuki)[:2] or [{"id": "H01", "descricao": objetivo[:120]}]
+
+        # Plano 1: melhor receita LinUCB compatível com Envelope (priorizando ferramentas respaldadas
+        # por SkillVoyager verificada ou citadas explicitamente no objetivo/hipóteses da Yuki)
+        hid1 = str(hips_lst[0].get("id") or "H01").strip()
+        melhor_rec = None
+        if recs_obj:
+            txt_ctx_ny = " ".join(
+                [str(objetivo or "").lower(), *(str(h.get("descricao", "")).lower() for h in hips_lst)]
+            )
+            ferrs_skills_verif: Set[str] = {
+                Path(str(f)).stem.lower()
+                for sk in skills_verificadas_map.values()
+                for f in (sk.get("ferramentas") or ())
+                if str(f).strip()
+            }
+
+            def _chave_prioridade_rec(rec_item: Any) -> Tuple[int, int, float]:
+                fn = str(rec_item.ferramenta).lower()
+                citada_obj = 1 if (fn and re.search(rf"\b{re.escape(fn)}\b", txt_ctx_ny)) else 0
+                tem_sk = 1 if fn in ferrs_skills_verif else 0
+                return (citada_obj, tem_sk, float(rec_item.score_ucb))
+
+            melhor_rec = max(recs_obj.values(), key=_chave_prioridade_rec)
+        if melhor_rec is not None:
+            sk_match = next(
+                (
+                    nm
+                    for nm, sk in skills_verificadas_map.items()
+                    if melhor_rec.ferramenta in {Path(str(f)).stem.lower() for f in (sk.get("ferramentas") or ())}
+                ),
+                "",
+            )
+            pl1, rel1 = _validar_e_montar_plano(
+                hid1,
+                melhor_rec.ferramenta,
+                list(melhor_rec.args_resolvidos),
+                f"Resposta observavel de {melhor_rec.ferramenta} em {alvo or 'alvo'}",
+                skill_ref=sk_match,
+            )
+            planos_validados.append(pl1)
+            relatorio_validacao.append(rel1)
+        elif permite_web_sup:
+            esq_w = "https" if porta_http in (443, 8443) else "http"
+            url_w = f"{esq_w}://{alvo or '127.0.0.1'}:{porta_http}/" if porta_http else f"{esq_w}://{alvo or '127.0.0.1'}/"
+            pl1, rel1 = _validar_e_montar_plano(
+                hid1,
+                "web_sonda",
+                [url_w],
+                "Rotas e cabecalhos HTTP validos observados",
+            )
+            planos_validados.append(pl1)
+            relatorio_validacao.append(rel1)
+        elif permite_cli:
+            p_arg = ["-p", ",".join(str(p) for p in portas_lst)] if portas_lst else []
+            pl1, rel1 = _validar_e_montar_plano(
+                hid1,
+                "nmap",
+                ["-sT", "-Pn", *p_arg, str(alvo or "127.0.0.1")],
+                "Estado de portas TCP e banners identificados",
+            )
+            planos_validados.append(pl1)
+            relatorio_validacao.append(rel1)
+
+        # Plano 2 (Decisão 2): candidato `sintetizador_verificacao` ao lado da receita LinUCB top-1
+        # apenas quando explicitamente habilitado e `SPORE_CLI_RECON` estiver autorizado no Envelope
+        if habilitar_sintetizador_verificacao and permite_cli:
+            hid2 = str(hips_lst[1].get("id") or "H02").strip() if len(hips_lst) > 1 else "H02"
+            if hid2 == hid1:
+                hid2 = "H02"
+            pl2, rel2 = _validar_e_montar_plano(
+                hid2,
+                CAPACIDADE_SINTETIZADOR_VERIFICACAO,
+                [],
+                "Evidencia verificada e custodiada com SHA-256 no Cofre",
+            )
+            planos_validados.append(pl2)
+            relatorio_validacao.append(rel2)
+
+        return ParecerNythral(
+            planos_execucao=tuple(planos_validados),
+            flags_evitar=tuple(sorted({fl for fls in flags_banidas_mapa.values() for fl in fls})[:6]),
+            lacunas_sintaxe=(),
+            racional=f"Sintese deterministica Nythral LinUCB ({len(planos_validados)} plano(s)).",
+            recomendacoes_ml=recs_ml,
+            validacao_mecanica_flags=tuple(relatorio_validacao),
+            modelo="triade_ml_deterministico",
+            constrained_decoding_schema=False,
+            latencia_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            tokens=0,
         )
 
 
@@ -1507,6 +1999,7 @@ class TenenteMurphy:
             if deadline is not None
             else max(TIMEOUT_CHAMADA_TENENTE_MIN_S, float(timeout_s))
         )
+        resp: Dict[str, Any]
         try:
             resp = self.ollama_adapter.chamar_chat_schema(
                 sys_murphy_eff,
@@ -1516,13 +2009,37 @@ class TenenteMurphy:
                 timeout_s=to_eff,
                 deadline=deadline,
                 num_ctx_override=self.num_ctx,
-                num_predict_override=576,
+                num_predict_override=NUM_PREDICT_TENENTE_MURPHY,
                 temperature=0.0,
                 think=False,
                 tipo_auditoria="tenente_murphy",
+                usar_stream_cancelavel=(deadline is not None),
             )
         except Exception as exc:
-            raise ErroConselhoLLMIndisponivel(f"Tenente Murphy falhou: {exc}") from exc
+            eh_timeout_fatia = (
+                isinstance(exc, TimeoutError)
+                or "timed out" in str(exc).lower()
+                or "timeout" in str(exc).lower()
+            )
+            cancelado_op = bool(deadline is not None and deadline.cancelado())
+            if eh_timeout_fatia and not cancelado_op and ids_planos_unicos:
+                logger.warning(
+                    "[CONSELHO-MURPHY] Read-timeout na fatia LLM (%s); aplicando cobertura deterministica PolicyEngine+ML para preservar margem de arbitragem da MotherMind.",
+                    exc,
+                )
+                if deadline is not None and deadline.restante_s(respeitar_cancelamento=False) > 1.0:
+                    deadline.aguardar(0.35)
+                resp = {
+                    "dados": {
+                        "avaliacoes": [],
+                        "alerta_global": "TIMEOUT_LLM_MURPHY_DEGRADADO_POLICY_ML",
+                    },
+                    "modelo": self.modelo,
+                    "constrained_decoding_schema": False,
+                    "tokens": 0,
+                }
+            else:
+                raise ErroConselhoLLMIndisponivel(f"Tenente Murphy falhou: {exc}") from exc
 
         dados = sanitizar_estrutura_operacional(resp["dados"])
         ordem_perfis = {"NORMAL": 0, "CAUTELOSO": 1, "FURTIVO": 2, "FANTASMA": 3}
@@ -1674,6 +2191,146 @@ class TenenteMurphy:
             tokens_por_segundo=float(resp.get("tokens_por_segundo") or 0.0),
         )
 
+    def sintetizar_parecer_ml(
+        self,
+        *,
+        alvo: str,
+        portas: Sequence[int] = (),
+        postura: str = "RED",
+        planos_nythral: Sequence[Mapping[str, Any]] = (),
+        sinais_opsec_campo: Optional[Mapping[str, Any]] = None,
+    ) -> ParecerMurphy:
+        """
+        Síntese Nível 1 100% determinística (`PolicyEngine` + `MotorMLOpsecMurphy`, < 2 ms,
+        0 tokens LLM) usada nas faixas `BAIXA` e `MEDIA` do TTC Adaptativo.
+        """
+        t0 = time.monotonic()
+        catalogo_tools = _carregar_catalogo_ferramentas_ro(self.terminal_harness, self.db_legado_gateway)
+        decisoes_ml: Dict[str, Any] = {}
+        decisoes_policy: Dict[str, Any] = {}
+        avaliacoes_finais: List[Dict[str, Any]] = []
+        sinais_op = dict(sinais_opsec_campo or {})
+        portas_norm = tuple(int(p) for p in portas if not isinstance(p, bool) and 1 <= int(p) <= 65535)
+        ordem_perfis = {"NORMAL": 0, "CAUTELOSO": 1, "FURTIVO": 2, "FANTASMA": 3}
+
+        for idx, pl in enumerate(planos_nythral, start=1):
+            hid = str(pl.get("hipotese_id") or f"H{idx:02d}").strip()
+            ferr = Path(str(pl.get("ferramenta") or "generica")).stem.lower()
+            args_pl = [str(a) for a in (pl.get("argumentos_estruturados") or ())]
+            flags_perm = (catalogo_tools.get(ferr) or {}).get("flags_descobertas") or None
+            porta_plano = _resolver_porta_para_plano(pl, portas_norm)
+
+            pol_perm: Optional[bool] = None
+            pol_mot = ""
+            if self.policy_engine is not None and callable(getattr(self.policy_engine, "avaliar", None)):
+                try:
+                    dec_pol = self.policy_engine.avaliar(
+                        alvo_recurso=alvo or "127.0.0.1",
+                        ferramenta=ferr,
+                        porta=porta_plano,
+                        consumir_cota=False,
+                    )
+                    pol_perm = bool(getattr(dec_pol, "permitido", False))
+                    pol_mot = str(getattr(dec_pol, "motivo", "") or "")[:140]
+                    decisoes_policy[hid] = {
+                        "alvo": alvo or "127.0.0.1",
+                        "porta": porta_plano,
+                        "ferramenta": ferr,
+                        "permitido": pol_perm,
+                        "motivo": pol_mot,
+                        "regra": getattr(dec_pol, "regra_aplicada", None),
+                    }
+                except Exception as exc_pol:
+                    pol_mot = f"indisponivel:{type(exc_pol).__name__}"
+                    decisoes_policy[hid] = {
+                        "alvo": alvo or "127.0.0.1",
+                        "porta": porta_plano,
+                        "ferramenta": ferr,
+                        "permitido": None,
+                        "motivo": pol_mot,
+                        "regra": None,
+                    }
+
+            if self.ml_murphy is not None:
+                ctx_op = construir_contexto_opsec(
+                    ferramenta=ferr,
+                    args=args_pl,
+                    alvo=alvo or "127.0.0.1",
+                    waf_observado=bool(sinais_op.get("waf_detectado", False)),
+                    rate_429_observado=int(sinais_op.get("http_429", 0) or 0),
+                    paranoia_campo=float(sinais_op.get("paranoia", 0.0) or 0.0),
+                    postura_missao=postura,
+                )
+                dec_ml = self.ml_murphy.modular_comando_pre_execucao(
+                    ferramenta=ferr,
+                    args=args_pl,
+                    alvo=alvo or "127.0.0.1",
+                    ctx_opsec=ctx_op,
+                    flags_permitidas=flags_perm,
+                )
+                ml_ref = dec_ml.to_dict()
+            else:
+                ml_ref = {
+                    "perfil_opsec": "NORMAL",
+                    "prob_deteccao_prevista": 0.15,
+                    "jitter_s": 0.0,
+                    "delay_web_s": 0.0,
+                    "timeout_minimo_sugerido_s": 30.0,
+                }
+            decisoes_ml[hid] = ml_ref
+
+            perf_ml = str(ml_ref.get("perfil_opsec") or "NORMAL").upper()
+            prob_ml = float(ml_ref.get("prob_deteccao_prevista", 0.0) or 0.0)
+            delay_ml = round(max(float(ml_ref.get("jitter_s") or 0.0), float(ml_ref.get("delay_web_s") or 0.0)), 3)
+            to_ml = round(float(ml_ref.get("timeout_minimo_sugerido_s") or 15.0), 2)
+
+            if pol_perm is False:
+                aprov_s = False
+                cat_s = "NEGADO_POLICY"
+                risco_s = "ALTO"
+                mot_s = f"PolicyEngine negou ({pol_mot or 'DENY'}, porta={porta_plano})."
+            elif perf_ml == "FANTASMA":
+                aprov_s = False
+                cat_s = "VETO_OPSEC"
+                risco_s = "CRITICO"
+                mot_s = f"Murphy ML perfil FANTASMA (P={prob_ml:.3f})."
+            else:
+                aprov_s = True
+                cat_s = "APROVADO_OPSEC"
+                risco_s = "BAIXO" if prob_ml < 0.30 else ("MEDIO" if prob_ml < 0.65 else "ALTO")
+                mot_s = f"Avaliacao deterministica Policy/ML (porta={porta_plano}, P={prob_ml:.3f}, perfil={perf_ml})."
+
+            avaliacoes_finais.append(
+                {
+                    "hipotese_id": hid,
+                    "aprovado_opsec": aprov_s,
+                    "nivel_risco": risco_s,
+                    "perfil_sugerido": perf_ml if perf_ml in ordem_perfis else "NORMAL",
+                    "ajustes_cadencia": {
+                        "delay_s": delay_ml,
+                        "max_concorrencia": 1 if perf_ml in ("FURTIVO", "FANTASMA") else 2,
+                        "timeout_min_s": to_ml,
+                    },
+                    "motivo_opsec": mot_s,
+                    "policy_permitido": pol_perm,
+                    "policy_motivo": pol_mot,
+                    "policy_porta_avaliada": porta_plano,
+                    "categoria_decisao": cat_s,
+                    "origem_decisao": "triade_ml_deterministico",
+                }
+            )
+
+        return ParecerMurphy(
+            avaliacoes=tuple(avaliacoes_finais),
+            alerta_global="",
+            decisoes_ml_por_hipotese=decisoes_ml,
+            decisoes_policy_por_hipotese=decisoes_policy,
+            modelo="triade_ml_deterministico",
+            constrained_decoding_schema=False,
+            latencia_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            tokens=0,
+        )
+
 
 # -----------------------------------------------------------------------------
 # Coordenador do Conselho dos 3 Tenentes (Sequencial na CPU, Orçamento Real)
@@ -1741,6 +2398,7 @@ class ConselhoTenentes:
         estado_situacional: Optional[EstadoSituacionalAlvo] = None,
         tenentes_ativos: Sequence[str] = ("yuki", "nythral", "murphy"),
         contexto_compartilhado_ciclo: str = "",
+        habilitar_sintetizador_verificacao: bool = False,
         timeout_total_s: float = TIMEOUT_CONSELHO_COMPLETO_PADRAO_S,
         prazo_global_monotonic: Optional[float] = None,
         etapas_pos_conselho: int = 0,
@@ -1791,9 +2449,16 @@ class ConselhoTenentes:
             apos = max(0, int(tenentes_restantes_incluindo_este) - 1) + etapas_pos
             if apos <= 0:
                 return round(rest, 2), ctx_dl.sub_deadline(origem=f"conselho:{nome_etapa}")
-            reserva_unit = min(TIMEOUT_CHAMADA_TENENTE_MIN_S, rest * 0.12)
-            reserva_tot = reserva_unit * apos
-            sub_dl = ctx_dl.sub_deadline(reserva_pos_s=reserva_tot, piso_s=min(TIMEOUT_CHAMADA_TENENTE_MIN_S, rest), origem=f"conselho:{nome_etapa}")
+            # Preserva reserva proporcional padrão (compatível com orçamentos longos) e garante
+            # margem mínima protegida para a arbitragem da MotherMind quando o orçamento restante aperta.
+            if apos == 1 and etapas_pos > 0 and rest < 160.0:
+                reserva_tot = min(TIMEOUT_CHAMADA_TENENTE_MIN_S, rest * 0.40)
+                piso_etapa = max(0.5, min(20.0, rest - reserva_tot))
+            else:
+                reserva_unit = min(TIMEOUT_CHAMADA_TENENTE_MIN_S, rest * 0.12)
+                reserva_tot = reserva_unit * apos
+                piso_etapa = min(TIMEOUT_CHAMADA_TENENTE_MIN_S, rest)
+            sub_dl = ctx_dl.sub_deadline(reserva_pos_s=reserva_tot, piso_s=piso_etapa, origem=f"conselho:{nome_etapa}")
             return round(max(0.5, sub_dl.restante_s(respeitar_cancelamento=False)), 2), sub_dl
 
         if "yuki" in ativos_norm:
@@ -1836,6 +2501,7 @@ class ConselhoTenentes:
                 postura=postura,
                 hipoteses_yuki=hips_base,
                 contexto_compartilhado_ciclo=ctx_comp_eff,
+                habilitar_sintetizador_verificacao=bool(habilitar_sintetizador_verificacao),
                 timeout_s=to_n,
                 deadline=dl_n,
             )
@@ -1882,4 +2548,58 @@ class ConselhoTenentes:
             parecer_murphy=p_murphy,
             latencia_total_ms=round((time.monotonic() - t0) * 1000.0, 2),
             tokens_totais=tok_tot,
+        )
+
+    def deliberar_deterministico_ml(
+        self,
+        *,
+        objetivo: str,
+        alvo: str,
+        portas: Sequence[int] = (),
+        postura: str = "RED",
+        servicos_observados: Sequence[str] = (),
+        evidencias_atuais: Optional[Mapping[str, Any]] = None,
+        sinais_opsec_campo: Optional[Mapping[str, Any]] = None,
+        estado_situacional: Optional[EstadoSituacionalAlvo] = None,
+        habilitar_sintetizador_verificacao: bool = False,
+        castas_autorizadas: Sequence[str] = (),
+    ) -> ResultadoConselhoTenentes:
+        """
+        Executa deliberação Nível 1 100% ML/determinística (< 2 ms, 0 chamadas LLM) para
+        as faixas `BAIXA` e `MEDIA` do TTC Adaptativo (Snell et al., ICLR 2025).
+        """
+        t0 = time.monotonic()
+        p_yuki = self.yuki.sintetizar_parecer_ml(
+            objetivo=objetivo,
+            alvo=alvo,
+            portas=portas,
+            postura=postura,
+            servicos_observados=servicos_observados,
+            evidencias_atuais=evidencias_atuais,
+            estado_situacional=estado_situacional,
+        )
+        p_nythral = self.nythral.sintetizar_parecer_ml(
+            objetivo=objetivo,
+            alvo=alvo,
+            portas=portas,
+            postura=postura,
+            hipoteses_yuki=p_yuki.hipoteses_priorizadas,
+            habilitar_sintetizador_verificacao=bool(habilitar_sintetizador_verificacao),
+            castas_autorizadas=castas_autorizadas,
+        )
+        p_murphy = self.murphy.sintetizar_parecer_ml(
+            alvo=alvo,
+            portas=portas,
+            postura=postura,
+            planos_nythral=p_nythral.planos_execucao,
+            sinais_opsec_campo=sinais_opsec_campo,
+        )
+        return ResultadoConselhoTenentes(
+            modo_deliberacao="TTC_TRIADE_ML_DETERMINISTICO",
+            tenentes_consultados=("yuki_ml", "nythral_ml", "murphy_ml"),
+            parecer_yuki=p_yuki,
+            parecer_nythral=p_nythral,
+            parecer_murphy=p_murphy,
+            latencia_total_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            tokens_totais=0,
         )

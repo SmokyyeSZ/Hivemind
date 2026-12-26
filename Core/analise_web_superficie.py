@@ -25,11 +25,13 @@ from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
+    from Core.opsec_redactor import OPSEC_REDACTOR_CANONICO
     from Core.policy_engine import (
         MOTIVO_ERRO_AVALIACAO_POLITICA,
         MOTIVO_POLICY_ENGINE_AUSENTE,
     )
 except ImportError:
+    from opsec_redactor import OPSEC_REDACTOR_CANONICO  # type: ignore
     from policy_engine import (  # type: ignore
         MOTIVO_ERRO_AVALIACAO_POLITICA,
         MOTIVO_POLICY_ENGINE_AUSENTE,
@@ -207,6 +209,69 @@ _PADROES_COMENTARIO_SENSIVEL = re.compile(
 )
 
 
+_MAX_TRECHO_CORPO_HTTP_CHARS: int = 320
+_RE_BLOCO_SCRIPT_STYLE = re.compile(r"(?is)<(?:script|style|noscript)\b[^>]*>.*?</(?:script|style|noscript)>")
+_RE_TAG_HTML_SIMPLES = re.compile(r"<[^>]+>")
+_RE_CTRL_NAO_ESPACO = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTENT_TYPES_TEXTUAIS_EXATOS: FrozenSet[str] = frozenset(
+    {
+        "application/json",
+        "application/xml",
+        "application/javascript",
+        "application/x-javascript",
+        "application/xhtml+xml",
+        "application/yaml",
+        "application/x-yaml",
+        "application/toml",
+    }
+)
+
+
+def _eh_content_type_textual(content_type: str, corpo_texto: str) -> bool:
+    """Determina de forma agnóstica se uma resposta HTTP tem carga textual segura para extrato."""
+    if "\x00" in corpo_texto:
+        return False
+    ct = str(content_type or "").split(";", 1)[0].strip().lower()
+    if ct:
+        if ct.startswith("text/") or ct in _CONTENT_TYPES_TEXTUAIS_EXATOS:
+            return True
+        if ct.endswith(("+json", "+xml")):
+            return True
+        return False
+    amostra = corpo_texto[:512]
+    if not amostra:
+        return False
+    imprimiveis = sum(1 for ch in amostra if ch.isprintable() or ch in ("\n", "\r", "\t"))
+    return (imprimiveis / float(len(amostra))) >= 0.85
+
+
+def sanitizar_trecho_corpo_http(
+    corpo_texto: str,
+    content_type: str = "",
+    *,
+    max_chars: int = _MAX_TRECHO_CORPO_HTTP_CHARS,
+) -> str:
+    """
+    Extrai trecho textual compacto e OPSEC-redigido de resposta HTTP (dado não confiável):
+    - Ignora cargas binárias ou com byte NUL;
+    - Remove blocos script/style e tags HTML em documentos HTML;
+    - Remove caracteres de controle ASCII, colapsa espaços e aplica `OPSEC_REDACTOR_CANONICO`.
+    """
+    if not corpo_texto or not _eh_content_type_textual(content_type, corpo_texto):
+        return ""
+    limite = max(40, min(640, int(max_chars)))
+    bruto = corpo_texto[: max(2048, limite * 6)]
+    ct_low = str(content_type or "").lower()
+    if "html" in ct_low or "<html" in bruto[:300].lower() or "<body" in bruto[:400].lower():
+        bruto = _RE_BLOCO_SCRIPT_STYLE.sub(" ", bruto)
+        bruto = _RE_TAG_HTML_SIMPLES.sub(" ", bruto)
+    bruto = _RE_CTRL_NAO_ESPACO.sub(" ", bruto)
+    colapsado = " ".join(bruto.split()).strip()
+    if not colapsado:
+        return ""
+    return OPSEC_REDACTOR_CANONICO.redigir_texto(colapsado, limite=limite, colapsar_linhas=True)
+
+
 @dataclass(frozen=True)
 class RotaWebDescoberta:
     """Endpoint HTTP descoberto e validado dentro do escopo do alvo."""
@@ -220,6 +285,7 @@ class RotaWebDescoberta:
     sensivel: bool = False
     motivo: str = ""
     observacao: str = ""
+    trecho_corpo_sanitizado: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -232,6 +298,7 @@ class RotaWebDescoberta:
             "sensivel": bool(self.sensivel),
             "motivo": self.motivo,
             "observacao": self.observacao,
+            "trecho_corpo_sanitizado": self.trecho_corpo_sanitizado,
         }
 
     @classmethod
@@ -246,6 +313,7 @@ class RotaWebDescoberta:
             sensivel=bool(raw.get("sensivel", False)),
             motivo=str(raw.get("motivo", "")),
             observacao=str(raw.get("observacao", "")),
+            trecho_corpo_sanitizado=str(raw.get("trecho_corpo_sanitizado", "")),
         )
 
 
@@ -1977,6 +2045,11 @@ def analisar_superficie_web_alvo(
             corpo_texto,
         )
         if relevante:
+            trecho_san = (
+                sanitizar_trecho_corpo_http(corpo_texto, content_type)
+                if (200 <= status_http < 500 and status_http not in (404, 410))
+                else ""
+            )
             descobertas.append(
                 RotaWebDescoberta(
                     caminho=caminho,
@@ -1988,6 +2061,7 @@ def analisar_superficie_web_alvo(
                     sensivel=sensivel,
                     motivo=motivo,
                     observacao=f"redirect={location}" if location else "",
+                    trecho_corpo_sanitizado=trecho_san,
                 )
             )
             if categoria == "api_docs" and caminho not in endpoints_api:
