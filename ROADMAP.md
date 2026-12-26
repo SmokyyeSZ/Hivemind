@@ -1,12 +1,12 @@
-# Roadmap — HIVEMIND
+# Roadmap: HIVEMIND
 
 Este documento acompanha o que já foi concluído nos marcos recentes, o que faz parte do **plano confirmado de engenharia** e o que está em **pesquisa exploratória** para o longo prazo.
 
 ---
 
-## 1. Concluído Recentemente (`v0.3.0` – `v0.4.0`)
+## 1. Concluído Recentemente (`v0.3.0` a `v0.4.0`)
 
-* \[x\] **Fase B — Governança em 3 Camadas (`v0.3.0`):** `PoliticaSinteseAdapter` (`Hard Deny` / `Auto` / `HITL` fail-closed) integrado ao ciclo OODA com auditoria OPSEC-redigida.
+* \[x\] **Fase B (Governança em 3 Camadas, `v0.3.0`):** `PoliticaSinteseAdapter` (`Hard Deny` / `Auto` / `HITL` fail-closed) integrado ao ciclo OODA com auditoria OPSEC-redigida.
 * \[x\] **Benchmark CPU-only reproduzível (`v0.4.0`):** medições reais em `AMD Ryzen 5 7520U` com `qwen2.5-coder:3b` publicadas no `README.md`.
 * \[x\] **Test-Time Compute (TTC) Adaptativo (`v0.4.0`):** implementação fiel a Snell et al. (ICLR 2025) em `Core/ttc_adaptativo.py` com estimador da Tríade ML, portão proativo de admissão CPU, stream NDJSON cancelável e verificador determinístico (`-82,2%` de latência no ciclo fácil/médio, `0` timeouts).
 
@@ -28,7 +28,7 @@ Entregas com escopo definido e prioridade direta na arquitetura atual.
 
 ---
 
-## 3. Em Análise (Pesquisa Exploratória — Longo Prazo)
+## 3. Em Análise (Pesquisa Exploratória / Longo Prazo)
 
 Ideias alinhadas à visão do projeto, mas que dependem de maturação prévia do núcleo e só serão implementadas se fizerem sentido sem quebrar a simplicidade da arquitetura.
 
