@@ -47,7 +47,7 @@ Implementação de **Test-Time Compute (TTC) Adaptativo** (Snell et al., ICLR 20
 
 ## \[0.3.0\] - 2026-12-25
 
-Conclusão da **Fase B** — governança fail-closed em três camadas plugada ao ciclo OODA sem alterar o núcleo central.
+Conclusão da **Fase B**: governança fail-closed em três camadas plugada ao ciclo OODA sem alterar o núcleo central.
 
 ### Adicionado
 
