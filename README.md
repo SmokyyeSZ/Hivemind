@@ -24,7 +24,7 @@ Opera como um orquestrador autônomo de verificação de segurança para laborat
 
 ### Como faz
 
-Em vez de sobrecarregar um modelo de linguagem pequeno (SLM 3B) com todo o fluxo decisório, adota uma arquitetura híbrida em ciclo OODA com **Test-Time Compute (TTC) Adaptativo**. Decisões repetitivas e quantitativas — priorização tática (**Yuki**), ranqueamento de ferramentas com memória negativa (**Nythral**) e cadência/risco OPSEC (**Murphy**) — são delegadas a módulos de Machine Learning clássico em Python puro (`stdlib`). O orçamento de inferência do SLM local é alocado dinamicamente conforme a incerteza da Tríade ML, sempre mediado por validação determinística fail-closed e supervisão humana (HITL).
+Em vez de sobrecarregar um modelo de linguagem pequeno (SLM 3B) com todo o fluxo decisório, adota uma arquitetura híbrida em ciclo OODA com **Test-Time Compute (TTC) Adaptativo**. Decisões repetitivas e quantitativas (priorização tática com **Yuki**, ranqueamento de ferramentas com memória negativa com **Nythral** e cadência/risco OPSEC com **Murphy**) são delegadas a módulos de Machine Learning clássico em Python puro (`stdlib`). O orçamento de inferência do SLM local é alocado dinamicamente conforme a incerteza da Tríade ML, sempre mediado por validação determinística fail-closed e supervisão humana (HITL).
 
 ## 1. Declaração de Escopo Ético e Modelo de Ameaças
 
@@ -208,8 +208,8 @@ python3 -X faulthandler -W error::ResourceWarning -u \
 | Integridade SQLite | `integrity_check = ok` | `python3 main.py db integrity --db hivemind.db --json` |
 | Auditoria forense zero-mocks | `10 testes aprovados` | `tests.test_auditoria_forense_zero_mocks_global` |
 | Suíte integral pytest | `246 aprovados, 34 subtests aprovados` | Execução pós-TTC Adaptativo, em 210.35 s (`0` `ResourceWarning`) |
-| Benchmark CPU-only — Cenário fácil/médio (`127.0.0.1:8088`, `timeout=300s`) | **`53,51 s`** (`-82,2%` vs. `300,15 s` sem TTC) · `73,62 s` com revisão KV-Cache · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `MEDIA` (`d=0.4368`), `TTC_TRIADE_ML_DETERMINISTICO` |
-| Benchmark CPU-only — Cenário difícil (OOD `modbus` + WAF/`429`) | **`34,88 s`** sob `180 s` (rebaixado CPU) · **`186,55 s`** sob `600 s` (`CONSELHO_COMPLETO`) · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `ALTA` (`d=0.7339`), stream NDJSON cancelável |
+| Benchmark CPU-only: Cenário fácil/médio (`127.0.0.1:8088`, `timeout=300s`) | **`53,51 s`** (`-82,2%` vs. `300,15 s` sem TTC) · `73,62 s` com revisão KV-Cache · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `MEDIA` (`d=0.4368`), `TTC_TRIADE_ML_DETERMINISTICO` |
+| Benchmark CPU-only: Cenário difícil (OOD `modbus` + WAF/`429`) | **`34,88 s`** sob `180 s` (rebaixado CPU) · **`186,55 s`** sob `600 s` (`CONSELHO_COMPLETO`) · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `ALTA` (`d=0.7339`), stream NDJSON cancelável |
 
 As métricas acima correspondem ao estado do checkout analisado (`v0.4.0`). Testes externos e plataformas Windows não estão cobertos por esses números.
 
@@ -231,15 +231,15 @@ Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo
 
 | Base teórica | Problema endereçado | Evidência no repositório | Status |
 | --- | --- | --- | --- |
-| Separação Controle vs. Dados / *Indirect Prompt Injection* — Greshake et al. (2023) | Impedir que conteúdo externo seja interpretado como instrução ou autorização | `Core/leitor_contexto_missao.py`, delimitadores em `Core/mother_mind.py` e `Core/planejador_estrategia_missao.py` | Implementado |
-| *Excessive Agency* e controle humano — OWASP LLM Top 10 (LLM06/LLM08) & NIST AI RMF (2023) | Impedir expansão autônoma de alvo, porta, casta ou privilégio | `EnvelopeMandatoMissao`, FSM em `Core/motor_missao_fsm.py`, escalação em `Core/despachante_spores_missao.py` | Implementado |
-| HITL em três camadas — OWASP LLM Top 10 (LLM06/LLM08) & NIST AI RMF (2023) | Separar rejeição determinística, execução segura automática e aprovação humana | `Core/politica_sintese_adapter.py` e contrato `PoliticaExecucaoPort` em `Core/sintetizador_payloads.py` (`Hard Deny` / `Auto` / `HITL`) | Implementado |
-| LinUCB contextual e ranking Bayesiano — Li et al. (2010) | Ranquear ferramentas e receitas pela evidência acumulada | `Core/ml_nythral_ferramentas.py`, `Core/ml_yuki_taticas.py` e `Core/coordenador_triade_ml.py` | Implementado |
-| Murphy preditivo com Brier score — Brier (1950) | Ajustar cadência e sinalizar risco de detecção sem conteúdo ofensivo codificado no prompt | `Core/ml_murphy_opsec.py` e `Core/ml_blindagem.py` | Implementado |
-| CRAG e memória CoALA/ExpeL — Yan et al. (2024), Sumers et al. (2024) e Zhao et al. (2024) | Recuperar conhecimento local e avaliar se o contexto é suficiente | `Core/biblioteca_estudo.py`, `Core/memoria_coletiva.py` e `Core/mother_mind.py` | Implementado |
-| *Test-Time Compute* — Snell et al. (ICLR 2025) | Alocar computação adicional adaptativa ao nível de dificuldade/incerteza com revisão guiada por verificador | `Core/ttc_adaptativo.py`, `Core/conselho_tenentes.py`, `Core/mother_mind.py`, `Core/ollama_adapter.py` e `tests/test_ttc_adaptativo_snell2025.py` | Implementado |
-| *Agentic Memory* — literatura recente em avaliação (2026) | Memória persistente completa de agentes com reconciliação externa em escala | Estruturas locais de memória existem, mas reconciliação e integração propostas não possuem artefato completo | Roadmap |
-| *Agent Memory Distillation* — literatura recente em avaliação (2026) | Transformar episódios em políticas ou habilidades compostas em todos os caminhos | Persistência Voyager/skills existe parcialmente; a destilação ampla não está especificada como mecanismo completo | Roadmap |
+| Separação Controle vs. Dados / *Indirect Prompt Injection* (Greshake et al., 2023) | Impedir que conteúdo externo seja interpretado como instrução ou autorização | `Core/leitor_contexto_missao.py`, delimitadores em `Core/mother_mind.py` e `Core/planejador_estrategia_missao.py` | Implementado |
+| *Excessive Agency* e controle humano (OWASP LLM Top 10 LLM06/LLM08 & NIST AI RMF, 2023) | Impedir expansão autônoma de alvo, porta, casta ou privilégio | `EnvelopeMandatoMissao`, FSM em `Core/motor_missao_fsm.py`, escalação em `Core/despachante_spores_missao.py` | Implementado |
+| HITL em três camadas (OWASP LLM Top 10 LLM06/LLM08 & NIST AI RMF, 2023) | Separar rejeição determinística, execução segura automática e aprovação humana | `Core/politica_sintese_adapter.py` e contrato `PoliticaExecucaoPort` em `Core/sintetizador_payloads.py` (`Hard Deny` / `Auto` / `HITL`) | Implementado |
+| LinUCB contextual e ranking Bayesiano (Li et al., 2010) | Ranquear ferramentas e receitas pela evidência acumulada | `Core/ml_nythral_ferramentas.py`, `Core/ml_yuki_taticas.py` e `Core/coordenador_triade_ml.py` | Implementado |
+| Murphy preditivo com Brier score (Brier, 1950) | Ajustar cadência e sinalizar risco de detecção sem conteúdo ofensivo codificado no prompt | `Core/ml_murphy_opsec.py` e `Core/ml_blindagem.py` | Implementado |
+| CRAG e memória CoALA/ExpeL (Yan et al., 2024; Sumers et al., 2024; Zhao et al., 2024) | Recuperar conhecimento local e avaliar se o contexto é suficiente | `Core/biblioteca_estudo.py`, `Core/memoria_coletiva.py` e `Core/mother_mind.py` | Implementado |
+| *Test-Time Compute* (Snell et al., ICLR 2025) | Alocar computação adicional adaptativa ao nível de dificuldade/incerteza com revisão guiada por verificador | `Core/ttc_adaptativo.py`, `Core/conselho_tenentes.py`, `Core/mother_mind.py`, `Core/ollama_adapter.py` e `tests/test_ttc_adaptativo_snell2025.py` | Implementado |
+| *Agentic Memory* (literatura recente em avaliação, 2026) | Memória persistente completa de agentes com reconciliação externa em escala | Estruturas locais de memória existem, mas reconciliação e integração propostas não possuem artefato completo | Roadmap |
+| *Agent Memory Distillation* (literatura recente em avaliação, 2026) | Transformar episódios em políticas ou habilidades compostas em todos os caminhos | Persistência Voyager/skills existe parcialmente; a destilação ampla não está especificada como mecanismo completo | Roadmap |
 
 ### Referências
 
