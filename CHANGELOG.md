@@ -4,16 +4,37 @@ Todas as mudanças relevantes do **HIVEMIND** são documentadas neste arquivo.
 
 O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [Semantic Versioning](https://semver.org/lang/pt-BR/) (`0.x.y` durante a fase de pesquisa ativa).
 
-## \[Unreleased\]
+## [Unreleased]
 
-### Planejado
+### Em Planejamento
 
-* **Aprendizado por currículo em CTFs:** bateria de laboratórios locais isolados e salas no TryHackMe para calibração dos pesos da Tríade ML (Yuki, Nythral e Murphy) e formação de memória real.
-* **Condição de parada por saturação de informação:** detecção de esgotamento da superfície de ataque para evitar loops sem ganho epistêmico.
+* **Interface Nativa de Comando e Controle (UI Desktop/TUI):** substituição da interface Web (`main.py web`) por um aplicativo nativo fora do navegador, organizado em dois grupos de abas (**Operação** vs. **Leitura & Relatórios**) com fundamentação em *Situational Awareness* (Endsley), *Shneiderman Mantra* e *Human-AI Interaction* (Amershi et al.).
+* **Evolução de Armas Ofensivas (pós-TryHackMe):** enriquecimento do `web_sonda` (extração de comentários HTML, corpo de `robots.txt` e rotas `.php`/login), calibração do `nmap` sob latência de VPN (`--top-ports`), auditoria da propagação de `postura` no relatório e correção do caractere `%` não escapado no `argparse` de `main.py missao executar --help`.
 
 ---
 
-## \[0.5.0\] - 2026-12-26
+## [0.5.2] - 2026-12-27
+
+Sprint cirúrgico (`a17b0d4`) fechando os gargalos de saturação precoce e truncamento JSON em CPU-only, validado em 4 mini-labs *in-vitro* e na estreia em campo real no TryHackMe.
+
+### Adicionado
+
+* **Veto de Saturação Precoce com Pivô de Casta (`Core/mother_mind.py`):** implementado `_avaliar_veto_saturacao_e_pivo` com pivô determinístico para `SPORE_CLI_RECON` (`nmap -sT -sV -Pn --version-intensity 2 --host-timeout 25s`, encerramento limpo abaixo de `OrcamentoTarefa(30s)`) e passagem explícita de `nivel_privilegio_requerido=PADRAO` ao pivotar para `SPORE_WEB_VALIDACAO`.
+* **Fase B Atômica em `argv` (`Core/sintetizador_payloads.py`, `Core/despachante_spores_missao.py`):** introduzido `ARTEFATO_ARGV_JSON_SCHEMA` (`justificativa.maxLength=120`, `NUM_PREDICT_SINTESE_ARGV=256`, bloqueio de scripts inline) com ativação automática de `somente_argv=True` no `DespachanteSporesMissao` quando `habilitar_ooda_llm=True`.
+* **Suíte determinística (`tests/test_v052_pivo_e_fase_b_atomica.py`):** 8 novos testes cobrindo pivô multi-casta, conformidade de envelope de privilégio e Fase B atômica (Camada 1 RO e Camada 2 HITL).
+
+### Validado
+
+* **Suíte integral pytest:** `275 passed, 34 subtests passed` (`0` falhas, `0` `ResourceWarning`), auditoria forense zero-mocks `10/10`, `db integrity = ok` e `0` linhas alteradas nos 5 arquivos protegidos (`politica_sintese_adapter.py`, `policy_engine.py`, `ttc_adaptativo.py`, `sqlite_gateway.py`, `README.md`).
+* **4 Mini-Labs In-Vitro (CPU-only, `qwen2.5-coder:3b`):**
+  * `0` truncamentos JSON e `0` `TIMEOUT_GLOBAL` (Lab 1 concluído em `261,5s` com `HITL=2`).
+  * Lab 2 avançou até `OBJETIVO_PROVADO` (`web_sonda -> validador_ofensivo`, prova SHA-256 real, `0` placeholders).
+  * Lab 4 acionou pivô determinístico para `nmap` sem custo LLM; Nemori/A-MEM destilou `+2` notas e gerou o **1º link (`COMPLEMENTA`, `S=0.41`)** e a **1ª evolução (`v1 -> v2`, confiança `0.65 -> 0.6757`)** reais.
+* **Estreia em Campo Real (TryHackMe — Pickle Rick, `10.67.132.254`):** execução ponta a ponta encerrada em `CONCLUIDA` (`SATURACAO_EPISTEMICA`), com cadeia `web_sonda -> validador_ofensivo -> nmap` sob `ENVELOPE=OK` e destilação de `+1` nota, `+1` link (`COMPLEMENTA`) e `+1` evolução no A-MEM. O teste expôs limitações reais de superfície web e timeout de `nmap` em VPN, registradas no `ROADMAP.md`.
+
+---
+
+## [0.5.0] - 2026-12-26
 
 Implementação do pipeline pós-missão de **Memória Adaptativa** combinando **Nemori (ACL 2026)** e **A-MEM (NeurIPS 2025)** em 100% Python `stdlib` + SQLite WAL, com impacto zero na latência do ciclo OODA quente.
 
@@ -37,7 +58,7 @@ Implementação do pipeline pós-missão de **Memória Adaptativa** combinando *
 
 ---
 
-## \[0.4.0\] - 2026-12-26
+## [0.4.0] - 2026-12-26
 
 Implementação de **Test-Time Compute (TTC) Adaptativo** (Snell et al., ICLR 2025) e correções estruturais de eficiência CPU-only validadas em benchmark E2E real.
 
@@ -55,7 +76,7 @@ Implementação de **Test-Time Compute (TTC) Adaptativo** (Snell et al., ICLR 20
 
 ---
 
-## \[0.3.0\] - 2026-12-25
+## [0.3.0] - 2026-12-25
 
 Conclusão da **Fase B**: governança fail-closed em três camadas plugada ao ciclo OODA sem alterar o núcleo central.
 
@@ -71,7 +92,7 @@ Conclusão da **Fase B**: governança fail-closed em três camadas plugada ao ci
 
 ---
 
-## \[0.2.0\] - 2026-12-25
+## [0.2.0] - 2026-12-25
 
 Marco de consolidação arquitetural, custódia forense (Fase A) e auditoria sem mocks.
 
@@ -83,7 +104,7 @@ Marco de consolidação arquitetural, custódia forense (Fase A) e auditoria sem
 
 ---
 
-## \[0.1.0\] - 2026-10-15
+## [0.1.0] - 2026-10-15
 
 Protótipo inicial da arquitetura híbrida em ciclo OODA.
 
