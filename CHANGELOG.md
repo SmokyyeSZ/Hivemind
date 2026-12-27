@@ -6,10 +6,37 @@ O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.
 
 ## [Unreleased]
 
-### Em Planejamento
+### Planejado
 
-* **Interface Nativa de Comando e Controle (UI Desktop/TUI):** substituição da interface Web (`main.py web`) por um aplicativo nativo fora do navegador, organizado em dois grupos de abas (**Operação** vs. **Leitura & Relatórios**) com fundamentação em *Situational Awareness* (Endsley), *Shneiderman Mantra* e *Human-AI Interaction* (Amershi et al.).
-* **Evolução de Armas Ofensivas (pós-TryHackMe):** enriquecimento do `web_sonda` (extração de comentários HTML, corpo de `robots.txt` e rotas `.php`/login), calibração do `nmap` sob latência de VPN (`--top-ports`), auditoria da propagação de `postura` no relatório e correção do caractere `%` não escapado no `argparse` de `main.py missao executar --help`.
+* **Evolução de Armas Ofensivas (pós-TryHackMe):** enriquecimento do `web_sonda` (extração de comentários HTML, corpo de `robots.txt` e rotas `.php`/login), calibração do `nmap` sob latência de VPN (`--top-ports`) e correção da propagação de `postura="RED"` no relatório consolidado.
+
+---
+
+## [0.6.0] - 2026-12-27
+
+Entrega do **Aplicativo Desktop Nativo (`PySide6` / Qt 6)** em `main.py app` (alias `main.py ui`), substituindo operacionalmente a interface Web legada (`Strangler Fig`) como camada fina *in-process* sobre o backend validado (`0` HTTP, `0` duplicação de regra de negócio).
+
+### Adicionado
+
+* **Pacote `Core/ui_nativa/` (PySide6 isolado via lazy import):**
+  * **Grupo 1 — Operação:**
+    * `aba_missao_controle.py`: criação/carga de missões, postura `RED`/`BLUE`, Fase B (`DRY_RUN` padrão / `CONTROLLED HITL`), opções retráteis LLM/SSH em memória (incluindo `Nemori LLM`), revisão de DAG com edição de tarefas (`editar_missao()` + recálculo de `SHA-256`), Pre-Flight `PolicyEngine`, aprovação explícita `SHA-256`, trace OODA ao vivo e aborto cooperativo.
+    * `aba_policy_engine.py`: banner de escopo ativo em tempo real, CRUD completo de `policy_rules`, toggle 1 clique, configuração dinâmica da colônia e sinal `politica_alterada` disparando `reexecutar_preflight()` na Aba 1.
+  * **Grupo 2 — Leitura & Relatórios (100% `?mode=ro`):**
+    * `aba_relatorios_dossies.py`: listagem e inspeção de missões, provas `SHA-256`, metadados do Cofre `0o600`, dossiês, exportação Markdown/Obsidian e gavetas retráteis de `Trace OODA` e JSON bruto.
+    * `aba_memoria_amem.py`: faixa CoALA, notas atômicas Nemori/A-MEM, links Zettelkasten (`COMPLEMENTA`, etc.), histórico de evoluções (`v1 -> v2`) e tabela de `Skills Voyager`.
+    * `aba_triade_saude.py`: telemetria da Tríade ML (`Murphy`, `Yuki`, `Nythral`), saúde/integridade (`hivemind.db` + Córtex WAL) e visualizador filtrável de `policy_audit_log` e `Logs_Operacionais/*.jsonl`.
+  * **Infraestrutura & IHC (`controlador_operacional.py`, `dialogo_hitl.py`, `tema_qss.py`, `janela_principal.py`):** `PonteHITLQt` não-bloqueante (`dlg.open()` + `threading.Event` + `RLock`), encerramento seguro no `closeEvent()` sem deadlock, paleta sóbria Obsidiana/Âmbar/Pergaminho e atalhos `Ctrl+1..5`, `Ctrl+L` e `F5`.
+* **CLI & Telemetria (`main.py`, `Core/servicos_missao.py`):**
+  * Corrigido bug de `%` não escapado em `--sem-nemori-llm` (`100%` → `100%%`, `main.py missao executar --help` retornando `RC=0`).
+  * Adicionado subcomando `main.py app` (alias `ui`); `main.py web` preservado como `[LEGADO / DEPRECIADO]`.
+  * Enriquecimento OPSEC-redigido de `_cb_despacho` (`casta_spore`, `ferramenta`, `resumo_curto`) para streaming OODA ao vivo.
+* **Suíte headless determinística (`tests/test_ui_nativa_pyside6.py`):** `8/8` testes em `QT_QPA_PLATFORM=offscreen` cobrindo CRUD real, `reexecutar_preflight()`, `PonteHITLQt`, `closeEvent()`, edição DAG + recálculo `SHA-256`, leitura `?mode=ro` em bancos `0o444` (SHA-256 byte-idêntico antes/depois) e verificação AST de `0` imports de `PySide6` fora de `Core/ui_nativa/`.
+
+### Validado
+
+* **Suíte integral pytest:** `283 passed, 34 subtests passed` (`0` falhas, `0` `ResourceWarning`), auditoria forense zero-mocks `10/10`, `db integrity = ok` e `0` linhas alteradas nos 5 arquivos protegidos (`politica_sintese_adapter.py`, `policy_engine.py`, `ttc_adaptativo.py`, `sqlite_gateway.py`, `README.md`).
+* **Validação manual em Wayland (Hyprland 0.57.2 / Arch Linux):** todas as 5 abas verificadas em tela cheia e integração em boot no Workspace 1.
 
 ---
 
@@ -25,12 +52,9 @@ Sprint cirúrgico (`a17b0d4`) fechando os gargalos de saturação precoce e trun
 
 ### Validado
 
-* **Suíte integral pytest:** `275 passed, 34 subtests passed` (`0` falhas, `0` `ResourceWarning`), auditoria forense zero-mocks `10/10`, `db integrity = ok` e `0` linhas alteradas nos 5 arquivos protegidos (`politica_sintese_adapter.py`, `policy_engine.py`, `ttc_adaptativo.py`, `sqlite_gateway.py`, `README.md`).
-* **4 Mini-Labs In-Vitro (CPU-only, `qwen2.5-coder:3b`):**
-  * `0` truncamentos JSON e `0` `TIMEOUT_GLOBAL` (Lab 1 concluído em `261,5s` com `HITL=2`).
-  * Lab 2 avançou até `OBJETIVO_PROVADO` (`web_sonda -> validador_ofensivo`, prova SHA-256 real, `0` placeholders).
-  * Lab 4 acionou pivô determinístico para `nmap` sem custo LLM; Nemori/A-MEM destilou `+2` notas e gerou o **1º link (`COMPLEMENTA`, `S=0.41`)** e a **1ª evolução (`v1 -> v2`, confiança `0.65 -> 0.6757`)** reais.
-* **Estreia em Campo Real (TryHackMe — Pickle Rick, `10.67.132.254`):** execução ponta a ponta encerrada em `CONCLUIDA` (`SATURACAO_EPISTEMICA`), com cadeia `web_sonda -> validador_ofensivo -> nmap` sob `ENVELOPE=OK` e destilação de `+1` nota, `+1` link (`COMPLEMENTA`) e `+1` evolução no A-MEM. O teste expôs limitações reais de superfície web e timeout de `nmap` em VPN, registradas no `ROADMAP.md`.
+* **Suíte integral pytest:** `275 passed, 34 subtests passed` (`0` falhas, `0` `ResourceWarning`), auditoria forense zero-mocks `10/10`, `db integrity = ok` e `0` linhas alteradas nos 5 arquivos protegidos.
+* **4 Mini-Labs In-Vitro (CPU-only, `qwen2.5-coder:3b`):** `0` truncamentos JSON e `0` `TIMEOUT_GLOBAL`; Lab 2 alcançou `OBJETIVO_PROVADO` com prova SHA-256; Nemori/A-MEM gerou o 1º link (`COMPLEMENTA`, `S=0.41`) e a 1ª evolução (`v1 -> v2`, confiança `0.65 -> 0.6757`) reais.
+* **Estreia em Campo Real (TryHackMe — Pickle Rick, `10.67.132.254`):** execução ponta a ponta encerrada em `CONCLUIDA` (`SATURACAO_EPISTEMICA`), com cadeia `web_sonda -> validador_ofensivo -> nmap` sob `ENVELOPE=OK` e destilação de `+1` nota, `+1` link (`COMPLEMENTA`) e `+1` evolução no A-MEM.
 
 ---
 
@@ -71,7 +95,7 @@ Implementação de **Test-Time Compute (TTC) Adaptativo** (Snell et al., ICLR 20
 
 ### Validado
 
-* **Suíte integral pytest:** `246 aprovados, 34 subtests aprovados` em 210.35 s (`0` `ResourceWarning`) e auditoria forense `10/10`.
+* **Suíte integral pytest:** `246 aprovados, 34 subtests aprovados` em 210.35 s (`0` falhas, `0` `ResourceWarning`) e auditoria forense `10/10`.
 * **Benchmark E2E CPU-only:** `executar_missao` reduzido de `300,15 s` para **`53,51 s` (`-82,2%`)** com `0` timeouts.
 
 ---
@@ -88,7 +112,7 @@ Conclusão da **Fase B**: governança fail-closed em três camadas plugada ao ci
 
 ### Validado
 
-* **Suíte integral pytest:** `238 aprovados, 34 subtests aprovados` em 183.89 s (`0` `ResourceWarning`).
+* **Suíte integral pytest:** `238 aprovados, 34 subtests aprovados` em 183.89 s (`0` falhas, `0` `ResourceWarning`).
 
 ---
 
