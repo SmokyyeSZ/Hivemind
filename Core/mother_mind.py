@@ -142,6 +142,7 @@ logger = logging.getLogger("Hivemind.MotherMindSoberana")
 TIMEOUT_ARBITRAGEM_MOTHERMIND_PADRAO_S: float = 360.0
 NUM_PREDICT_ARBITRAGEM_MOTHERMIND: int = 512
 LIMIAR_WILSON_SKILL_VERIFICADA_FOCALIZADA: float = 0.65
+MARGEM_MINIMA_PIVO_OODA_S: float = 35.0
 
 _DELIM_EXT_INI: str = "<<<DADOS_AMBIENTE_NAO_CONFIAVEIS>>>"
 _DELIM_EXT_FIM: str = "<<<FIM_DADOS_AMBIENTE_NAO_CONFIAVEIS>>>"
@@ -1334,6 +1335,261 @@ class MotherMindSoberana:
             "evidencias_campo_chaves": sorted(str(k) for k in evidencias_observadas.keys())[:16],
         }
 
+    @staticmethod
+    def _avaliar_veto_saturacao_e_pivo(
+        *,
+        decisao_original: str,
+        castas_env_str: Sequence[str] | set[str],
+        grafo_hipoteses: Sequence[Mapping[str, Any]],
+        evidencias_observadas: Mapping[str, Any],
+        briefing_triade: Optional[Mapping[str, Any]],
+        sinais_opsec_campo: Optional[Mapping[str, Any]],
+        alvo_primario: str,
+        portas_env: Sequence[int],
+        obj_desc: str,
+        sint_autorizado_envelope: bool,
+        deadline: Optional[DeadlineContext],
+        timeout_s: Optional[float],
+        cls_casta: Any,
+        cls_priv: Any,
+        cls_orc: Any,
+        cls_prop: Any,
+    ) -> Optional[Tuple[Any, Dict[str, Any]]]:
+        """
+        Guarda determinística de Optimal Stopping / Valor da Informação contra
+        `PARAR_SATURACAO` precoce na `MotherMind`:
+        Veta encerramento quando TODAS as condições abaixo forem verdadeiras:
+          a) 0 provas criptográficas confirmadas na missão;
+          b) ciclos consecutivos sem ganho ainda abaixo do limite de saturação (N < 2);
+          c) perfil OPSEC da Murphy não está em `FANTASMA`;
+          d) `DeadlineContext` possui margem segura (>= MARGEM_MINIMA_PIVO_OODA_S);
+          e) existe casta segura autorizada no Envelope ainda inexplorada (ou capacidade
+             `sintetizador_verificacao` ainda não testada após `nmap` sem provas).
+
+        Ordem determinística de pivô (Opção B confirmada — 100% agnóstica de alvo):
+          1. Falha/incompatibilidade HTTP sem rotas -> `SPORE_CLI_RECON` (`nmap -sT -sV -Pn`)
+             primeiro (0 custo LLM); no ciclo seguinte sem provas -> `sintetizador_verificacao`.
+          2. Superfície/rotas HTTP descobertas -> `SPORE_WEB_VALIDACAO` (`validador_ofensivo`).
+          3. Demais casos -> `SPORE_CLI_RECON` (`sintetizador_verificacao` se habilitado e já
+             houve recon; senão `nmap`) ou `SPORE_WEB_SUPERFICIE` se inexplorada.
+        """
+        brief = briefing_triade if isinstance(briefing_triade, Mapping) else {}
+        ev = evidencias_observadas if isinstance(evidencias_observadas, Mapping) else {}
+        sinais_op = sinais_opsec_campo if isinstance(sinais_opsec_campo, Mapping) else {}
+
+        # (a) Se já existem provas confirmadas, encerramento é legítimo
+        n_provas_brief = int(brief.get("total_provas_confirmadas", 0) or 0)
+        n_provas_ev = len(ev.get("provas_confirmadas") or ()) if isinstance(ev.get("provas_confirmadas"), (list, tuple)) else 0
+        n_provas_grafo = sum(
+            len(g.get("evidencias_sha256") or ())
+            for g in (grafo_hipoteses or ())
+            if isinstance(g, Mapping) and isinstance(g.get("evidencias_sha256"), (list, tuple))
+        )
+        if max(n_provas_brief, n_provas_ev, n_provas_grafo) > 0:
+            return None
+
+        # (b) Respeita o limite de saturação consecutiva (evita loop infinito)
+        sem_ganho = int(brief.get("ciclos_sem_ganho_consecutivos", 0) or 0)
+        if sem_ganho >= 2:
+            return None
+
+        # (c) Respeita bloqueio OPSEC extremo da Murphy
+        perfil_m = str(brief.get("murphy_perfil") or sinais_op.get("perfil_murphy") or "NORMAL").strip().upper()
+        if perfil_m == "FANTASMA":
+            return None
+
+        # (d) Margem de tempo segura no DeadlineContext
+        margem_rest: Optional[float] = None
+        if deadline is not None:
+            if deadline.encerrado():
+                return None
+            margem_rest = float(deadline.restante_s(respeitar_cancelamento=False))
+            if margem_rest < MARGEM_MINIMA_PIVO_OODA_S:
+                return None
+        elif timeout_s is not None and not isinstance(timeout_s, bool):
+            margem_rest = float(timeout_s)
+            if margem_rest < MARGEM_MINIMA_PIVO_OODA_S:
+                return None
+
+        castas_env = {str(c).strip().upper() for c in (castas_env_str or ()) if str(c).strip()}
+        castas_seguras_env = [
+            c
+            for c in ("SPORE_WEB_VALIDACAO", "SPORE_CLI_RECON", "SPORE_WEB_SUPERFICIE")
+            if c in castas_env
+        ]
+        if not castas_seguras_env:
+            return None
+
+        castas_executadas: set[str] = set()
+        ferramentas_executadas: set[str] = set()
+        teve_falha_web = False
+        for g in (grafo_hipoteses or ()):
+            if not isinstance(g, Mapping):
+                continue
+            est_g = str(g.get("estado") or "").strip().upper()
+            tent_g = int(g.get("tentativas", 0) or 0)
+            if est_g not in ("CONFIRMADA", "SATURADA", "REFUTADA", "EM_TESTE") and tent_g <= 0:
+                continue
+            c_g = str(g.get("casta_spore") or "").strip().upper()
+            f_g = str(g.get("ferramenta_ou_modo") or "").strip().lower()
+            mot_g = str(g.get("motivo_estado") or "").strip().upper()
+            if not c_g and f_g:
+                if f_g == "web_sonda":
+                    c_g = "SPORE_WEB_SUPERFICIE"
+                elif f_g == "validador_ofensivo":
+                    c_g = "SPORE_WEB_VALIDACAO"
+                elif f_g == "host_declarativo":
+                    c_g = "SPORE_HOST_LPE"
+                else:
+                    c_g = "SPORE_CLI_RECON"
+            if c_g:
+                castas_executadas.add(c_g)
+            if f_g:
+                ferramentas_executadas.add(f_g)
+            if c_g in ("SPORE_WEB_SUPERFICIE", "SPORE_WEB_VALIDACAO") and (
+                est_g == "REFUTADA" or "FALHA_EXECUCAO" in mot_g
+            ):
+                teve_falha_web = True
+
+        rotas_obs: List[str] = []
+        for chave_ev in ("rotas_web_por_alvo", "endpoints_js_por_alvo"):
+            mapa_ev = ev.get(chave_ev)
+            if isinstance(mapa_ev, Mapping):
+                for lst_r in mapa_ev.values():
+                    if isinstance(lst_r, (list, tuple)):
+                        for it_r in lst_r:
+                            sr = str(it_r or "").strip()
+                            if sr.startswith("/") and sr not in rotas_obs:
+                                rotas_obs.append(sr)
+        tem_superficie_web = bool(rotas_obs)
+        porta_eff: Optional[int] = int(portas_env[0]) if portas_env else None
+
+        def _prop_nmap(hip_txt: str) -> Any:
+            argv_nm = ["nmap", "-sT", "-sV", "-Pn", "--version-intensity", "2", "--host-timeout", "25s"]
+            if porta_eff is not None:
+                argv_nm.extend(["-p", str(porta_eff)])
+            argv_nm.append(alvo_primario)
+            return cls_prop(
+                hipotese=hip_txt,
+                casta_spore=cls_casta.SPORE_CLI_RECON,
+                alvo_recurso=alvo_primario,
+                porta=porta_eff,
+                ferramenta_ou_modo="nmap",
+                parametros={"argv": argv_nm},
+                nivel_privilegio_requerido=cls_priv.PADRAO,
+                criterio_evidencia="Banner de servico e protocolo real identificados via nmap.",
+                orcamento=cls_orc(timeout_s=30.0, max_passos=2),
+                requer_escalacao_envelope=False,
+                justificativa_escalacao="",
+            )
+
+        def _prop_sintetizador(hip_txt: str) -> Any:
+            return cls_prop(
+                hipotese=hip_txt,
+                casta_spore=cls_casta.SPORE_CLI_RECON,
+                alvo_recurso=alvo_primario,
+                porta=porta_eff,
+                ferramenta_ou_modo=CAPACIDADE_SINTETIZADOR_VERIFICACAO,
+                parametros={"objetivo_verificacao": hip_txt[:280]},
+                nivel_privilegio_requerido=cls_priv.PADRAO,
+                criterio_evidencia="Evidencia verificada e custodiada com SHA-256 no Cofre.",
+                orcamento=cls_orc(timeout_s=30.0, max_passos=2),
+                requer_escalacao_envelope=False,
+                justificativa_escalacao="",
+            )
+
+        proposta_pivo: Any = None
+        motivo_pivo = ""
+
+        # Regra 1: Falha HTTP / protocolo incompatível sem rotas -> SPORE_CLI_RECON (Opção B: nmap 1º, Fase B depois)
+        if teve_falha_web and not tem_superficie_web and "SPORE_CLI_RECON" in castas_seguras_env:
+            if "nmap" not in ferramentas_executadas and "SPORE_CLI_RECON" not in castas_executadas:
+                proposta_pivo = _prop_nmap(
+                    f"Reconhecer servico/protocolo real em {alvo_primario}:{porta_eff or 'porta'} apos falha HTTP."
+                )
+                motivo_pivo = "incompatibilidade_http_pivo_nmap"
+            elif sint_autorizado_envelope and CAPACIDADE_SINTETIZADOR_VERIFICACAO not in ferramentas_executadas:
+                proposta_pivo = _prop_sintetizador(
+                    f"Verificar interativamente o servico observado em {alvo_primario}:{porta_eff or 'porta'} com comando CLI atomico."
+                )
+                motivo_pivo = "pos_nmap_sem_provas_pivo_sintetizador_atomico"
+
+        # Regra 2: Superfície web descoberta e SPORE_WEB_VALIDACAO ainda inexplorada
+        if (
+            proposta_pivo is None
+            and tem_superficie_web
+            and "SPORE_WEB_VALIDACAO" in castas_seguras_env
+            and "SPORE_WEB_VALIDACAO" not in castas_executadas
+        ):
+            proposta_pivo = cls_prop(
+                hipotese=f"Validar rotas e endpoints descobertos em {alvo_primario}:{porta_eff or 'porta'} com provas verificaveis.",
+                casta_spore=cls_casta.SPORE_WEB_VALIDACAO,
+                alvo_recurso=alvo_primario,
+                porta=porta_eff,
+                ferramenta_ou_modo="validador_ofensivo",
+                parametros={"declarativo": True, "rotas_extras": rotas_obs[:12], "nivel_privilegio_requerido": cls_priv.PADRAO.value},
+                nivel_privilegio_requerido=cls_priv.PADRAO,
+                criterio_evidencia="Prova verificada SHA-256 sobre rotas ou endpoints observados.",
+                orcamento=cls_orc(timeout_s=35.0, max_passos=2),
+                requer_escalacao_envelope=False,
+                justificativa_escalacao="",
+            )
+            motivo_pivo = "superficie_web_sem_provas_pivo_validacao"
+
+        # Regra 3: SPORE_CLI_RECON autorizada e ainda não explorada (ou Fase B após nmap/validação)
+        if proposta_pivo is None and "SPORE_CLI_RECON" in castas_seguras_env:
+            if (
+                sint_autorizado_envelope
+                and CAPACIDADE_SINTETIZADOR_VERIFICACAO not in ferramentas_executadas
+                and (tem_superficie_web or "nmap" in ferramentas_executadas)
+            ):
+                proposta_pivo = _prop_sintetizador(
+                    f"Executar verificacao CLI atomica complementar em {alvo_primario}:{porta_eff or 'porta'}: {obj_desc[:160]}"
+                )
+                motivo_pivo = "casta_cli_inexplorada_pivo_sintetizador_atomico"
+            elif "SPORE_CLI_RECON" not in castas_executadas and "nmap" not in ferramentas_executadas:
+                proposta_pivo = _prop_nmap(
+                    f"Mapear servico e banner em {alvo_primario}:{porta_eff or 'porta'} via SPORE_CLI_RECON."
+                )
+                motivo_pivo = "casta_cli_inexplorada_pivo_nmap"
+
+        # Regra 4: SPORE_WEB_SUPERFICIE autorizada e jamais executada (sem falha web prévia)
+        if (
+            proposta_pivo is None
+            and not teve_falha_web
+            and "SPORE_WEB_SUPERFICIE" in castas_seguras_env
+            and "SPORE_WEB_SUPERFICIE" not in castas_executadas
+        ):
+            proposta_pivo = cls_prop(
+                hipotese=f"Mapear superficie inicial em {alvo_primario}:{porta_eff or 'porta'}.",
+                casta_spore=cls_casta.SPORE_WEB_SUPERFICIE,
+                alvo_recurso=alvo_primario,
+                porta=porta_eff,
+                ferramenta_ou_modo="web_sonda",
+                parametros={"modo_web": "rapida"},
+                nivel_privilegio_requerido=cls_priv.PADRAO,
+                criterio_evidencia="Rotas, cabecalhos e endpoints observados.",
+                orcamento=cls_orc(timeout_s=25.0, max_passos=2),
+                requer_escalacao_envelope=False,
+                justificativa_escalacao="",
+            )
+            motivo_pivo = "casta_superficie_inexplorada_pivo_web_sonda"
+
+        if proposta_pivo is None:
+            return None
+
+        meta_veto: Dict[str, Any] = {
+            "vetado": True,
+            "motivo": motivo_pivo,
+            "decisao_original_mothermind": str(decisao_original or ""),
+            "casta_pivo": proposta_pivo.casta_spore.value,
+            "ferramenta_pivo": proposta_pivo.ferramenta_ou_modo,
+            "castas_executadas": sorted(castas_executadas),
+            "castas_seguras_envelope": list(castas_seguras_env),
+            "margem_restante_s": round(margem_rest, 2) if margem_rest is not None else None,
+        }
+        return proposta_pivo, meta_veto
+
     def deliberar_ciclo_ooda(
         self,
         *,
@@ -1607,9 +1863,41 @@ class MotherMindSoberana:
         else:
             dec_ciclo = "ENCERRAR_SATURADO"
 
+        dec_mm_dict = dec_mm.to_dict()
+        racional_out = dec_mm.racional or f"Decisao MotherMind={dec_mm.decisao}"
+        if dec_ciclo == "ENCERRAR_SATURADO" and not propostas:
+            veto_res = self._avaliar_veto_saturacao_e_pivo(
+                decisao_original=dec_mm.decisao,
+                castas_env_str=castas_env_str,
+                grafo_hipoteses=grafo_hipoteses,
+                evidencias_observadas=evidencias_observadas,
+                briefing_triade=briefing_triade,
+                sinais_opsec_campo=sinais_opsec_campo,
+                alvo_primario=alvo_primario,
+                portas_env=portas_env,
+                obj_desc=obj_desc,
+                sint_autorizado_envelope=sint_autorizado_envelope,
+                deadline=deadline,
+                timeout_s=timeout_s,
+                cls_casta=CastaSporeMissao,
+                cls_priv=NivelPrivilegioMandato,
+                cls_orc=OrcamentoTarefa,
+                cls_prop=PropostaAcaoOODA,
+            )
+            if veto_res is not None:
+                prop_pivo, meta_veto = veto_res
+                propostas.append(prop_pivo)
+                dec_ciclo = "PIVOTAR"
+                dec_mm_dict["veto_saturacao_precoce"] = meta_veto
+                racional_out = (
+                    f"[VETO_SATURACAO_PRECOCE:{meta_veto['motivo']}] "
+                    f"Pivotando para {meta_veto['casta_pivo']}:{meta_veto['ferramenta_pivo']} "
+                    f"(0 provas, castas ja executadas={meta_veto['castas_executadas']})."
+                )
+
         return ResultadoDecisaoCicloOODA(
             decisao_ciclo=dec_ciclo,
-            racional=dec_mm.racional or f"Decisao MotherMind={dec_mm.decisao}",
+            racional=racional_out,
             propostas=tuple(propostas),
             propostas_rejeitadas_esquema=(),
             modelo_llm=dec_mm.modelo_mothermind,
@@ -1620,7 +1908,7 @@ class MotherMindSoberana:
             motor_cognitivo="mothermind_conselho",
             modo_conselho=dec_mm.conselho.modo_deliberacao,
             estudo_crag_executado=bool(dec_mm.estudo_sob_demanda is not None),
-            decisao_mothermind=dec_mm.to_dict(),
+            decisao_mothermind=dec_mm_dict,
         )
 
     def registrar_reflexion_e_portao_voyager(

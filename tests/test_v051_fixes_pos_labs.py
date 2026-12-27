@@ -752,9 +752,8 @@ class TestV051FixesPosLabs(unittest.TestCase):
             "f246a657d7d29c2aec87eeec24e3186fa9ecd19d5062e3fdfa834f20b0e1af67",
         )
 
-        # 3) Zero diff nos 6 arquivos protegidos
+        # 3) Zero diff nos 5 arquivos protegidos (Core/sintetizador_payloads.py autorizado na v0.5.2)
         protegidos = [
-            "Core/sintetizador_payloads.py",
             "Core/politica_sintese_adapter.py",
             "Core/policy_engine.py",
             "Core/ttc_adaptativo.py",

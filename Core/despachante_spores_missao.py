@@ -41,6 +41,7 @@ import logging
 import math
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -1272,6 +1273,12 @@ class QuadroEvidenciasMissao:
                 for tid in depende_de
                 if tid in self._resumos_tarefas
             }
+            if not resumos_up:
+                resumos_up = {
+                    tid: dict(info_r)
+                    for tid, info_r in self._resumos_tarefas.items()
+                    if self._chave_alvo(str(info_r.get("alvo") or ""), info_r.get("porta")) == chave
+                }
             return {
                 "rotas_descobertas": rotas,
                 "amostras_rotas_web": amostras_rotas,
@@ -1377,6 +1384,7 @@ class DespachanteSporesMissao:
         sessoes_sintese_por_alvo: Optional[Mapping[str, Any]] = None,
         diretorio_staging_sintese: Optional[str] = None,
         max_tentativas_reparo_sintese: int = 1,
+        sintese_somente_argv: Optional[bool] = None,
     ) -> None:
         motor_ooda_norm = str(motor_ooda or "mothermind").strip().lower()
         if motor_ooda_norm not in ("mothermind", "legado_planejador"):
@@ -1467,6 +1475,9 @@ class DespachanteSporesMissao:
         self.sessoes_sintese_por_alvo: Dict[str, Any] = dict(sessoes_sintese_por_alvo or {})
         self.diretorio_staging_sintese: Optional[str] = diretorio_staging_sintese
         self.max_tentativas_reparo_sintese: int = max_tentativas_reparo_sintese
+        if sintese_somente_argv is not None and isinstance(sintese_somente_argv, bool) is False:
+            raise TypeError("sintese_somente_argv deve ser booleano ou None.")
+        self.sintese_somente_argv: Optional[bool] = sintese_somente_argv
         self._missao_id_atual: str = ""
 
         # Registro plugável de capacidades (Onda 3 — desmonta a esteira fixa de 4 castas)
@@ -2877,6 +2888,16 @@ class DespachanteSporesMissao:
             if self._cofre_artefatos is not None
             else CofreArtefatosMissao(missao_id, diretorio_cofre=self.diretorio_cofre)
         )
+        somente_argv_eff = (
+            bool(self.sintese_somente_argv)
+            if self.sintese_somente_argv is not None
+            else bool(self.habilitar_ooda_llm)
+        )
+        cli_disp = tuple(
+            bin_nm
+            for bin_nm in ("curl", "nmap", "ncat", "dig", "openssl", "ss", "whois", "head", "id", "uname")
+            if shutil.which(bin_nm)
+        )
         sintetizador = SintetizadorVerificacaoOODA(
             llm_gateway=llm_gw,
             cofre=cofre_eff,
@@ -2885,6 +2906,8 @@ class DespachanteSporesMissao:
             diretorio_staging=self.diretorio_staging_sintese,
             permitir_fallback_json=False,
             max_tentativas_reparo=self.max_tentativas_reparo_sintese,
+            somente_argv=somente_argv_eff,
+            ferramentas_cli_disponiveis=cli_disp,
         )
 
         deadline_t = DeadlineContext.de_prazo_monotonic(
@@ -4082,6 +4105,9 @@ class DespachanteSporesMissao:
                             "rebaixamento_cpu": tel_ttc_d.get("rebaixamento_orcamento_cpu"),
                             "score_verificador_final": tel_ttc_d.get("score_verificador_final"),
                         }
+                    veto_sat_d = dec_mm_d.get("veto_saturacao_precoce") if isinstance(dec_mm_d, Mapping) else None
+                    if isinstance(veto_sat_d, Mapping):
+                        briefing_triade["veto_saturacao_precoce"] = dict(veto_sat_d)
 
                     if dec_ooda.decisao_ciclo == "ENCERRAR_SATURADO":
                         for n_st in grafo.values():
