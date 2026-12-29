@@ -6,9 +6,72 @@ O formato segue o padrão [Keep a Changelog](https://keepachangelog.com/pt-BR/1.
 
 ## [Unreleased]
 
-### Planejado
+---
 
-* **Evolução de Armas Ofensivas (pós-TryHackMe):** enriquecimento do `web_sonda` (extração de comentários HTML, corpo de `robots.txt` e rotas `.php`/login), calibração do `nmap` sob latência de VPN (`--top-ports`) e correção da propagação de `postura="RED"` no relatório consolidado.
+## [0.7.0] - 2026-12-28
+
+Fechamento da sprint `v0.7.0`: auditoria de sessão HTTP *stateful* (OWASP WSTG-SESS-01) com correlação autônoma de pistas em postura `RED`, registro de evidência de sessão confirmada no Cofre `0o600`, Reflexion enxuto baseado em `stderr`/ACI na Fase B, higiene de CLI em `main.py` e correções de campo validadas na missão `MISSAO-20261228_224319-A6B2A1`.
+
+### Adicionado
+
+* **Motor de Auditoria de Sessão HTTP Stateful OWASP WSTG-SESS-01 (`Core/validacao_controlada.py`, `Core/despachante_spores_missao.py`):**
+  * Cliente `stdlib` 100% em memória (`http.cookiejar.CookieJar` em RAM + `urllib.request.HTTPCookieProcessor`) com bloqueio de redirect *cross-origin*, baseline anti-falso-positivo em HTTP 200, preservação de CSRF (`<input type="hidden">`) e `<input type="submit" name="...">`, auditoria passiva de flags `HttpOnly`/`Secure`/`SameSite` e inspeção pós-login sob Regra 4 OPSEC (sem persistência de cookies em disco).
+* **Correlação Autônoma de Pistas em Postura `RED` (`Core/correlacao_pistas_auth.py`, `Core/validacao_controlada.py`):**
+  * Módulo puro `Core/correlacao_pistas_auth.py` (100% `stdlib`, zero dependências externas e zero `sqlite3`) integrado na Etapa 2.5 de `Core/validacao_controlada.py`, com teto rígido de 6 pares e parada imediata na primeira confirmação ou bloqueio do `PolicyEngine`.
+* **Registro de Evidência de Sessão no Cofre `0o600` (`Core/validacao_controlada.py`, `Core/despachante_spores_missao.py`):**
+  * Gravação de artefato auditável (`CofreArtefatosMissao`, permissão `0o600`, `tipo="ARTEFATO_AUDITORIA"`) quando a auditoria *stateful* confirma acesso, preservando 100% da redação OPSEC (Regra 4) em SQLite, logs operacionais e Dossiê Markdown.
+* **Reflexion Enxuto (`stderr`/ACI) na Fase B & Higiene de CLI (`Core/sintetizador_payloads.py`, `Core/executor_unificado_spore.py`, `Core/despachante_spores_missao.py`, `main.py`):**
+  * Isolamento de `stderr_resumido` (últimas 2 linhas úteis sanitizadas `<= 240` chars), reparo controlado pós-erro de CLI sob governança `PoliticaSinteseAdapter` (zero retry em negações de política/HITL) e propagação entre ciclos OODA dentro dos tetos `<= 2490` / `<= 3000` chars.
+  * Correção de `CodigoSaidaCLI.ERRO_DEPENDENCIA = 5` em `_cmd_app`, remoção de `_construir_config_llm()` morto e unificação dos parsers CSV (`_parsear_csv_portas` e `_parsear_csv_textos`) em `main.py`.
+
+### Corrigido
+
+Correções validadas em teste de campo (`MISSAO-20261228_224319-A6B2A1`):
+
+* **Propagação de contexto `T01(porta=None) -> T02(porta=None)` (`Core/despachante_spores_missao.py`):** `QuadroEvidenciasMissao` agora propaga rotas, formulários, comentários HTML, `robots.txt` e pistas WSTG entre tarefas dependentes (`depende_de`) ou no mesmo alvo mesmo com `porta=None`.
+* **Normalização de aliases alucinados de casta (`Core/planejador_estrategia_missao.py`):** conversão determinística de aliases inválidos (`cli_recon`, etc.) para `nmap` em `SPORE_CLI_RECON`.
+* **Exportação Markdown/Obsidian sem caminho duplicado (`Core/ui_nativa/aba_relatorios_dossies.py`, `Core/analisador_servidor.py`):** removida a duplicação `Servidores/Servidores/` ao exportar Dossiês.
+* **Guarda *fail-closed* em `SPORE_HOST_LPE` (`Core/despachante_spores_missao.py`, `Core/motor_host_declarativo.py`):** bloqueado o fallback `LOCAL_OS` para alvos remotos sem destino/credencial SSH configurados, impedindo atribuição de achados locais a IPs remotos.
+* **Merge aditivo da superfície web na consolidação de Dossiês (`Core/consolidador_missao.py`):** união aditiva deduplicada de `T01 + T02` na mesma porta, preservando rotas, formulários, comentários HTML, `robots.txt` e pistas WSTG.
+
+### Validado
+
+* `tests/test_v070_stateful_reflexion_e_cli.py` (`5/5`), `tests/test_auditoria_forense_zero_mocks_global.py` (`10/10`), `main.py db integrity --json` (`ok`), preservação dos 5 arquivos protegidos (`Core/politica_sintese_adapter.py`, `Core/policy_engine.py`, `Core/ttc_adaptativo.py`, `Core/sqlite_gateway.py`, `README.md`) e preservação do `SHA-256` de `SintetizadorSondasOllama._SYSTEM_PROMPT_SINTESE`.
+
+---
+
+## [0.6.2] - 2026-12-28
+
+Consolidação dos achados reais de campo na Pickle Rick (`MISSAO-20261228_002102-9604E0` / Dossiê #57): hidratação completa de Dossiês no modo `MISSAO_SPORES`, aba dedicada de Trace OODA ao vivo na UI nativa, feedback visual de estado nos botões e parametrização fiel de Skills Voyager.
+
+### Adicionado
+
+* **Hidratação Real do Dossiê (`Core/consolidador_missao.py`, `Core/analisador_servidor.py`, `Core/grafo_superficie.py`):**
+  * Parsing determinístico da saída do `nmap` (`SPORE_CLI_RECON`, `parsear_saida_nmap()`) em `EndpointExterno` (portas, protocolos, serviços e banners) e registro de `evidencias_cli_recon` (`evidencia_cli_sha256`, `portas_detectadas`) em `correlacao_json` de forma isolada de `validacoes_ofensivas` (`IMPACTO_VERIFICADO` preservado).
+  * Propagação completa de `SPORE_WEB_SUPERFICIE` (`rotas_web_descobertas`, `formularios`, `comentarios_html`, `robots_conteudo`, `pistas_credenciais_ou_login`) para `superficie_web_resumo`, nós `FLUXO_WEB` no Grafo Mermaid e seções sanitizadas (OPSEC Regra 4) em `formatar_dossie_obsidian_md()`, preservando `dossie_servidores_alvo` em `15` colunas.
+* **Aba Dedicada `2 · Trace OODA Ao Vivo` (`Core/ui_nativa/aba_trace_ooda.py`, `janela_principal.py`, `aba_missao_controle.py`, `despachante_spores_missao.py`, `servicos_missao.py`):**
+  * Reorganização para 6 abas (`Ctrl+1..6`): Grupo 1 (`Missão & Controle`, `Trace OODA Ao Vivo`, `PolicyEngine`) e Grupo 2 (`Relatórios & Dossiês`, `Memória Nemori/A-MEM`, `Tríade ML & Saúde`).
+  * Streaming ao vivo enriquecido (`casta_spore`, `ferramenta`, `status`, `resumo_curto`, `rotas_descobertas`, `pistas_web`, `evidencia_cli_sha256`), busca instantânea (`Ctrl+L`), gaveta de progresso e barra compacta na Aba 1 com botão `"Abrir Trace Ao Vivo ->"` (sem troca forçada de aba).
+* **Feedback Visual de Estado nos Botões (`Core/ui_nativa/tema_qss.py`, `aba_missao_controle.py`):** regras explícitas `:pressed` e `:disabled` por ID (`#btnPrimario`, `#btnAprovar`, `#btnPerigo`) e rótulos/propriedades dinâmicos (`Planejando...`, `SHA-256 Aprovado ✓` travado até edição/replanejamento, `Executando...`).
+* **Parametrização Fiel de Skills Voyager (`Core/executor_unificado_spore.py`, `Core/consolidador_missao.py`):** `extrair_flags_parametrizadas_seguras()` preserva pares operacionais `flag + valor` (`--top-ports 50`, `--host-timeout 25s`, `--version-intensity 2`) filtrando IPs, CIDRs, URLs, hostnames, caminhos, segredos e `-p` específico de alvo, sem `ALTER TABLE` em `memoria_skills_voyager`.
+* **Suíte determinística zero-mocks (`tests/test_v062_dossie_ui_trace_e_skills.py`):** `11/11` testes verdes com `test_ui_nativa_pyside6.py` em `QT_QPA_PLATFORM=offscreen`.
+
+### Validado
+
+* **Suíte integral:** `289 passed, 34 subtests passed` (`0` regressões, `0` `ResourceWarning`), auditoria forense `10/10`, `db integrity = ok`, `hivemind_cortex.db quick_check = ok` e `0` linhas alteradas nos 5 arquivos protegidos.
+
+---
+
+## [0.6.1] - 2026-12-27
+
+Evolução de armas ofensivas e correção soberana de postura pós-teste real no TryHackMe.
+
+### Adicionado
+
+* **Propagação Soberana de `postura` (`Core/planejador_estrategia_missao.py`, `Core/motor_missao_fsm.py`, `Core/consolidador_missao.py`, `Core/servicos_missao.py`):** corrigido o fallback que sobrescrevia `postura="RED"` para `"BLUE"`, preservando integralmente os registros históricos já persistidos em `hivemind.db`.
+* **Enriquecimento Determinístico do `web_sonda` (`Core/analise_web_superficie.py`, `Core/despachante_spores_missao.py`, `Core/validacao_controlada.py`):** fundamentado em OWASP WSTG v4.2 (`WSTG-INFO-03`, `WSTG-INFO-05`, `WSTG-CONFIG-04`) e PentestGPT (USENIX Security 2024), extraindo comentários HTML, parsing estruturado de `/robots.txt` (incluindo linhas literais não-diretiva), rotas comuns (`.php`, `.bak`, painéis de login) e `pistas_credenciais_ou_login` sanitizadas contra Indirect Prompt Injection e vazamento OPSEC.
+* **Calibração de `nmap` sob VPN (`Core/mother_mind.py`, `Core/conselho_tenentes.py`, `Core/ml_nythral_ferramentas.py`):** primeiro contato sem porta fixa calibrado com `--top-ports 50 --version-intensity 2 --host-timeout 25s` e inclusão da seed `nmap:rapido_top50_vpn` na Nythral.
+* **Suíte determinística zero-mocks (`tests/test_v061_armas_ofensivas_e_postura.py`):** `4/4` testes verdes cobrindo postura `RED`/`BLUE`, extração WSTG/OPSEC e calibração VPN.
 
 ---
 

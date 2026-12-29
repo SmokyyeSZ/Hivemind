@@ -4,14 +4,17 @@ Este documento acompanha o que já foi concluído nos marcos recentes, o que faz
 
 ---
 
-## 1. Concluído Recentemente (`v0.3.0` a `v0.6.0`)
+## 1. Concluído Recentemente (`v0.3.0` a `v0.7.0`)
 
 - [x] **Fase B (Governança em 3 Camadas, `v0.3.0`):** `PoliticaSinteseAdapter` (`Hard Deny` / `Auto` / `HITL` fail-closed) integrado ao ciclo OODA com auditoria OPSEC-redigida.
 - [x] **Benchmark CPU-only reproduzível (`v0.4.0`):** medições reais em `AMD Ryzen 5 7520U` com `qwen2.5-coder:3b` publicadas no `README.md`.
 - [x] **Test-Time Compute (TTC) Adaptativo (`v0.4.0`):** implementação fiel a Snell et al. (ICLR 2025) em `Core/ttc_adaptativo.py` com estimador da Tríade ML, portão proativo de admissão CPU, stream NDJSON cancelável e verificador determinístico (`-82,2%` de latência no ciclo fácil/médio, `0` timeouts).
 - [x] **Memória Adaptativa Pós-Missão: Nemori + A-MEM (`v0.5.0`):** implementação em `Core/memoria_nemori_amem.py` com filtro por erro de predição (ACL 2026), notas atômicas ligadas com evolução auditável (NeurIPS 2025), sanitização anti-poisoning e integração RRF (`0,11 ms` para descartar episódios previsíveis, zero overhead no OODA quente).
 - [x] **Veto de Saturação com Pivô de Casta & Fase B Atômica (`v0.5.2`):** `_avaliar_veto_saturacao_e_pivo` com pivô multi-casta (`SPORE_WEB_VALIDACAO` com `PADRAO` explícito e `SPORE_CLI_RECON` com `nmap --version-intensity 2 --host-timeout 25s`) + `ARTEFATO_ARGV_JSON_SCHEMA` zerando truncamentos JSON no 3B (`275/275` testes, 4 mini-labs *in-vitro* e estreia no TryHackMe).
-- [x] **Interface Desktop Nativa (`PySide6` / Qt 6, `v0.6.0`):** console local `main.py app` fora do navegador (`Core/ui_nativa/` isolado via lazy import), dividido em **Grupo 1 — Operação** (`Missão & Controle`, `PolicyEngine`) e **Grupo 2 — Leitura & Relatórios** (`Relatórios & Dossiês`, `Memória Nemori/A-MEM`, `Tríade ML & Saúde`, 100% `?mode=ro` validado sobre bancos `0o444`), com `PonteHITLQt` sem deadlock e `283/283` testes verdes.
+- [x] **Interface Desktop Nativa (`PySide6` / Qt 6, `v0.6.0`):** console local `main.py app` fora do navegador (`Core/ui_nativa/` isolado via lazy import), dividido em **Grupo 1 — Operação** e **Grupo 2 — Leitura & Relatórios** (`100% ?mode=ro` validado sobre bancos `0o444`), com `PonteHITLQt` sem deadlock.
+- [x] **Evolução de Armas Ofensivas & Fix de Postura (`v0.6.1`):** propagação soberana de `postura="RED"` vs `"BLUE"`, enriquecimento determinístico do `web_sonda` (OWASP WSTG `INFO-03/05/CONFIG-04` + pistas estruturadas anti-injection) e calibração do `nmap` sob latência de VPN (`--top-ports 50` + seed `nmap:rapido_top50_vpn` na Nythral).
+- [x] **Hidratação de Dossiê `MISSAO_SPORES`, Aba `Trace OODA Ao Vivo` & Skills Voyager Parametrizadas (`v0.6.2`):** parsing determinístico de `nmap` + superfície web/WSTG no Dossiê e Mermaid (`15` colunas preservadas, `evidencias_cli_recon` isolado de `IMPACTO_VERIFICADO`), console nativo expandido para 6 abas (`Ctrl+1..6`) com feedback visual `:pressed`/`:disabled` nos botões e preservação segura de pares `flag + valor` nas Skills Voyager (`289` testes verdes).
+- [x] **Sessão HTTP Stateful (WSTG-SESS-01), Correlação Autônoma `RED`, Cofre `0o600`, Reflexion ACI & Correções de Campo (`v0.7.0`):** cliente `CookieJar` em RAM com baseline anti-falso-positivo em HTTP 200, preservação de CSRF/`<input type="submit">`, auditoria `HttpOnly`/`Secure`/`SameSite` e inspeção pós-login sob Regra 4 OPSEC; módulo puro `Core/correlacao_pistas_auth.py` (teto de 6 pares, parada imediata na 1ª confirmação ou bloqueio `PolicyEngine`); evidência de sessão confirmada no `CofreArtefatosMissao` (`0o600`, `ARTEFATO_AUDITORIA`); Reflexion enxuto baseado em `stderr`/ACI na Fase B; higiene de `main.py` (`ERRO_DEPENDENCIA = 5`, remoção de `_construir_config_llm()`, unificação CSV); e 5 correções validadas em campo (`MISSAO-20261228_224319-A6B2A1`: propagação `T01->T02` com `porta=None`, normalização `cli_recon -> nmap`, exportação sem `Servidores/Servidores/`, guarda *fail-closed* contra fallback `LOCAL_OS` em `SPORE_HOST_LPE` remoto sem SSH e merge aditivo `T01 + T02` na consolidação de Dossiês).
 
 ---
 
@@ -21,24 +24,12 @@ Entregas com escopo definido e prioridade direta na arquitetura atual.
 
 ### Curto Prazo
 
-* **Evolução de Armas Ofensivas pós-Teste Real no TryHackMe — `Próximo Sprint`:**
-
-  * **Diagnóstico do teste de campo (Pickle Rick — `10.67.132.254`):** a colmeia completou o ciclo OODA sem violações de governança e destilou memória real no A-MEM, mas encerrou em `SEM_ACHADOS_CONFIRMADOS` por 3 gargalos práticos expostos fora de `127.0.0.1`:
-    1. *Superfície rasa no `web_sonda`:* identificou `rotas_validas=2` (`/` e `/robots.txt`), mas hoje avalia apenas estrutura (`endpoints_api` e `formularios`). Não extrai comentários HTML (`<!-- ... -->`), não lê o conteúdo textual de `/robots.txt` e não enumera extensões comuns (`.php`, como `/login.php` e `/portal.php`), deixando o `validador_ofensivo` sem vetor de ataque.
-    2. *Timeout do `nmap` sob latência de VPN:* quando o pivô para `SPORE_CLI_RECON` dispara sem porta fixa, o scan `-sT -sV` pela VPN (~150–250 ms/pacote) estoura o `OrcamentoTarefa(30s)`.
-    3. *Inconsistência de postura no relatório:* missões iniciadas com `postura="RED"` estão sendo persistidas/exibidas como `Postura: BLUE` no relatório consolidado (confirmado nas 25 missões da Aba 3).
-  * **Plano de correção:**
-    * Enriquecer `SPORE_WEB_SUPERFICIE` (`web_sonda`) com extração passiva de comentários HTML, parsing de `robots.txt` e enumeração leve de rotas/extensões web comuns (`.php`, `.bak`, painéis de login), propagando pistas estruturadas para o `validador_ofensivo`.
-    * Calibrar `SPORE_CLI_RECON` (`nmap`) para ambientes de VPN, restringindo o primeiro contato sem porta explícita a `--top-ports` enxuto (ex.: top 50/100) mantendo `--version-intensity 2 --host-timeout 25s`.
-    * Auditar e corrigir a propagação do campo `postura` entre `iniciar_missao`, persistência SQLite e `relatorio`.
-
-* **Aprendizado por currículo em CTFs (Em Andamento):** expandir a quilometragem real no TryHackMe após as melhorias acima para calibrar os pesos da Yuki/Nythral/Murphy e validar a evolução contínua de notas A-MEM entre salas.
+* **Aprendizado por currículo em CTFs (Em Andamento):** expandir a quilometragem real no TryHackMe com as melhorias acima para calibrar os pesos da Yuki/Nythral/Murphy e validar a evolução contínua de notas A-MEM entre salas.
 
 ### Médio Prazo
 
 * **Remoção física da UI Web legada (Fase 4 Strangler Fig):** remover `Core/web_command_center.py`, `Core/web_ops_bridge.py` e `Core/web_assets/` após validação prolongada da UI nativa em campo.
 * **Oráculos determinísticos de validação:** garantir que toda confirmação de vulnerabilidade dependa de prova verificável no Cofre (marcadores canário, diferença real de estado), nunca apenas da afirmação do SLM.
-* **Feedback de `stderr` no ciclo de Reflexion (Fase B):** mitigar limitações semânticas de modelos 3B na geração de flags CLI realimentando o erro real da execução no ciclo seguinte.
 
 ---
 
