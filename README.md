@@ -8,7 +8,7 @@
 
 ## Abstract
 
-O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports & Adapters, ciclo OODA, Tríade ML, Test-Time Compute adaptativo, memória adaptativa pós-missão (Nemori + A-MEM), execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão, SQLite WAL, inferência local via Ollama e controles fail-closed de três camadas com aprovação humana e verificação SHA-256.
+O HIVEMIND é um artefato de pesquisa independente em cibersegurança para investigação de arquiteturas híbridas de agentes em ambientes isolados. O problema abordado é como combinar planejamento estratégico em SLM local, separação Ports & Adapters, ciclo OODA, Tríade ML, Test-Time Compute adaptativo, memória adaptativa pós-missão (Nemori + A-MEM), execução governada e custódia forense sem autorizar ações fora de um Envelope explícito. A implementação usa Python com biblioteca padrão no núcleo e na CLI, SQLite WAL, inferência local via Ollama, controles fail-closed de três camadas com aprovação humana e verificação SHA-256, além de um console desktop nativo opcional em `PySide6` estritamente isolado como camada fina *in-process*.
 
 </td> <td width="22%" align="right" valign="top"> <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-reading.webp?v=1" width="120" alt="Mascote Spore lendo o resumo" /> </td> </tr> </table>
 
@@ -71,17 +71,34 @@ O despacho é condicionado pela FSM da missão e pelo `EnvelopeMandatoMissao`. O
 * **Murphy ML:** perfil de OPSEC e cadência em `Core/ml_murphy_opsec.py`.
 * **TTC Adaptativo:** estimador de dificuldade, alocador *compute-optimal* com portão CPU e verificador determinístico de arbitragem em `Core/ttc_adaptativo.py`.
 * **Memória Adaptativa (Nemori + A-MEM):** segmentação episódica, filtro por erro de predição, notas atômicas ligadas e evolução auditável pós-missão em `Core/memoria_nemori_amem.py` e `Core/memoria_coletiva.py`.
-* **MotherMind:** percepção, portão CRAG, conselho e arbitragem em `Core/mother_mind.py`.
+* **MotherMind:** percepção, portão CRAG, conselho, arbitragem e veto de saturação com pivô de casta em `Core/mother_mind.py`.
 * **Adaptador de Política:** governança fail-closed em três camadas (`Hard Deny` / `Auto` / `HITL`) em `Core/politica_sintese_adapter.py`.
 * **Cofre:** artefatos isolados em `artefatos_missoes/`, diretório `0o700` e arquivo `0o600`, com verificação SHA-256 em `Core/cofre_artefatos.py`.
+* **Console Desktop Nativo (`Core/ui_nativa/`):** interface local em `PySide6` (Qt 6) via `python3 main.py app`, isolada por *lazy import* (0 imports de Qt no núcleo ou na CLI), separando **Operação** de **Leitura & Relatórios (`?mode=ro`)**.
 
 <p align="center"> <img src="https://raw.githubusercontent.com/SmokyyeSZ/SmokyyeSZ/main/assets/spore-peeking.webp?v=1" width="132" alt="Mascote Spore observando a arquitetura" /> </p>
 
-## 3. Requisitos de Ambiente e Hardware
+## 3. Console Desktop Nativo (`PySide6` / Qt 6)
+
+O HIVEMIND pode ser operado tanto pela CLI 100% `stdlib` quanto pelo console desktop nativo (`python3 main.py app`), que consome os serviços do backend *in-process* (zero servidor HTTP, `~52 MiB` de RSS ocioso) e separa explicitamente ações de mutação/rede das abas de leitura (`?mode=ro` estrito).
+
+### Missão & Controle (Ciclo OODA, DAG, Pre-Flight e HITL)
+
+![HIVEMIND - Missão e Controle](docs/assets/ui_missao_controle.png)
+
+### Memória Adaptativa Nemori / A-MEM & Skills Voyager
+
+![HIVEMIND - Memória Nemori e A-MEM](docs/assets/ui_memoria_amem.png)
+
+### Tríade ML (Murphy, Yuki, Nythral) & Auditoria PolicyEngine
+
+![HIVEMIND - Tríade ML e Saúde](docs/assets/ui_triade_saude.png)
+
+## 4. Requisitos de Ambiente e Hardware
 
 ### Hardware
 
-O desenho de validação é **CPU-only**. O benchmark reproduzido na Seção 5 foi medido em um **AMD Ryzen 5 7520U** (8 threads lógicas, 16 GB RAM), consumindo `~47 a 56 MiB` de RSS no processo Python e `~2,6 GiB` de RAM no daemon Ollama com `qwen2.5-coder:3b`.
+O desenho de validação é **CPU-only**. O benchmark reproduzido na Seção 6 foi medido em um **AMD Ryzen 5 7520U** (8 threads lógicas, 16 GB RAM), consumindo `~47 a 56 MiB` de RSS no processo Python e `~2,6 GiB` de RAM no daemon Ollama com `qwen2.5-coder:3b`.
 
 ### Software
 
@@ -89,7 +106,7 @@ O desenho de validação é **CPU-only**. O benchmark reproduzido na Seção 5 f
 * SQLite disponível pela biblioteca padrão.
 * Sistema POSIX ou Windows compatível, conforme os módulos utilizados.
 * Ollama em `127.0.0.1:11434` para operações cognitivas que exigem LLM.
-* Dependências externas não são necessárias ao núcleo Python descrito pelo repositório.
+* Dependências externas não são necessárias ao núcleo Python e à CLI; `PySide6` é opcional e exigido apenas para o console nativo (`main.py app`).
 
 ### Setup reproduzível
 
@@ -100,8 +117,8 @@ python3 --version
 python3 -m venv .venv
 source .venv/bin/activate
 
-# Instalar pacotes do laboratório quando necessário
-sudo pacman -S --needed python openssh iproute2 nmap curl bind whois tcpdump git
+# Instalar pacotes do laboratório quando necessário (pyside6 opcional para main.py app)
+sudo pacman -S --needed python pyside6 openssh iproute2 nmap curl bind whois tcpdump git
 
 # Ollama local em loopback
 OLLAMA_HOST=127.0.0.1:11434 ollama serve
@@ -110,7 +127,7 @@ ollama pull qwen2.5-coder:3b
 
 No Windows, a utilização requer um ambiente Python com os módulos implementados pela plataforma; o setup exato do Ollama e das ferramentas externas não é padronizado neste README.
 
-## 4. Exemplo Mínimo Reproduzível
+## 5. Exemplo Mínimo Reproduzível
 
 Este exemplo cria, em `DRY_RUN`, um artefato `argv` benigno e guarda sua fonte e evidência no Cofre. Nenhuma operação é enviada ao `SessionTransport`.
 
@@ -191,7 +208,7 @@ for metadado in cofre.listar_metadados_sem_conteudo():
 
 O arquivo em `artefatos_missoes_mwe/MWE-DRY-RUN_artefatos.json` e os metadados devem reportar hashes estáveis para os artefatos registrados.
 
-## 5. Validação Experimental e Auditoria
+## 6. Validação Experimental e Auditoria
 
 Os comandos abaixo foram verificados no estado atual do repositório.
 
@@ -201,7 +218,7 @@ python3 main.py db integrity --db hivemind.db --json
 python3 -X faulthandler -W error::ResourceWarning -u \
   -m unittest tests.test_auditoria_forense_zero_mocks_global -v
 
-python3 -X faulthandler -W error::ResourceWarning -u \
+QT_QPA_PLATFORM=offscreen python3 -X faulthandler -W error::ResourceWarning -u \
   -m pytest -q tests/
 ```
 
@@ -209,28 +226,31 @@ python3 -X faulthandler -W error::ResourceWarning -u \
 | --- | ---: | --- |
 | Integridade SQLite | `integrity_check = ok` | `python3 main.py db integrity --db hivemind.db --json` |
 | Auditoria forense zero-mocks | `10 testes aprovados` | `tests.test_auditoria_forense_zero_mocks_global` |
-| Suíte integral pytest | `258 aprovados, 34 subtests aprovados` | Execução pós-Nemori + A-MEM, em 211.42 s (`0` `ResourceWarning`) |
+| Suíte headless UI Nativa (`PySide6`) | `8 testes aprovados` | `tests/test_ui_nativa_pyside6.py` (`QT_QPA_PLATFORM=offscreen`, bancos `0o444` com SHA-256 byte-idêntico e AST zero Qt no núcleo) |
+| Suíte integral pytest | `283 aprovados, 34 subtests aprovados` | Execução completa pós-`v0.6.0` em 219.26 s (`0` falhas, `0` `ResourceWarning`) |
 | Benchmark CPU-only: TTC fácil/médio (`127.0.0.1:8088`, `timeout=300s`) | **`53,51 s`** (`-82,2%` vs. `300,15 s` sem TTC) · `73,62 s` com revisão KV-Cache · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `MEDIA` (`d=0.4368`), `TTC_TRIADE_ML_DETERMINISTICO` |
 | Benchmark CPU-only: TTC difícil (OOD `modbus` + WAF/`429`) | **`34,88 s`** sob `180 s` (rebaixado CPU) · **`186,55 s`** sob `600 s` (`CONSELHO_COMPLETO`) · `0` timeouts | Ryzen 5 7520U, `qwen2.5-coder:3b`, faixa `ALTA` (`d=0.7339`), stream NDJSON cancelável |
-| Validação CPU-only: Memória Nemori + A-MEM (pós-missão) | Rotineiro descartado em **`0,11 ms`** (`0` LLM) · Surpreendente destilado em **`57 a 63 s`** · Evolução `v1 -> v2` + link `CONTRADIZ` | Ryzen 5 7520U, `qwen2.5-coder:3b` (`num_ctx=3072`), RSS `47,30 MiB`, `SkillVoyager` imutável |
+| Validação CPU-only: Memória Nemori + A-MEM (pós-missão) | Rotineiro descartado em **`0,11 ms`** (`0` LLM) · Surpreendente destilado em **`57 a 63 s`** · Evolução `v1 -> v2` + link `COMPLEMENTA`/`CONTRADIZ` | Ryzen 5 7520U, `qwen2.5-coder:3b` (`num_ctx=3072`), RSS `47,30 MiB`, `SkillVoyager` imutável |
 
-As métricas acima correspondem ao estado do checkout analisado (`v0.5.0`). Testes externos e plataformas Windows não estão cobertos por esses números.
+As métricas acima correspondem ao estado do checkout analisado (`v0.6.0`). Testes externos e plataformas Windows não estão cobertos por esses números.
 
-## 6. Limitações Conhecidas e Trabalhos Futuros
+## 7. Limitações Conhecidas e Trabalhos Futuros
 
-* Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas (por exemplo, perda ocasional de porta, emissão de `decisao="EXECUTAR"` com `acoes_aprovadas=[]` ou excesso de tamanho em campos JSON durante a destilação). Falhas de inferência são contidas pelo `VerificadorDeterministicoArbitragem`, pela ancoragem ao Envelope e pelo fallback determinístico do pipeline Nemori + A-MEM.
+* Modelos locais de 3B parâmetros possuem capacidade limitada para planejamento, síntese e restrições complexas. Falhas de inferência são contidas pelo `VerificadorDeterministicoArbitragem`, pelo schema atômico `ARTEFATO_ARGV_JSON_SCHEMA`, pela ancoragem ao Envelope e pelo fallback determinístico do pipeline Nemori + A-MEM.
 * Sem modelos de embedding neurais externos (restrição 100% stdlib), a ligação de notas A-MEM depende de similaridade lexical/estrutural (BM25F + TF-IDF + Jaccard + sinônimos canônicos).
+* O primeiro teste em campo real no TryHackMe (Pickle Rick) expôs limitações práticas de superfície no `web_sonda` (extração de comentários HTML, corpo de `robots.txt` e rotas `.php`/login), timeout de `nmap` sob latência de VPN e inconsistência na propagação do campo `postura` no relatório consolidado — itens priorizados no próximo sprint.
 * A qualidade do ranking da Nythral, da entropia da Yuki e da previsão da Murphy depende dos dados reais acumulados e de checkpoints persistidos em laboratórios controlados.
 
 ### Roadmap
 
+* Evolução de armas ofensivas pós-TryHackMe (`web_sonda` enriquecido, `nmap` calibrado para VPN e correção da propagação de `postura`).
 * Aprendizado por currículo em CTFs isolados (labs locais e TryHackMe) para calibração dos pesos da Tríade ML e formação de memória real.
-* Condição de parada por saturação de ganho de informação e oráculos determinísticos de validação.
+* Oráculos determinísticos de validação e remoção física da UI Web legada (`Strangler Fig` — Fase 4).
 * Evolução de transportes nativos e operação assíncrona (longo prazo).
 
 Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo em [ROADMAP.md](ROADMAP.md).
 
-## 7. Rastreabilidade Teórica
+## 8. Rastreabilidade Teórica
 
 | Base teórica | Problema endereçado | Evidência no repositório | Status |
 | --- | --- | --- | --- |
@@ -243,6 +263,7 @@ Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo
 | *Test-Time Compute* (Snell et al., ICLR 2025) | Alocar computação adicional adaptativa ao nível de dificuldade/incerteza com revisão guiada por verificador | `Core/ttc_adaptativo.py`, `Core/conselho_tenentes.py`, `Core/mother_mind.py`, `Core/ollama_adapter.py` e `tests/test_ttc_adaptativo_snell2025.py` | Implementado |
 | *Agentic Memory* / A-MEM (Xu et al., NeurIPS 2025) | Estruturar memórias em notas atômicas com links dinâmicos e evolução auditável | `Core/memoria_nemori_amem.py`, `Core/memoria_coletiva.py` (4 tabelas WAL + BM25F/TF-IDF/Jaccard) e `tests/test_nemori_amem_memoria.py` | Implementado |
 | *Adaptive Memory Distillation* / Nemori (ACL 2026) | Filtrar episódios previsíveis e destilar apenas erros de predição no pós-missão | `Core/memoria_nemori_amem.py` (`SegmentadorEpisodicoNemori`, `CalculadorErroPredicaoNemori`) e `Core/consolidador_missao.py` | Implementado |
+| *Situational Awareness*, *Visual Mantra* e *Human-AI Interaction* (Endsley, 1995; Shneiderman, 1996; Amershi et al., CHI 2019) | Separar operação de leitura (`?mode=ro`), expor Pre-Flight/SHA-256 antes da ação e garantir aprovação HITL fail-closed | `Core/ui_nativa/` (`janela_principal.py`, `aba_missao_controle.py`, `dialogo_hitl.py`, `controlador_operacional.py`) e `tests/test_ui_nativa_pyside6.py` | Implementado |
 
 ### Referências
 
@@ -257,6 +278,9 @@ Veja o histórico de versões em [CHANGELOG.md](CHANGELOG.md) e o plano completo
 * Snell, C., Lee, J., Xu, K. e Kumar, A. (2025). *Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters*. ICLR.
 * Xu, W. et al. (2025). *A-MEM: Agentic Memory for LLM Agents*. NeurIPS.
 * Nemori (2026). *What Deserves Memory: Adaptive Memory Distillation for LLM Agents*. ACL.
+* Endsley, M. R. (1995). *Toward a Theory of Situation Awareness in Dynamic Systems*. Human Factors.
+* Shneiderman, B. (1996). *The Eyes Have It: A Task by Data Type Taxonomy for Information Visualizations*. IEEE VL.
+* Amershi, S. et al. (2019). *Guidelines for Human-AI Interaction*. CHI.
 
 ## Citação
 
